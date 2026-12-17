@@ -47,7 +47,20 @@ impl MemoryPreview {
     pub(crate) fn revision(&self) -> String {
         let entry = self.entry();
         let provenance = &entry.provenance;
+        // Bind revisions to the exact scope without exposing private identifiers.
+        let scope = match &entry.scope {
+            MemoryScope::User => serde_json::json!(["user"]),
+            MemoryScope::Project(id) => serde_json::json!(["project", id.as_str()]),
+            MemoryScope::Worktree { project, worktree } => {
+                serde_json::json!(["worktree", project.as_str(), worktree.as_str()])
+            }
+            MemoryScope::Team(id) => serde_json::json!(["team", id.as_str()]),
+            MemoryScope::Agent { project, agent } => {
+                serde_json::json!(["agent", project.as_str(), agent.as_str()])
+            }
+        };
         let value = serde_json::json!([
+            scope,
             entry.id.as_str(),
             entry.text,
             provenance.source.as_str(),
@@ -104,6 +117,16 @@ impl LocalMemoryConsolidation {
 }
 
 impl LocalMemory {
+    pub(crate) fn scope_kind(&self) -> &'static str {
+        match self.scope {
+            MemoryScope::User => "user",
+            MemoryScope::Project(_) => "project",
+            MemoryScope::Worktree { .. } => "worktree",
+            MemoryScope::Team(_) => "team",
+            MemoryScope::Agent { .. } => "agent",
+        }
+    }
+
     /// Only explicit, public decision lines from committed replies. Never turn
     /// an assistant assertion into a user statement or replace existing notes.
     pub(crate) fn remember_decisions(&self, reply: &str) {
@@ -114,7 +137,7 @@ impl LocalMemory {
             return;
         }
         let mut fenced = false;
-        for line in reply.lines() {
+        for (index, line) in reply.lines().enumerate() {
             if line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~") {
                 fenced = !fenced;
                 continue;
@@ -159,7 +182,10 @@ impl LocalMemory {
                     id,
                     text.to_owned(),
                     ObservationSource::Hypothesis,
-                    Some("Assistant decision in completed reply".into()),
+                    Some(format!(
+                        "Assistant decision in completed reply, line {}",
+                        index + 1
+                    )),
                     None,
                 );
             }
@@ -224,13 +250,8 @@ impl LocalMemory {
                 .into_iter()
                 .map(|entry| {
                     let mut data = MemoryPreview::new(entry).context_data();
-                    data["scope"] = serde_json::json!(match self.scope {
-                        MemoryScope::User => "user",
-                        MemoryScope::Project(_) => "project",
-                        MemoryScope::Worktree { .. } => "worktree",
-                        MemoryScope::Team(_) => "team",
-                        MemoryScope::Agent { .. } => "agent",
-                    });
+                    data["scope"] = serde_json::json!(self.scope_kind());
+                    data["storage"] = serde_json::json!("sqlite");
                     format!("{GUIDANCE}\n{data}")
                 })
                 .collect(),
@@ -421,6 +442,16 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].text, "sqlite journal");
         assert_eq!(rows[0].provenance.source, MemorySource::Hypothesis);
+        assert_eq!(
+            rows[0].provenance.reference.as_deref(),
+            Some("Assistant decision in completed reply, line 4")
+        );
+        let mut other = rows[0].clone();
+        other.scope = MemoryScope::Project(ScopeId::new("other")?);
+        assert_ne!(
+            MemoryPreview(other).revision(),
+            MemoryPreview(rows[0].clone()).revision()
+        );
         assert!(user.search("sqlite", limit)?.is_empty());
         Ok(())
     }

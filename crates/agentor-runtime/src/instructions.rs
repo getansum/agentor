@@ -176,6 +176,17 @@ pub(crate) fn build(
     ))
 }
 
+/// Workflow steps have no session, delegation, editing or memory tools. Keep
+/// explicit overrides and profile instructions, omit inapplicable defaults.
+pub(crate) fn workflow(config: &Config, model: &ModelConfig, profile: &str) -> String {
+    let mut blocks = assemble(config, model, Some(("profile", profile)), &[]);
+    blocks.retain(|block| {
+        !matches!(block.source, PromptSource::BuiltIn)
+            || !matches!(block.name.as_ref(), "codebase" | "autonomy")
+    });
+    render(&blocks)
+}
+
 pub(crate) fn inspect(
     config: &Config,
     model: &ModelConfig,

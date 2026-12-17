@@ -33,6 +33,7 @@ mod sessions;
 mod task_commands;
 mod team;
 mod tool_progress;
+mod trust;
 mod workflow_runs;
 
 /// Dropping a wait only detaches its observer. The task retains its own token.
@@ -156,6 +157,7 @@ async fn run_loop(
             model,
             mode::name(session.permission_policy()?.mode()),
         )))?;
+        trust::show(&session, agents.sessions.as_ref(), &mut output)?;
         recap::show(&session, &mut output, status.as_ref())?;
     }
     let coordination = session.coordination();
@@ -283,6 +285,7 @@ async fn run_loop(
                             }
                             sessions::show(manager, command, argument, &mut output)?;
                             if interactive && changed && !matches!(command, "/model" | "/profile") {
+                                trust::show(&session, Some(manager), &mut output)?;
                                 recap::show(&session, &mut output, status.as_ref())?;
                             }
                         }
@@ -307,8 +310,23 @@ async fn run_loop(
                     ))?;
                     continue;
                 }
+                if command == "/trust" {
+                    if let Err(error) = trust::handle(
+                        argument.trim(),
+                        &session,
+                        workspace,
+                        agents.sessions.as_mut(),
+                        &mut input,
+                        &mut output,
+                    ) {
+                        TerminalRenderer::new(&mut output)
+                            .render(TerminalEvent::Error(&error.to_string()))?;
+                    }
+                    continue;
+                }
                 if command == "/mode" {
                     mode::handle(argument, &session, agents.sessions.as_mut(), &mut output)?;
+                    trust::show(&session, agents.sessions.as_ref(), &mut output)?;
                     continue;
                 }
                 if command == "/agents" {

@@ -1,12 +1,12 @@
 use serde::{Deserialize, Serialize};
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Mutex, MutexGuard};
 
 use crate::board::Board;
 use crate::{
     AgentIdentityId, AgentInstanceId, AgentProfileId, TeamError, TeamId, WorkGoal, WorkItem,
-    WorkItemId, WorkItemSpec, WorkOutcome,
+    WorkItemId, WorkItemSpec, WorkOutcome, WorkRequirement,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +51,10 @@ pub struct TeamSnapshot {
 struct State {
     members: BTreeMap<AgentInstanceId, Membership>,
     board: Board,
+    // A submission is immutable until accepted or returned for rework. A new
+    // coordinator session must see the submitted artifacts again after restore.
+    #[serde(skip)]
+    presented: BTreeSet<WorkItemId>,
     #[serde(default)]
     notes: BTreeMap<WorkItemId, String>,
 }
@@ -59,6 +63,10 @@ struct State {
 struct Membership {
     member: Member,
     inbox: VecDeque<DirectMessage>,
+    #[serde(default)]
+    delivery: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pending: BTreeMap<u64, Vec<DirectMessage>>,
 }
 
 impl Team {
@@ -72,6 +80,7 @@ impl Team {
             state: Mutex::new(State {
                 members: BTreeMap::from([(coordinator_id, Membership::new(coordinator))]),
                 board: Board::default(),
+                presented: BTreeSet::new(),
                 notes: BTreeMap::new(),
             }),
             save: None,
@@ -213,6 +222,87 @@ impl Team {
         self.update(|state| Ok(state.inbox_mut(member)?.pop_front()))
     }
 
+    /// Inspect queue depth without copying or acknowledging messages.
+    pub fn unread(&self, member: &AgentInstanceId) -> Result<usize, TeamError> {
+        Ok(self.state()?.inbox(member)?.len())
+    }
+
+    /// Reserve one FIFO prefix until the recipient's transcript commits. An
+    /// oversized first message travels alone. Only the runtime owns receipts.
+    pub fn reserve_mail(
+        &self,
+        member: &AgentInstanceId,
+        batch: bool,
+    ) -> Result<MailDelivery, TeamError> {
+        self.update(|state| {
+            let owner = state
+                .members
+                .get_mut(member)
+                .ok_or_else(|| TeamError::UnknownMember(member.clone()))?;
+            let inbox = &mut owner.inbox;
+            let mut bytes = 0;
+            let mut count = 0;
+            for message in inbox.iter().take(if batch { 8 } else { 1 }) {
+                bytes += message.body.len() + message.from.0.len() + message.to.0.len();
+                if count > 0 && bytes > 8192 {
+                    break;
+                }
+                count += 1;
+            }
+            let id = if count == 0 {
+                None
+            } else {
+                owner.delivery = owner
+                    .delivery
+                    .checked_add(1)
+                    .ok_or(TeamError::Persistence)?;
+                Some(owner.delivery)
+            };
+            let messages: Vec<_> = inbox.drain(..count).collect();
+            if let Some(id) = id {
+                owner.pending.insert(id, messages.clone());
+            }
+            Ok(MailDelivery {
+                id,
+                messages,
+                remaining: inbox.len(),
+            })
+        })
+    }
+
+    /// Reconcile after a checkpoint or on reopen. A crash before the transcript
+    /// commit returns the missing prefix ahead of messages that arrived later.
+    pub fn settle_mail(
+        &self,
+        member: &AgentInstanceId,
+        receipts: impl Iterator<Item = u64>,
+    ) -> Result<(), TeamError> {
+        if self
+            .state()?
+            .members
+            .get(member)
+            .ok_or_else(|| TeamError::UnknownMember(member.clone()))?
+            .pending
+            .is_empty()
+        {
+            return Ok(());
+        }
+        self.update(|state| {
+            let owner = state
+                .members
+                .get_mut(member)
+                .ok_or_else(|| TeamError::UnknownMember(member.clone()))?;
+            let mut missing = std::mem::take(&mut owner.pending);
+            for id in receipts {
+                missing.remove(&id);
+            }
+            for message in missing.into_values().flatten().rev() {
+                owner.inbox.push_front(message);
+            }
+            Ok(())
+        })
+    }
+
     /// Возвращает копию самого раннего сообщения, не удаляя и не резервируя его.
     /// Возвращает `None` для пустой очереди или `UnknownMember` для неизвестного участника.
     pub fn peek_direct(
@@ -224,7 +314,15 @@ impl Team {
 
     /// Добавляет пункт. Зависимости должны уже находиться на доске, поэтому циклы невозможны.
     pub fn add_work_item(&self, spec: WorkItemSpec) -> Result<(), TeamError> {
-        self.update(|state| state.board.add(spec, self.current_goal()?))
+        self.add_required_work_item(spec, WorkRequirement::Manual)
+    }
+
+    pub fn add_required_work_item(
+        &self,
+        spec: WorkItemSpec,
+        requirement: WorkRequirement,
+    ) -> Result<(), TeamError> {
+        self.update(|state| state.board.add(spec, requirement, self.current_goal()?))
     }
 
     /// Возвращает снимок одного пункта по точному ID или `UnknownWorkItem`, если его нет.
@@ -235,6 +333,23 @@ impl Team {
     /// Возвращает снимок доски в порядке ID пунктов.
     pub fn work_items(&self) -> Result<Vec<WorkItem>, TeamError> {
         Ok(self.state()?.board.list())
+    }
+
+    /// Present a single consistent snapshot to the coordinator for review.
+    /// Background reads and internal goal checks do not count as review.
+    pub fn review_board(&self, coordinator: &AgentInstanceId) -> Result<Vec<WorkItem>, TeamError> {
+        self.require_coordinator(coordinator)?;
+        let mut state = self.state()?;
+        let items = state.board.list();
+        state.presented = items
+            .iter()
+            .filter(|work| {
+                work.requirement == WorkRequirement::Research
+                    && matches!(work.status, crate::WorkStatus::Submitted(_))
+            })
+            .map(|work| work.spec.id.clone())
+            .collect();
+        Ok(items)
     }
 
     /// Возвращает снимок открытых пунктов, у которых все зависимости успешно завершены,
@@ -265,7 +380,8 @@ impl Team {
         self.update(|state| state.board.unassign(item))
     }
 
-    /// Returns the item to the board only if the expected member still owns it.
+    /// Returns work to the board only for the expected owner. The host must hold
+    /// the unpublished-item lock for implementation work.
     pub fn unassign_expected(
         &self,
         coordinator: &AgentInstanceId,
@@ -274,10 +390,76 @@ impl Team {
     ) -> Result<(), TeamError> {
         self.require_coordinator(coordinator)?;
         self.update(|state| {
-            if !matches!(&state.board.item(item)?.status, crate::WorkStatus::Assigned(member) if member == assignee) {
-                return Err(TeamError::WorkItemUnavailable(item.clone()));
+            state.board.rework(item, assignee, self.current_goal()?)?;
+            state.presented.remove(item);
+            state.notes.remove(item);
+            Ok(())
+        })
+    }
+
+    /// Only the coordinator can dispatch an isolated implementation worker.
+    pub fn assign_implementation(
+        &self,
+        coordinator: &AgentInstanceId,
+        item: &WorkItemId,
+        member: &AgentInstanceId,
+    ) -> Result<(), TeamError> {
+        self.require_coordinator(coordinator)?;
+        self.update(|state| {
+            state.require_member(member)?;
+            state.board.assign(item, member, self.current_goal()?, true)
+        })
+    }
+
+    /// Host callback after a normal coding result and its journal entry are saved.
+    pub fn submit_implementation(
+        &self,
+        member: &AgentInstanceId,
+        item: &WorkItemId,
+    ) -> Result<(), TeamError> {
+        self.update(|state| {
+            state
+                .board
+                .submit_implementation(item, member, self.current_goal()?)
+        })
+    }
+
+    pub fn accept_research(
+        &self,
+        coordinator: &AgentInstanceId,
+        item: &WorkItemId,
+        member: &AgentInstanceId,
+    ) -> Result<(), TeamError> {
+        self.require_coordinator(coordinator)?;
+        if coordinator == member {
+            return Err(TeamError::SelfReview(item.clone()));
+        }
+        self.update(|state| {
+            let work = state.board.item(item)?;
+            if work.requirement == WorkRequirement::Research && !state.presented.contains(item) {
+                return Err(TeamError::ReviewRequired(item.clone()));
             }
-            state.board.unassign(item)
+            state
+                .board
+                .accept(item, member, self.current_goal()?, None)?;
+            state.presented.remove(item);
+            Ok(())
+        })
+    }
+
+    /// Host callback after verifying the publication and a subsequent integration check.
+    pub fn accept_publication(
+        &self,
+        coordinator: &AgentInstanceId,
+        item: &WorkItemId,
+        member: &AgentInstanceId,
+        change_set: String,
+    ) -> Result<(), TeamError> {
+        self.require_coordinator(coordinator)?;
+        self.update(|state| {
+            state
+                .board
+                .accept(item, member, self.current_goal()?, Some(change_set))
         })
     }
 
@@ -307,7 +489,14 @@ impl Team {
     ) -> Result<(), TeamError> {
         self.update(|state| {
             state.require_member(member)?;
-            state.board.assign(item, member, self.current_goal()?)
+            if member == self.coordinator()
+                && state.board.item(item)?.requirement == WorkRequirement::Research
+            {
+                return Err(TeamError::SelfReview(item.clone()));
+            }
+            state
+                .board
+                .assign(item, member, self.current_goal()?, false)
         })
     }
 
@@ -327,11 +516,16 @@ impl Team {
         member: &AgentInstanceId,
         item: &WorkItemId,
         outcome: WorkOutcome,
-        artifacts: Vec<String>,
+        mut artifacts: Vec<String>,
         note: Option<String>,
     ) -> Result<(), TeamError> {
         self.update(|state| {
             state.require_member(member)?;
+            if state.board.item(item)?.requirement == WorkRequirement::Research
+                && let Some(note) = &note
+            {
+                artifacts.push(note.clone());
+            }
             state
                 .board
                 .finish(item, member, outcome, artifacts, self.current_goal()?)?;
@@ -406,6 +600,14 @@ impl Membership {
         Self {
             member,
             inbox: VecDeque::new(),
+            pending: BTreeMap::new(),
+            delivery: 0,
         }
     }
+}
+
+pub struct MailDelivery {
+    pub id: Option<u64>,
+    pub messages: Vec<DirectMessage>,
+    pub remaining: usize,
 }

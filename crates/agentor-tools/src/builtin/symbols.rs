@@ -7,13 +7,13 @@ use super::rust_source::{LoadError, ReadError, WorkspaceSymbols};
 
 pub fn definitions() -> [Value; 2] {
     [
-        json!({"name":"symbols", "description":"Find Rust declarations in a project file.", "parameters":{
+        json!({"name":"symbols", "description":"List declarations in one .rs file, optionally filtering by case-sensitive name substring. Pass a result's inclusive start_line/end_line to read. For more results pass next_offset as offset with the same path and name. Use grep for references.", "parameters":{
             "type":"object", "required":["path"], "additionalProperties":false,
-            "properties":{"path":{"type":"string"}, "name":{"type":"string"}}
+            "properties":{"path":{"type":"string"}, "name":{"type":"string"}, "offset":{"type":"integer","minimum":0}}
         }}),
-        json!({"name":"project_map","description":"Summarize declarations and syntax status from 1 to 8 explicit Rust files.","parameters":{
+        json!({"name":"project_map","description":"Discover Rust declarations across 1 to 8 explicit .rs paths from glob or grep. Optional name filters all files by case-sensitive substring. Retry omitted files in smaller batches; continue a truncated file via symbols.","parameters":{
             "type":"object","required":["paths"],"additionalProperties":false,
-            "properties":{"paths":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string"}}}
+            "properties":{"paths":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string"}},"name":{"type":"string"}}
         }}),
     ]
 }
@@ -22,6 +22,8 @@ pub fn definitions() -> [Value; 2] {
 #[serde(deny_unknown_fields)]
 struct ProjectMapArgs {
     paths: Vec<PathBuf>,
+    #[serde(default)]
+    name: String,
 }
 
 pub fn project_map(index: &WorkspaceSymbols, args: Value) -> Result<Value, Box<dyn Error>> {
@@ -41,7 +43,8 @@ pub fn project_map(index: &WorkspaceSymbols, args: Value) -> Result<Value, Box<d
             index,
             SymbolArgs {
                 path: path.clone(),
-                name: String::new(),
+                name: args.name.clone(),
+                offset: 0,
             },
         ) {
             Ok(result) => json!({"path":path,"result":result}),
@@ -78,9 +81,30 @@ mod tests {
         let result = find(&index, json!({"path":"lib.rs", "name":"select"})).unwrap();
         assert_eq!(
             result["symbols"],
-            json!([{"name":"selected", "kind":"Function", "line":2, "byte_column":4}])
+            json!([{"name":"selected", "kind":"Function", "line":2, "byte_column":4,"start_line":2,"end_line":2}])
         );
         assert_eq!(result["truncated"], false);
+    }
+
+    #[test]
+    fn filtered_map_continues_in_symbols_with_readable_ranges() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut source = "fn other() {}\nfn target() {}\n".repeat(200);
+        source.push_str("fn target_last() {\n    other();\n}\n");
+        std::fs::write(directory.path().join("lib.rs"), source).unwrap();
+        let workspace = Workspace::new(directory.path()).unwrap();
+        let index = WorkspaceSymbols::open(&workspace);
+        let map = project_map(&index, json!({"paths":["lib.rs"],"name":"target"})).unwrap();
+        let first = &map["files"][0]["result"];
+        assert_eq!(first["next_offset"], 200);
+        let last = find(
+            &index,
+            json!({"path":"lib.rs","name":"target","offset":first["next_offset"]}),
+        )
+        .unwrap();
+        assert_eq!(last["symbols"][0]["start_line"], 401);
+        assert_eq!(last["symbols"][0]["end_line"], 403);
+        assert_eq!(last["truncated"], false);
     }
 
     #[test]
@@ -125,6 +149,8 @@ struct SymbolArgs {
     path: PathBuf,
     #[serde(default)]
     name: String,
+    #[serde(default)]
+    offset: usize,
 }
 
 pub fn find(index: &WorkspaceSymbols, args: Value) -> Result<Value, Box<dyn Error>> {
@@ -152,20 +178,26 @@ fn find_in_file(index: &WorkspaceSymbols, args: SymbolArgs) -> Result<Value, Box
     let mut matches = parsed
         .symbols()
         .iter()
-        .filter(|symbol| symbol.name.contains(&args.name));
+        .filter(|symbol| symbol.name.contains(&args.name))
+        .skip(args.offset);
     let symbols = matches
         .by_ref()
         .take(200)
         .map(|symbol| {
+            let range = symbol.declaration_range;
             json!({
                 "name": symbol.name,
                 "kind": format!("{:?}", symbol.kind),
                 "line": symbol.name_range.start.line + 1,
                 "byte_column": symbol.name_range.start.byte_column + 1,
+                "start_line": range.start.line + 1,
+                "end_line": range.end.line + usize::from(range.end.byte_column != 0),
             })
         })
         .collect::<Vec<_>>();
+    let next = matches.next().map(|_| args.offset + symbols.len());
     Ok(
-        json!({"symbols": symbols, "syntax_errors": update.has_syntax_errors, "truncated": matches.next().is_some()}),
+        json!({"symbols": symbols, "syntax_errors": update.has_syntax_errors,
+        "truncated": next.is_some(), "next_offset": next}),
     )
 }

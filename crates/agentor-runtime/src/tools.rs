@@ -96,11 +96,31 @@ impl Dispatcher {
         self.processes.tasks.clone()
     }
 
+    pub(crate) fn unread(&self) -> Result<usize, agentor_agents::TeamError> {
+        self.mailbox.as_ref().map_or(Ok(0), AgentMailbox::unread)
+    }
+
+    pub(crate) fn settle_mail(&self, session: &Session) -> Result<(), crate::RuntimeError> {
+        if let Some(mailbox) = &self.mailbox {
+            mailbox
+                .settle_mail(session)
+                .map_err(|error| crate::RuntimeError::Persistence(error.to_string()))?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_completion_dependencies(
         &self,
+        session: &Session,
         goal: &crate::goal::GoalSnapshot,
     ) -> Result<(), String> {
         use agentor_tasks::TaskStatus;
+        if self.unread().map_err(|e| e.to_string())? > 0 {
+            return Err(
+                "review unread team findings with team_receive(batch:true) before verification"
+                    .into(),
+            );
+        }
         if self.processes.tasks.list().iter().any(|task| {
             matches!(
                 task.snapshot().status,
@@ -109,7 +129,13 @@ impl Dispatcher {
         }) {
             return Err("background processes are still running; wait for their results".into());
         }
-        if let Some(mailbox) = &self.mailbox {
+        // Board goal IDs belong to the coordinator, never the worker's local session.
+        if !self.local_only
+            && let Some(mailbox) = &self.mailbox
+        {
+            if let Some(scope) = self.external_actions() {
+                delegation::require_reports(session, goal, scope)?;
+            }
             let items = mailbox.work_items().map_err(|error| error.to_string())?;
             if let Some(item) = items.iter().find(|item| {
                 item.goal.is_some_and(|reference| {
@@ -204,6 +230,15 @@ impl Dispatcher {
         self.local_only
     }
 
+    /// Only a runtime-bound, non-coding team worker can verify a source report.
+    pub(crate) fn report_workspace(&self) -> Option<&Workspace> {
+        (self.local_only
+            && self.mailbox.is_some()
+            && !self.coding_worker
+            && self.policy.mode() == PermissionMode::ReadOnly)
+            .then_some(&self.workspace)
+    }
+
     pub(crate) fn attach_mailbox(
         &mut self,
         session: &mut Session,
@@ -218,6 +253,11 @@ impl Dispatcher {
                 ..self.extensions()
             },
         )?;
+        // Anonymous workers get shared notes from their own workspace only.
+        // Named workers and interactive coordinators already have scoped recall.
+        if self.local_only && self.memory.is_none() {
+            crate::project_memory::attach(session, self.workspace.root().to_owned(), None);
+        }
         self.mailbox = Some(mailbox);
         Ok(())
     }
@@ -247,6 +287,29 @@ impl Dispatcher {
                 lsp.disconnect();
             }
         }
+        Ok(())
+    }
+
+    pub(crate) fn trust_session(
+        &mut self,
+        session: &mut Session,
+        project: Option<&[(std::path::PathBuf, String)]>,
+    ) -> Result<(), crate::RuntimeError> {
+        if self.local_only {
+            return Err(SetPermissionModeError::LocalOnly.into());
+        }
+        match self.policy.workspace_trust() {
+            WorkspaceTrust::Trusted => return Ok(()),
+            WorkspaceTrust::Untrusted => return Err(crate::RuntimeError::UntrustedWorkspace),
+            WorkspaceTrust::Undecided => {}
+        }
+        let updated = self.policy.with_workspace_trust(WorkspaceTrust::Trusted);
+        install_catalog(session, updated, self.editing.format, self.extensions())?;
+        if let Some(project) = project {
+            crate::instructions::attach_scoped(session, &self.workspace, project, true);
+        }
+        self.policy = updated;
+        tracing::info!(event = "session_workspace_trusted");
         Ok(())
     }
 
@@ -331,6 +394,7 @@ impl Dispatcher {
                 mailbox: true,
                 delegation: true,
                 automatic_delegation: delegation.is_automatic(),
+                project_journal: delegation.project_journal(),
                 ..self.extensions()
             },
         )?;
@@ -399,6 +463,10 @@ impl Dispatcher {
             mcp: self.mcp.is_some(),
             lsp: self.lsp.is_some(),
             delegation: self.delegation.is_some(),
+            project_journal: self
+                .delegation
+                .as_ref()
+                .is_some_and(crate::coordination::ModelDelegation::project_journal),
             automatic_delegation: self
                 .delegation
                 .as_ref()
@@ -539,6 +607,27 @@ impl Dispatcher {
             .await?;
             return Ok(Dispatched::Output(ToolOutput::Data(data)));
         }
+        if self.delegation.is_none()
+            && self.mailbox.is_some()
+            && !self.local_only
+            && call.name == "agent_status"
+        {
+            let builtin::delegation::Request::Status(id) = builtin::delegation::Request::parse(
+                &call.name,
+                Value::Object(call.arguments.clone()),
+            )?
+            else {
+                unreachable!()
+            };
+            let data = delegation::result_output(
+                &id,
+                None,
+                self.external_actions
+                    .as_ref()
+                    .map(|scope| (scope, call.id.as_str())),
+            )?;
+            return Ok(Dispatched::Output(ToolOutput::Data(data)));
+        }
         if let Some(delegation) = &self.delegation
             && builtin::delegation::handles(&call.name)
         {
@@ -601,7 +690,10 @@ impl Dispatcher {
                 &call.name,
                 Value::Object(call.arguments.clone()),
             )?;
-            let data = self.processes.query(request).await?;
+            let data = tokio::select! {
+                _ = self.cancellation.cancelled() => return Err(io::Error::new(io::ErrorKind::Interrupted, "process observation cancelled").into()),
+                result = self.processes.query(request) => result?,
+            };
             return Ok(Dispatched::Output(ToolOutput::Data(data)));
         }
         if let Some(client) = &mut self.mcp
@@ -673,7 +765,12 @@ impl Dispatcher {
             .await?;
             return Ok(Dispatched::Output(ToolOutput::Data(data)));
         }
-        if self.coding_worker && matches!(call.name.as_str(), "team_claim" | "team_finish") {
+        if self.coding_worker
+            && matches!(
+                call.name.as_str(),
+                "team_claim" | "team_finish" | "team_submit"
+            )
+        {
             return Err(
                 io::Error::other("only the coordinator can accept implementation work").into(),
             );

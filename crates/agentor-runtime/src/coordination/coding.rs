@@ -18,7 +18,7 @@ use crate::{
     git_startup_apply::prepare_worktree,
     isolated::IsolatedWorkItemRun,
     snapshot_preview::{FrozenSnapshot, SnapshotBaseline},
-    team::{WorkItemId, WorkOutcome},
+    team::{Team, WorkItemId, WorkRequirement},
 };
 
 mod plain_checkout;
@@ -27,6 +27,7 @@ use plain_checkout::PlainCheckout;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 pub(super) struct CodingWork {
+    team: Arc<Team>,
     // Held until the managed session is closed, including pending user input.
     _checkout_lease: File,
     item: WorkItemId,
@@ -41,6 +42,7 @@ pub(super) struct CodingWork {
 
 impl CodingWork {
     pub(super) fn prepare(
+        team: Arc<Team>,
         workspace: &Workspace,
         policy: PermissionPolicy,
         item: WorkItemId,
@@ -49,6 +51,9 @@ impl CodingWork {
         id: &AgentInstanceId,
     ) -> Result<Self> {
         authorize(policy)?;
+        if team.work_item(&item)?.requirement != WorkRequirement::Implementation {
+            return Err(crate::team::TeamError::WrongRequirement(item).into());
+        }
         let root = WorkspaceRoot::new(workspace.root())?;
         if dispatch
             .project_owner(&root.as_path().join(crate::project_data::SESSION_PATH))
@@ -92,6 +97,7 @@ impl CodingWork {
             },
         )?;
         Ok(Self {
+            team,
             _checkout_lease: lease,
             item,
             root,
@@ -109,7 +115,7 @@ impl CodingWork {
         policy: PermissionPolicy,
         scope: &ExternalActions,
         id: &AgentInstanceId,
-        team: &crate::team::Team,
+        team: &Arc<Team>,
     ) -> Result<(Self, crate::SessionId, PathBuf, agentor_protocol::Question)> {
         authorize(policy)?;
         let root = WorkspaceRoot::new(workspace.root())?;
@@ -167,6 +173,7 @@ impl CodingWork {
         let baseline = SnapshotBaseline::restore(checkout_root, saved.initial)?;
         Ok((
             Self {
+                team: team.clone(),
                 _checkout_lease: lease,
                 item: saved.item,
                 root,
@@ -260,6 +267,7 @@ fn prepare_git_checkout(
 impl CodingWork {
     pub(super) fn freeze_result(&self, id: &AgentInstanceId) -> FreezeResult {
         FreezeResult {
+            team: self.team.clone(),
             root: self.root.clone(),
             dispatch: self.dispatch.clone(),
             item: self.item.clone(),
@@ -288,10 +296,20 @@ impl CodingWork {
 }
 
 fn authorize(policy: PermissionPolicy) -> Result<()> {
-    if policy.workspace_trust() != WorkspaceTrust::Trusted
-        || policy.mode() == PermissionMode::ReadOnly
-    {
-        return Err("coding delegation requires a trusted writable workspace".into());
+    match policy.workspace_trust() {
+        WorkspaceTrust::Untrusted => {
+            return Err("coding delegation blocked: workspace explicitly marked untrusted".into());
+        }
+        WorkspaceTrust::Undecided if policy.mode() == PermissionMode::ReadOnly => {
+            return Err("coding delegation requires trust and write access. Ask the user to review /trust session and /mode read-write before retrying. Read-only research remains available.".into());
+        }
+        WorkspaceTrust::Undecided => {
+            return Err("coding delegation requires workspace trust. Ask the user to review /trust and confirm /trust session before retrying. Read-only research remains available.".into());
+        }
+        WorkspaceTrust::Trusted => {}
+    }
+    if policy.mode() == PermissionMode::ReadOnly {
+        return Err("coding delegation requires write access. Ask the user to review /mode read-write before retrying, or use read-only research.".into());
     }
     Ok(())
 }
@@ -459,9 +477,9 @@ impl Coordination {
     ) -> Result<crate::snapshot_preview::PreparedSnapshotTransfer> {
         authorize(policy)?;
         let root = WorkspaceRoot::new(workspace.root())?;
-        SavedWork::load(&root, scope, id)?
-            .snapshot
-            .prepare(workspace)
+        let work = SavedWork::load(&root, scope, id)?;
+        work.ensure_submitted(self.team().shared_team()?.as_ref(), id)?;
+        work.snapshot.prepare(workspace)
     }
 
     pub(crate) fn publish_worker(
@@ -542,6 +560,7 @@ impl Coordination {
         let actions = scope.actions()?;
         let publication = actions.iter().rev().find(|action| {
             action.executor.as_deref() == Some(&id.0)
+                && action.goal == scope.goal_reference()
                 && action
                     .publication
                     .as_ref()
@@ -579,12 +598,8 @@ impl Coordination {
             );
         }
         let team = self.team().shared_team()?;
-        team.finish_work_item(
-            id,
-            &work.item,
-            WorkOutcome::Completed,
-            vec![change_set.clone()],
-        )?;
+        work.ensure_submitted(&team, id)?;
+        team.accept_publication(team.coordinator(), &work.item, id, change_set.clone())?;
         Ok(work.details(Some(change_set)))
     }
 }
@@ -592,6 +607,7 @@ impl Coordination {
 const MAX_SAVED_BYTES: u64 = 9 * 1024 * 1024;
 
 pub(super) struct FreezeResult {
+    team: Arc<Team>,
     root: WorkspaceRoot,
     dispatch: ExternalActions,
     item: WorkItemId,
@@ -624,13 +640,18 @@ struct GitCheckout {
 }
 
 impl FreezeResult {
-    pub(super) fn save(self, attempt: i64) -> Result<()> {
+    pub(super) fn submit(self) -> Result<()> {
+        self.team.submit_implementation(&self.id, &self.item)?;
+        Ok(())
+    }
+
+    pub(super) fn save(&self, attempt: i64) -> Result<()> {
         let path = record_path(&self.root, &self.dispatch, &self.id, "result")?;
         let data = SavedWork {
             version: 1,
             attempt,
-            item: self.item,
-            checkout: self.checkout,
+            item: self.item.clone(),
+            checkout: self.checkout.clone(),
             goal: self.dispatch.goal_reference(),
             snapshot: self.baseline.freeze()?,
         };
@@ -655,6 +676,20 @@ fn save_record(path: &Path, data: &impl serde::Serialize) -> Result<()> {
 }
 
 impl SavedWork {
+    // A crash or upgrade may leave the completed journal entry ahead of the
+    // board. Only a result verified by load() can finish this transition.
+    fn ensure_submitted(&self, team: &Team, id: &AgentInstanceId) -> Result<()> {
+        use crate::team::WorkStatus;
+        match team.work_item(&self.item)?.status {
+            WorkStatus::Assigned(owner) if owner == *id => {
+                team.submit_implementation(id, &self.item)?
+            }
+            WorkStatus::Submitted(owner) if owner == *id => (),
+            _ => return Err("worker no longer owns this submission".into()),
+        }
+        Ok(())
+    }
+
     fn load(root: &WorkspaceRoot, scope: &ExternalActions, id: &AgentInstanceId) -> Result<Self> {
         let path = record_path(root, scope, id, "result")?;
         let result: Self = load_record(&path)?;

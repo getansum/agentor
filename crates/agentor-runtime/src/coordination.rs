@@ -13,6 +13,7 @@ use futures_util::{
     FutureExt,
     future::{BoxFuture, Shared},
 };
+use tracing::Instrument;
 
 use crate::{
     BootstrapOptions, PermissionMode, PermissionPolicy, Runtime, RuntimeError, SessionCommand,
@@ -50,9 +51,12 @@ struct TrackedTurn {
 impl TrackedTurn {
     fn monitor(&self) {
         let done = self.done.clone();
-        tokio::spawn(async move {
-            let _ = done.await;
-        });
+        tokio::spawn(
+            async move {
+                let _ = done.await;
+            }
+            .in_current_span(),
+        );
     }
 
     fn observe(
@@ -71,7 +75,7 @@ impl TrackedTurn {
                         ..
                     })
                 );
-                if ready && let Some(freeze) = freeze {
+                if ready && let Some(freeze) = &freeze {
                     freeze
                         .save(
                             attempt
@@ -105,10 +109,21 @@ impl TrackedTurn {
                             }
                             _ => None,
                         };
+                        tracing::info!(
+                            event = "worker_outcome",
+                            attempt_id = attempt.id(),
+                            ?status,
+                            has_report = reply.is_some()
+                        );
                         attempt.finish_result(status, reply).map_err(|error| {
                             Arc::new(RuntimeError::Persistence(error.to_string()))
                         })?;
                     }
+                }
+                if ready && let Some(freeze) = freeze {
+                    freeze
+                        .submit()
+                        .map_err(|error| Arc::new(RuntimeError::Persistence(error.to_string())))?;
                 }
                 result.map(|_| ready).map_err(Arc::new)
             }
@@ -357,10 +372,11 @@ impl Coordination {
             Some(kickoff) => {
                 coding = kickoff.coding;
                 if let Some(work) = &coding
-                    && let Err(error) = self.team().assign(work.item(), &id)
+                    && let Err(error) =
+                        team.assign_implementation(team.coordinator(), work.item(), &id)
                 {
                     handle.close()?;
-                    return Err(error.into());
+                    return Err(LocalTeamError::from(error).into());
                 }
                 let attempt = match kickoff
                     .journal
@@ -370,7 +386,8 @@ impl Coordination {
                     Ok(attempt) => attempt,
                     Err(error) => {
                         if let Some(work) = &coding {
-                            self.team().unassign(work.item())?;
+                            team.unassign_expected(team.coordinator(), work.item(), &id)
+                                .map_err(LocalTeamError::from)?;
                         }
                         handle.close()?;
                         return Err(RuntimeError::Persistence(error.to_string()).into());
@@ -391,7 +408,8 @@ impl Coordination {
                             attempt.finish_turn(ExternalActionStatus::Failed);
                         }
                         if let Some(work) = &coding {
-                            self.team().unassign(work.item())?;
+                            team.unassign_expected(team.coordinator(), work.item(), &id)
+                                .map_err(LocalTeamError::from)?;
                         }
                         handle.close()?;
                         return Err(error.into());
@@ -749,6 +767,7 @@ fn worker_journal(
 /// Uses the already loaded configuration and pins every worker to the model
 /// selected by the user for this conversation. Children never receive a delegate.
 pub(crate) struct AutomaticDelegation {
+    pub(crate) project_journal: bool,
     pub(crate) config: Arc<Config>,
     pub(crate) instructions: Arc<[(PathBuf, String)]>,
     pub(crate) profile: Option<String>,
@@ -769,6 +788,12 @@ impl AutomaticDelegation {
 }
 
 impl ModelDelegation {
+    pub(crate) fn project_journal(&self) -> bool {
+        self.automatic
+            .as_ref()
+            .is_some_and(|settings| settings.project_journal)
+    }
+
     pub(crate) fn is_automatic(&self) -> bool {
         self.automatic.is_some()
     }
@@ -845,7 +870,12 @@ impl ModelDelegation {
                     let (scope, _) = journal.ok_or_else(|| {
                         RuntimeError::Persistence("coding requires a saved conversation".into())
                     })?;
+                    let team = coordination
+                        .team()
+                        .shared_team()
+                        .map_err(|error| RuntimeError::Persistence(error.to_string()))?;
                     coding::CodingWork::prepare(
+                        team,
                         workspace,
                         policy,
                         crate::team::WorkItemId(item),

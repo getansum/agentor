@@ -16,10 +16,11 @@ pub fn definitions() -> serde_json::Result<Vec<ToolDefinition>> {
         super::path_definition("agent_accept", "Accept a published worker result after checking integration in the coordinator workspace.", &["id"]),
         super::path_definition("agent_cleanup", "Remove only a clean, closed implementation checkout when the user requests it; retain all modified or ignored files.", &["id"]),
         super::path_definition("team_rework", "Return an unpublished, stopped assignment to the board for a fresh executor. Supply the work item and its former assignee.", &["item", "id"]),
+        super::path_definition("team_accept", "Read the current submission via team_board first. Accept another member's research after reviewing its artifacts. Supply item and assignee id. Implementation requires agent_accept.", &["item", "id"]),
         super::path_definition("agent_cancel", "Cancel the agent's current turn.", &["id"]),
-        {"name":"team_add","description":"Add a work item to the shared board.","parameters":{
+        {"name":"team_add","description":"Add implementation work (default) requiring publication and integration checks. Choose research only for findings to submit for coordinator review.","parameters":{
             "type":"object","required":["id","expected_result"],"additionalProperties":false,
-            "properties":{"id":{"type":"string"},"expected_result":{"type":"string"},"dependencies":{"type":"array","items":{"type":"string"}}}
+            "properties":{"id":{"type":"string"},"expected_result":{"type":"string"},"requirement":{"type":"string","enum":["implementation","research"],"default":"implementation"},"dependencies":{"type":"array","items":{"type":"string"}}}
         }}
     ]))
 }
@@ -51,10 +52,20 @@ struct Wait {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Work {
+    #[serde(default)]
+    pub requirement: Requirement,
     pub id: String,
     pub expected_result: String,
     #[serde(default)]
     pub dependencies: Vec<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Requirement {
+    #[default]
+    Implementation,
+    Research,
 }
 
 pub fn handles(name: &str) -> bool {
@@ -69,6 +80,7 @@ pub fn handles(name: &str) -> bool {
             | "agent_accept"
             | "agent_cleanup"
             | "team_rework"
+            | "team_accept"
     )
 }
 
@@ -83,6 +95,7 @@ pub enum Request {
     Accept(String),
     Cleanup(String),
     Rework { item: String, id: String },
+    AcceptResearch { item: String, id: String },
 }
 
 impl Request {
@@ -112,15 +125,19 @@ impl Request {
             "agent_publish" => Self::Publish(decode::<Id>(args)?.id),
             "agent_accept" => Self::Accept(decode::<Id>(args)?.id),
             "agent_cleanup" => Self::Cleanup(decode::<Id>(args)?.id),
-            "team_rework" => {
+            "team_rework" | "team_accept" => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
-                struct Rework {
+                struct Review {
                     item: String,
                     id: String,
                 }
-                let Rework { item, id } = decode(args)?;
-                Self::Rework { item, id }
+                let Review { item, id } = decode(args)?;
+                if name == "team_accept" {
+                    Self::AcceptResearch { item, id }
+                } else {
+                    Self::Rework { item, id }
+                }
             }
             "agent_cancel" => Self::Cancel(decode::<Id>(args)?.id),
             _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown tool")),

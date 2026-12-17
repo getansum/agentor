@@ -26,6 +26,15 @@ pub enum GoalStatus {
     Cancelled,
 }
 
+/// Exact workspace line cited in a read-only worker's report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoalSource {
+    pub path: String,
+    pub line: usize,
+    pub quote: String,
+}
+
 /// Latest assessment of the active specification, not a board status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoalVerification {
@@ -37,6 +46,9 @@ pub struct GoalVerification {
     /// Operation journal IDs in the owning conversation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub check_ids: Vec<i64>,
+    /// Rechecked against the worker workspace at completion.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<GoalSource>,
 }
 
 /// Original task and acceptance criteria, distinct from its mutable execution plan.

@@ -1832,6 +1832,49 @@ async fn native_console_detaches_and_switches_dialogues() -> Result<(), Box<dyn 
 }
 
 #[test]
+fn session_diagnostics_follow_the_project_root_and_respect_off() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let nested = root.join("src");
+    std::fs::create_dir(&nested)?;
+    std::fs::create_dir(root.join(".git"))?;
+    let _listener = session_model_fixture(root)?;
+    let home = fixture_home(root)?;
+    let run = |level: &str, args: &[&str]| -> io::Result<()> {
+        let mut command = session_fixture_command(&nested);
+        set_fixture_home(&mut command, &home);
+        let output = command
+            .env_remove("AGENTOR_LOG_DIR")
+            .env("AGENTOR_LOG", level)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        Ok(())
+    };
+    let local = root.join(".agentor/local");
+    run("info", &["sessions"])?;
+    assert!(!local.exists());
+    run("off", &[])?;
+    assert!(local.join("sessions.sqlite3").is_file());
+    assert!(!local.join("logs").exists());
+    run("info", &[])?;
+    let mut events = Vec::new();
+    for file in std::fs::read_dir(local.join("logs"))? {
+        let path = file?.path();
+        assert_eq!(path.extension().unwrap(), "jsonl");
+        for line in std::fs::read_to_string(path)?.lines() {
+            let record: Value = serde_json::from_str(line)?;
+            events.push(record["fields"]["event"].clone());
+        }
+    }
+    assert!(events.contains(&json!("run_started")) && events.contains(&json!("run_finished")));
+    assert!(!nested.join(".agentor").exists());
+    assert!(!home.join(".config/agentor/logs").exists());
+    Ok(())
+}
+
+#[test]
 fn diagnostic_log_correlates_an_edit_failure_without_recording_payloads() -> io::Result<()> {
     let directory = tempfile::tempdir()?;
     let listener = session_model_fixture(directory.path())?;

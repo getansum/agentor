@@ -23,7 +23,7 @@ pub(super) fn invoke(memory: &LocalMemory, request: Request) -> Result<Value, Bo
                 SaveObservationOutcome::NotFound => "not_found",
                 SaveObservationOutcome::Conflict => "conflict",
             };
-            Ok(json!({"status":status}))
+            Ok(json!({"status":status,"scope":memory.scope_kind(),"storage":"sqlite"}))
         }
     }
 }
@@ -46,5 +46,7 @@ fn search(memory: &LocalMemory, query: &str) -> Result<Value, Box<dyn Error>> {
         remaining -= length;
         output.push(item);
     }
-    Ok(json!({"entries":output,"truncated":truncated}))
+    Ok(
+        json!({"entries":output,"truncated":truncated,"scope":memory.scope_kind(),"storage":"sqlite"}),
+    )
 }

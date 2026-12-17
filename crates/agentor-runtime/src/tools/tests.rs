@@ -9,6 +9,45 @@ use agentor_storage::{
 use super::*;
 
 #[tokio::test]
+async fn wait_any_observes_first_ready_process_without_cancelling_the_other() {
+    use agentor_tasks::{TaskInfo, TaskKind, TaskOutcome, TaskOwner};
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = Workspace::new(directory.path()).unwrap();
+    let mut dispatcher = Dispatcher::new(&workspace, policy(PermissionMode::Bypass));
+    let registry = dispatcher.process_registry();
+    let info = || TaskInfo {
+        initiator: "test".into(),
+        owner: TaskOwner::Session("model".into()),
+        parent: None,
+        workspace: directory.path().to_owned(),
+        kind: TaskKind::Process,
+    };
+    let (send, recv) = tokio::sync::oneshot::channel();
+    let slow = registry.spawn(info(), |_| async move {
+        let _ = recv.await;
+        TaskOutcome::Completed(json!({"exit_code":0}))
+    });
+    let fast = registry.spawn(info(), |_| async {
+        TaskOutcome::Failed(json!({"exit_code":7}))
+    });
+    let ids = json!({"id":slow.id().0, "also":[fast.id().0]});
+    let first = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        invoke(&mut dispatcher, "process_wait", ids),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(first["id"], fast.id().0);
+    assert_eq!(first["exit_code"], 7);
+    send.send(()).unwrap();
+    let other = invoke(&mut dispatcher, "process_wait", json!({"id":slow.id().0}))
+        .await
+        .unwrap();
+    assert_eq!(other["exit_code"], 0);
+}
+
+#[tokio::test]
 async fn dispatch_uses_current_source_across_batched_reads_and_workspace_maps() {
     let first = tempfile::tempdir().unwrap();
     let second = tempfile::tempdir().unwrap();
@@ -950,6 +989,7 @@ async fn batch_uses_read_limits_for_each_path_and_rejects_edit_options() {
     assert_eq!(batch, json!({"results":[row, row]}));
 
     for args in [
+        json!({"paths":[]}),
         json!({"paths":[path], "for_edit":true}),
         json!({"paths":vec![path; Workspace::MAX_READ_BATCH_SIZE + 1]}),
     ] {

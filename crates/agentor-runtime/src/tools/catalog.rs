@@ -17,6 +17,7 @@ pub(super) struct Extensions {
     pub(super) lsp: bool,
     pub(super) delegation: bool,
     pub(super) automatic_delegation: bool,
+    pub(super) project_journal: bool,
     pub(super) embeddings: bool,
     pub(super) history: bool,
 }
@@ -96,7 +97,36 @@ pub(super) fn session_definitions(
         }
     }
     if extensions.delegation {
-        definitions.extend(delegation::definitions()?);
+        let mut tools = delegation::definitions()?;
+        for tool in &mut tools {
+            if tool.name == "agent_start" {
+                let reason = if !extensions.automatic_delegation {
+                    Some("automatic delegation is disabled")
+                } else if !extensions.project_journal {
+                    Some("implementation requires the default project journal")
+                } else if policy.workspace_trust() != agentor_core::WorkspaceTrust::Trusted {
+                    Some(
+                        "the operator must authorize workspace trust via /trust session and enable write access",
+                    )
+                } else if policy.mode() == agentor_core::PermissionMode::ReadOnly {
+                    Some("the operator must enable /mode read-write")
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    tool.description = Some(format!(
+                        "Research only: {reason}. Omit item and paths. Do not create implementation items until coding is available."
+                    ));
+                }
+            }
+        }
+        definitions.extend(tools);
+    } else if extensions.mailbox && !extensions.local_only {
+        definitions.extend(
+            delegation::definitions()?
+                .into_iter()
+                .filter(|tool| tool.name == "agent_status"),
+        );
     }
     if extensions.embeddings {
         definitions.push(Catalog::semantic_search()?);
@@ -133,7 +163,13 @@ pub(super) fn install_catalog(
             matches!(
                 tool.name.as_str(),
                 "symbols" | "exec" | "shell" | crate::goal::tool::NAME
-            ) || extensions.mailbox && tool.name.starts_with("team_") && tool.name != "team_add"
+            ) || extensions.mailbox
+                && matches!(
+                    tool.name.as_str(),
+                    "team_send" | "team_receive" | "team_board" | "agent_status"
+                )
+                || extensions.local_only
+                    && matches!(tool.name.as_str(), "team_claim" | "team_submit")
                 || extensions.automatic_delegation
                     && matches!(
                         tool.name.as_str(),
@@ -141,6 +177,9 @@ pub(super) fn install_catalog(
                     )
         });
     crate::instructions::guide_tool_discovery(&mut core, &deferred);
+    tracing::info!(event="tool_catalog", mode=?policy.mode(), trust=?policy.workspace_trust(), worker=extensions.local_only, automatic=extensions.automatic_delegation, project_journal=extensions.project_journal,
+        eager=?core.iter().map(|tool| &tool.name).collect::<Vec<_>>(),
+        deferred=?deferred.iter().map(|tool| &tool.name).collect::<Vec<_>>());
     session.replace_tool_catalog(core, deferred)?;
     Ok(())
 }

@@ -95,6 +95,8 @@ pub enum RuntimeError {
     AlreadyOpen,
     #[error("session is already executing a command")]
     Busy,
+    #[error("Workspace explicitly marked untrusted. Review the stored decision and restart.")]
+    UntrustedWorkspace,
     #[error("session is waiting for an answer")]
     WaitingForAnswer,
     #[error("session has no recorded answer")]
@@ -975,6 +977,18 @@ impl SessionHandle {
         self.inner.span.in_scope(|| operation(tasks))
     }
 
+    pub(crate) fn trust_session(
+        &self,
+        project: Option<&[(PathBuf, String)]>,
+    ) -> Result<(), RuntimeError> {
+        self.with_idle(|state| {
+            if self.coordination().has_live_coding_worker() {
+                return Err(RuntimeError::Busy);
+            }
+            state.dispatcher.trust_session(&mut state.session, project)
+        })
+    }
+
     pub fn set_permission_mode(&self, mode: PermissionMode) -> Result<(), RuntimeError> {
         self.change_mode(mode, || Ok(()))
     }
@@ -1319,6 +1333,7 @@ impl LiveSession {
             view.publish(SessionEventKind::Cancelled, |_| {});
             return Err(RuntimeError::Cancelled);
         }
+        self.dispatcher.settle_mail(&self.session)?;
         let mut actions = self.checkpoints.external_actions(
             &self.session,
             view.snapshot.borrow().agent_id.as_deref(),
@@ -1401,6 +1416,11 @@ impl LiveSession {
                     snapshot.active_tool = None;
                 },
             );
+        }
+        if !self.failed && self.dispatcher.settle_mail(&self.session).is_err() {
+            // The transcript is already durable. Retry reconciliation at the next
+            // admission rather than failing or replaying a committed command.
+            tracing::warn!(event = "mail_settlement_deferred");
         }
         if let Some(attempt) = attempt {
             let status = match &result {
@@ -1500,7 +1520,7 @@ impl LiveSession {
             TurnOutcome::Finished(finish_reason) => {
                 let verified = self.execution.take_verified_goal();
                 let completed_goal = verified.as_ref().map(agentor_core::Goal::snapshot);
-                let result = self
+                let mut result = self
                     .checkpoints
                     .finish(&mut self.session, token, verified)
                     .map_err(|error| match error {
@@ -1511,6 +1531,20 @@ impl LiveSession {
                         FinishError::Save(error) => RuntimeError::Persistence(error.to_string()),
                     })?;
                 if let Some(goal) = completed_goal {
+                    if let Some(check) = &goal.verification
+                        && !check.sources.is_empty()
+                    {
+                        // Preserve the verified worker report even for an empty or
+                        // abbreviated final Stop. The coordinator journals this result.
+                        if let Some(text) = &result
+                            && !text.trim().is_empty()
+                            && !text.contains(&check.evidence)
+                        {
+                            result = Some(format!("{}\n\n{text}", check.evidence));
+                        } else if result.as_ref().is_none_or(|text| text.trim().is_empty()) {
+                            result = Some(check.evidence.clone());
+                        }
+                    }
                     view.update_goal(goal);
                     tracing::info!(event = "completion_gate", decision = "verified_complete");
                 }

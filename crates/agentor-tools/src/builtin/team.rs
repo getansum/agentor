@@ -20,10 +20,11 @@ const RECEIVE: &str = "team_receive";
 const MEMBERS: &str = "team_members";
 const BOARD: &str = "team_board";
 const CLAIM: &str = "team_claim";
+const SUBMIT: &str = "team_submit";
 const FINISH: &str = "team_finish";
 
 /// Definitions to advertise only on sessions with a bound mailbox.
-pub fn definitions() -> [ToolDefinition; 6] {
+pub fn definitions() -> [ToolDefinition; 7] {
     [
         definition(
             SEND,
@@ -33,9 +34,9 @@ pub fn definitions() -> [ToolDefinition; 6] {
         ),
         definition(
             RECEIVE,
-            "Read and remove your oldest team message.",
+            "Read and remove your oldest team message. Set batch:true to collect up to 8 FIFO messages and remaining count. Review findings before verification.",
             &[],
-            json!({}),
+            json!({"batch":{"type":"boolean"}}),
         ),
         definition(
             MEMBERS,
@@ -51,13 +52,19 @@ pub fn definitions() -> [ToolDefinition; 6] {
         ),
         definition(
             CLAIM,
-            "Claim an open work item whose dependencies are complete.",
+            "Claim ready research or manual work. Implementation requires agent_start with item and paths.",
             &["item"],
             json!({"item": {"type": "string"}}),
         ),
         definition(
+            SUBMIT,
+            "Submit claimed research findings or source references for coordinator review. Implementation submits automatically.",
+            &["item", "artifacts"],
+            json!({"item":{"type":"string"}, "artifacts":{"type":"array","minItems":1,"items":{"type":"string"}}}),
+        ),
+        definition(
             FINISH,
-            "Complete or fail a work item assigned to you.",
+            "Submit research for coordinator review (outcome completed, include findings in artifacts), finish manual work, or report failure. Implementation submits automatically.",
             &["item", "outcome"],
             json!({"item": {"type": "string"},
                        "outcome": {"type": "string", "enum": ["completed", "failed"]},
@@ -84,11 +91,23 @@ pub fn invoke(
             json!({"sent": true})
         }
         RECEIVE => {
-            let _: NoArgs = arguments(call)?;
-            let message = team.receive_direct(actor)?.map(
-                |message| json!({"from": message.from.0, "to": message.to.0, "body": message.body}),
-            );
-            json!({"message": message})
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Receive {
+                #[serde(default)]
+                batch: bool,
+            }
+            let batch = arguments::<Receive>(call)?.batch;
+            let delivery = team.reserve_mail(actor, batch)?;
+            let mut data = if batch {
+                json!({"messages":delivery.messages, "remaining":delivery.remaining})
+            } else {
+                json!({"message":delivery.messages.first()})
+            };
+            if let Some(id) = delivery.id {
+                data["delivery"] = json!(id);
+            }
+            data
         }
         MEMBERS => {
             let _: NoArgs = arguments(call)?;
@@ -107,8 +126,12 @@ pub fn invoke(
         BOARD => {
             let _: NoArgs = arguments(call)?;
             let goal = team.current_goal()?;
-            let items: Vec<_> = team
-                .work_items()?
+            let board = if actor == team.coordinator() {
+                team.review_board(actor)?
+            } else {
+                team.work_items()?
+            };
+            let items: Vec<_> = board
                 .into_iter()
                 .map(|item| {
                     let stale = item.goal != goal;
@@ -124,14 +147,30 @@ pub fn invoke(
             team.claim_work_item(actor, &WorkItemId(args.item))?;
             json!({"claimed": true})
         }
+        SUBMIT => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Submit {
+                item: String,
+                artifacts: Vec<String>,
+            }
+            let args: Submit = arguments(call)?;
+            let item = WorkItemId(args.item);
+            if team.work_item(&item)?.requirement != agentor_agents::WorkRequirement::Research {
+                return Err(TeamError::WrongRequirement(item).into());
+            }
+            team.finish_work_item(actor, &item, WorkOutcome::Completed, args.artifacts)?;
+            json!({"status":"submitted"})
+        }
         FINISH => {
             let args: FinishArgs = arguments(call)?;
             let outcome = match args.outcome {
                 Outcome::Completed => WorkOutcome::Completed,
                 Outcome::Failed => WorkOutcome::Failed,
             };
-            team.finish_work_item(actor, &WorkItemId(args.item), outcome, args.artifacts)?;
-            json!({"recorded": true})
+            let item = WorkItemId(args.item);
+            team.finish_work_item(actor, &item, outcome, args.artifacts)?;
+            json!({"recorded": true, "status": work_item(team.work_item(&item)?)["status"]})
         }
         _ => return Ok(None),
     };
@@ -141,6 +180,7 @@ fn work_item(item: WorkItem) -> Value {
     let (status, assignee) = match item.status {
         WorkStatus::Open => ("open", None),
         WorkStatus::Assigned(id) => ("assigned", Some(id.0)),
+        WorkStatus::Submitted(id) => ("submitted", Some(id.0)),
         WorkStatus::Completed(id) => ("completed", Some(id.0)),
         WorkStatus::Failed(id) => ("failed", Some(id.0)),
     };
@@ -148,6 +188,7 @@ fn work_item(item: WorkItem) -> Value {
     json!({
         "id": item.spec.id.0,
         "expected_result": item.spec.expected_result,
+        "requirement": item.requirement,
         "dependencies": dependencies,
         "status": status,
         "assignee": assignee,

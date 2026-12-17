@@ -11,7 +11,7 @@ pub fn definitions() -> [Value; 8] {
             "type":"object","required":["program","args"],"additionalProperties":false,
             "properties":{"program":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"background":{"type":"boolean"},"pty":{"type":"boolean","description":"Defaults to false. Set true only when the command needs a terminal."}}
         }}),
-        json!({"name":"shell","description":format!("Run builds, tests or other commands in the workspace. Prefer read/read_batch, glob, grep and symbols for project inspection. Omit shell to use {}. Use that shell's syntax. Avoid pagers, editors and input prompts (e.g. git --no-pager diff --cached --check). For background:true verify completion with process_wait. May require user approval.", default_shell_name()),"parameters":{
+        json!({"name":"shell","description":format!("Run builds, tests or other commands in the workspace. Prefer read/read_batch, glob, grep and symbols for project inspection. Omit shell to use {}. Use that shell's syntax. Avoid pagers, editors and input prompts (e.g. git --no-pager diff --cached --check). Use foreground for immediate dependencies. For independent work use background:true, continue other work and process_wait only when blocked. May require user approval.", default_shell_name()),"parameters":{
             "type":"object","required":["script"],"additionalProperties":false,
             "properties":{"shell":{"type":"string","description":"Optional absolute path to a supported shell executable."},"script":{"type":"string"},"background":{"type":"boolean"},"pty":{"type":"boolean","description":"Defaults to false. Set true only when the command needs a terminal."}}
         }}),
@@ -23,10 +23,9 @@ pub fn definitions() -> [Value; 8] {
             "process_output",
             "Read the current terminal tail or captured stdout and stderr of a finished command.",
         ),
-        process_definition(
-            "process_wait",
-            "Wait for a background command and return its result.",
-        ),
+        json!({"name":"process_wait","description":"When blocked, wait once for the first completed dependency. Pass additional pending process IDs in also; returns the winning result and its id. Do not poll.","parameters":{
+            "type":"object","required":["id"],"additionalProperties":false,"properties":{"id":{"type":"integer","minimum":0},"also":{"type":"array","maxItems":15,"items":{"type":"integer","minimum":0}}}
+        }}),
         process_definition(
             "process_stop",
             "Request cancellation of a background command.",
@@ -94,6 +93,14 @@ struct ProcessArgs {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct WaitArgs {
+    id: usize,
+    #[serde(default)]
+    also: Vec<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Input {
     pub id: usize,
     pub text: String,
@@ -110,7 +117,7 @@ pub struct Resize {
 pub enum Process {
     Status(usize),
     Output(usize),
-    Wait(usize),
+    Wait(usize, Vec<usize>),
     Stop(usize),
     Input(Input),
     Resize(Resize),
@@ -133,7 +140,16 @@ impl Process {
         Ok(match name {
             "process_status" => Self::Status(decode::<ProcessArgs>(args)?.id),
             "process_output" => Self::Output(decode::<ProcessArgs>(args)?.id),
-            "process_wait" => Self::Wait(decode::<ProcessArgs>(args)?.id),
+            "process_wait" => {
+                let WaitArgs { id, also } = decode(args)?;
+                if also.len() > 15 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "at most 16 process dependencies",
+                    ));
+                }
+                Self::Wait(id, also)
+            }
             "process_stop" => Self::Stop(decode::<ProcessArgs>(args)?.id),
             "process_input" => {
                 let input: Input = decode(args)?;

@@ -1,5 +1,5 @@
-//! Interactive session selection. Only user choices are persisted; credentials,
-//! trust, hooks, and service connections come from the current launch.
+//! Interactive session selection. Credentials, initial trust, hooks and service
+//! connections come from the launch. Temporary trust belongs to a live conversation.
 use std::{collections::HashMap, error::Error, path::PathBuf, sync::Arc};
 
 use agentor_config::Config;
@@ -300,7 +300,16 @@ impl InteractiveSessions {
         if let Some((previous, _)) = self.open.get(&number) {
             previous.session.check_replaceable()?;
         }
-        let policy = self.policy.with_mode(choices.mode);
+        // Only a live view of this same conversation may carry a temporary grant.
+        let base = match self.open.get(&number) {
+            Some((view, _))
+                if view.session.snapshot().session_id.as_deref() == Some(entry.id.as_str()) =>
+            {
+                view.session.permission_policy()?
+            }
+            _ => self.policy,
+        };
+        let policy = base.with_mode(choices.mode);
         let profile = choices.profile.as_deref();
         let setup = bootstrap_configured(
             &self.directory,
@@ -327,6 +336,7 @@ impl InteractiveSessions {
             |session| session.runtime().foreground_scope(),
         );
         let delegation = self.delegation.then(|| AutomaticDelegation {
+            project_journal: self.project_journal(),
             config: Arc::clone(&self.config),
             instructions: Arc::clone(&self.project_instructions),
             profile: choices.profile.clone(),
@@ -429,6 +439,30 @@ impl InteractiveSessions {
             false,
         )
     }
+    /// Grant trust after explicit operator confirmation for this live conversation only.
+    /// A stored refusal cannot be overridden. Never persist this in session settings.
+    pub fn trust_session(&mut self) -> Result<()> {
+        let (view, _) = self
+            .open
+            .get(&self.current.number)
+            .ok_or(crate::RuntimeError::Closed)?;
+        view.session.trust_session(
+            self.config
+                .agents_md()
+                .then_some(&self.project_instructions),
+        )?;
+        Ok(())
+    }
+
+    /// Automatic workers require launch authorization; coding also needs the local journal.
+    pub fn automatic_delegation(&self) -> bool {
+        self.delegation
+    }
+
+    pub fn project_journal(&self) -> bool {
+        self.catalog.mode_key.is_some()
+    }
+
     /// Update the active tool policy and saved setting under the same session lock.
     pub fn change_mode(&mut self, mode: PermissionMode) -> Result<()> {
         let number = self.current.number;

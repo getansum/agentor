@@ -25,6 +25,151 @@ use tokio::{
 };
 
 #[tokio::test]
+async fn trust_refusal_allows_explicit_retry_on_same_item_and_worker() -> Result<(), Box<dyn Error>>
+{
+    use agentor_runtime::{application::SessionServices, interactive::InteractiveSessions};
+    let fixture = Fixture::with_repository(false).await?;
+    let mut options = fixture.options()?.source;
+    options.policy = options
+        .policy
+        .with_workspace_trust(WorkspaceTrust::Undecided);
+    let (mut manager, view) = InteractiveSessions::open(
+        options,
+        SessionServices::default(),
+        Some(PermissionMode::Bypass),
+    )?;
+    let args = json!({"id":"editor","prompt":"Edit body","item":"body","paths":["file"]});
+    let listener = &fixture.listener;
+    timeout(Duration::from_secs(20), async {
+        let run = view.session.send_message("Coordinate".into())?;
+        let (stream, _) = accept(listener).await?;
+        assert!(manager.trust_session().is_err());
+        tool(
+            stream,
+            "team_add",
+            json!({"id":"body","expected_result":"Edit body"}),
+        )
+        .await?;
+        let (stream, reply) = accept(listener).await?;
+        assert_eq!(tool_result(&reply)?["status"], "added");
+        tool(stream, "agent_start", args.clone()).await?;
+        let (stream, reply) = accept(listener).await?;
+        assert!(
+            tool_result(&reply)?.to_string().contains("/trust session"),
+            "{reply}"
+        );
+        complete(stream, "stop").await?;
+        run.wait().await?;
+        manager.trust_session()?;
+        let run = view.session.send_message("Retry".into())?;
+        let (stream, _) = accept(listener).await?;
+        tool(stream, "agent_start", args).await?;
+        let (owner, worker) = started(listener).await?;
+        assert_eq!(tool_result(&owner.1)?["status"], "started");
+        complete(worker.0, "stop").await?;
+        tool(owner.0, "agent_wait", json!({"id":"editor"})).await?;
+        let (stream, _) = accept(listener).await?;
+        complete(stream, "stop").await?;
+        run.wait().await?;
+        Ok::<_, Box<dyn Error>>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn research_needs_review_and_cannot_replace_implementation() -> Result<(), Box<dyn Error>> {
+    use agentor_runtime::{application::SessionServices, interactive::InteractiveSessions};
+    let fixture = Fixture::with_repository(false).await?;
+    let (_manager, view) = InteractiveSessions::open(
+        fixture.options()?.source,
+        SessionServices::default(),
+        Some(PermissionMode::ReadOnly),
+    )?;
+    let listener = &fixture.listener;
+    timeout(Duration::from_secs(20), async {
+        let run = view.session.send_message("Review then edit".into())?;
+        let (stream, _) = accept(listener).await?;
+        tool(
+            stream,
+            "team_add",
+            json!({"id":"body","expected_result":"Edit body"}),
+        )
+        .await?;
+        let (stream, reply) = accept(listener).await?;
+        assert_eq!(tool_result(&reply)?["requirement"], "implementation");
+        tool(
+            stream,
+            "team_add",
+            json!({"id":"review","expected_result":"Find body", "requirement":"research"}),
+        )
+        .await?;
+        let (stream, reply) = accept(listener).await?;
+        assert_eq!(tool_result(&reply)?["requirement"], "research");
+        tool(stream, "team_claim", json!({"item":"review"})).await?;
+        let (stream, reply) = accept(listener).await?;
+        assert!(tool_result(&reply)?["error"].is_string());
+        tool(
+            stream,
+            "agent_start",
+            json!({"id":"reader","prompt":"Review the file"}),
+        )
+        .await?;
+        let (owner, worker) = started(listener).await?;
+        tool(worker.0, "team_claim", json!({"item":"body"})).await?;
+        let (stream, reply) = accept(listener).await?;
+        assert!(tool_result(&reply)?["error"].is_string(), "{reply}");
+        tool(stream, "team_claim", json!({"item":"review"})).await?;
+        let (stream, reply) = accept(listener).await?;
+        assert_eq!(tool_result(&reply)?["claimed"], true);
+        tool(
+            stream,
+            "team_submit",
+            json!({"item":"review", "artifacts":["file:6 old body"]}),
+        )
+        .await?;
+        let (stream, reply) = accept(listener).await?;
+        assert_eq!(tool_result(&reply)?["status"], "submitted", "{reply}");
+        complete(stream, "stop").await?;
+        tool(owner.0, "agent_wait", json!({"id":"reader"})).await?;
+        let (stream, _) = accept(listener).await?;
+        tool(
+            stream,
+            "team_accept",
+            json!({"item":"review", "id":"reader"}),
+        )
+        .await?;
+        let (stream, reply) = accept(listener).await?;
+        assert!(
+            tool_result(&reply)?["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("team_board"))
+        );
+        tool(stream, "team_board", json!({})).await?;
+        let (stream, reply) = accept(listener).await?;
+        let submission = &tool_result(&reply)?["items"][1];
+        assert_eq!(submission["status"], "submitted");
+        assert_eq!(submission["artifacts"][0], "file:6 old body");
+        tool(
+            stream,
+            "team_accept",
+            json!({"item":"review", "id":"reader"}),
+        )
+        .await?;
+        let (stream, reply) = accept(listener).await?;
+        assert_eq!(tool_result(&reply)?["status"], "completed", "{reply}");
+        tool(stream, "team_board", json!({})).await?;
+        let (stream, reply) = accept(listener).await?;
+        let items = &tool_result(&reply)?["items"];
+        assert_eq!(items[0]["status"], "open");
+        assert_eq!(items[1]["artifacts"][0], "file:6 old body");
+        complete(stream, "stop").await?;
+        run.wait().await?;
+        Ok::<_, Box<dyn Error>>(())
+    })
+    .await?
+}
+
+#[tokio::test]
 async fn interactive_delegation_publishes_worker_edits_without_git_commands()
 -> Result<(), Box<dyn Error>> {
     verify_interactive_delegation(true).await
@@ -90,6 +235,17 @@ async fn verify_interactive_delegation(in_git: bool) -> Result<(), Box<dyn Error
         complete(worker, "stop").await?;
         let (stream, reply) = accept(&fixture.listener).await?;
         assert_eq!(tool_result(&reply)?["work"]["ready"], true);
+        tool(stream, "team_board", json!({})).await?;
+        let (stream, reply) = accept(&fixture.listener).await?;
+        assert_eq!(tool_result(&reply)?["items"][0]["status"], "submitted");
+        tool(
+            stream,
+            "team_accept",
+            json!({"id":"editor-1", "item":"body"}),
+        )
+        .await?;
+        let (stream, reply) = accept(&fixture.listener).await?;
+        assert!(tool_result(&reply)?["error"].is_string());
         tool(stream, "agent_publish", json!({"id":"editor-1"})).await?;
         let (stream, reply) = accept(&fixture.listener).await?;
         assert!(
@@ -120,6 +276,14 @@ async fn verify_interactive_delegation(in_git: bool) -> Result<(), Box<dyn Error
             tool_result(&reply)?["work"]["change_set"].is_string(),
             "{reply}"
         );
+        tool(
+            stream,
+            "team_rework",
+            json!({"id":"editor-1", "item":"body"}),
+        )
+        .await?;
+        let (stream, reply) = accept(&fixture.listener).await?;
+        assert!(tool_result(&reply)?["error"].is_string());
         tool(stream, "agent_accept", json!({"id":"editor-1"})).await?;
         let (stream, reply) = accept(&fixture.listener).await?;
         assert!(tool_result(&reply)?["error"].is_string());

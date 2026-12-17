@@ -350,7 +350,7 @@ pub struct AgentMailbox {
 
 impl AgentMailbox {
     /// Definitions to advertise only on sessions with a bound mailbox.
-    pub fn tool_definitions() -> [agentor_model::ToolDefinition; 6] {
+    pub fn tool_definitions() -> [agentor_model::ToolDefinition; 7] {
         agentor_tools::builtin::team::definitions()
     }
 
@@ -386,6 +386,20 @@ impl AgentMailbox {
 
     pub fn peek(&self) -> Result<Option<DirectMessage>, TeamError> {
         self.team.peek_direct(&self.instance_id)
+    }
+
+    pub(crate) fn unread(&self) -> Result<usize, TeamError> {
+        self.team.unread(&self.instance_id)
+    }
+
+    pub(crate) fn settle_mail(&self, session: &agentor_core::Session) -> Result<(), TeamError> {
+        let receipts = session
+            .tool_results()
+            .filter(|(name, _)| *name == "team_receive")
+            .filter_map(|(_, raw)| {
+                serde_json::from_str::<serde_json::Value>(raw).ok()?["delivery"].as_u64()
+            });
+        self.team.settle_mail(&self.instance_id, receipts)
     }
 
     pub fn members(&self) -> Result<Vec<Member>, TeamError> {

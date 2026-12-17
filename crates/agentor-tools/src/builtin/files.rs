@@ -24,7 +24,7 @@ const VIEW_LINES: usize = 200;
 
 pub(super) fn read_definition(can_edit: bool, format: EditFormat) -> Value {
     let mut definition = json!({
-        "name":Tool::Read.name(), "description":"Read UTF-8 lines or list a project directory. Use next_after as after to continue listing.", "parameters":{
+        "name":Tool::Read.name(), "description":"Read a UTF-8 file by inclusive 1-based line range. Continue with next_line as start_line. Use read_batch for several files. For directories pass next_after as after instead of line options.", "parameters":{
             "type":"object", "required":["path"], "additionalProperties":false,
             "properties":{"path":{"type":"string"}, "start_line":{"type":"integer","minimum":1}, "end_line":{"type":"integer","minimum":1}, "after":{"type":"string"}}
         }
@@ -35,7 +35,7 @@ pub(super) fn read_definition(can_edit: bool, format: EditFormat) -> Value {
             EditFormat::Hashline => "lines with a label and exact text including any line ending",
         };
         definition["description"] = json!(format!(
-            "Read UTF-8 lines or list a directory. Pass next_after as after to continue listing. For a file, set for_edit to true to get {contents} and a snapshot_id ({SNAPSHOTS_PER_TURN} recent snapshots per turn). Pages contain up to {VIEW_LINES} lines or {VIEW_BYTES} text bytes. Use start_line and end_line to select lines. Continue with next_line, or for a truncated first line keep start_line and pass next_byte as start_byte."
+            "Read UTF-8 lines (1-based, inclusive) or list a directory (next_after → after). If editing, use for_edit:true on the first read for {contents} and a snapshot_id ({SNAPSHOTS_PER_TURN} recent snapshots per turn). Edit pages hold up to {VIEW_LINES} lines or {VIEW_BYTES} text bytes. Continue with next_line as start_line, or for a truncated first line keep start_line and pass next_byte as start_byte."
         ));
         definition["parameters"]["properties"]["for_edit"] = json!({"type":"boolean"});
         definition["parameters"]["properties"]["start_byte"] = json!({"type":"integer","minimum":0,"description":"Zero-based UTF-8 byte offset in start_line; only with for_edit."});
@@ -47,11 +47,11 @@ pub(super) fn read_definition(can_edit: bool, format: EditFormat) -> Value {
 pub(super) fn read_batch_definition() -> Value {
     json!({
         "name":Tool::ReadBatch.name(),
-        "description":"Read UTF-8 lines from several project files, with the same optional line range for each. Returns a result or error for each path in input order. Use read to get an edit snapshot.",
+        "description":"Read several UTF-8 files in one call with the same optional inclusive 1-based range. Each path returns a result or error in order. Continue only unfinished files from their next_line. For different ranges or edit snapshots send separate read calls together.",
         "parameters":{
             "type":"object", "required":["paths"], "additionalProperties":false,
             "properties":{
-                "paths":{"type":"array", "maxItems": Workspace::MAX_READ_BATCH_SIZE,
+                "paths":{"type":"array", "minItems":1, "maxItems": Workspace::MAX_READ_BATCH_SIZE,
                     "items":{"type":"string"}},
                 "start_line":{"type":"integer", "minimum":1},
                 "end_line":{"type":"integer", "minimum":1}
@@ -540,15 +540,31 @@ fn invalid_read_options() -> io::Error {
 
 pub(super) async fn read_batch(workspace: &Workspace, args: Value) -> io::Result<Value> {
     let args: ReadBatchArgs = decode(args)?;
+    if !(1..=Workspace::MAX_READ_BATCH_SIZE).contains(&args.paths.len()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "read_batch requires 1 to {} files",
+                Workspace::MAX_READ_BATCH_SIZE
+            ),
+        ));
+    }
     tracing::info!(
         event = "read_batch_requested",
         file_count = args.paths.len(),
         start_line = args.start_line,
         end_line = args.end_line
     );
+    // Coalesce identical spellings only within this call. Later reads must see edits.
+    let mut seen = HashSet::new();
+    let paths: Vec<_> = args
+        .paths
+        .iter()
+        .filter(|path| seen.insert(path.as_str()))
+        .collect();
     let results = workspace
         .read_batch(
-            &args.paths,
+            &paths,
             ReadOptions {
                 start_line: args.start_line,
                 end_line: args.end_line,
@@ -556,18 +572,18 @@ pub(super) async fn read_batch(workspace: &Workspace, args: Value) -> io::Result
             },
         )
         .await?;
-    let results = args
-        .paths
+    let rows = paths
         .into_iter()
         .zip(results)
-        .map(|(path, result)| match result {
+        .map(|(path, result)| (path, match result {
             Ok(result) => json!({"path":path, "result":read_output(result)}),
             Err(error) => {
                 tracing::warn!(event = "read_batch_item_failed", path, kind = ?error.kind(), os_code = error.raw_os_error());
                 json!({"path":path, "error":error.to_string()})
             }
-        })
-        .collect::<Vec<_>>();
+        }))
+        .collect::<std::collections::HashMap<_,_>>();
+    let results: Vec<_> = args.paths.iter().map(|path| &rows[path]).collect();
     Ok(json!({"results":results}))
 }
 

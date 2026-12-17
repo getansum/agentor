@@ -238,7 +238,12 @@ fn reads_a_literal_name_with_pathspec_magic_and_native_bytes() {
 
     let (_temp, repo) = add_worktree_fixture("--object-format=sha1");
     let root = repo.root();
-    let name = OsStr::from_bytes(b":(glob)*\t\n\xff");
+    // APFS rejects invalid UTF-8 before Git can see the name.
+    let name = if cfg!(target_os = "macos") {
+        OsStr::new(":(glob)*\t\n猫")
+    } else {
+        OsStr::from_bytes(b":(glob)*\t\n\xff")
+    };
     fs::write(root.join(name), b"literal")
         .unwrap_or_else(|error| panic!("could not create fixture: {error}"));
     git(root, &["add", "--all"]);
@@ -842,9 +847,13 @@ fn preserves_unix_path_bytes() {
     use std::os::unix::ffi::OsStrExt;
 
     let temp = local_repo();
-    let path = Path::new(OsStr::from_bytes(b"file\nwith\t\xffbyte"));
+    let path = if cfg!(target_os = "macos") {
+        Path::new("file\nwith\t猫byte")
+    } else {
+        Path::new(OsStr::from_bytes(b"file\nwith\t\xffbyte"))
+    };
     fs::write(temp.path().join(path), "content")
-        .unwrap_or_else(|error| panic!("could not make non-UTF-8 path: {error}"));
+        .unwrap_or_else(|error| panic!("could not make fixture path: {error}"));
     let status = discover(temp.path())
         .status()
         .unwrap_or_else(|error| panic!("could not read status: {error}"));

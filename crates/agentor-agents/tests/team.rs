@@ -4,7 +4,7 @@ use std::thread;
 
 use agentor_agents::{
     AgentInstanceId, AgentProfileId, DirectMessage, Member, Team, TeamError, TeamId, WorkItem,
-    WorkItemId, WorkItemSpec, WorkOutcome, WorkStatus,
+    WorkItemId, WorkItemSpec, WorkOutcome, WorkRequirement, WorkStatus,
 };
 
 fn member(name: &str) -> Member {
@@ -38,6 +38,29 @@ fn message(from: &AgentInstanceId, to: &AgentInstanceId, body: &str) -> DirectMe
     }
 }
 
+#[test]
+fn mailbox_recovers_only_uncheckpointed_deliveries_in_fifo_order() -> Result<(), TeamError> {
+    let (team, lead, alice, bob) = team();
+    team.send_direct(message(&alice, &lead, "saved"))?;
+    let saved = team.reserve_mail(&lead, false)?;
+    for i in 0..10 {
+        team.send_direct(message(&bob, &lead, &i.to_string()))?;
+    }
+    let interrupted = team.reserve_mail(&lead, true)?;
+    assert_eq!(interrupted.remaining, 2);
+    team.settle_mail(&lead, saved.id.into_iter())?;
+    assert_eq!(team.unread(&lead)?, 10);
+    for i in 0..10 {
+        assert_eq!(
+            team.receive_direct(&lead)?,
+            Some(message(&bob, &lead, &i.to_string()))
+        );
+    }
+    team.settle_mail(&lead, std::iter::empty())?;
+    assert_eq!(team.unread(&lead)?, 0);
+    Ok(())
+}
+
 fn work(id: &str, dependencies: BTreeSet<WorkItemId>) -> WorkItemSpec {
     WorkItemSpec {
         id: WorkItemId(id.into()),
@@ -69,6 +92,7 @@ fn reads_one_work_item_by_exact_id_as_an_owned_snapshot() -> Result<(), TeamErro
     assert_eq!(
         snapshot,
         WorkItem {
+            requirement: WorkRequirement::Manual,
             goal: None,
             spec: spec.clone(),
             status: WorkStatus::Open,
@@ -78,6 +102,7 @@ fn reads_one_work_item_by_exact_id_as_an_owned_snapshot() -> Result<(), TeamErro
     assert_eq!(
         team.work_item(&id)?,
         WorkItem {
+            requirement: WorkRequirement::Manual,
             goal: None,
             spec,
             status: WorkStatus::Completed(alice),
@@ -206,6 +231,7 @@ fn coordinator_can_unassign_only_assigned_items() -> Result<(), TeamError> {
     assert_eq!(
         team.ready_work_items()?,
         vec![WorkItem {
+            requirement: WorkRequirement::Manual,
             goal: None,
             spec: spec.clone(),
             status: WorkStatus::Open,
@@ -253,6 +279,7 @@ fn coordinator_can_retry_only_failed_items() -> Result<(), TeamError> {
     )?;
     let failed = team.work_items()?;
     assert!(failed.contains(&WorkItem {
+        requirement: WorkRequirement::Manual,
         goal: None,
         spec: spec.clone(),
         status: WorkStatus::Failed(alice.clone()),
@@ -269,6 +296,7 @@ fn coordinator_can_retry_only_failed_items() -> Result<(), TeamError> {
     assert_eq!(
         team.ready_work_items()?,
         vec![WorkItem {
+            requirement: WorkRequirement::Manual,
             goal: None,
             spec: spec.clone(),
             status: WorkStatus::Open,
@@ -318,6 +346,7 @@ fn both_assignment_paths_require_successful_dependencies() -> Result<(), TeamErr
         assert_eq!(
             team.ready_work_items()?,
             vec![WorkItem {
+                requirement: WorkRequirement::Manual,
                 goal: None,
                 spec: prerequisite,
                 status: WorkStatus::Open,
@@ -356,6 +385,7 @@ fn both_assignment_paths_require_successful_dependencies() -> Result<(), TeamErr
                 assert_eq!(
                     team.ready_work_items()?,
                     vec![WorkItem {
+                        requirement: WorkRequirement::Manual,
                         goal: None,
                         spec: dependent,
                         status: WorkStatus::Open,
@@ -371,6 +401,98 @@ fn both_assignment_paths_require_successful_dependencies() -> Result<(), TeamErr
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn research_requires_an_independent_submission_and_review_of_current_artifacts()
+-> Result<(), TeamError> {
+    let (team, coordinator, alice, _) = team();
+    let spec = work("review", BTreeSet::new());
+    let item = spec.id.clone();
+    team.add_required_work_item(spec, WorkRequirement::Research)?;
+    let self_review = Err(TeamError::SelfReview(item.clone()));
+    assert_eq!(team.claim_work_item(&coordinator, &item), self_review);
+    assert_eq!(
+        team.assign_work_item(&coordinator, &item, &coordinator),
+        self_review
+    );
+    assert_eq!(
+        team.accept_research(&coordinator, &item, &coordinator),
+        self_review
+    );
+    team.claim_work_item(&alice, &item)?;
+    for artifacts in [vec![], vec![" \t".into()]] {
+        assert_eq!(
+            team.finish_work_item(&alice, &item, WorkOutcome::Completed, artifacts),
+            Err(TeamError::MissingResearch(item.clone()))
+        );
+    }
+    team.finish_work_item(&alice, &item, WorkOutcome::Completed, vec!["draft".into()])?;
+    team.review_board(&coordinator)?;
+    team.unassign_expected(&coordinator, &item, &alice)?;
+    team.claim_work_item(&alice, &item)?;
+    let findings = vec!["file:6 old body".into()];
+    team.finish_work_item(&alice, &item, WorkOutcome::Completed, findings.clone())?;
+    assert!(team.review_board(&alice).is_err());
+    assert_eq!(team.work_items()?[0].artifacts, findings);
+    assert_eq!(
+        team.accept_research(&coordinator, &item, &alice),
+        Err(TeamError::ReviewRequired(item.clone()))
+    );
+    assert_eq!(team.review_board(&coordinator)?[0].artifacts, findings);
+    team.accept_research(&coordinator, &item, &alice)?;
+    assert_eq!(team.work_item(&item)?.artifacts, findings);
+    Ok(())
+}
+
+#[test]
+fn submitted_work_only_unlocks_dependencies_after_matching_review() -> Result<(), TeamError> {
+    let (team, coordinator, alice, bob) = team();
+    let research = work("find", BTreeSet::new());
+    let find = research.id.clone();
+    let implementation = work("fix", BTreeSet::from([find.clone()]));
+    let fix = implementation.id.clone();
+    team.add_required_work_item(research, WorkRequirement::Research)?;
+    team.add_required_work_item(implementation, WorkRequirement::Implementation)?;
+    team.add_work_item(work("verify", BTreeSet::from([fix.clone()])))?;
+    assert!(
+        team.assign_implementation(&coordinator, &find, &alice)
+            .is_err()
+    );
+    team.claim_work_item(&alice, &find)?;
+    team.finish_work_item(&alice, &find, WorkOutcome::Completed, vec!["draft".into()])?;
+    team.review_board(&coordinator)?;
+    assert!(team.ready_work_items()?.is_empty());
+    assert!(team.accept_research(&alice, &find, &alice).is_err());
+    assert!(team.accept_research(&coordinator, &find, &bob).is_err());
+    team.unassign_expected(&coordinator, &find, &alice)?;
+    assert!(team.work_item(&find)?.artifacts.is_empty());
+    team.claim_work_item(&bob, &find)?;
+    team.finish_work_item(&bob, &find, WorkOutcome::Completed, vec!["report".into()])?;
+    team.review_board(&coordinator)?;
+    team.accept_research(&coordinator, &find, &bob)?;
+    assert_eq!(team.work_item(&find)?.artifacts, ["report"]);
+    assert!(team.claim_work_item(&alice, &fix).is_err());
+    team.assign_implementation(&coordinator, &fix, &alice)?;
+    assert!(
+        team.finish_work_item(&alice, &fix, WorkOutcome::Completed, vec!["fake".into()])
+            .is_err()
+    );
+    assert!(
+        team.accept_publication(&coordinator, &fix, &alice, "early".into())
+            .is_err()
+    );
+    team.submit_implementation(&alice, &fix)?;
+    assert!(team.accept_research(&coordinator, &fix, &alice).is_err());
+    assert!(team.ready_work_items()?.is_empty());
+    team.unassign_expected(&coordinator, &fix, &alice)?;
+    team.assign_implementation(&coordinator, &fix, &bob)?;
+    assert!(team.submit_implementation(&alice, &fix).is_err());
+    team.submit_implementation(&bob, &fix)?;
+    team.accept_publication(&coordinator, &fix, &bob, "verified".into())?;
+    assert_eq!(team.work_item(&fix)?.artifacts, ["verified"]);
+    assert_eq!(team.ready_work_items()?[0].spec.id.0, "verify");
     Ok(())
 }
 

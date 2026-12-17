@@ -25,7 +25,7 @@ use crate::{
         PreparedSnapshotTransfer,
         history::{SnapshotApplyWithHistory, SnapshotApplyWithHistoryError},
     },
-    team::{AgentInstanceId, AgentProfileId, WorkItem, WorkItemId, WorkStatus},
+    team::{AgentInstanceId, AgentProfileId, WorkItem, WorkItemId, WorkRequirement, WorkStatus},
 };
 
 /// A work item in an existing project-local conversation, addressed by its catalog number.
@@ -129,6 +129,9 @@ pub async fn run_work_item(
         .ok_or(WorkItemRunError::UnknownSession(selection.session_number))?
         .id;
     let assignment = read_assignment(&project.store, &session, &selection.item)?;
+    if assignment.item.requirement != WorkRequirement::Manual {
+        return Err(WorkItemRunError::Unassigned);
+    }
     let goal = Journal::saved_goal(&database, &session, &root)?;
     if assignment.item.goal.map(|goal| (goal.id, goal.revision))
         != goal.as_ref().map(|goal| (goal.id.0, goal.revision.0))
@@ -405,8 +408,10 @@ fn read_assignment(
         serde_json::from_slice(&bytes).map_err(|_| WorkItemRunError::InvalidTeam)?;
     let team = Team::restore(snapshot, |_| Err(TeamError::Persistence));
     let item = team.work_item(item)?;
-    let WorkStatus::Assigned(assignee) = &item.status else {
-        return Err(WorkItemRunError::Unassigned);
+    let assignee = match (&item.requirement, &item.status) {
+        (WorkRequirement::Manual, WorkStatus::Assigned(owner))
+        | (WorkRequirement::Implementation, WorkStatus::Submitted(owner)) => owner,
+        _ => return Err(WorkItemRunError::Unassigned),
     };
     let profile = team
         .members()?

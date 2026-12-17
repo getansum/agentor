@@ -145,10 +145,21 @@ async fn background_agents_use_independent_sessions_and_mailboxes() {
             assert!(tools.iter().any(|tool| tool["function"]["name"] == name));
         }
         assert!(!tools.iter().any(|tool| tool["function"]["name"] == "write"));
-        model_reply(reader, tool_call("recv1", "team_receive", json!({})));
+        assert!(
+            request["messages"]
+                .to_string()
+                .contains("Team inbox: 1 unread")
+        );
+        assert!(!request["messages"].to_string().contains("I am waiting"));
+        model_reply(
+            reader,
+            tool_call("recv1", "team_receive", json!({"batch":true})),
+        );
 
         let (mut reader, _) = listener.accept().unwrap();
-        assert_tool_result(&request_body(&mut reader), "recv1", "I am waiting");
+        let request = request_body(&mut reader);
+        assert_tool_result(&request, "recv1", "I am waiting");
+        assert!(!request["messages"].to_string().contains("Team inbox:"));
         model_reply(
             reader,
             tool_call("read1", "read", json!({"path": "example.txt"})),
@@ -452,6 +463,11 @@ async fn managed_named_memory_reopens_and_uses_only_the_exact_identity_scope() {
     )
     .unwrap();
     let identity = AgentIdentityId("Reviewer".into());
+    fs::write(
+        shared.join("z.md"),
+        "---\nid: second\ntype: decision\nstatus: active\nsource: code\n---\nneedle second-shared\n",
+    )
+    .unwrap();
     let neighbor = AgentIdentityId("reviewer".into());
     let database = crate::project_data::prepare_project_memory_database(&root).unwrap();
     let MemoryScope::Agent { project, .. } = named_memory_scope(&root, &identity).unwrap() else {
@@ -504,6 +520,7 @@ async fn managed_named_memory_reopens_and_uses_only_the_exact_identity_scope() {
         );
         let (stream, request) = next();
         assert_tool_result(&request, "save", "\"status\":\"saved\"");
+        assert_tool_result(&request, "save", "\"scope\":\"agent\"");
         model_reply(stream, stop());
 
         for (model, expected) in [
@@ -515,7 +532,10 @@ async fn managed_named_memory_reopens_and_uses_only_the_exact_identity_scope() {
             assert_eq!(request["model"], model);
             let messages = request["messages"].to_string();
             assert!(messages.contains("shared-note"));
-            assert!(messages.contains(expected));
+            // A restored session also contains the earlier memory_add call.
+            let local = messages.rfind(expected).unwrap();
+            assert!(messages.find("shared-note").unwrap() < local);
+            assert!(local < messages.find("second-shared").unwrap());
             assert!(!messages.contains("project-private"));
             assert!(!messages.contains("user-private"));
             assert!(!messages.contains("workspace-private"));
@@ -530,7 +550,9 @@ async fn managed_named_memory_reopens_and_uses_only_the_exact_identity_scope() {
             model_reply(stream, stop());
         }
         let (stream, request) = next();
-        assert!(!request["messages"].to_string().contains("named-private"));
+        let messages = request["messages"].to_string();
+        assert!(messages.contains("shared-note"));
+        assert!(!messages.contains("-private"));
         model_reply(
             stream,
             tool_call(
@@ -611,6 +633,7 @@ async fn managed_named_memory_reopens_and_uses_only_the_exact_identity_scope() {
             .unwrap();
     }
     let delegate = coord.clone().automatic_delegate(AutomaticDelegation {
+        project_journal: false,
         config: Arc::new(agentor_config::Config::load(config_path).unwrap()),
         instructions: Arc::default(),
         profile: None,

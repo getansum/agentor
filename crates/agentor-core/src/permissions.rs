@@ -213,6 +213,11 @@ impl PermissionPolicy {
         self.trust
     }
 
+    /// Change trust without granting writes or relaxing deletion policy.
+    pub fn with_workspace_trust(self, trust: WorkspaceTrust) -> Self {
+        Self { trust, ..self }
+    }
+
     /// Change the dialogue mode while keeping workspace trust and deletion settings.
     pub fn with_mode(self, mode: PermissionMode) -> Self {
         Self { mode, ..self }

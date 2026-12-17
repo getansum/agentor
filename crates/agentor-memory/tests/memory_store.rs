@@ -65,7 +65,8 @@ fn persists_edits_and_deletion_across_reopens() -> Result<(), Box<dyn std::error
 fn consolidation_retires_a_hypothesis_without_rewriting_the_retained_entry()
 -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempdir()?;
-    let path = directory.path().join("memory.sqlite");
+    // SQLite NOFOLLOW also checks ancestors; macOS temp paths can start at /var.
+    let path = directory.path().canonicalize()?.join("memory.sqlite");
     let scope = MemoryScope::Project(ScopeId::new("docs")?);
     let retained = entry(scope.clone(), "verified", "Use the new release channel")?;
     let mut retired = entry(scope.clone(), "stale", "Maybe use the old release channel")?;
@@ -95,6 +96,23 @@ fn consolidation_retires_a_hypothesis_without_rewriting_the_retained_entry()
     assert_eq!(store.get(&scope, &retained.id)?, Some(retained));
     assert_eq!(store.get(&scope, &retired.id)?, None);
     assert!(store.recall(&scope, "old", NonZeroU32::MIN)?.is_empty());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn read_only_rejects_symlinked_database_and_parent() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::symlink;
+
+    let directory = tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let path = root.join("memory.sqlite");
+    drop(MemoryStore::open(&path)?);
+    drop(MemoryStore::open_read_only(&path)?);
+    symlink(&path, root.join("link.sqlite"))?;
+    symlink(&root, root.join("alias"))?;
+    assert!(MemoryStore::open_read_only(root.join("link.sqlite")).is_err());
+    assert!(MemoryStore::open_read_only(root.join("alias/memory.sqlite")).is_err());
     Ok(())
 }
 

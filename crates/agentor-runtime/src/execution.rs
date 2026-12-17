@@ -124,6 +124,7 @@ where
     F: for<'event> FnMut(Progress<'event>) -> io::Result<()> + Send,
 {
     fn before_model(&mut self, session: &mut Session) -> Result<(), SessionError> {
+        session.set_unread_messages(self.dispatcher.unread().map_err(io::Error::other)?);
         self.gate
             .before_model(session)
             .map_err(SessionError::IncompleteAssignment)
@@ -267,7 +268,7 @@ where
         .flatten()
         .and_then(|g| {
             self.dispatcher
-                .check_completion_dependencies(&g.snapshot())
+                .check_completion_dependencies(session, &g.snapshot())
                 .err()
         });
         let (data, changed) = if let Some(error) = dependency_error {
@@ -277,6 +278,7 @@ where
                 session,
                 call,
                 self.dispatcher.external_actions(),
+                self.dispatcher.report_workspace(),
                 &mut *self.persist_goal,
             )
         };
@@ -344,9 +346,18 @@ where
         Ok(())
     }
 
-    fn completion_eligible(&self, snapshot: &GoalSnapshot) -> Result<(), String> {
-        self.dispatcher.check_completion_dependencies(snapshot)?;
-        goal::gate::eligible(snapshot, self.dispatcher.external_actions())
+    fn completion_eligible(
+        &self,
+        session: &Session,
+        snapshot: &GoalSnapshot,
+    ) -> Result<(), String> {
+        self.dispatcher
+            .check_completion_dependencies(session, snapshot)?;
+        goal::gate::eligible(
+            snapshot,
+            self.dispatcher.external_actions(),
+            self.dispatcher.report_workspace(),
+        )
     }
 
     async fn invoke_logged(
@@ -413,6 +424,14 @@ where
             && data["status"] != "publication_failed"
             && !process_failed(call, &data)
             && data.get("isError").and_then(Value::as_bool) != Some(true);
+        if call.name.starts_with("team_") || call.name.starts_with("agent_") {
+            let received = data["messages"]
+                .as_array()
+                .map_or_else(|| usize::from(!data["message"].is_null()), Vec::len);
+            tracing::info!(event="team_operation", tool=%call.name, ok, received,
+                unread=self.dispatcher.unread().ok(), attempt_id=data["attempt"]["id"].as_i64(),
+                has_report=data["reply"].is_string(), stale=data["stale"].as_bool(), phase=data["phase"].as_str(), status=data["status"].as_str());
+        }
         tracing::info!(
             event = "tool_finished",
             ok,
@@ -695,7 +714,7 @@ impl Execution {
                         ));
                     }
                     let reason = if host.gate.candidate == Some(revision) {
-                        match host.completion_eligible(&snapshot) {
+                        match host.completion_eligible(session, &snapshot) {
                             Ok(()) => {
                                 let mut next = agentor_core::Goal::from_snapshot(snapshot)
                                     .map_err(io::Error::other)?;

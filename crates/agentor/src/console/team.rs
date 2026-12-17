@@ -376,6 +376,7 @@ fn format_item(LocalWorkItem { item, finish_note }: &LocalWorkItem) -> String {
     let (status, owner, note_label) = match &item.status {
         WorkStatus::Open => ("Open", None, None),
         WorkStatus::Assigned(owner) => ("Assigned", Some(owner), None),
+        WorkStatus::Submitted(owner) => ("Submitted", Some(owner), Some("submission")),
         WorkStatus::Completed(owner) => ("Completed", Some(owner), Some("result")),
         WorkStatus::Failed(owner) => ("Failed", Some(owner), Some("reason")),
     };
@@ -383,6 +384,9 @@ fn format_item(LocalWorkItem { item, finish_note }: &LocalWorkItem) -> String {
         "{:?} [{status}]: {:?}",
         item.spec.id.0, item.spec.expected_result
     );
+    if item.requirement != agentor_runtime::team::WorkRequirement::Manual {
+        line.push_str(&format!(" (requirement: {:?})", item.requirement));
+    }
     if !item.spec.dependencies.is_empty() {
         let dependencies: Vec<_> = item.spec.dependencies.iter().map(|id| &id.0).collect();
         line.push_str(&format!(" (depends on: {dependencies:?})"));

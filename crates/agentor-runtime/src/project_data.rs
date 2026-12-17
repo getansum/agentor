@@ -133,6 +133,9 @@ pub(crate) fn prepare_project_memory_database(root: &WorkspaceRoot) -> io::Resul
     database_path(&prepare_local_directory(root)?, "memory")
 }
 
+mod logs;
+pub use logs::ProjectLogs;
+
 fn prepare_local_directory(root: &WorkspaceRoot) -> io::Result<PathBuf> {
     let project = root.as_path().join(".agentor");
     ensure_directory(&project)?;

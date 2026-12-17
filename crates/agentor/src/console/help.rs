@@ -14,6 +14,7 @@ Sessions
 Agent
   /model [provider/alias|default]    /profile [name|default]
   /mode [read-only|read-write|bypass]
+  /trust [session]    Show worker access or confirm trust for this conversation
   /context    /goal [outcome]    /goal-complete    /goal-cancel
 
 Activity

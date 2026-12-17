@@ -8,6 +8,19 @@ pub struct RepositoryStatus {
     entries: Vec<StatusEntry>,
 }
 
+#[cfg(all(test, unix))]
+#[test]
+fn preserves_non_utf8_bytes_in_porcelain_output() -> Result<(), &'static str> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let status = RepositoryStatus::parse(b"? file\nwith\t\xffbyte\0")?;
+    let [StatusEntry::Untracked { path }] = status.entries() else {
+        return Err("expected one untracked path");
+    };
+    assert_eq!(path.as_os_str().as_bytes(), b"file\nwith\t\xffbyte");
+    Ok(())
+}
+
 impl RepositoryStatus {
     pub fn entries(&self) -> &[StatusEntry] {
         &self.entries

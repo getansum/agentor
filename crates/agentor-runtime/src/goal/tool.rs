@@ -1,7 +1,8 @@
 //! Model-facing operations on the current conversation's goal.
 
-use agentor_core::{Goal, GoalId, GoalRevision, GoalSpec, GoalVerification, Session};
+use agentor_core::{Goal, GoalId, GoalRevision, GoalSource, GoalSpec, GoalVerification, Session};
 use agentor_model::{ToolCall, ToolDefinition};
+use agentor_tools::{OutputLimits, ReadOptions, Workspace};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -14,15 +15,10 @@ pub(crate) fn definition() -> ToolDefinition {
     ToolDefinition {
         name: NAME.into(),
         description: Some(concat!(
-            "Maintain the single durable goal for this conversation. For substantive work, set a concise, verifiable ",
-            "user outcome and fixed acceptance criteria (constraints) before starting. The original request is captured verbatim. ",
-            "Keep it through side questions, pauses, failed checks, and changes to the plan. Skip it for simple questions. ",
-            "Use get for the authoritative state when needed; old tool results and summaries may be stale. ",
-            "Actions: get shows the fixed assignment; checks lists recorded processes; start needs outcome; revise changes only the working specification; continue attaches an existing assignment to this turn (not for side questions). ",
-            "verify needs id, revision, passed, and concrete evidence for the actual user outcome, not just closed tasks. For command-based checks include the journal check_ids; their outcomes are validated independently. ",
-            "For a bound assignment, list concrete coverage in order: original outcome then every fixed acceptance criterion. Read the original request before verifying. Complete requests the gate to commit at model Stop. ",
-            "After a failed check, fix the problem and verify again if possible; otherwise keep the goal active. ",
-            "Cancellation of bound work is an operator action. For needed input use question; for an objective blocker use blocked with concrete evidence, never for merely unfinished work."
+            "Start substantive work with outcome and fixed constraints. get shows the original assignment; revise changes only the plan. continue resumes it, not for side questions. ",
+            "Use current id and revision. verify requires passed, evidence and ordered coverage (original outcome then each constraint). Use check_ids from checks for executable work. ",
+            "Read-only workers: report in evidence with sources (relative path, 1-based line, exact full line quote). ",
+            "Fix failures and reverify. complete commits at Stop. Use question for input or blocked with evidence for an unavoidable obstacle. Only the operator cancels bound work."
         ).into()),
         parameters: Map::from_iter([
             ("type".into(), json!("object")),
@@ -34,6 +30,14 @@ pub(crate) fn definition() -> ToolDefinition {
                 "revision": {"type": "integer", "minimum": 1},
                 "outcome": {"type": "string", "description": "The requested result, in the user's language."},
                 "check_ids": {"type":"array","maxItems":16,"uniqueItems":true,"items":{"type":"integer","minimum":1}},
+                "sources": {"type":"array", "minItems":1, "maxItems":8, "uniqueItems":true, "items":{
+                    "type":"object", "additionalProperties":false, "required":["path","line","quote"],
+                    "properties":{
+                        "path":{"type":"string","maxLength":512},
+                        "line":{"type":"integer","minimum":1},
+                        "quote":{"type":"string","maxLength":512}
+                    }
+                }},
                 "passed": {"type": "boolean"},
                 "evidence": {"type": "string", "maxLength": 4096},
                 "coverage": {"type": "array", "maxItems": 13, "items": {"type": "string", "maxLength": 512}},
@@ -77,6 +81,8 @@ enum Request {
         coverage: Vec<String>,
         #[serde(default)]
         check_ids: Vec<i64>,
+        #[serde(default)]
+        sources: Vec<GoalSource>,
     },
     Complete {
         id: GoalId,
@@ -93,6 +99,7 @@ pub(crate) fn invoke(
     session: &mut Session,
     call: &ToolCall,
     journal: Option<&ExternalActions>,
+    report_workspace: Option<&Workspace>,
     persist: impl FnOnce(&GoalSnapshot) -> Result<(), String>,
 ) -> (Value, Option<GoalSnapshot>) {
     let before = session.goal().map(Goal::snapshot);
@@ -111,7 +118,7 @@ pub(crate) fn invoke(
     let start = matches!(&request, Ok(Request::Start { .. }));
     let result = request
         .map_err(|error| error.to_string())
-        .and_then(|request| apply(before.as_ref(), request, journal))
+        .and_then(|request| apply(before.as_ref(), request, journal, report_workspace))
         .and_then(|next| {
             let Some(mut goal) = next else {
                 return Ok(None);
@@ -135,6 +142,7 @@ fn apply(
     previous: Option<&GoalSnapshot>,
     request: Request,
     journal: Option<&ExternalActions>,
+    report_workspace: Option<&Workspace>,
 ) -> Result<Option<Goal>, String> {
     match request {
         Request::Get | Request::Checks => Ok(None),
@@ -189,8 +197,9 @@ fn apply(
             evidence,
             coverage,
             check_ids,
+            sources,
         } => {
-            let mut goal = current(previous, id)?;
+            let snapshot = require_active(previous, id, revision)?;
             let evidence = evidence.trim();
             if evidence.is_empty() || evidence.len() > 4096 {
                 return Err("verification evidence must contain 1–4096 UTF-8 bytes".into());
@@ -203,35 +212,30 @@ fn apply(
                 return Err("invalid per-criterion coverage".into());
             }
             if passed
-                && let Some(assignment) = previous.and_then(|goal| goal.assignment.as_ref())
+                && let Some(assignment) = &snapshot.assignment
                 && coverage.len() != 1 + assignment.acceptance.constraints.len()
             {
                 return Err("passing verification requires coverage of the original outcome and every fixed acceptance criterion".into());
             }
-            validate_checks(journal, previous, &check_ids, passed)?;
-            goal.verify(
-                revision,
-                GoalVerification {
-                    passed,
-                    evidence: evidence.into(),
-                    coverage,
-                    check_ids,
-                },
-            )
-            .map_err(|error| error.to_string())?;
+            let verification = GoalVerification {
+                passed,
+                evidence: evidence.into(),
+                coverage,
+                check_ids,
+                sources,
+            };
+            validate_verification(journal, report_workspace, snapshot, &verification)?;
+            let mut goal = current(previous, id)?;
+            goal.verify(revision, verification)
+                .map_err(|error| error.to_string())?;
             Ok(Some(goal))
         }
         Request::Complete { id, revision } => {
-            require_active(previous, id, revision)?;
-            if !previous.is_some_and(|goal| {
-                goal.revision == revision
-                    && goal.verification.as_ref().is_some_and(|check| check.passed)
-            }) {
+            let goal = require_active(previous, id, revision)?;
+            let Some(verification) = goal.verification.as_ref().filter(|v| v.passed) else {
                 return Err("completion requires passing verification for the current goal revision; fix failed checks before retrying".into());
-            }
-            if let Some(verification) = previous.and_then(|goal| goal.verification.as_ref()) {
-                validate_checks(journal, previous, &verification.check_ids, true)?;
-            }
+            };
+            validate_verification(journal, report_workspace, goal, verification)?;
             Ok(None) // Only the stop boundary may commit a model completion request.
         }
         Request::Cancel { id, revision } => {
@@ -264,7 +268,74 @@ fn checks(
     Ok(actions)
 }
 
-pub(super) fn validate_checks(
+pub(super) fn validate_verification(
+    journal: Option<&ExternalActions>,
+    report_workspace: Option<&Workspace>,
+    goal: &GoalSnapshot,
+    verification: &GoalVerification,
+) -> Result<(), String> {
+    let sources = &verification.sources;
+    if sources.is_empty() {
+        if report_workspace.is_some() && verification.passed {
+            return Err("read-only workers must provide sources with the report".into());
+        }
+        return validate_checks(
+            journal,
+            Some(goal),
+            &verification.check_ids,
+            verification.passed,
+        );
+    }
+    let workspace = report_workspace.ok_or("only read-only workers can verify with sources")?;
+    if !verification.check_ids.is_empty()
+        || verification.evidence.trim().is_empty()
+        || sources.len() > 8
+        || sources
+            .iter()
+            .enumerate()
+            .any(|(i, s)| sources[..i].contains(s))
+    {
+        return Err("provide a report and 1–8 distinct sources without check_ids".into());
+    }
+    if journal.is_some() && !checks(journal, Some(goal))?.is_empty() {
+        return Err("source reports cannot replace recorded command checks".into());
+    }
+    for source in sources {
+        if source.path.len() > 512
+            || std::path::Path::new(&source.path).is_absolute()
+            || source.line == 0
+            || source.quote.trim().is_empty()
+            || source.quote.len() > 512
+        {
+            return Err(
+                "cite a relative path, positive line and exact nonblank quote (512 bytes each)"
+                    .into(),
+            );
+        }
+        let options = ReadOptions {
+            start_line: Some(source.line),
+            end_line: Some(source.line),
+            limits: OutputLimits {
+                max_items: 1,
+                max_bytes: 512,
+            },
+        };
+        if !workspace.read(&source.path, options).is_ok_and(|result| {
+            result
+                .lines
+                .first()
+                .is_some_and(|line| !line.truncated && line.text == source.quote)
+        }) {
+            return Err(format!(
+                "source does not match {}:{}; read the current file",
+                source.path, source.line
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_checks(
     journal: Option<&ExternalActions>,
     goal: Option<&GoalSnapshot>,
     ids: &[i64],
@@ -325,12 +396,14 @@ fn require_active(
     previous: Option<&GoalSnapshot>,
     id: GoalId,
     revision: GoalRevision,
-) -> Result<(), String> {
-    let goal = current(previous, id)?;
-    if goal.revision() != revision || goal.status() != GoalStatus::Active {
+) -> Result<&GoalSnapshot, String> {
+    let goal = previous
+        .filter(|goal| goal.id == id)
+        .ok_or("goal ID does not match the current goal")?;
+    if goal.revision != revision || goal.status != GoalStatus::Active {
         return Err("not the current active goal revision".into());
     }
-    Ok(())
+    Ok(goal)
 }
 
 fn current(previous: Option<&GoalSnapshot>, id: GoalId) -> Result<Goal, String> {
@@ -366,6 +439,71 @@ mod tests {
     use super::*;
 
     #[test]
+    fn journalled_report_requires_worker_and_live_sources_through_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = agentor_workspace::WorkspaceRoot::new(dir.path()).unwrap();
+        let journal = crate::journal::Journal::open(dir.path().join("db"), "worker", root).unwrap();
+        let scope = journal.operation_scope();
+        let workspace = Workspace::new(dir.path()).unwrap();
+        let file = dir.path().join("guide.md");
+        std::fs::write(&file, "# Guide\r\nRun cargo test\r\n").unwrap();
+        let mut goal = new_goal(
+            None,
+            GoalSpec {
+                outcome: "Review test instructions".into(),
+                constraints: vec![],
+            },
+        )
+        .unwrap();
+        goal.bind_assignment("What runs tests?".into());
+        let before = goal.snapshot();
+        let request = json!({"action":"verify","id":1,"revision":1,"passed":true,
+            "evidence":"The guide recommends cargo test.","coverage":["guide.md:2 names the command"],
+            "sources":[{"path":"guide.md","line":2,"quote":"Run cargo test"}]});
+        let verify = |value, worker| {
+            apply(
+                Some(&before),
+                serde_json::from_value(value).unwrap(),
+                Some(&scope),
+                worker,
+            )
+        };
+        assert!(verify(request.clone(), None).is_err());
+        for sources in [
+            json!([]),
+            json!([{"path":"../guide.md","line":2,"quote":"Run cargo test"}]),
+            json!([{"path":"guide.md","line":2,"quote":"cargo test"}]),
+        ] {
+            let mut invalid = request.clone();
+            invalid["sources"] = sources;
+            assert!(verify(invalid, Some(&workspace)).is_err());
+        }
+        let verified = verify(request, Some(&workspace))
+            .unwrap()
+            .unwrap()
+            .snapshot();
+        let saved = serde_json::from_value(serde_json::to_value(verified).unwrap()).unwrap();
+        let complete = || {
+            apply(
+                Some(&saved),
+                Request::Complete {
+                    id: GoalId(1),
+                    revision: GoalRevision(1),
+                },
+                Some(&scope),
+                Some(&workspace),
+            )
+        };
+        let stop = |worker| super::super::gate::eligible(&saved, Some(&scope), worker);
+        assert!(complete().is_ok());
+        assert!(stop(Some(&workspace)).is_ok());
+        assert!(stop(None).is_err());
+        std::fs::write(file, "# Guide\nRun cargo check").unwrap();
+        assert!(complete().is_err());
+        assert!(stop(Some(&workspace)).is_err());
+    }
+
+    #[test]
     fn a_failed_save_does_not_publish_a_goal_or_consume_its_id() {
         let mut session = Session::new("fixture".into(), String::new(), Vec::new());
         let call = ToolCall {
@@ -376,17 +514,14 @@ mod tests {
                 ("outcome".into(), json!("Restore dialogue")),
             ]),
         };
-        let (data, changed) = invoke(
-            &mut session,
-            &call,
-            None,
-            |_| Err("journal conflict".into()),
-        );
+        let (data, changed) = invoke(&mut session, &call, None, None, |_| {
+            Err("journal conflict".into())
+        });
         assert_eq!(data, json!({"error": "journal conflict", "goal": null}));
         assert!(changed.is_none());
         assert!(session.goal().is_none());
 
-        let (_, changed) = invoke(&mut session, &call, None, |_| Ok(()));
+        let (_, changed) = invoke(&mut session, &call, None, None, |_| Ok(()));
         assert_eq!(changed.unwrap().id, GoalId(1));
     }
 }

@@ -36,14 +36,25 @@ use cli::{Command, GitTrust, SnapshotAction};
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    if let Err(error) = diagnostics::init(user_home()) {
+    let args = env::args_os().skip(1).collect::<Vec<_>>();
+    let command = cli::parse(args.iter().cloned());
+    let session = matches!(
+        &command,
+        Ok(Command::Interactive { .. }
+            | Command::Headless { .. }
+            | Command::SessionResume { .. }
+            | Command::GitIsolatedRun(_)
+            | Command::WorkflowRunSnapshot { .. }
+            | Command::WorkflowRunStep { .. })
+    );
+    if let Err(error) = diagnostics::init(session) {
         eprintln!("could not initialize diagnostic log: {error}");
     }
     let span = diagnostics::run_span();
     async {
         let started = std::time::Instant::now();
         tracing::info!(event = "run_started");
-        let code = run().await;
+        let code = run(command, &args).await;
         let elapsed_ms = started.elapsed().as_millis() as u64;
         match code {
             Ok(code) => {
@@ -61,15 +72,17 @@ async fn main() -> ExitCode {
     .await
 }
 
-async fn run() -> Result<ExitCode, Box<dyn Error>> {
-    let args = env::args_os().skip(1).collect::<Vec<_>>();
-    let command = cli::parse(args.iter().cloned())
+async fn run(
+    command: io::Result<Command>,
+    args: &[std::ffi::OsString],
+) -> Result<ExitCode, Box<dyn Error>> {
+    let command = command
         .inspect_err(|_| tracing::warn!(event = "command_parse_failed"))
-        .map_err(|error| cli::parse_diagnostic(&args, error))?;
+        .map_err(|error| cli::parse_diagnostic(args, error))?;
     match command {
         Command::Help => {
             if args.len() > 1 {
-                println!("{}", cli::legacy_help(&args));
+                println!("{}", cli::legacy_help(args));
             } else {
                 println!("{}", cli::SHORT_HELP);
             }

@@ -533,8 +533,7 @@ fn build_request(
     step: &StepSpec,
     dependency_results: &[(&StepId, &String)],
 ) -> Result<TextRequest, WorkflowStepRunError> {
-    let mut instructions =
-        instructions::build(config, profile.model(), Some(profile.instructions()), &[]);
+    let mut instructions = instructions::workflow(config, profile.model(), profile.instructions());
     let prompt = if dependency_results.is_empty() {
         Cow::Borrowed(step.prompt.as_str())
     } else {

@@ -21,6 +21,10 @@ pub enum TeamError {
         dependency: WorkItemId,
     },
     WorkItemUnavailable(WorkItemId),
+    WrongRequirement(WorkItemId),
+    MissingResearch(WorkItemId),
+    SelfReview(WorkItemId),
+    ReviewRequired(WorkItemId),
     NotAssignee {
         item: WorkItemId,
         member: AgentInstanceId,
@@ -55,6 +59,26 @@ impl fmt::Display for TeamError {
             Self::Blocked { item, dependency } => {
                 write!(f, "work item {:?} is blocked by {:?}", item.0, dependency.0)
             }
+            Self::WrongRequirement(id) => write!(
+                f,
+                "work item {:?} requires a different workflow: use agent_start with item and paths, agent_publish and agent_accept for implementation; claim and submit research for coordinator review",
+                id.0
+            ),
+            Self::MissingResearch(id) => write!(
+                f,
+                "submit findings or source references in artifacts for research {:?}",
+                id.0
+            ),
+            Self::SelfReview(id) => write!(
+                f,
+                "research {:?} requires an independent submitter; delegate it to a different team member",
+                id.0
+            ),
+            Self::ReviewRequired(id) => write!(
+                f,
+                "read the submitted artifacts for {:?} via team_board before accepting",
+                id.0
+            ),
             Self::WorkItemUnavailable(id) => {
                 write!(f, "work item {:?} is not in the required state", id.0)
             }

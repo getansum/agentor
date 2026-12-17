@@ -8,7 +8,7 @@ use std::{
 use agentor_agents::TeamSnapshot;
 pub use agentor_agents::{
     AgentIdentityId, AgentInstanceId, AgentProfileId, DirectMessage, Member, Team, TeamError,
-    TeamId, WorkItem, WorkItemId, WorkItemSpec, WorkOutcome, WorkStatus,
+    TeamId, WorkItem, WorkItemId, WorkItemSpec, WorkOutcome, WorkRequirement, WorkStatus,
 };
 use agentor_storage::{SessionId, SessionStore};
 use thiserror::Error;
@@ -193,6 +193,14 @@ impl LocalTeam {
     }
 
     pub fn add(&self, spec: WorkItemSpec) -> Result<(), LocalTeamError> {
+        self.add_required(spec, WorkRequirement::Manual)
+    }
+
+    pub fn add_required(
+        &self,
+        spec: WorkItemSpec,
+        requirement: WorkRequirement,
+    ) -> Result<(), LocalTeamError> {
         let team = self.team()?;
         if spec.id.0.trim().is_empty() {
             return Err(LocalTeamError::EmptyWorkItemId);
@@ -201,7 +209,7 @@ impl LocalTeam {
             return Err(LocalTeamError::EmptyExpectedResult);
         }
         let id = spec.id.clone();
-        team.add_work_item(spec)?;
+        team.add_required_work_item(spec, requirement)?;
         tracing::info!(event = "team_work_item_added", work_item_id = id.0);
         Ok(())
     }

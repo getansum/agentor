@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
-const PROMPT: &str = "This unfinished prompt must not be saved";
+const PROMPT: &str = "Interrupt this response";
 const SESSION: &str = "cancel-test";
 const PARTIAL: &str = "Partial response";
 const SIGINT: c_int = 2;
@@ -130,8 +130,14 @@ fn check_cancellation(format: &str) -> Result<(), Box<dyn Error>> {
     let saved = SessionStore::load_existing(
         directory.path().join("sessions.sqlite3"),
         &SessionId::new(SESSION)?,
-    )?;
-    assert!(saved.is_none(), "cancelled run persisted a snapshot");
+    )?
+    .ok_or("missing snapshot for the admitted prompt")?;
+    let snapshot: Value = serde_json::from_slice(&saved.bytes)?;
+    assert_eq!(
+        snapshot["messages"],
+        json!([{"role": "user", "content": PROMPT}])
+    );
+    assert!(snapshot["question"].is_null());
     Ok(())
 }
 

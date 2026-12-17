@@ -42,10 +42,26 @@ impl Gate {
             "process_status" | "process_output" | "process_wait" | "agent_status" | "agent_wait"
         ) {
             // Polling parameters, new handles and interim output are not progress.
-            // Allow a transition to a terminal state to count, once per observation kind.
+            // Count distinct finished reports, not changes to polling parameters.
+            if value["reply"].is_string() {
+                value["attempt"]["id"].hash(&mut hash);
+            }
+            if value["exit_code"].is_number() {
+                value["id"].hash(&mut hash);
+            }
+            value["phase"].hash(&mut hash);
             value["status"].hash(&mut hash);
             value["state"].hash(&mut hash);
             self.record(hash.finish());
+            return;
+        }
+        if call.name == "team_receive" {
+            if value["message"].is_object()
+                || value["messages"].as_array().is_some_and(|m| !m.is_empty())
+            {
+                value.hash(&mut hash);
+                self.record(hash.finish());
+            }
             return;
         }
         for (key, value) in &call.arguments {
@@ -55,6 +71,7 @@ impl Gate {
                     | "evidence"
                     | "coverage"
                     | "check_ids"
+                    | "sources"
                     | "timeout_ms"
                     | "for_edit"
                     | "limit"
@@ -127,10 +144,11 @@ impl Gate {
 }
 
 /// A revision identifies the scope, not the freshness of a result. Require
-/// recorded process exits and refuse unresolved operations in that scope.
+/// fresh evidence and refuse unresolved operations in that scope.
 pub(crate) fn eligible(
     goal: &GoalSnapshot,
     journal: Option<&ExternalActions>,
+    report_workspace: Option<&agentor_tools::Workspace>,
 ) -> Result<(), String> {
     let verification = goal
         .verification
@@ -165,7 +183,7 @@ pub(crate) fn eligible(
             return Err("dependent operations have an outstanding or unconfirmed result".into());
         }
     }
-    tool::validate_checks(journal, Some(goal), &verification.check_ids, true)
+    tool::validate_verification(journal, report_workspace, goal, verification)
 }
 
 #[cfg(test)]

@@ -1,12 +1,12 @@
 use std::error::Error;
 
 use agentor_core::PermissionPolicy;
-use agentor_tools::builtin::delegation::{Request, status_output};
+use agentor_tools::builtin::delegation::{Request, Requirement, status_output};
 use serde_json::{Value, json};
 
 use crate::{
     coordination::ModelDelegation,
-    team::{AgentInstanceId, WorkItemId, WorkItemSpec},
+    team::{AgentInstanceId, WorkItemId, WorkItemSpec, WorkRequirement},
 };
 
 pub(super) async fn invoke(
@@ -81,23 +81,37 @@ pub(super) async fn invoke(
             }
             owner.cleanup_worker(&id, workspace, policy, scope, &checkout)
         }
+        Request::AcceptResearch { item, id } => {
+            let team = delegation.coordination()?.team().shared_team()?;
+            team.accept_research(team.coordinator(), &WorkItemId(item), &AgentInstanceId(id))?;
+            Ok(json!({"status":"completed"}))
+        }
         Request::Rework { item, id } => {
+            let team = delegation.coordination()?.team().shared_team()?;
+            let item = WorkItemId(item);
+            if team.work_item(&item)?.requirement == WorkRequirement::Research {
+                team.unassign_expected(team.coordinator(), &item, &AgentInstanceId(id))?;
+                return Ok(json!({"status":"ready", "item":item.0}));
+            }
             let (scope, _) = journal.ok_or("rework requires a saved conversation")?;
-            delegation.coordination()?.rework(
-                &WorkItemId(item),
-                &AgentInstanceId(id),
-                workspace,
-                policy,
-                scope,
-            )
+            delegation
+                .coordination()?
+                .rework(&item, &AgentInstanceId(id), workspace, policy, scope)
         }
         Request::Add(args) => {
-            delegation.coordination()?.team().add(WorkItemSpec {
-                id: WorkItemId(args.id),
-                expected_result: args.expected_result,
-                dependencies: args.dependencies.into_iter().map(WorkItemId).collect(),
-            })?;
-            Ok(json!({"status":"added"}))
+            let requirement = match args.requirement {
+                Requirement::Implementation => WorkRequirement::Implementation,
+                Requirement::Research => WorkRequirement::Research,
+            };
+            delegation.coordination()?.team().add_required(
+                WorkItemSpec {
+                    id: WorkItemId(args.id),
+                    expected_result: args.expected_result,
+                    dependencies: args.dependencies.into_iter().map(WorkItemId).collect(),
+                },
+                requirement,
+            )?;
+            Ok(json!({"status":"added", "requirement":requirement}))
         }
         Request::Cancel(id) => {
             delegation
@@ -142,7 +156,10 @@ pub(super) async fn invoke(
                     async move { owner.wait(&id).await }
                 })
                 .collect::<FuturesUnordered<_>>();
-            let status = waiting.next().await.ok_or("empty agent list")??;
+            let status = tokio::select! {
+                _ = cancellation.cancelled() => return Err("agent wait cancelled".into()),
+                result = waiting.next() => result.ok_or("empty agent list")??,
+            };
             let id = status.member.instance_id.0;
             let mut result =
                 result_output(&id, Some(status_output(&id, status.snapshot)), journal)?;
@@ -152,7 +169,49 @@ pub(super) async fn invoke(
     }
 }
 
-fn result_output(
+/// Derive receipts from the actual tool transcript, not a parallel delivery
+/// ledger. A status poll while the worker was running is not a receipt.
+pub(super) fn require_reports(
+    session: &agentor_core::Session,
+    goal: &crate::goal::GoalSnapshot,
+    scope: &crate::journal::ExternalActions,
+) -> Result<(), String> {
+    use std::collections::BTreeSet;
+    let mut latest = BTreeSet::new();
+    let seen: BTreeSet<_> = session
+        .tool_results()
+        .filter(|(name, _)| matches!(*name, "agent_status" | "agent_wait"))
+        .filter_map(|(_, raw)| {
+            let result: Value = serde_json::from_str(raw).ok()?;
+            result["reply"].as_str()?;
+            result["attempt"]["id"].as_i64()
+        })
+        .collect();
+    for attempt in scope
+        .actions()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .rev()
+    {
+        if attempt.kind != crate::journal::ExternalActionKind::AgentTurn {
+            continue;
+        }
+        let Some(id) = attempt.executor else { continue };
+        if latest.insert(id.clone())
+            && attempt.goal == Some((goal.id, goal.revision))
+            && attempt.agent_reply.is_some()
+            && !seen.contains(&attempt.id)
+        {
+            tracing::info!(event = "uncollected_report", attempt_id = attempt.id);
+            return Err(format!(
+                "review worker report via agent_status for {id:?} before verifying"
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn result_output(
     id: &str,
     live: Option<Value>,
     journal: Option<(&crate::journal::ExternalActions, &str)>,

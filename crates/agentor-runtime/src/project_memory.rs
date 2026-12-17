@@ -26,9 +26,15 @@ const MEMORY_PATH: &str = ".agentor/memory";
 /// works when there is no usable local SQLite store.
 pub(crate) fn attach(session: &mut Session, root: PathBuf, local: Option<LocalMemory>) {
     session.set_turn_context_source(move |query| {
-        let mut context = recall(&root, query);
-        if let Some(local) = &local {
-            context.extend(local.turn_context(query));
+        let shared = recall(&root, query);
+        let Some(local) = &local else { return shared };
+        // Give each source a chance before the request budget fills up.
+        let mut shared = shared.into_iter();
+        let mut scoped = local.turn_context(query).into_iter();
+        let mut context = Vec::with_capacity(shared.len() + scoped.len());
+        while shared.len() + scoped.len() != 0 {
+            context.extend(shared.next());
+            context.extend(scoped.next());
         }
         context
     });

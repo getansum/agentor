@@ -10,8 +10,15 @@ use crate::tasks::{TaskProjection, TaskState};
 pub(super) fn process_context(registry: &crate::tasks::ProcessRegistry) -> Vec<String> {
     use agentor_tasks::TaskOutcome;
     let mut rows = Vec::new();
+    let mut finished = 0;
     for handle in registry.list().into_iter().rev() {
         let snapshot = handle.snapshot();
+        if snapshot.outcome.is_some() {
+            finished += 1;
+            if finished > 6 {
+                continue;
+            }
+        }
         let code = match snapshot.outcome.as_deref() {
             Some(TaskOutcome::Completed(data) | TaskOutcome::Failed(data)) => {
                 data["exit_code"].as_i64()
@@ -25,7 +32,7 @@ pub(super) fn process_context(registry: &crate::tasks::ProcessRegistry) -> Vec<S
         return Vec::new();
     }
     vec![format!(
-        "Current background processes (use process_output for details): {}",
+        "Current background processes and recent exits (no polling; process_wait when blocked, process_output for details): {}",
         rows.join(", ")
     )]
 }

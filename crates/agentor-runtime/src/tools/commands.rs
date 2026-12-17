@@ -70,16 +70,20 @@ impl Processes {
                     .resize(size.rows, size.columns)?;
                 return Ok(json!({"status":"resized"}));
             }
-            Process::Status(id) | Process::Output(id) | Process::Wait(id) | Process::Stop(id) => {
-                *id
-            }
+            Process::Status(id)
+            | Process::Output(id)
+            | Process::Wait(id, _)
+            | Process::Stop(id) => *id,
         };
-        let task = self.tasks.get(TaskId(id)).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                "unknown process ID in this session",
-            )
-        })?;
+        let lookup = |id| {
+            self.tasks.get(TaskId(id)).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "unknown process ID in this session",
+                )
+            })
+        };
+        let task = lookup(id)?;
         if matches!(request, Process::Stop(_)) {
             return Ok(json!({"requested":task.cancel()}));
         }
@@ -87,12 +91,22 @@ impl Processes {
         if matches!(request, Process::Status(_)) {
             return Ok(json!({"status":format!("{:?}",snapshot.status)}));
         }
-        let result = if matches!(request, Process::Wait(_)) {
-            Some(task.wait().await)
+        let waiting = matches!(request, Process::Wait(..));
+        let (id, result) = if let Process::Wait(_, also) = request {
+            use futures_util::{StreamExt, stream::FuturesUnordered};
+            let mut pending = FuturesUnordered::new();
+            for dependency in std::iter::once(id).chain(also) {
+                let handle = lookup(dependency)?;
+                pending.push(async move { (dependency, Some(handle.wait().await)) });
+            }
+            pending
+                .next()
+                .await
+                .ok_or_else(|| io::Error::other("missing dependency"))?
         } else {
-            snapshot.outcome
+            (id, snapshot.outcome)
         };
-        Ok(match result.as_deref() {
+        let mut output = match result.as_deref() {
             Some(TaskOutcome::Completed(outcome) | TaskOutcome::Failed(outcome)) => outcome.clone(),
             Some(TaskOutcome::Cancelled) => json!({"status":"cancelled"}),
             Some(TaskOutcome::Interrupted) => json!({"status":"interrupted"}),
@@ -103,7 +117,11 @@ impl Processes {
                 }
                 value
             }
-        })
+        };
+        if waiting {
+            output["id"] = json!(id);
+        }
+        Ok(output)
     }
 
     fn live_terminal(&self, id: usize) -> io::Result<&Terminal> {
@@ -260,7 +278,9 @@ impl Processes {
             if let Some(register) = &self.registered {
                 register(task.clone(), label);
             }
-            return Ok(json!({"status":"queued","id":task.id().0}));
+            return Ok(
+                json!({"status":"queued","id":task.id().0,"next":"Continue independent work. When blocked use process_wait with id and optionally also:[other pending ids]."}),
+            );
         }
         Ok(outcome_data(
             &run_authorized(command, cancellation, begin()?).await?,
