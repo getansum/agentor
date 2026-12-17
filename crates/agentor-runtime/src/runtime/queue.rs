@@ -1,0 +1,368 @@
+//! FIFO admission. Only the head owns the session lock, including between turns.
+
+use std::collections::VecDeque;
+
+use tokio::sync::{OwnedMutexGuard, oneshot};
+
+use super::*;
+use crate::journal::ExternalActionAttempt;
+
+type Guard = OwnedMutexGuard<Option<LiveSession>>;
+
+#[derive(Clone, Default)]
+pub(super) struct Queue {
+    state: Arc<Mutex<Admission>>,
+}
+
+#[derive(Default)]
+struct Admission {
+    next: u64,
+    active: Option<(CommandId, CancellationToken)>,
+    waiting: VecDeque<Waiting>,
+}
+
+struct Waiting {
+    id: CommandId,
+    token: CancellationToken,
+    ready: oneshot::Sender<Slot>,
+    attempt: Option<ExternalActionAttempt>,
+}
+
+/// Pass the lock directly to the next command, even on worker unwinding.
+pub(super) struct Slot {
+    queue: Queue,
+    guard: Option<Guard>,
+    attempt: Option<ExternalActionAttempt>,
+}
+
+impl Slot {
+    pub(super) fn state(&mut self) -> Result<&mut LiveSession, RuntimeError> {
+        self.guard
+            .as_deref_mut()
+            .and_then(Option::as_mut)
+            .ok_or(RuntimeError::Closed)
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut state = self.queue.lock();
+        state.active = None;
+        if let Some(next) = state.waiting.pop_front() {
+            state.active = Some((next.id, next.token));
+            let slot = Self {
+                queue: self.queue.clone(),
+                guard: self.guard.take(),
+                attempt: next.attempt,
+            };
+            drop(state);
+            let _ = next.ready.send(slot);
+        } else {
+            drop(self.guard.take());
+        }
+    }
+}
+
+impl Queue {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Admission> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn cancel(&self, id: CommandId, view: &View) -> bool {
+        let mut state = self.lock();
+        if let Some((active, token)) = &state.active
+            && *active == id
+        {
+            let token = token.clone();
+            drop(state);
+            token.cancel();
+            return true;
+        }
+        if let Some(index) = state.waiting.iter().position(|entry| entry.id == id)
+            && let Some(removed) = state.waiting.remove(index)
+        {
+            if let Some(attempt) = removed.attempt {
+                attempt.finish_turn(ExternalActionStatus::Cancelled);
+            }
+            view.for_command(id)
+                .publish(SessionEventKind::Cancelled, |_| {});
+            drop(removed.ready);
+            return true;
+        }
+        false
+    }
+}
+
+/// Dropping this receipt detaches the worker, including while it is queued.
+pub struct RunningTurn {
+    id: CommandId,
+    key: TaskKey,
+    queue: Queue,
+    view: View,
+    worker: tokio::task::JoinHandle<Result<CommandResult, RuntimeError>>,
+}
+
+impl RunningTurn {
+    pub fn task_key(&self) -> TaskKey {
+        self.key
+    }
+
+    pub fn id(&self) -> CommandId {
+        self.id
+    }
+
+    pub fn cancel(&self) {
+        self.queue.cancel(self.id, &self.view);
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.worker.is_finished()
+    }
+
+    pub async fn wait(mut self) -> Result<CommandResult, RuntimeError> {
+        self.wait_mut().await
+    }
+
+    /// Wait without consuming the receipt. The future may be dropped before it completes.
+    pub async fn wait_mut(&mut self) -> Result<CommandResult, RuntimeError> {
+        (&mut self.worker).await?
+    }
+}
+
+impl SessionHandle {
+    /// Submit a detached command. Commands behind another turn are validated
+    /// against its resulting state when they reach the head of the queue.
+    pub fn submit(&self, command: SessionCommand) -> Result<RunningTurn, RuntimeError> {
+        self.enqueue(command, true, CancelRecovery::KeepCheckpoint, |_| Ok(()))
+    }
+
+    /// Start immediately, returning `RuntimeError::Busy` instead of queuing.
+    pub fn try_submit(&self, command: SessionCommand) -> Result<RunningTurn, RuntimeError> {
+        self.enqueue(command, false, CancelRecovery::KeepCheckpoint, |_| Ok(()))
+    }
+
+    /// Start immediately with a progress sink owned by the worker. Cancelling
+    /// aborts a recorded continuation, as in `SessionHandle::execute_turn`.
+    pub fn try_submit_with_progress(
+        &self,
+        command: SessionCommand,
+        progress: impl for<'a> FnMut(agentor_protocol::Progress<'a>) -> std::io::Result<()>
+        + Send
+        + 'static,
+    ) -> Result<RunningTurn, RuntimeError> {
+        self.enqueue(command, false, CancelRecovery::Abort, progress)
+    }
+
+    /// Request cancellation without a receipt. Returns false for unknown or finished IDs.
+    pub fn cancel_command(&self, id: CommandId) -> bool {
+        self.inner.queue.cancel(id, &self.inner.view)
+    }
+
+    pub fn query(&self, query: SessionQuery) -> QueryResult {
+        match query {
+            SessionQuery::Snapshot => QueryResult::Snapshot(Box::new(self.snapshot())),
+            SessionQuery::Phase => QueryResult::Phase(self.phase()),
+            SessionQuery::Tasks(filter) => {
+                let snapshot = self.inner.view.snapshot.borrow();
+                QueryResult::Tasks(
+                    snapshot
+                        .tasks
+                        .iter()
+                        .filter(|task| filter.is_none_or(|kind| task.id.task_type == kind))
+                        .copied()
+                        .collect(),
+                )
+            }
+        }
+    }
+
+    pub(super) fn reserve(
+        &self,
+        command: &SessionCommand,
+        token: &CancellationToken,
+        queue_if_busy: bool,
+    ) -> Result<(CommandId, oneshot::Receiver<Slot>), RuntimeError> {
+        let queue = &self.inner.queue;
+        let mut admission = queue.lock();
+        admission.next += 1;
+        let id = CommandId(admission.next);
+        let view = self.inner.view.for_command(id);
+        let (ready, receiver) = oneshot::channel();
+        if admission.active.is_some() {
+            if !queue_if_busy {
+                return Err(RuntimeError::Busy);
+            }
+            let attempt = self
+                .inner
+                .task_journal
+                .as_ref()
+                .map(|scope| scope.begin_queued_turn(id))
+                .transpose()
+                .map_err(|error| RuntimeError::Persistence(error.to_string()))?;
+            admission.waiting.push_back(Waiting {
+                id,
+                token: token.clone(),
+                ready,
+                attempt,
+            });
+        } else {
+            let guard = Arc::clone(&self.inner.state)
+                .try_lock_owned()
+                .map_err(|_| RuntimeError::Busy)?;
+            guard
+                .as_ref()
+                .ok_or(RuntimeError::Closed)?
+                .validate(command)?;
+            admission.active = Some((id, token.clone()));
+            let _ = ready.send(Slot {
+                queue: queue.clone(),
+                guard: Some(guard),
+                attempt: None,
+            });
+        }
+        if queue_if_busy {
+            view.publish(SessionEventKind::Queued, |_| {});
+        }
+        Ok((id, receiver))
+    }
+
+    fn enqueue(
+        &self,
+        command: SessionCommand,
+        queue_if_busy: bool,
+        cancellation: CancelRecovery,
+        progress: impl for<'a> FnMut(agentor_protocol::Progress<'a>) -> std::io::Result<()>
+        + Send
+        + 'static,
+    ) -> Result<RunningTurn, RuntimeError> {
+        let executor = Handle::try_current().map_err(|_| RuntimeError::NoExecutor)?;
+        let token = CancellationToken::new();
+        let (id, receiver) = self.reserve(&command, &token, queue_if_busy)?;
+        let view = self.inner.view.for_command(id);
+        let (key, task) = self.register_turn_task()?;
+        let task_handle = task.handle().clone();
+        let queue = self.inner.queue.clone();
+        let worker = executor.spawn(
+            async move {
+                let result = {
+                    let execution = async {
+                        let mut slot = receiver.await.map_err(|_| RuntimeError::Cancelled)?;
+                        let attempt = slot.attempt.take();
+                        let state = slot.state()?;
+                        if token.is_cancelled() || !task.start() {
+                            if let Some(attempt) = attempt {
+                                attempt.finish_turn(ExternalActionStatus::Cancelled);
+                            }
+                            view.publish(SessionEventKind::Cancelled, |_| {});
+                            return Err(RuntimeError::Cancelled);
+                        }
+                        if let Err(error) = state.validate(&command) {
+                            if let Some(attempt) = attempt {
+                                attempt.finish_turn(ExternalActionStatus::Failed);
+                            }
+                            view.publish(SessionEventKind::Failed, |_| {});
+                            return Err(error);
+                        }
+                        let mut turn = ScopedTurn {
+                            state,
+                            view: &view,
+                            finished: false,
+                        };
+                        let result = turn
+                            .state
+                            .run(
+                                command,
+                                &view,
+                                &token,
+                                cancellation,
+                                attempt.as_ref().map(ExternalActionAttempt::id),
+                                progress,
+                            )
+                            .await;
+                        turn.finished = true;
+                        if let Some(attempt) = attempt {
+                            match &result {
+                                Ok(CommandResult::Completed { .. }) => {
+                                    attempt.finish_turn(ExternalActionStatus::Completed)
+                                }
+                                Ok(CommandResult::WaitingForAnswer(_)) => {
+                                    attempt.finish_turn(ExternalActionStatus::NeedsInput)
+                                }
+                                Err(RuntimeError::Cancelled) => {
+                                    attempt.finish_turn(ExternalActionStatus::Cancelled)
+                                }
+                                Err(RuntimeError::Persistence(_)) => (),
+                                Err(_) => attempt.finish_turn(ExternalActionStatus::Failed),
+                            }
+                        }
+                        result
+                    };
+                    tokio::pin!(execution);
+                    tokio::select! {
+                        result = &mut execution => result,
+                        () = task_handle.cancellation_requested() => {
+                            queue.cancel(id, &view);
+                            execution.await
+                        }
+                    }
+                };
+                task.finish(match &result {
+                    Ok(_) => crate::tasks::TaskOutcome::Completed(()),
+                    Err(RuntimeError::Cancelled) => crate::tasks::TaskOutcome::Cancelled,
+                    Err(RuntimeError::Persistence(_)) => crate::tasks::TaskOutcome::Interrupted,
+                    Err(_) => crate::tasks::TaskOutcome::Failed(()),
+                });
+                result
+            }
+            .instrument(self.inner.span.clone()),
+        );
+        Ok(RunningTurn {
+            key,
+            id,
+            queue: self.inner.queue.clone(),
+            view: self.inner.view.clone(),
+            worker,
+        })
+    }
+
+    /// Snapshot first, then ordered events. Slow clients recover automatically.
+    pub fn updates(&self) -> SessionSubscription {
+        SessionSubscription {
+            events: self.subscribe(),
+            snapshot: self.inner.view.snapshot.subscribe(),
+            revision: None,
+        }
+    }
+}
+
+pub struct SessionSubscription {
+    events: broadcast::Receiver<SessionEvent>,
+    snapshot: watch::Receiver<SessionSnapshot>,
+    revision: Option<u64>,
+}
+
+impl SessionSubscription {
+    pub async fn recv(&mut self) -> Option<SessionUpdate> {
+        if let Some(revision) = self.revision {
+            loop {
+                match self.events.recv().await {
+                    Ok(event) if event.revision <= revision => continue,
+                    Ok(event) if event.revision == revision + 1 => {
+                        self.revision = Some(event.revision);
+                        return Some(SessionUpdate::Event(event));
+                    }
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => break,
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        }
+        // Discard the buffered prefix covered by the snapshot. Subscribe first
+        // so a concurrent publication is included in at least one delivery.
+        self.events = self.events.resubscribe();
+        let snapshot = self.snapshot.borrow().clone();
+        self.revision = Some(snapshot.revision);
+        Some(SessionUpdate::Snapshot(snapshot))
+    }
+}

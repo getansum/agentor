@@ -1,0 +1,120 @@
+use std::{collections::VecDeque, io, sync::Mutex};
+
+use agentor_core::{Session, ToolOutcome, Turn, TurnEvent, TurnHost, TurnOutcome};
+use agentor_model::{
+    AssistantMessage, CancellationToken, FinishReason, Message, ModelEvent, ModelProvider,
+    ModelRequest, ModelResponse, ModelStream, ToolCall, ToolResult,
+};
+use agentor_protocol::{Question, QuestionId};
+
+struct Provider(Mutex<VecDeque<ModelResponse>>);
+
+impl ModelProvider for Provider {
+    fn stream(&self, _: ModelRequest, _: CancellationToken) -> ModelStream {
+        let mut responses = self
+            .0
+            .lock()
+            .unwrap_or_else(|error| panic!("provider lock: {error}"));
+        let Some(response) = responses.pop_front() else {
+            panic!("unexpected model request");
+        };
+        Box::pin(futures_util::stream::iter([Ok(ModelEvent::Completed(
+            response,
+        ))]))
+    }
+}
+
+#[derive(Default)]
+struct Host {
+    started: Vec<String>,
+    finished: Vec<String>,
+}
+
+impl TurnHost for Host {
+    fn event(&mut self, event: TurnEvent<'_>) -> io::Result<()> {
+        match event {
+            TurnEvent::ToolStarted(call) => self.started.push(call.id.clone()),
+            TurnEvent::ToolFinished { call, ok: true } => self.finished.push(call.id.clone()),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn invoke(&mut self, call: &ToolCall) -> io::Result<ToolOutcome> {
+        if call.name == "question" {
+            return Ok(ToolOutcome::Question(Question {
+                id: QuestionId(0),
+                text: "Continue?".into(),
+                options: Vec::new(),
+                multiple: false,
+            }));
+        }
+        Ok(ToolOutcome::Result {
+            content: "fixture data".into(),
+            ok: true,
+        })
+    }
+}
+
+#[tokio::test]
+async fn embeds_a_turn_and_resumes_the_tool_batch_after_an_answer() {
+    let provider = Provider(Mutex::new(VecDeque::from([
+        ModelResponse {
+            message: AssistantMessage {
+                content: None,
+                tool_calls: [("first", "read"), ("ask", "question"), ("last", "read")]
+                    .map(|(id, name)| ToolCall {
+                        id: id.into(),
+                        name: name.into(),
+                        arguments: Default::default(),
+                    })
+                    .into(),
+            },
+            finish_reason: FinishReason::ToolCalls,
+            usage: None,
+        },
+        ModelResponse {
+            message: AssistantMessage {
+                content: Some("done".into()),
+                tool_calls: Vec::new(),
+            },
+            finish_reason: FinishReason::Stop,
+            usage: None,
+        },
+    ])));
+    let mut host = Host::default();
+    let mut session = Session::new("fixture".into(), String::new(), Vec::new());
+    let mut turn = Turn::default();
+    let cancellation = CancellationToken::new();
+    session.start_turn("start".into()).unwrap();
+
+    let TurnOutcome::NeedsInput { call_id, question } = turn
+        .advance(&mut session, &provider, &mut host, &cancellation)
+        .await
+        .unwrap()
+    else {
+        panic!("expected a question");
+    };
+    assert_eq!(call_id, "ask");
+    assert_eq!(question.text, "Continue?");
+    assert_eq!(host.started, ["first", "ask"]);
+    assert_eq!(host.finished, ["first"]);
+
+    session
+        .submit_result(ToolResult {
+            tool_call_id: call_id,
+            content: "yes".into(),
+        })
+        .unwrap();
+    assert!(matches!(
+        turn.advance(&mut session, &provider, &mut host, &cancellation)
+            .await
+            .unwrap(),
+        TurnOutcome::Finished(FinishReason::Stop)
+    ));
+    assert_eq!(host.started, ["first", "ask", "last"]);
+    assert_eq!(host.finished, ["first", "last"]);
+    assert!(
+        matches!(session.history().unwrap().last(), Some(Message::Assistant(message)) if message.content.as_deref() == Some("done"))
+    );
+}

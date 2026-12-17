@@ -1,0 +1,153 @@
+use std::io;
+
+use agentor_model::ToolDefinition;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+pub fn definitions() -> serde_json::Result<Vec<ToolDefinition>> {
+    serde_json::from_value(json!([
+        {"name":"agent_start","description":"Delegate independent research (default) or, with item and paths, implementation in a trusted isolated checkout (outside Git, only the selected files are copied). Create the work item first using team_add. Start independent workers before waiting.","parameters":{
+            "type":"object","required":["id","prompt"],"additionalProperties":false,
+            "properties":{"id":{"type":"string"},"prompt":{"type":"string"},"profile":{"type":"string"},"item":{"type":"string"},"paths":{"type":"array","minItems":1,"items":{"type":"string"}}}
+        }},
+        super::path_definition("agent_status", "Get the agent's latest reply and phase.", &["id"]),
+        {"name":"agent_wait","description":"Only when blocked, wait for one agent (id) or the first ready agent among ids. Supply exactly one of id or ids.","parameters":{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string"},"ids":{"type":"array","minItems":1,"items":{"type":"string"}}}}},
+        super::path_definition("agent_publish", "Publish a normally finished implementation worker's selected changes. Run integration checks in the coordinator workspace before accepting.", &["id"]),
+        super::path_definition("agent_accept", "Accept a published worker result after checking integration in the coordinator workspace.", &["id"]),
+        super::path_definition("agent_cleanup", "Remove only a clean, closed implementation checkout when the user requests it; retain all modified or ignored files.", &["id"]),
+        super::path_definition("team_rework", "Return an unpublished, stopped assignment to the board for a fresh executor. Supply the work item and its former assignee.", &["item", "id"]),
+        super::path_definition("agent_cancel", "Cancel the agent's current turn.", &["id"]),
+        {"name":"team_add","description":"Add a work item to the shared board.","parameters":{
+            "type":"object","required":["id","expected_result"],"additionalProperties":false,
+            "properties":{"id":{"type":"string"},"expected_result":{"type":"string"},"dependencies":{"type":"array","items":{"type":"string"}}}
+        }}
+    ]))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Start {
+    pub id: String,
+    pub prompt: String,
+    pub profile: Option<String>,
+    pub item: Option<String>,
+    #[serde(default)]
+    pub paths: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Id {
+    id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Wait {
+    id: Option<String>,
+    ids: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Work {
+    pub id: String,
+    pub expected_result: String,
+    #[serde(default)]
+    pub dependencies: Vec<String>,
+}
+
+pub fn handles(name: &str) -> bool {
+    matches!(
+        name,
+        "agent_start"
+            | "agent_status"
+            | "agent_wait"
+            | "agent_cancel"
+            | "team_add"
+            | "agent_publish"
+            | "agent_accept"
+            | "agent_cleanup"
+            | "team_rework"
+    )
+}
+
+/// A validated model request for the host's agent coordinator.
+pub enum Request {
+    Start(Start),
+    Add(Work),
+    Status(String),
+    Wait(Vec<String>),
+    Cancel(String),
+    Publish(String),
+    Accept(String),
+    Cleanup(String),
+    Rework { item: String, id: String },
+}
+
+impl Request {
+    pub fn parse(name: &str, args: Value) -> io::Result<Self> {
+        use super::decode;
+
+        Ok(match name {
+            "agent_start" => Self::Start(decode(args)?),
+            "team_add" => Self::Add(decode(args)?),
+            "agent_status" => Self::Status(decode::<Id>(args)?.id),
+            "agent_wait" => match decode::<Wait>(args)? {
+                Wait {
+                    id: Some(id),
+                    ids: None,
+                } => Self::Wait(vec![id]),
+                Wait {
+                    id: None,
+                    ids: Some(ids),
+                } if !ids.is_empty() => Self::Wait(ids),
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "provide id or nonempty ids",
+                    ));
+                }
+            },
+            "agent_publish" => Self::Publish(decode::<Id>(args)?.id),
+            "agent_accept" => Self::Accept(decode::<Id>(args)?.id),
+            "agent_cleanup" => Self::Cleanup(decode::<Id>(args)?.id),
+            "team_rework" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Rework {
+                    item: String,
+                    id: String,
+                }
+                let Rework { item, id } = decode(args)?;
+                Self::Rework { item, id }
+            }
+            "agent_cancel" => Self::Cancel(decode::<Id>(args)?.id),
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown tool")),
+        })
+    }
+}
+
+pub fn status_output(id: &str, snapshot: agentor_protocol::SessionSnapshot) -> Value {
+    use agentor_protocol::{DialogueMessage, SessionPhase};
+    let phase = match &snapshot.phase {
+        SessionPhase::Idle => "idle",
+        SessionPhase::Running => "running",
+        SessionPhase::WaitingForAnswer(_) => "waiting_for_answer",
+        SessionPhase::AnswerRecorded(_) => "answer_recorded",
+        SessionPhase::Failed => "failed",
+    };
+    let reply = snapshot
+        .messages
+        .iter()
+        .rev()
+        .find_map(|message| match message {
+            DialogueMessage::Agent(text) => Some(text.chars().take(8000).collect::<String>()),
+            _ => None,
+        });
+    let question = match snapshot.phase {
+        SessionPhase::WaitingForAnswer(question) => Some(question),
+        _ => None,
+    };
+    json!({"id":id,"phase":phase,"reply":reply,"question":question})
+}

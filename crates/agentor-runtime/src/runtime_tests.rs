@@ -1,0 +1,1083 @@
+use std::collections::VecDeque;
+use std::time::Duration;
+
+use agentor_model::{
+    AssistantMessage, FinishReason, ModelEvent, ModelRequest, ModelResponse, ModelStream, ToolCall,
+};
+use agentor_protocol::{QuestionAnswer, QuestionId, TaskProjection, TaskState};
+use agentor_workspace::WorkspaceRoot;
+
+use super::*;
+
+struct Script(Mutex<VecDeque<ModelResponse>>);
+
+#[cfg(any(windows, unix))]
+#[tokio::test]
+async fn background_shell_is_observable_by_owner_and_model()
+-> Result<(), Box<dyn std::error::Error>> {
+    struct Processes(Mutex<Vec<ModelRequest>>);
+    impl ModelProvider for Processes {
+        fn stream(&self, request: ModelRequest, _: CancellationToken) -> ModelStream {
+            let mut requests = self.0.lock().unwrap();
+            requests.push(request);
+            let response = if requests.len() == 1 {
+                let mut response = question();
+                let call = &mut response.message.tool_calls[0];
+                call.name = "shell".into();
+                call.arguments = serde_json::from_value(
+                    serde_json::json!({"script":"exit 7","background":true}),
+                )
+                .unwrap();
+                response
+            } else {
+                reply()
+            };
+            Box::pin(futures_util::stream::iter([Ok(ModelEvent::Completed(
+                response,
+            ))]))
+        }
+    }
+    let dir = tempfile::tempdir()?;
+    let root = WorkspaceRoot::new(dir.path())?;
+    let provider = Arc::new(Processes(Mutex::default()));
+    let session = open_with_provider(&root, provider.clone(), None);
+    session.set_permission_mode(agentor_core::PermissionMode::Bypass)?;
+    let mut events = session.subscribe();
+    session.send_message("start".into())?.wait().await?;
+    let key = session.task_key(TaskType::Process, 0)?.unwrap();
+    let outcome = session.wait_process(key).await?.unwrap();
+    assert!(matches!(&*outcome, crate::tasks::TaskOutcome::Failed(data) if data["exit_code"]==7));
+    let mut states = vec![];
+    while states.last() != Some(&TaskState::Failed) {
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv()).await??;
+        if let SessionEventKind::TaskUpdated(task) = event.kind
+            && task.id == key.identity()
+        {
+            states.push(task.status);
+        }
+    }
+    assert_eq!(
+        states,
+        [TaskState::Queued, TaskState::Running, TaskState::Failed]
+    );
+    session.send_message("check".into())?.wait().await?;
+    let requests = provider.0.lock().unwrap();
+    assert!(serde_json::to_string(&requests[2].messages)?.contains("#0 Failed exit=7"));
+    Ok(())
+}
+
+impl ModelProvider for Script {
+    fn stream(&self, _: ModelRequest, _: CancellationToken) -> ModelStream {
+        let response = self.0.lock().unwrap().pop_front().unwrap();
+        let delta = response.message.content.clone().map(ModelEvent::TextDelta);
+        Box::pin(futures_util::stream::iter(
+            delta
+                .into_iter()
+                .chain([ModelEvent::Completed(response)])
+                .map(Ok),
+        ))
+    }
+}
+
+fn question() -> ModelResponse {
+    ModelResponse {
+        message: AssistantMessage {
+            content: None,
+            tool_calls: vec![ToolCall {
+                id: "ask".into(),
+                name: "question".into(),
+                arguments: [("question".into(), "Continue?".into())]
+                    .into_iter()
+                    .collect(),
+            }],
+        },
+        finish_reason: FinishReason::ToolCalls,
+        usage: None,
+    }
+}
+
+#[tokio::test]
+async fn task_outcome_is_recorded_before_the_terminal_update()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::saved_sessions::{ExternalActionKind, ExternalActionStatus, SavedSessions};
+    let dir = tempfile::tempdir()?;
+    let root = WorkspaceRoot::new(dir.path())?;
+    let database = dir.path().join("sessions.db");
+    let session = open(&root, &database, VecDeque::new());
+    let mut events = session.subscribe();
+    session.start_workflow_check("missing.toml".into())?;
+    loop {
+        let (_, projection) = task_event(&mut events).await;
+        if projection.status.is_terminal() {
+            break;
+        }
+    }
+    let actions =
+        SavedSessions::new(dir.path(), database)?.external_actions(&SessionId::new("fixture")?)?;
+    let [action] = actions.as_slice() else {
+        panic!("expected one action: {actions:?}");
+    };
+    assert_eq!(action.kind, ExternalActionKind::WorkflowCheck);
+    assert_eq!(action.status, ExternalActionStatus::Failed);
+    Ok(())
+}
+
+fn reply() -> ModelResponse {
+    ModelResponse {
+        message: AssistantMessage {
+            content: Some("Done".into()),
+            tool_calls: Vec::new(),
+        },
+        finish_reason: FinishReason::Stop,
+        usage: None,
+    }
+}
+
+#[tokio::test]
+async fn model_maintains_a_journalled_goal_across_compaction_and_reopen()
+-> Result<(), Box<dyn std::error::Error>> {
+    use serde_json::{Value, json};
+
+    struct GoalScript {
+        script: Script,
+        root: WorkspaceRoot,
+        database: PathBuf,
+        observed: Mutex<Vec<(ModelRequest, Option<GoalSnapshot>)>>,
+    }
+
+    impl ModelProvider for GoalScript {
+        fn stream(&self, request: ModelRequest, cancellation: CancellationToken) -> ModelStream {
+            let id = SessionId::new("fixture").unwrap();
+            let saved = Journal::saved_goal(&self.database, &id, &self.root).unwrap();
+            self.observed.lock().unwrap().push((request.clone(), saved));
+            self.script.stream(request, cancellation)
+        }
+    }
+
+    let calls = |entries: Vec<(&str, Value)>| ModelResponse {
+        message: AssistantMessage {
+            content: None,
+            tool_calls: entries
+                .into_iter()
+                .map(|(id, args)| ToolCall {
+                    id: id.into(),
+                    name: crate::goal::tool::NAME.into(),
+                    arguments: serde_json::from_value(args).unwrap(),
+                })
+                .collect(),
+        },
+        finish_reason: FinishReason::ToolCalls,
+        usage: None,
+    };
+    let dir = tempfile::tempdir()?;
+    let root = WorkspaceRoot::new(dir.path())?;
+    let database = dir.path().join("sessions.db");
+    use crate::journal::{ExternalActionKind, ExternalActionStatus};
+    let journal = Journal::open(database.clone(), "fixture", root.clone())?;
+    let record = |revision, exit: Option<i64>| -> Result<i64, Box<dyn std::error::Error>> {
+        let mut scope = journal.operation_scope();
+        scope.set_goal(
+            agentor_core::GoalId(1),
+            agentor_core::GoalRevision(revision),
+        );
+        let attempt = scope.begin(
+            ExternalActionKind::Exec,
+            agentor_protocol::CommandExecution::Foreground,
+            None,
+        )?;
+        let id = attempt.id();
+        if let Some(code) = exit {
+            attempt.finish(ExternalActionStatus::Exited {
+                exit_code: Some(code),
+                success: code == 0,
+            })?;
+        }
+        Ok(id)
+    };
+    let stale_check = record(1, Some(0))?;
+    let failed_check = record(2, Some(1))?;
+    let interrupted_check = record(2, None)?;
+    let passed_check = record(2, Some(0))?;
+    drop(journal);
+    let provider = Arc::new(GoalScript {
+        root: root.clone(),
+        database: database.clone(),
+        observed: Mutex::default(),
+        script: Script(Mutex::new(VecDeque::from([
+            calls(vec![(
+                "start",
+                json!({"action":"start", "outcome":"Preserve work"}),
+            )]),
+            calls(vec![
+                (
+                    "revise",
+                    json!({"action":"revise", "id":1, "revision":1,
+                    "outcome":"Recover dialogue", "constraints":["Do not replay commands"]}),
+                ),
+                ("stale", json!({"action":"cancel", "id":1, "revision":1})),
+            ]),
+            reply(),
+            reply(), // Tool-free compaction request.
+            calls(vec![
+                (
+                    "failed",
+                    json!({"action":"verify", "id":1, "revision":2, "passed":false, "evidence":"Recovery repeated an action", "check_ids":[failed_check]}),
+                ),
+                (
+                    "premature",
+                    json!({"action":"complete", "id":1, "revision":2}),
+                ),
+            ]),
+            calls(vec![
+                (
+                    "forged",
+                    json!({"action":"verify", "id":1, "revision":2, "passed":true, "evidence":"claim", "check_ids":[failed_check]}),
+                ),
+                (
+                    "old-check",
+                    json!({"action":"verify", "id":1, "revision":2, "passed":true, "evidence":"claim", "check_ids":[stale_check]}),
+                ),
+                (
+                    "unknown-check",
+                    json!({"action":"verify", "id":1, "revision":2, "passed":true, "evidence":"claim", "check_ids":[interrupted_check]}),
+                ),
+                (
+                    "verified",
+                    json!({"action":"verify", "id":1, "revision":2, "passed":true, "evidence":"Recovery after repair did not repeat the action", "check_ids":[passed_check]}),
+                ),
+                (
+                    "complete",
+                    json!({"action":"complete", "id":1, "revision":2}),
+                ),
+            ]),
+            reply(),
+        ]))),
+    });
+    let session = open_with_provider(&root, provider.clone(), Some(&database));
+    let mut updates = session.subscribe_goal();
+    assert!(updates.borrow_and_update().is_none());
+    session.send_message("Preserve work".into())?.wait().await?;
+    let revised = updates.borrow_and_update().clone().unwrap();
+    assert_eq!(revised.revision.0, 2);
+    assert_eq!(revised.spec.outcome, "Recover dialogue");
+    assert_eq!(revised.spec.constraints, ["Do not replay commands"]);
+    let mut events = session.subscribe();
+    session.generate_compaction(NonZeroUsize::MIN).await?;
+    let changed = events.try_recv()?;
+    assert_eq!(changed.kind, SessionEventKind::CompactionChanged);
+    assert_eq!(changed.command_id, None);
+    assert!(!updates.has_changed()?);
+    drop(session);
+
+    let session = open_with_provider(&root, provider.clone(), Some(&database));
+    assert_eq!(session.subscribe_goal().borrow().as_ref(), Some(&revised));
+    session
+        .send_message("Verify recovery".into())?
+        .wait()
+        .await?;
+    let completed = session.goal()?.unwrap();
+    assert_eq!(completed.status, crate::goal::GoalStatus::Completed);
+    assert_eq!(completed.revision.0, 3);
+
+    let seen = provider.observed.lock().unwrap();
+    assert!(
+        seen[0]
+            .0
+            .tools
+            .iter()
+            .any(|tool| tool.name == crate::goal::tool::NAME)
+    );
+    assert_eq!(seen[1].1.as_ref().unwrap().revision.0, 1);
+    assert_eq!(seen[2].1.as_ref(), Some(&revised));
+    assert!(seen[2].0.messages.iter().any(|message| matches!(message,
+        Message::Tool(result) if result.tool_call_id == "stale" && result.content.contains("expected goal revision")
+    )));
+    assert!(seen[3].0.tools.is_empty());
+    assert!(seen[4].0.messages.iter().any(|message| matches!(message,
+        Message::System { content } if content.starts_with("Current user goal:") && content.contains("Do not replay commands")
+    )));
+    let failed = seen[5].1.as_ref().unwrap();
+    assert_eq!(failed.status, crate::goal::GoalStatus::Active);
+    assert!(!failed.verification.as_ref().unwrap().passed);
+    assert!(seen[5].0.messages.iter().any(|message| matches!(message,
+        Message::Tool(result) if result.tool_call_id == "premature" && result.content.contains("requires passing verification")
+    )));
+    for (id, reason) in [
+        ("forged", "disagrees with the recorded check exits"),
+        ("old-check", "not a process in the current goal revision"),
+        ("unknown-check", "has no recorded exit"),
+    ] {
+        assert!(seen[6].0.messages.iter().any(|message| matches!(message,
+            Message::Tool(result) if result.tool_call_id == id && result.content.contains(reason)
+        )), "missing rejection for {id}");
+    }
+    assert_eq!(
+        completed.verification.as_ref().unwrap().check_ids,
+        [passed_check]
+    );
+    assert_eq!(seen[6].1.as_ref(), Some(&completed));
+    Ok(())
+}
+
+#[cfg(any(windows, unix))]
+#[tokio::test]
+async fn verifies_actual_workspace_bytes_through_a_journaled_check_after_reopen()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::journal::{ExternalActionKind, ExternalActionStatus};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir()?;
+    let root = WorkspaceRoot::new(dir.path())?;
+    let db = dir.path().join("sessions.db");
+    let provider = Arc::new(Script(Mutex::default()));
+    let session = open_with_provider(&root, provider.clone(), Some(&db));
+    session.set_permission_mode(agentor_core::PermissionMode::Bypass)?;
+    let goal = session.set_goal("Keep result.txt equal to ready")?;
+    let check = || {
+        let (shell, script) = if cfg!(windows) {
+            (
+                PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                    .join("System32/WindowsPowerShell/v1.0/powershell.exe"),
+                "if ([IO.File]::ReadAllText((Join-Path (Get-Location) 'result.txt')) -ceq 'ready') { exit 0 } else { exit 1 }",
+            )
+        } else {
+            (
+                PathBuf::from("/bin/sh"),
+                "test \"$(cat result.txt)\" = ready",
+            )
+        };
+        session
+            .prepare_local_command(crate::process::LocalCommand::shell(shell, script.into())?)
+            .map_err(|error| -> Box<dyn std::error::Error> { error.into() })
+    };
+    let path = dir.path().join("result.txt");
+    std::fs::write(&path, b"wrong")?;
+    assert_eq!(
+        check()?
+            .run(CancellationToken::new())
+            .await?
+            .status
+            .unwrap()
+            .code(),
+        Some(1)
+    );
+    std::fs::write(&path, b"ready")?;
+    assert_eq!(
+        check()?
+            .run(CancellationToken::new())
+            .await?
+            .status
+            .unwrap()
+            .code(),
+        Some(0)
+    );
+    let actions = Journal::external_actions(&db, &SessionId::new("fixture")?, &root)?;
+    let passed = actions.last().unwrap();
+    assert_eq!(passed.kind, ExternalActionKind::Shell);
+    assert_eq!(passed.goal, Some((goal.id, goal.revision)));
+    assert_eq!(
+        passed.status,
+        ExternalActionStatus::Exited {
+            exit_code: Some(0),
+            success: true
+        }
+    );
+    drop(session);
+    let call = |id: &str, arguments| ToolCall {
+        id: id.into(),
+        name: crate::goal::tool::NAME.into(),
+        arguments,
+    };
+    provider.0.lock().unwrap().extend([ModelResponse {
+        message: AssistantMessage { content: None, tool_calls: vec![
+            call("checks", serde_json::from_value(json!({"action":"checks"}))?),
+            call("verify", serde_json::from_value(json!({"action":"verify", "id":goal.id, "revision":goal.revision, "passed":true, "evidence":"result.txt contains ready", "check_ids":[passed.id]}))?),
+            call("finish", serde_json::from_value(json!({"action":"complete", "id":goal.id, "revision":goal.revision}))?),
+        ] },
+        finish_reason: FinishReason::ToolCalls, usage: None,
+    }, reply()]);
+    let session = open_with_provider(&root, provider, Some(&db));
+    session
+        .send_message("Assess the saved check".into())?
+        .wait()
+        .await?;
+    assert_eq!(
+        session.goal()?.unwrap().status,
+        crate::goal::GoalStatus::Completed
+    );
+    assert_eq!(std::fs::read(path)?, b"ready");
+    Ok(())
+}
+
+#[tokio::test]
+async fn journal_records_a_queued_turn_and_its_continuation_without_replaying_them()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::saved_sessions::{ExternalActionKind, ExternalActionStatus, SavedSessions};
+    use agentor_protocol::AnswerQuestion;
+
+    let dir = tempfile::tempdir()?;
+    let root = WorkspaceRoot::new(dir.path())?;
+    let database = dir.path().join("sessions.db");
+    let session = open(&root, &database, VecDeque::from([question(), reply()]));
+    let CommandResult::WaitingForAnswer(question) =
+        session.send_message("private turn".into())?.wait().await?
+    else {
+        panic!("expected a question");
+    };
+    session
+        .answer_question(AnswerQuestion {
+            question_id: question.id,
+            answer: QuestionAnswer::Skipped,
+        })?
+        .wait()
+        .await?;
+    let saved = SavedSessions::new(dir.path(), database)?;
+    let records = saved.external_actions(&SessionId::new("fixture")?)?;
+    assert_eq!(
+        records
+            .iter()
+            .map(|action| (action.kind, action.status))
+            .collect::<Vec<_>>(),
+        [
+            (ExternalActionKind::Turn, ExternalActionStatus::NeedsInput),
+            (
+                ExternalActionKind::ContinueTurn,
+                ExternalActionStatus::Completed
+            ),
+        ]
+    );
+    assert_ne!(records[0].command_id, records[1].command_id);
+    assert!(!serde_json::to_string(&records)?.contains("private turn"));
+    Ok(())
+}
+
+fn open(
+    root: &WorkspaceRoot,
+    database: &std::path::Path,
+    responses: VecDeque<ModelResponse>,
+) -> SessionHandle {
+    open_with_provider(
+        root,
+        Arc::new(Script(Mutex::new(responses))),
+        Some(database),
+    )
+}
+
+fn open_with_provider(
+    root: &WorkspaceRoot,
+    provider: Arc<dyn ModelProvider>,
+    database: Option<&std::path::Path>,
+) -> SessionHandle {
+    let policy = tools::read_only_policy();
+    let editing = Editing::default();
+    SessionHandle::from_parts(
+        Session::new(
+            "script".into(),
+            String::new(),
+            tools::definitions_for(policy, editing.format).unwrap(),
+        ),
+        provider,
+        Workspace::new(root).unwrap(),
+        policy,
+        editing,
+        database.map(|database| {
+            Journal::open(database.to_path_buf(), "fixture", root.clone()).unwrap()
+        }),
+        None,
+    )
+    .unwrap()
+}
+
+struct Stalled(Mutex<Option<tokio::sync::oneshot::Sender<()>>>);
+
+async fn task_event(
+    events: &mut broadcast::Receiver<SessionEvent>,
+) -> (SessionEvent, TaskProjection) {
+    let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let SessionEventKind::TaskUpdated(task) = event.kind else {
+        panic!("expected task update: {event:?}")
+    };
+    assert_eq!(event.command_id, None);
+    (event, task)
+}
+
+#[tokio::test]
+async fn task_updates_follow_the_bound_mailbox_not_the_session_name() {
+    use agentor_agents::{AgentInstanceId, AgentProfileId, Member, Team, TeamId};
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("config.toml");
+    std::fs::write(&config, "[defaults]\nmodel = 'fixture/default'\n[providers.fixture]\ntype = 'openai-compatible'\nbase_url = 'http://127.0.0.1/v1'\napi_key = 'fixture'\n[providers.fixture.models.default]\nid = 'test'\n").unwrap();
+    let runtime = Arc::new(Runtime::default());
+    let team = Arc::new(Team::new(
+        TeamId("test".into()),
+        "inspect".into(),
+        Member {
+            instance_id: AgentInstanceId("actual-agent".into()),
+            profile_id: AgentProfileId("default".into()),
+            identity_id: None,
+        },
+    ));
+    let mailbox = crate::agents::BackgroundAgents::new(runtime.clone(), team).coordinator();
+    let options = SessionOptions {
+        bootstrap: BootstrapOptions {
+            directory: directory.path(),
+            home: None,
+            config_path: Some(&config),
+            profile: None,
+            policy: tools::read_only_policy(),
+        },
+        id: SessionId::new("unrelated-session").unwrap(),
+        journal_path: None,
+        history: None,
+    };
+    let session = runtime
+        .open_session_with_mailbox(options, mailbox, || Ok(()))
+        .unwrap();
+    assert_eq!(session.snapshot().agent_id.as_deref(), Some("actual-agent"));
+    let mut events = session.subscribe();
+    let (key, _) = session.start_workflow_check("missing.toml".into()).unwrap();
+    for status in [TaskState::Queued, TaskState::Running, TaskState::Failed] {
+        let (event, task) = task_event(&mut events).await;
+        assert_eq!(event.agent_id.as_deref(), Some("actual-agent"));
+        assert_eq!(event.session_id.as_deref(), Some("unrelated-session"));
+        assert_eq!(
+            task,
+            TaskProjection {
+                id: key.identity(),
+                status
+            }
+        );
+    }
+    assert_eq!(session.snapshot().tasks[0].status, TaskState::Failed);
+}
+
+#[tokio::test]
+async fn cancellation_and_late_observations_do_not_regress_task_projections() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = WorkspaceRoot::new(directory.path()).unwrap();
+    let (ready, start) = tokio::sync::oneshot::channel();
+    let session = open_with_provider(&root, Arc::new(Stalled(Mutex::new(Some(ready)))), None);
+    let mut events = session.subscribe();
+    let (key, handle) = session.start_background_prompt("stall").unwrap();
+    assert_eq!(session.snapshot().tasks[0].status, TaskState::Queued);
+    start.await.unwrap();
+    assert_eq!(session.cancel_task(key).unwrap(), CancelOutcome::Requested);
+    for (revision, status) in [
+        TaskState::Queued,
+        TaskState::Running,
+        TaskState::Cancelling,
+        TaskState::Cancelled,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (event, task) = task_event(&mut events).await;
+        assert_eq!(event.revision, revision as u64 + 1);
+        assert_eq!(event.agent_id, None);
+        assert_eq!(
+            task,
+            TaskProjection {
+                id: key.identity(),
+                status
+            }
+        );
+    }
+    assert_eq!(
+        handle.wait().await.status(),
+        agentor_tasks::TaskStatus::Cancelled
+    );
+    let terminal = session.snapshot();
+    session
+        .inner
+        .view
+        .observe_task(key, agentor_tasks::TaskStatus::Running, true);
+    assert_eq!(session.snapshot(), terminal);
+    let (queued, _) = session.start_background_prompt("never started").unwrap();
+    session.cancel_task(queued).unwrap();
+    for status in [TaskState::Queued, TaskState::Cancelled] {
+        assert_eq!(
+            task_event(&mut events).await.1,
+            TaskProjection {
+                id: queued.identity(),
+                status
+            }
+        );
+    }
+    assert_eq!(session.snapshot().tasks.len(), 2);
+}
+
+#[tokio::test]
+async fn task_queries_filter_by_family_and_preserve_submission_order() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = WorkspaceRoot::new(directory.path()).unwrap();
+    let session = open_with_provider(&root, Arc::new(Script(Mutex::default())), None);
+    let (first, _) = session.start_workflow_check("first.toml".into()).unwrap();
+    let (prompt, _) = session.start_background_prompt("text").unwrap();
+    let (last, _) = session.start_workflow_check("last.toml".into()).unwrap();
+    for key in [first, prompt, last] {
+        session.cancel_task(key).unwrap();
+    }
+    let tasks = session.snapshot().tasks;
+    assert_eq!(
+        session.query(SessionQuery::Tasks(None)),
+        QueryResult::Tasks(tasks.clone())
+    );
+    assert_eq!(
+        session.query(SessionQuery::Tasks(Some(TaskType::WorkflowCheck))),
+        QueryResult::Tasks(vec![tasks[0], tasks[2]])
+    );
+    assert_eq!(
+        session.query(SessionQuery::Tasks(Some(TaskType::Compaction))),
+        QueryResult::Tasks(vec![])
+    );
+    let summaries = session.tasks_by_type(TaskType::Prompt).unwrap();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].key, prompt);
+}
+
+#[tokio::test]
+async fn lagged_subscription_recovers_distinct_task_families_and_terminal_states() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = WorkspaceRoot::new(directory.path()).unwrap();
+    let session = open_with_provider(
+        &root,
+        Arc::new(Script(Mutex::new([reply(), reply(), reply()].into()))),
+        None,
+    );
+    session
+        .send_message("one".into())
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    let mut lagged = session.updates();
+    lagged.recv().await.unwrap();
+    let mut events = session.subscribe();
+    let (prompt, _) = session.start_background_prompt("text").unwrap();
+    let (compaction, _) = session.start_compaction(NonZeroUsize::MIN).unwrap();
+    assert_eq!(prompt.local_number(), compaction.local_number());
+    assert_ne!(prompt.identity(), compaction.identity());
+    for _ in 0..6 {
+        task_event(&mut events).await;
+    }
+    for _ in 0..65 {
+        let (key, _) = session.start_workflow_check("unused.toml".into()).unwrap();
+        session.cancel_task(key).unwrap();
+    }
+    let Some(SessionUpdate::Snapshot(snapshot)) = lagged.recv().await else {
+        panic!("expected recovery snapshot")
+    };
+    let tasks: Vec<_> = snapshot
+        .tasks
+        .iter()
+        .filter(|task| task.id.task_type != TaskType::Turn)
+        .copied()
+        .collect();
+    assert_eq!(tasks.len(), 67);
+    for (key, task) in [prompt, compaction].into_iter().zip(&tasks) {
+        assert_eq!(
+            *task,
+            TaskProjection {
+                id: key.identity(),
+                status: TaskState::Completed
+            }
+        );
+    }
+    assert!(
+        tasks[2..]
+            .iter()
+            .all(|task| task.status == TaskState::Cancelled)
+    );
+    assert_eq!(snapshot, session.snapshot());
+}
+
+#[tokio::test]
+async fn queued_and_scoped_turns_report_the_same_truncated_completion() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = WorkspaceRoot::new(dir.path()).unwrap();
+    let truncated = || ModelResponse {
+        finish_reason: FinishReason::Length,
+        ..reply()
+    };
+    let session = open_with_provider(
+        &root,
+        Arc::new(Script(Mutex::new([truncated(), truncated()].into()))),
+        None,
+    );
+    let command = SessionCommand::Send("long answer".into());
+    let queued = session
+        .submit(command.clone())
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(
+        queued,
+        CommandResult::Completed {
+            text: Some("Done".into()),
+            finish_reason: agentor_protocol::FinishReason::Length
+        }
+    );
+    let mut streamed = String::new();
+    let scoped = session
+        .execute_turn(command, &CancellationToken::new(), |event| {
+            if let Progress::TextDelta(text) = event {
+                streamed.push_str(text);
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(streamed, "Done");
+    assert_eq!(queued, scoped);
+}
+
+#[tokio::test]
+async fn queued_commands_survive_disconnect_and_keep_fifo_order() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = WorkspaceRoot::new(directory.path()).unwrap();
+    let id = SessionId::new("fixture").unwrap();
+    let open = || {
+        open_with_provider(
+            &root,
+            Arc::new(Script(Mutex::new([reply(), reply()].into()))),
+            None,
+        )
+    };
+    let prepared = open();
+    let runtime = prepared.runtime();
+    let session = runtime
+        .register_configured(root.as_path().to_owned(), id.clone(), prepared, None)
+        .unwrap();
+    assert!(matches!(
+        runtime.register_configured(root.as_path().to_owned(), id.clone(), open(), None),
+        Err(RuntimeError::AlreadyOpen)
+    ));
+    let listener = session.updates();
+    let first = session.submit(SessionCommand::Send("one".into())).unwrap();
+    let second = session.submit(SessionCommand::Send("two".into())).unwrap();
+    assert_eq!(
+        session.snapshot().queued_commands,
+        [first.id(), second.id()]
+    );
+    assert!(matches!(
+        runtime.close_session(&session),
+        Err(RuntimeError::Busy)
+    ));
+    drop((listener, first, second, session));
+    let session = runtime.session(root.as_path(), &id).unwrap();
+    let shared = session.runtime();
+    drop(runtime);
+    let mut updates = session.updates();
+    assert_eq!(
+        updates.recv().await,
+        Some(SessionUpdate::Snapshot(session.snapshot()))
+    );
+    let mut completed = 0;
+    while completed < 2 {
+        let Some(SessionUpdate::Event(event)) =
+            tokio::time::timeout(Duration::from_secs(5), updates.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("expected a live event")
+        };
+        assert_eq!(event.session_id.as_deref(), Some("fixture"));
+        assert_eq!(event.instance_id, session.snapshot().instance_id);
+        assert!(event.command_id.is_some());
+        if event.kind == SessionEventKind::Completed {
+            completed += 1;
+        }
+    }
+    assert_eq!(
+        session.snapshot().messages,
+        [
+            DialogueMessage::User("one".into()),
+            DialogueMessage::Agent("Done".into()),
+            DialogueMessage::User("two".into()),
+            DialogueMessage::Agent("Done".into())
+        ]
+    );
+    assert!(session.snapshot().queued_commands.is_empty());
+    assert_eq!(session.snapshot().active_command, None);
+    shared.close_session(&session).unwrap();
+    assert!(session.runtime().session(root.as_path(), &id).is_none());
+}
+
+#[tokio::test]
+async fn cancelled_waiter_finishes_before_a_stalled_head_and_lag_recovers() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = WorkspaceRoot::new(directory.path()).unwrap();
+    let (ready, start) = tokio::sync::oneshot::channel();
+    let session = open_with_provider(&root, Arc::new(Stalled(Mutex::new(Some(ready)))), None);
+    let head = session.submit(SessionCommand::Send("wait".into())).unwrap();
+    start.await.unwrap();
+    let mut updates = session.updates();
+    assert_eq!(
+        updates.recv().await,
+        Some(SessionUpdate::Snapshot(session.snapshot()))
+    );
+    for _ in 0..70 {
+        let pending = session
+            .submit(SessionCommand::Send("never".into()))
+            .unwrap();
+        let key = pending.task_key();
+        assert_eq!(session.cancel_task(key).unwrap(), CancelOutcome::Requested);
+        assert_eq!(
+            session.cancel_task(key).unwrap(),
+            CancelOutcome::AlreadyFinishedOrCancelling
+        );
+        assert_eq!(
+            session
+                .wait_tasks(&[key], crate::task_control::WaitFor::All)
+                .await
+                .unwrap(),
+            Some(vec![(key, crate::tasks::TaskStatus::Cancelled)])
+        );
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), pending.wait())
+                .await
+                .unwrap(),
+            Err(RuntimeError::Cancelled)
+        ));
+    }
+    assert_eq!(session.snapshot().active_command, Some(head.id()));
+    assert!(session.snapshot().queued_commands.is_empty());
+    assert_eq!(
+        updates.recv().await,
+        Some(SessionUpdate::Snapshot(session.snapshot()))
+    );
+    assert!(session.cancel_command(head.id()));
+    assert!(matches!(head.wait().await, Err(RuntimeError::Cancelled)));
+    let event = loop {
+        match updates.recv().await {
+            Some(SessionUpdate::Event(event)) if event.kind == SessionEventKind::Cancelled => {
+                break event;
+            }
+            Some(_) => continue,
+            None => panic!("expected cancellation after recovery"),
+        }
+    };
+    assert!(event.revision <= session.snapshot().revision);
+    assert_eq!(
+        session.query(SessionQuery::Phase),
+        QueryResult::Phase(SessionPhase::Idle)
+    );
+}
+
+#[tokio::test]
+async fn queued_commands_validate_against_the_latest_question() {
+    use crate::saved_sessions::{ExternalActionKind, ExternalActionStatus, SavedSessions};
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = WorkspaceRoot::new(directory.path()).unwrap();
+    let database = root.as_path().join("sessions.db");
+    let session = open_with_provider(
+        &root,
+        Arc::new(Script(Mutex::new([question(), reply()].into()))),
+        Some(&database),
+    );
+    let first = session.send_message("one".into()).unwrap();
+    let rejected = session.submit(SessionCommand::Send("two".into())).unwrap();
+    let answered = session
+        .submit(SessionCommand::Answer(AnswerQuestion {
+            question_id: QuestionId(1),
+            answer: QuestionAnswer::Text("yes".into()),
+        }))
+        .unwrap();
+    let saved = SavedSessions::new(root.as_path(), database).unwrap();
+    let id = SessionId::new("fixture").unwrap();
+    let queued = || {
+        saved
+            .external_actions(&id)
+            .unwrap()
+            .into_iter()
+            .filter(|action| action.kind == ExternalActionKind::QueuedTurn)
+            .map(|action| action.status)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(queued(), [ExternalActionStatus::OutcomeUnknown; 2]);
+    assert!(matches!(
+        first.wait().await,
+        Ok(CommandResult::WaitingForAnswer(_))
+    ));
+    assert!(matches!(
+        rejected.wait().await,
+        Err(RuntimeError::WaitingForAnswer)
+    ));
+    assert_eq!(
+        answered.wait().await.unwrap(),
+        CommandResult::Completed {
+            text: Some("Done".into()),
+            finish_reason: agentor_protocol::FinishReason::Stop
+        }
+    );
+    assert!(session.snapshot().queued_commands.is_empty());
+    assert_eq!(
+        queued(),
+        [
+            ExternalActionStatus::Failed,
+            ExternalActionStatus::Completed
+        ]
+    );
+    let records = saved.external_actions(&id).unwrap();
+    let continued = records
+        .iter()
+        .find(|action| action.kind == ExternalActionKind::ContinueTurn)
+        .unwrap();
+    let admission = records
+        .iter()
+        .find(|action| Some(action.id) == continued.parent_id)
+        .unwrap();
+    assert_eq!(admission.kind, ExternalActionKind::QueuedTurn);
+    assert_eq!(admission.command_id, continued.command_id);
+}
+
+#[test]
+fn pending_permission_holds_the_policy_until_the_command_is_dropped() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = WorkspaceRoot::new(directory.path()).unwrap();
+    let session = open_with_provider(&root, Arc::new(Script(Mutex::new(VecDeque::new()))), None);
+    session
+        .set_permission_mode(PermissionMode::ReadWrite)
+        .unwrap();
+    let command = session
+        .prepare_local_command(crate::process::LocalCommand::direct(
+            "unused".into(),
+            Vec::new(),
+        ))
+        .unwrap();
+    assert!(command.request_id().is_some());
+    assert!(matches!(
+        session.set_permission_mode(PermissionMode::ReadOnly),
+        Err(RuntimeError::Busy)
+    ));
+    drop(command);
+    assert!(session.permissions().subscribe().snapshot().is_empty());
+    session
+        .set_permission_mode(PermissionMode::ReadOnly)
+        .unwrap();
+}
+
+impl ModelProvider for Stalled {
+    fn stream(&self, _: ModelRequest, _: CancellationToken) -> ModelStream {
+        self.0.lock().unwrap().take().unwrap().send(()).unwrap();
+        Box::pin(futures_util::stream::pending())
+    }
+}
+
+#[tokio::test]
+async fn a_running_session_can_be_cancelled_without_blocking_another_session() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = WorkspaceRoot::new(directory.path()).unwrap();
+    let (ready, start) = tokio::sync::oneshot::channel();
+    let first = open_with_provider(&root, Arc::new(Stalled(Mutex::new(Some(ready)))), None);
+    let second = open_with_provider(&root, Arc::new(Script(Mutex::new([reply()].into()))), None);
+    let first_turn = first.send_message("Wait".into()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), start)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.snapshot().phase, SessionPhase::Running);
+    assert!(matches!(
+        first.send_message("Again".into()),
+        Err(RuntimeError::Busy)
+    ));
+    let second_turn = second.send_message("Reply".into()).unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), second_turn.wait())
+            .await
+            .unwrap()
+            .unwrap(),
+        CommandResult::Completed {
+            text: Some("Done".into()),
+            finish_reason: agentor_protocol::FinishReason::Stop
+        }
+    );
+    first_turn.cancel();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), first_turn.wait())
+            .await
+            .unwrap(),
+        Err(RuntimeError::Cancelled)
+    ));
+    assert_eq!(first.snapshot().phase, SessionPhase::Idle);
+}
+
+#[tokio::test]
+async fn restore_question_without_ui_and_reject_a_stale_answer_to_the_next_question() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = WorkspaceRoot::new(directory.path()).unwrap();
+    let database = directory.path().join("sessions.sqlite");
+    let handle = open(&root, &database, [question()].into());
+    let listener = handle.subscribe();
+    let turn = handle.send_message("First".into()).unwrap();
+    drop(listener);
+    let CommandResult::WaitingForAnswer(first) = turn.wait().await.unwrap() else {
+        panic!("expected a question");
+    };
+    assert_eq!(first.id, QuestionId(1));
+    assert_eq!(
+        handle.snapshot().phase,
+        SessionPhase::WaitingForAnswer(first.clone())
+    );
+    drop(handle);
+
+    let handle = open(&root, &database, [reply()].into());
+    let mut events = handle.subscribe();
+    let snapshot = handle.snapshot();
+    assert_eq!(
+        snapshot.phase,
+        SessionPhase::WaitingForAnswer(first.clone())
+    );
+    let answer = AnswerQuestion {
+        question_id: first.id,
+        answer: QuestionAnswer::Text("Yes".into()),
+    };
+    assert_eq!(
+        handle
+            .answer_question(answer.clone())
+            .unwrap()
+            .wait()
+            .await
+            .unwrap(),
+        CommandResult::Completed {
+            text: Some("Done".into()),
+            finish_reason: agentor_protocol::FinishReason::Stop
+        }
+    );
+    let event = loop {
+        let event = events.recv().await.unwrap();
+        if event.kind == SessionEventKind::QuestionAnswered {
+            break event;
+        }
+    };
+    assert!(event.revision > snapshot.revision);
+    assert_eq!(
+        handle.snapshot().messages,
+        [
+            DialogueMessage::User("First".into()),
+            DialogueMessage::Agent("Done".into())
+        ]
+    );
+    drop(handle);
+
+    let handle = open(&root, &database, [question()].into());
+    let CommandResult::WaitingForAnswer(next) = handle
+        .send_message("Second".into())
+        .unwrap()
+        .wait()
+        .await
+        .unwrap()
+    else {
+        panic!("expected a question");
+    };
+    assert_eq!(next.id, QuestionId(2));
+    assert!(matches!(
+        handle.answer_question(answer),
+        Err(RuntimeError::InvalidAnswer(_))
+    ));
+}

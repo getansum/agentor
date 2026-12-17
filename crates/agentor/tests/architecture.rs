@@ -1,0 +1,138 @@
+//! Check declared edges, including optional, renamed and target-specific dependencies.
+use std::{collections::BTreeMap, path::PathBuf, process::Command};
+
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+struct Metadata {
+    packages: Vec<Package>,
+}
+
+#[derive(Deserialize)]
+struct Package {
+    name: String,
+    manifest_path: PathBuf,
+    dependencies: Vec<Dependency>,
+    features: BTreeMap<String, Vec<String>>,
+}
+
+impl Package {
+    fn production_dependencies(&self) -> impl Iterator<Item = &Dependency> {
+        self.dependencies
+            .iter()
+            .filter(|dep| dep.kind.as_deref() != Some("dev"))
+    }
+}
+
+#[derive(Deserialize)]
+struct Dependency {
+    name: String,
+    rename: Option<String>,
+    kind: Option<String>,
+    source: Option<String>,
+    path: Option<PathBuf>,
+    features: Vec<String>,
+}
+
+fn allowed(from: &str, dependency: &Dependency, packages: &[Package]) -> bool {
+    let to = dependency.name.as_str();
+    let (internal, external): (&[&str], &[&str]) = match from {
+        "agentor" => (
+            &["agentor-runtime", "agentor-protocol", "agentor-tui"],
+            &[
+                "getrandom",
+                "jiff",
+                "clap",
+                "serde",
+                "serde_json",
+                "thiserror",
+                "tokio",
+                "tracing",
+                "tracing-appender",
+                "tracing-subscriber",
+            ],
+        ),
+        "agentor-tui" => (
+            &["agentor-protocol"],
+            &[
+                "crossterm",
+                "pulldown-cmark",
+                "tui-input",
+                "unicode-segmentation",
+                "unicode-width",
+            ],
+        ),
+        "agentor-protocol" => (&[], &["serde"]),
+        _ => {
+            return !matches!(
+                to,
+                "agentor"
+                    | "agentor-tui"
+                    | "rustyline"
+                    | "crossterm"
+                    | "tui-input"
+                    | "pulldown-cmark"
+            );
+        }
+    };
+    if let Some(path) = &dependency.path {
+        return internal.contains(&to)
+            && packages.iter().any(|package| {
+                package.name == to && package.manifest_path.parent() == Some(path.as_path())
+            });
+    }
+    external.contains(&to)
+        && dependency.source.as_deref()
+            == Some("registry+https://github.com/rust-lang/crates.io-index")
+}
+
+#[test]
+fn production_dependencies_respect_client_boundaries() {
+    let output = Command::new(env!("CARGO"))
+        .args([
+            "metadata",
+            "--format-version=1",
+            "--no-deps",
+            "--locked",
+            "--offline",
+        ])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let metadata: Metadata = serde_json::from_slice(&output.stdout).unwrap();
+    for package in &metadata.packages {
+        let from = &package.name;
+        for dependency in package.production_dependencies() {
+            let to = &dependency.name;
+            assert!(
+                allowed(from, dependency, &metadata.packages),
+                "forbidden production dependency: {from} -> {to}"
+            );
+            assert!(
+                !dependency.features.iter().any(|f| f == "test-support"),
+                "forbidden production feature: {from} -> {to}/test-support"
+            );
+        }
+
+        // Inspect every feature definition, including defaults and inactive aliases.
+        for (feature, members) in &package.features {
+            for member in members {
+                assert_ne!(member, "test-support", "{from}/{feature} enables {member}");
+                let Some(alias) = member.strip_suffix("/test-support") else {
+                    continue;
+                };
+                // Both `alias/feature` and `alias?/feature` use the manifest name.
+                let alias = alias.strip_suffix('?').unwrap_or(alias);
+                let production = package
+                    .production_dependencies()
+                    .any(|dep| dep.rename.as_deref().unwrap_or(&dep.name) == alias);
+                assert!(!production, "{from}/{feature} enables {member}");
+            }
+        }
+    }
+}

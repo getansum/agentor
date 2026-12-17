@@ -1,0 +1,146 @@
+use agentor_config::EditFormat;
+use agentor_core::{PermissionAction, PermissionDecision, PermissionPolicy, Session, SessionError};
+use agentor_model::ToolDefinition;
+use agentor_tools::builtin::{Catalog, Tool, delegation, history, memory};
+use serde_json::Value;
+
+use crate::agents::AgentMailbox;
+
+use super::{allows, builtin_available, commands, git, mcp, mcp_available, symbols};
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Extensions {
+    pub(super) local_only: bool,
+    pub(super) mailbox: bool,
+    pub(super) memory: bool,
+    pub(super) mcp: bool,
+    pub(super) lsp: bool,
+    pub(super) delegation: bool,
+    pub(super) automatic_delegation: bool,
+    pub(super) embeddings: bool,
+    pub(super) history: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SetPermissionModeError {
+    #[error("delegated sessions are restricted to read-only mode")]
+    LocalOnly,
+    #[error(transparent)]
+    Catalog(#[from] serde_json::Error),
+    #[error(transparent)]
+    Session(#[from] SessionError),
+}
+
+/// Builds the standard read-only catalog used by CLI tests.
+#[cfg(any(test, feature = "test-support"))]
+pub fn definitions() -> serde_json::Result<Vec<ToolDefinition>> {
+    definitions_for(super::read_only_policy(), EditFormat::Exact)
+}
+
+/// Build the model's catalog with the same policy passed to the runner.
+pub fn definitions_for(
+    policy: PermissionPolicy,
+    format: EditFormat,
+) -> serde_json::Result<Vec<ToolDefinition>> {
+    let mut definitions = Vec::new();
+    if allows(policy, PermissionAction::ReadProject) {
+        let can_edit = allows(policy, PermissionAction::WriteProject);
+        definitions.extend(Catalog::inspection(can_edit, format));
+        definitions.extend(symbols::definitions());
+        definitions.extend(Catalog::read_extras(can_edit));
+    }
+    definitions.push(Catalog::question());
+    if allows(policy, PermissionAction::WriteProject) {
+        definitions.extend(Catalog::write(format));
+    }
+    if !matches!(
+        policy.evaluate(PermissionAction::DeleteProject),
+        PermissionDecision::Deny(_)
+    ) {
+        definitions.push(Catalog::delete());
+    }
+    if commands::available(policy) {
+        definitions.extend(agentor_tools::builtin::commands::definitions());
+    }
+    if allows(policy, PermissionAction::ActivateExecutableSettings) {
+        definitions.extend(git::definitions());
+    }
+    let mut definitions: Vec<_> = serde_json::from_value(Value::Array(definitions))?;
+    definitions.push(crate::goal::tool::definition());
+    Ok(definitions)
+}
+
+pub(super) fn session_definitions(
+    policy: PermissionPolicy,
+    format: EditFormat,
+    extensions: Extensions,
+) -> serde_json::Result<Vec<ToolDefinition>> {
+    let mut definitions = definitions_for(policy, format)?;
+    definitions.retain(|definition| {
+        Tool::from_name(&definition.name)
+            .is_none_or(|tool| builtin_available(tool, extensions.local_only))
+    });
+    if extensions.mailbox {
+        definitions.extend(AgentMailbox::tool_definitions());
+    }
+    if extensions.memory {
+        definitions.extend(memory::definitions()?);
+    }
+    if extensions.mcp && mcp_available(policy) {
+        definitions.extend(mcp::definitions()?);
+    }
+    if extensions.lsp && allows(policy, PermissionAction::ActivateExecutableSettings) {
+        definitions.extend(Catalog::language_server()?);
+        if allows(policy, PermissionAction::WriteProject) {
+            definitions.push(Catalog::apply_rename()?);
+        }
+    }
+    if extensions.delegation {
+        definitions.extend(delegation::definitions()?);
+    }
+    if extensions.embeddings {
+        definitions.push(Catalog::semantic_search()?);
+    }
+    if extensions.history {
+        definitions.extend(history::definitions(allows(
+            policy,
+            PermissionAction::WriteProject,
+        ))?);
+    }
+    Ok(definitions)
+}
+
+pub(crate) fn configure_catalog(
+    session: &mut Session,
+    policy: PermissionPolicy,
+    format: EditFormat,
+) -> Result<(), SetPermissionModeError> {
+    install_catalog(session, policy, format, Extensions::default())
+}
+
+pub(super) fn install_catalog(
+    session: &mut Session,
+    policy: PermissionPolicy,
+    format: EditFormat,
+    extensions: Extensions,
+) -> Result<(), SetPermissionModeError> {
+    let (mut core, deferred): (Vec<_>, Vec<_>) = session_definitions(policy, format, extensions)?
+        .into_iter()
+        .partition(|tool| {
+            if let Some(builtin) = Tool::from_name(&tool.name) {
+                return builtin.is_eager();
+            }
+            matches!(
+                tool.name.as_str(),
+                "symbols" | "exec" | "shell" | crate::goal::tool::NAME
+            ) || extensions.mailbox && tool.name.starts_with("team_") && tool.name != "team_add"
+                || extensions.automatic_delegation
+                    && matches!(
+                        tool.name.as_str(),
+                        "agent_start" | "agent_status" | "agent_wait"
+                    )
+        });
+    crate::instructions::guide_tool_discovery(&mut core, &deferred);
+    session.replace_tool_catalog(core, deferred)?;
+    Ok(())
+}

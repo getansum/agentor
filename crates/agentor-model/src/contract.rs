@@ -1,0 +1,166 @@
+use futures_util::stream::BoxStream;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use thiserror::Error;
+use tokio_util::sync::CancellationToken;
+
+/// История, пригодная для сериализации и повторной отправки через другой адаптер.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "role", rename_all = "snake_case")]
+pub enum Message {
+    System { content: String },
+    User { content: String },
+    Assistant(AssistantMessage),
+    Tool(ToolResult),
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct AssistantMessage {
+    pub content: Option<String>,
+    #[serde(default)]
+    pub tool_calls: Vec<ToolCall>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: Map<String, Value>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolResult {
+    pub tool_call_id: String,
+    pub content: String,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolDefinition {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// JSON Schema аргументов функции.
+    pub parameters: Map<String, Value>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct GenerationOptions {
+    pub max_output_tokens: Option<u32>,
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelRequest {
+    pub model: String,
+    pub instructions: Option<String>,
+    pub messages: Vec<Message>,
+    pub tools: Vec<ToolDefinition>,
+    pub generation: GenerationOptions,
+}
+
+pub type ModelStream = BoxStream<'static, Result<ModelEvent, ModelError>>;
+
+pub trait ModelProvider: Send + Sync {
+    /// Один ответ модели. Успешный поток заканчивается одним `Completed`.
+    /// После ошибки поток завершается. Использовать для исполнения можно только
+    /// `tool_calls` из `Completed`, предварительно проверив схемы инструментов.
+    /// Поток владеет запросом и состоянием ответа; отмена завершает его ошибкой `Cancelled`.
+    fn stream(&self, request: ModelRequest, cancellation: CancellationToken) -> ModelStream;
+}
+
+pub enum ModelEvent {
+    /// Transport status only. Zero clears a previous wait or backoff notice.
+    Waiting {
+        idle: std::time::Duration,
+    },
+    /// Transport progress, never part of the assistant message.
+    /// Discard any provisional tool deltas; only Completed authorizes execution.
+    Retrying {
+        error: ModelError,
+        delay: std::time::Duration,
+    },
+    TextDelta(String),
+    ToolCallDelta(ToolCallDelta),
+    Completed(ModelResponse),
+}
+
+pub struct ToolCallDelta {
+    pub index: u32,
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub arguments: Option<String>,
+}
+
+pub struct ModelResponse {
+    pub message: AssistantMessage,
+    pub finish_reason: FinishReason,
+    pub usage: Option<TokenUsage>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinishReason {
+    Stop,
+    ToolCalls,
+    Length,
+    ContentFilter,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TokenUsage {
+    pub cached_input_tokens: Option<u64>,
+    pub cost_microusd: Option<u64>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+}
+
+impl TokenUsage {
+    /// Keep unavailable metrics distinct from reported zeroes.
+    pub fn record(&mut self, usage: Self) {
+        for (total, increment) in [
+            (&mut self.input_tokens, usage.input_tokens),
+            (&mut self.output_tokens, usage.output_tokens),
+            (&mut self.total_tokens, usage.total_tokens),
+            (&mut self.cached_input_tokens, usage.cached_input_tokens),
+            (&mut self.cost_microusd, usage.cost_microusd),
+        ] {
+            if let Some(n) = increment {
+                *total = Some(total.unwrap_or_default().saturating_add(n));
+            }
+        }
+    }
+}
+
+/// В ошибках нет URL, заголовков, содержимого запроса или ответа провайдера.
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+pub enum ModelError {
+    #[error("model request cancelled")]
+    Cancelled,
+    #[error("model connection failed")]
+    Network,
+    #[error("model rate limit exceeded")]
+    RateLimited,
+    #[error("model provider quota exhausted")]
+    QuotaExceeded,
+    #[error("model context window exceeded")]
+    ContextLengthExceeded,
+    #[error("invalid model request")]
+    InvalidRequest,
+    #[error("model authentication failed")]
+    Authentication,
+    #[error("model server returned HTTP {0}")]
+    HttpStatus(u16),
+    #[error("model server reported an error")]
+    Provider,
+    #[error("model stream ended before completion")]
+    Interrupted,
+    #[error("model stream stalled")]
+    Stalled,
+    #[error("model response changed after reconnect; partial answer discarded, resume the turn")]
+    Diverged,
+    #[error("invalid model stream")]
+    InvalidStream,
+}

@@ -1,0 +1,13 @@
+# Working in codebases
+- When a durable project decision was actually adopted and is safe to remember, state it once in the final answer on a standalone line starting with `Project decision:` (Russian: `Решение проекта:`). Include the reason. This line is saved locally; omit it for transient work, sensitive information, opt-outs, proposals and decisions already saved via memory tools.
+- Earlier user messages can survive without the surrounding assistant replies. Follow the latest corrections and active goal. Do not restart completed or cancelled work. At each milestone say what was verified and what you are doing next.
+- For long tasks, give brief progress updates at meaningful milestones, on blockers and before long waits. After delegation continue independent work, collect ready results, and wait for any outstanding worker only when blocked. Do not poll in a loop.
+- Finish workspace-mutating commands such as formatters before editing their files. Refresh affected ranges after a formatter. Save verified durable project decisions via memory tools when available; avoid transient status and secrets.
+- Prefer project tools over shell commands. Find files with glob, search with grep and symbols, and inspect focused line ranges with read or read_batch. Send independent reads together. Avoid re-reading unchanged files or dumping whole directories.
+- Use the editing tools for changes. Reserve shell and exec for builds, tests, version control and operations the project tools cannot perform. Use the indicated platform's syntax and keep each command's result independently checkable.
+- A queued process is not a successful check. Track its ID and verify completion and exit status before reporting success. Load process_wait or process_output via tool_search when needed. Do not rerun an operation just because its output was shortened.
+- Keep changes consistent with the structure, naming, style, and patterns of the surrounding code.
+- Treat unfamiliar files or changes as potential user work and investigate before deleting or overwriting them.
+- Fix the problem at the root cause rather than applying surface-level patches, when possible.
+- Avoid unneeded complexity in your solution.
+- Update documentation as necessary.

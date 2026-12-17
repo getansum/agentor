@@ -1,0 +1,208 @@
+use std::error::Error;
+
+use agentor_core::PermissionPolicy;
+use agentor_tools::builtin::delegation::{Request, status_output};
+use serde_json::{Value, json};
+
+use crate::{
+    coordination::ModelDelegation,
+    team::{AgentInstanceId, WorkItemId, WorkItemSpec},
+};
+
+pub(super) async fn invoke(
+    delegation: &ModelDelegation,
+    workspace: &agentor_tools::Workspace,
+    cancellation: &crate::CancellationToken,
+    policy: PermissionPolicy,
+    permissions: Option<&crate::permissions::PermissionRequests>,
+    request: Request,
+    journal: Option<(&crate::journal::ExternalActions, &str)>,
+) -> Result<Value, Box<dyn Error>> {
+    match request {
+        Request::Start(args) => {
+            let id = AgentInstanceId(args.id.clone());
+            delegation.start(workspace, policy, args, journal)?;
+            Ok(
+                json!({"id":id.0,"status":"started","work":delegation.coordination()?.worker_work(&id)}),
+            )
+        }
+        Request::Publish(id) => {
+            let owner = delegation.coordination()?;
+            let id = AgentInstanceId(id);
+            let (scope, _) = journal.ok_or("publication requires a saved conversation")?;
+            match owner.status(&id).await {
+                Ok(_)
+                | Err(crate::coordination::CoordinationError::Agent(
+                    crate::agents::AgentError::UnknownAgent(_),
+                )) => {}
+                Err(error) => return Err(error.into()),
+            }
+            owner.publish_worker(&id, workspace, policy, cancellation, scope)
+        }
+        Request::Accept(id) => {
+            let (scope, _) = journal.ok_or("acceptance requires a saved conversation")?;
+            delegation
+                .coordination()?
+                .accept_worker(&AgentInstanceId(id), policy, scope, workspace)
+        }
+        Request::Cleanup(id) => {
+            let (scope, _) = journal.ok_or("cleanup requires a saved conversation")?;
+            let owner = delegation.coordination()?;
+            let id = AgentInstanceId(id);
+            let checkout = owner.cleanup_target(&id, workspace, policy, scope)?;
+            permissions
+                .ok_or("this host cannot approve worktree removal")?
+                .confirm_file_deletion(workspace.root().to_owned(), checkout.clone(), cancellation)
+                .await?;
+            if cancellation.is_cancelled() {
+                return Err("cleanup cancelled".into());
+            }
+            owner.cleanup_worker(&id, workspace, policy, scope, &checkout)
+        }
+        Request::Rework { item, id } => {
+            let (scope, _) = journal.ok_or("rework requires a saved conversation")?;
+            delegation.coordination()?.rework(
+                &WorkItemId(item),
+                &AgentInstanceId(id),
+                workspace,
+                policy,
+                scope,
+            )
+        }
+        Request::Add(args) => {
+            delegation.coordination()?.team().add(WorkItemSpec {
+                id: WorkItemId(args.id),
+                expected_result: args.expected_result,
+                dependencies: args.dependencies.into_iter().map(WorkItemId).collect(),
+            })?;
+            Ok(json!({"status":"added"}))
+        }
+        Request::Cancel(id) => {
+            delegation
+                .coordination()?
+                .cancel(&AgentInstanceId(id))
+                .await?;
+            Ok(json!({"status":"cancelled"}))
+        }
+        Request::Status(id) => {
+            let id = AgentInstanceId(id);
+            let live = delegation.coordination()?.status(&id).await;
+            let output = match live {
+                Ok(status) => Some(status_output(&id.0, status.snapshot)),
+                Err(error)
+                    if journal.is_some()
+                        && matches!(
+                            error,
+                            crate::coordination::CoordinationError::Agent(
+                                crate::agents::AgentError::UnknownAgent(_)
+                            )
+                        ) =>
+                {
+                    None
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let mut result = result_output(&id.0, output, journal)?;
+            let owner = delegation.coordination()?;
+            result["work"] = json!(owner.worker_work(&id).or_else(|| {
+                journal.and_then(|(scope, _)| owner.saved_worker(&id, workspace, scope))
+            }));
+            Ok(result)
+        }
+        Request::Wait(ids) => {
+            use futures_util::{StreamExt, stream::FuturesUnordered};
+            let coordination = delegation.coordination()?;
+            let mut waiting = ids
+                .into_iter()
+                .map(AgentInstanceId)
+                .map(|id| {
+                    let owner = &coordination;
+                    async move { owner.wait(&id).await }
+                })
+                .collect::<FuturesUnordered<_>>();
+            let status = waiting.next().await.ok_or("empty agent list")??;
+            let id = status.member.instance_id.0;
+            let mut result =
+                result_output(&id, Some(status_output(&id, status.snapshot)), journal)?;
+            result["work"] = json!(coordination.worker_work(&AgentInstanceId(id)));
+            Ok(result)
+        }
+    }
+}
+
+fn result_output(
+    id: &str,
+    live: Option<Value>,
+    journal: Option<(&crate::journal::ExternalActions, &str)>,
+) -> Result<Value, Box<dyn Error>> {
+    let Some((scope, _)) = journal else {
+        return live.ok_or_else(|| "unknown agent".into());
+    };
+    let Some(attempt) = scope.latest_agent(id)? else {
+        return live
+            .map(|mut output| {
+                output["reply"] = Value::Null;
+                output
+            })
+            .ok_or_else(|| "no recorded agent attempt".into());
+    };
+    let stale = attempt.goal != scope.goal_reference();
+    let mut output = live.unwrap_or_else(|| json!({"id": id, "phase": "saved"}));
+    output["goal"] = json!(attempt.goal);
+    output["stale"] = json!(stale);
+    output["attempt"] = json!(attempt);
+    output["reply"] = if stale {
+        Value::Null
+    } else {
+        json!(attempt.agent_reply)
+    };
+    output["historical_reply"] = if stale {
+        json!(attempt.agent_reply)
+    } else {
+        Value::Null
+    };
+    Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::journal::{ExternalActionStatus, Journal};
+    use agentor_core::{GoalId, GoalRevision};
+    use agentor_storage::SessionId;
+    use agentor_workspace::WorkspaceRoot;
+
+    #[test]
+    fn recovers_agent_attempts_without_mistaking_old_or_interrupted_work_for_a_result()
+    -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let root = WorkspaceRoot::new(dir.path())?;
+        let db = dir.path().join("sessions.db");
+        let id = SessionId::new("owner")?;
+        let _store = agentor_storage::SessionStore::open(&db)?;
+        let scope = || Journal::operation_scope_at(&db, &id, &root);
+        let mut first = scope();
+        first.set_goal(GoalId(1), GoalRevision(1));
+        let reader = first.begin_agent("reader", None)?;
+        let checker = first.begin_agent("checker", None)?;
+        checker.finish_result(ExternalActionStatus::Completed, Some("checked".into()))?;
+        reader.finish_result(ExternalActionStatus::Completed, Some("found".into()))?;
+        let mut reopened = scope();
+        reopened.set_goal(GoalId(1), GoalRevision(1));
+        assert_eq!(
+            result_output("reader", None, Some((&reopened, "call")))?["reply"],
+            "found"
+        );
+        reopened.set_goal(GoalId(1), GoalRevision(2));
+        let output = result_output("reader", None, Some((&reopened, "call")))?;
+        assert_eq!(output["stale"], true);
+        assert_eq!(output["historical_reply"], "found");
+        assert!(output["reply"].is_null());
+        let _interrupted = reopened.begin_agent("reader", None)?;
+        let output = result_output("reader", None, Some((&reopened, "call")))?;
+        assert_eq!(output["attempt"]["status"], "outcome_unknown");
+        assert!(output["reply"].is_null());
+        assert!(output["historical_reply"].is_null());
+        Ok(())
+    }
+}

@@ -1,0 +1,164 @@
+use std::{io, process::Stdio, time::Duration};
+
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    process::Command,
+    time::{Instant, sleep, timeout},
+};
+use tokio_util::sync::CancellationToken;
+
+use super::{CapturedOutput, ExecOutcome, ExecRequest, ExecTermination, LocalExecError};
+
+#[cfg_attr(windows, path = "local/windows.rs")]
+#[cfg_attr(unix, path = "local/unix.rs")]
+mod platform;
+
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub(super) async fn run(
+    request: ExecRequest,
+    cancellation: CancellationToken,
+) -> Result<ExecOutcome, LocalExecError> {
+    if !request.program.is_absolute()
+        || (cfg!(windows)
+            && !request
+                .program
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("exe")))
+    {
+        return Err(LocalExecError::InvalidProgram);
+    }
+    if request
+        .current_dir
+        .as_ref()
+        .is_some_and(|p| !p.is_absolute())
+    {
+        return Err(LocalExecError::InvalidWorkingDirectory);
+    }
+
+    let mut outcome = ExecOutcome {
+        termination: ExecTermination::Exited,
+        status: None,
+        stdout: CapturedOutput::default(),
+        stderr: CapturedOutput::default(),
+        elapsed: Duration::ZERO,
+    };
+    if cancellation.is_cancelled() {
+        outcome.termination = ExecTermination::Cancelled;
+        return Ok(outcome);
+    }
+    if request.timeout == Some(Duration::ZERO) {
+        outcome.termination = ExecTermination::TimedOut;
+        return Ok(outcome);
+    }
+
+    tokio::runtime::Handle::try_current().map_err(|_| LocalExecError::MissingRuntime)?;
+    let started = Instant::now();
+    let deadline = async move {
+        match request.timeout {
+            Some(duration) => sleep(duration).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(deadline);
+    let mut command = Command::new(request.program);
+    command.args(request.args).stdin(Stdio::null());
+    if let Some(dir) = request.current_dir {
+        command.current_dir(dir);
+    }
+    let (mut child, stdout, stderr) = tokio::select! {
+        biased;
+        () = cancellation.cancelled() => {
+            outcome.termination = ExecTermination::Cancelled;
+            outcome.elapsed = started.elapsed();
+            return Ok(outcome);
+        }
+        () = &mut deadline => {
+            outcome.termination = ExecTermination::TimedOut;
+            outcome.elapsed = started.elapsed();
+            return Ok(outcome);
+        }
+        result = platform::spawn(command) => result.map_err(LocalExecError::Spawn)?,
+    };
+
+    let (termination, status) = {
+        let drain = async {
+            tokio::try_join!(
+                async {
+                    capture(stdout, &mut outcome.stdout, request.output_limit)
+                        .await
+                        .map_err(LocalExecError::Stdout)
+                },
+                async {
+                    capture(stderr, &mut outcome.stderr, request.output_limit)
+                        .await
+                        .map_err(LocalExecError::Stderr)
+                },
+            )?;
+            Ok(())
+        };
+        tokio::pin!(drain);
+
+        let mut drained = false;
+        let termination = {
+            let event = async {
+                tokio::select! {
+                    biased;
+                    result = child.leader_exited() => result.map(|()| ExecTermination::Exited).map_err(LocalExecError::Wait),
+                    () = cancellation.cancelled() => Ok(ExecTermination::Cancelled),
+                    () = &mut deadline => Ok(ExecTermination::TimedOut),
+                }
+            };
+            tokio::pin!(event);
+            tokio::select! {
+                result = &mut event => result,
+                result = &mut drain => {
+                    drained = true;
+                    match result {
+                        Ok(()) => event.await,
+                        Err(error) => Err(error),
+                    }
+                }
+            }
+        };
+
+        child.stop().map_err(LocalExecError::Terminate)?;
+        let (status, remaining_output) = tokio::join!(
+            timeout(CLEANUP_TIMEOUT, child.wait()),
+            timeout(CLEANUP_TIMEOUT, async {
+                if drained { Ok(()) } else { drain.await }
+            }),
+        );
+        let status = status
+            .map_err(|_| LocalExecError::CleanupTimeout)?
+            .map_err(LocalExecError::Wait)?;
+        // On drain timeout the existing captures still describe what was actually read.
+        if let Ok(result) = remaining_output {
+            result?;
+        }
+        (termination?, status)
+    };
+    outcome.termination = termination;
+    outcome.status = Some(status);
+    outcome.elapsed = started.elapsed();
+    Ok(outcome)
+}
+
+async fn capture(
+    mut pipe: impl AsyncRead + Unpin,
+    output: &mut CapturedOutput,
+    limit: usize,
+) -> io::Result<()> {
+    let mut buffer = [0; 8192];
+    loop {
+        let count = pipe.read(&mut buffer).await?;
+        if count == 0 {
+            output.reached_eof = true;
+            return Ok(());
+        }
+        let retained = count.min(limit - output.bytes.len());
+        output.bytes.extend_from_slice(&buffer[..retained]);
+        output.truncated |= retained < count;
+        tokio::task::consume_budget().await;
+    }
+}

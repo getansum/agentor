@@ -1,0 +1,25 @@
+# Agentor built-in prompts: modified excerpts combined with Agentor's original opening lines.
+# The numbers below are one-based, inclusive lines of the pinned upstream files.
+
+[opencode]
+repository = "https://github.com/anomalyco/opencode"
+revision = "05aa4437fe5a08fd7415e6d9e1fd23101f3da35e"
+path = "packages/core/src/plugin/system-prompt/gpt.txt"
+license = "MIT"
+license_file = "OpenCode-LICENSE.txt"
+codebase = ["26-28"]
+destructive_actions = ["34-36"]
+autonomy = ["38-40"]
+communication = ["10-12"]
+final_answer = ["22-24"]
+
+[codex]
+repository = "https://github.com/openai/codex"
+revision = "ad154261c00d36014c6224c2ccedfca0832681e0"
+path = "codex-rs/models-manager/prompt.md"
+license = "Apache-2.0"
+license_file = "Codex-LICENSE.txt"
+notice_file = "Codex-NOTICE.txt"
+codebase = ["136-137", "139"]
+validation = ["149-151", "153 (first sentence only)"]
+changes = "Agentor extracted selected bullets and validation guidance into system/codebase.md and system/validation.md, omitting other sections and trimming whitespace."

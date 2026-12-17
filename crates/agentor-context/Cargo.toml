@@ -1,0 +1,11 @@
+[package]
+name = "agentor-context"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+agentor-model.workspace = true
+
+[lints]
+workspace = true

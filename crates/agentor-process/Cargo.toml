@@ -1,0 +1,34 @@
+[package]
+name = "agentor-process"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+tracing.workspace = true
+thiserror = "2"
+tokio = { version = "1", features = ["time"] }
+tokio-util = { version = "0.7", default-features = false }
+
+[target.'cfg(not(all(target_os = "linux", target_env = "musl")))'.dependencies]
+stitch-pty = { version = "0.17", default-features = false }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+process-wrap = { version = "11.1.0", default-features = false, features = ["tokio1", "process-group", "kill-on-drop"] }
+rustix = { version = "1.1", features = ["process"] }
+
+[target.'cfg(windows)'.dependencies]
+dunce = "1"
+getrandom = "0.4"
+process-wrap = { version = "11.1.0", default-features = false, features = ["tokio1", "job-object", "kill-on-drop"] }
+tokio = { version = "1", features = ["net"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[[test]]
+name = "local_exec"
+harness = false
+
+[lints]
+workspace = true

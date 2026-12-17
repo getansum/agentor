@@ -1,0 +1,48 @@
+use std::{ffi::OsString, path::PathBuf};
+
+use crate::{CommandId, SessionInstanceId};
+
+/// Opaque identity of one pending request, unique during this process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PermissionRequestId(pub u64);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PermissionOperation {
+    McpTool {
+        server: String,
+        tool: String,
+        arguments_json: String,
+    },
+    DeleteFile {
+        directory: PathBuf,
+        path: PathBuf,
+    },
+    LocalCommand {
+        directory: PathBuf,
+        program: PathBuf,
+        args: Vec<OsString>,
+        execution: CommandExecution,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CommandExecution {
+    #[default]
+    Foreground,
+    Background,
+    Terminal,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PermissionRequest {
+    pub id: PermissionRequestId,
+    pub operation: PermissionOperation,
+    /// Present for a request made by a model turn.
+    pub owner: Option<(SessionInstanceId, CommandId)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PermissionResponse {
+    Approve,
+    Deny,
+}

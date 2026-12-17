@@ -1,0 +1,108 @@
+use std::fs::{self, DirEntry};
+use std::io;
+use std::path::{Path, PathBuf};
+
+use globset::GlobMatcher;
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
+
+use crate::workspace::Workspace;
+
+/// Deterministic walk within a search directory, with ignore rules inherited from the workspace.
+pub(crate) struct SearchWalk<'a> {
+    workspace: &'a Workspace,
+    scope: PathBuf,
+    include: Option<GlobMatcher>,
+    directories: Vec<Directory>,
+}
+
+impl<'a> SearchWalk<'a> {
+    pub(crate) fn new(
+        workspace: &'a Workspace,
+        directory: &Path,
+        include: Option<GlobMatcher>,
+    ) -> io::Result<Self> {
+        let scope = workspace.resolve(directory)?;
+        if !fs::metadata(&scope)?.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "search directory",
+            ));
+        }
+        Ok(Self {
+            workspace,
+            scope,
+            include,
+            directories: vec![Directory::open(workspace, workspace.root())?],
+        })
+    }
+
+    /// Yields workspace-relative regular file paths without traversing symlink entries.
+    pub(crate) fn next_file(&mut self) -> io::Result<Option<PathBuf>> {
+        while let Some(directory) = self.directories.last_mut() {
+            let Some(entry) = directory.entries.next() else {
+                self.directories.pop();
+                continue;
+            };
+            let path = entry.path();
+            if entry.file_name().eq_ignore_ascii_case(".git")
+                || crate::workspace::is_private_state(&path)
+                || !(path.starts_with(&self.scope) || self.scope.starts_with(&path))
+            {
+                continue;
+            }
+            let kind = entry.file_type()?;
+            let ignored = self
+                .directories
+                .iter()
+                .rev()
+                .map(|directory| directory.rules.matched(&path, kind.is_dir()))
+                .find(|rule| !rule.is_none())
+                .is_some_and(|rule| rule.is_ignore());
+            if ignored {
+                continue;
+            }
+            if kind.is_dir() {
+                self.directories
+                    .push(Directory::open(self.workspace, &path)?);
+            } else if kind.is_file()
+                && self.include.as_ref().is_none_or(|glob| {
+                    path.strip_prefix(&self.scope)
+                        .is_ok_and(|scoped| glob.is_match(scoped))
+                })
+            {
+                return Ok(Some(self.workspace.relative(&path)?.to_path_buf()));
+            }
+        }
+        Ok(None)
+    }
+}
+
+struct Directory {
+    entries: std::vec::IntoIter<DirEntry>,
+    rules: Gitignore,
+}
+
+impl Directory {
+    fn open(workspace: &Workspace, path: &Path) -> io::Result<Self> {
+        let path = workspace.resolve(path)?;
+        let mut rules = GitignoreBuilder::new(&path);
+        let ignore_path = path.join(".gitignore");
+        match fs::symlink_metadata(&ignore_path) {
+            Ok(metadata) if metadata.is_file() => {
+                if let Some(error) = rules.add(workspace.resolve(&ignore_path)?) {
+                    return Err(io::Error::other(error));
+                }
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let rules = rules.build().map_err(io::Error::other)?;
+        let mut entries = fs::read_dir(path)?.collect::<Result<Vec<_>, _>>()?;
+        entries.sort_by_cached_key(DirEntry::file_name);
+        Ok(Self {
+            entries: entries.into_iter(),
+            rules,
+        })
+    }
+}

@@ -1,0 +1,252 @@
+use serde::{Deserialize, Serialize, Serializer, ser::Error};
+use serde_json::{Map, Value};
+
+use crate::{Message, ModelError, ModelRequest, TokenUsage, ToolCall, ToolDefinition};
+
+#[derive(Serialize)]
+pub(super) struct Request<'a> {
+    model: &'a str,
+    stream: bool,
+    stream_options: StreamOptions,
+    messages: Vec<ChatMessage<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tools: Vec<FunctionTool<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_completion_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_p: Option<f32>,
+}
+
+impl<'a> From<&'a ModelRequest> for Request<'a> {
+    fn from(request: &'a ModelRequest) -> Self {
+        let messages = request
+            .instructions
+            .as_deref()
+            .map(|content| ChatMessage::System { content })
+            .into_iter()
+            .chain(request.messages.iter().map(ChatMessage::from))
+            .collect();
+        Self {
+            model: &request.model,
+            stream: true,
+            stream_options: StreamOptions {
+                include_usage: true,
+            },
+            messages,
+            tools: request
+                .tools
+                .iter()
+                .map(|tool| FunctionTool {
+                    kind: "function",
+                    function: tool,
+                })
+                .collect(),
+            max_completion_tokens: request.generation.max_output_tokens,
+            temperature: request.generation.temperature,
+            top_p: request.generation.top_p,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct StreamOptions {
+    include_usage: bool,
+}
+
+#[derive(Serialize)]
+struct FunctionTool<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    function: &'a ToolDefinition,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "role", rename_all = "snake_case")]
+enum ChatMessage<'a> {
+    System {
+        content: &'a str,
+    },
+    User {
+        content: &'a str,
+    },
+    Assistant {
+        content: Option<&'a str>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        tool_calls: Vec<ChatToolCall<'a>>,
+    },
+    Tool {
+        tool_call_id: &'a str,
+        content: &'a str,
+    },
+}
+
+impl<'a> From<&'a Message> for ChatMessage<'a> {
+    fn from(message: &'a Message) -> Self {
+        match message {
+            Message::System { content } => Self::System { content },
+            Message::User { content } => Self::User { content },
+            Message::Assistant(message) => Self::Assistant {
+                content: message.content.as_deref(),
+                tool_calls: message.tool_calls.iter().map(ChatToolCall::from).collect(),
+            },
+            Message::Tool(result) => Self::Tool {
+                tool_call_id: &result.tool_call_id,
+                content: &result.content,
+            },
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ChatToolCall<'a> {
+    id: &'a str,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    function: FunctionCall<'a>,
+}
+
+impl<'a> From<&'a ToolCall> for ChatToolCall<'a> {
+    fn from(call: &'a ToolCall) -> Self {
+        Self {
+            id: &call.id,
+            kind: "function",
+            function: FunctionCall {
+                name: &call.name,
+                arguments: &call.arguments,
+            },
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct FunctionCall<'a> {
+    name: &'a str,
+    #[serde(serialize_with = "arguments_as_string")]
+    arguments: &'a Map<String, Value>,
+}
+
+fn arguments_as_string<S: Serializer>(
+    arguments: &Map<String, Value>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let json = serde_json::to_string(arguments).map_err(S::Error::custom)?;
+    serializer.serialize_str(&json)
+}
+
+#[derive(Deserialize)]
+pub(super) struct Chunk {
+    #[serde(default)]
+    pub(super) choices: Vec<Choice>,
+    pub(super) usage: Option<Usage>,
+    pub(super) error: Option<ProviderError>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Choice {
+    pub(super) index: u32,
+    pub(super) delta: Option<Delta>,
+    pub(super) finish_reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Delta {
+    pub(super) reasoning_content: Option<String>,
+    pub(super) reasoning: Option<serde_json::Value>,
+    pub(super) content: Option<String>,
+    pub(super) tool_calls: Option<Vec<ToolDelta>>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct ToolDelta {
+    index: u32,
+    id: Option<String>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    function: Option<FunctionDelta>,
+}
+
+#[derive(Default, Deserialize)]
+struct FunctionDelta {
+    name: Option<String>,
+    arguments: Option<String>,
+}
+
+impl TryFrom<ToolDelta> for crate::ToolCallDelta {
+    type Error = ModelError;
+
+    fn try_from(delta: ToolDelta) -> Result<Self, Self::Error> {
+        if delta.kind.as_deref().is_some_and(|kind| kind != "function") {
+            return Err(ModelError::InvalidStream);
+        }
+        let function = delta.function.unwrap_or_default();
+        Ok(Self {
+            index: delta.index,
+            id: delta.id,
+            name: function.name,
+            arguments: function.arguments,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct PromptDetails {
+    cached_tokens: Option<u64>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Usage {
+    prompt_tokens_details: Option<PromptDetails>,
+    cost: Option<Value>,
+    prompt_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
+    total_tokens: Option<u64>,
+}
+
+impl From<Usage> for TokenUsage {
+    fn from(usage: Usage) -> Self {
+        Self {
+            cached_input_tokens: usage.prompt_tokens_details.and_then(|d| d.cached_tokens),
+            cost_microusd: usage
+                .cost
+                .and_then(|v| v.as_f64())
+                .filter(|v| *v >= 0.0)
+                .map(|v| (v * 1_000_000.0).round() as u64),
+            input_tokens: usage.prompt_tokens,
+            output_tokens: usage.completion_tokens,
+            total_tokens: usage.total_tokens,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct ProviderError {
+    code: Option<Value>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+}
+
+impl ProviderError {
+    pub(super) fn kind(&self) -> ModelError {
+        for code in [
+            self.code.as_ref().and_then(Value::as_str),
+            self.kind.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            match code {
+                "context_length_exceeded" => return ModelError::ContextLengthExceeded,
+                "rate_limit_exceeded" => return ModelError::RateLimited,
+                "insufficient_quota" | "billing_hard_limit_reached" => {
+                    return ModelError::QuotaExceeded;
+                }
+                "invalid_api_key" | "authentication_error" => return ModelError::Authentication,
+                "invalid_request_error" => return ModelError::InvalidRequest,
+                _ => {}
+            }
+        }
+        ModelError::Provider
+    }
+}

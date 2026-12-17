@@ -1,0 +1,211 @@
+use std::{future::Future, io};
+
+use agentor_model::{
+    CancellationToken, FinishReason, ModelError, ModelProvider, ToolCall, ToolResult,
+};
+use agentor_protocol::Question;
+use tracing::Instrument;
+
+use crate::{Session, SessionError, SessionProgress};
+
+pub(crate) enum ModelStepEvent<'a> {
+    Text(&'a str),
+    Context(&'a crate::ContextReport),
+}
+
+/// Observations from a running turn, independent of the client's output format.
+pub enum TurnEvent<'a> {
+    TextDelta(&'a str),
+    ModelStepEnded,
+    ToolStarted(&'a ToolCall),
+    ToolFinished { call: &'a ToolCall, ok: bool },
+}
+
+pub enum ToolOutcome {
+    Result { content: String, ok: bool },
+    Question(Question),
+}
+
+/// Supplies tool execution and delivers progress. Tool failures that the model can
+/// act on are `ToolOutcome::Result`; an I/O error stops the turn.
+/// Cancellation may drop the invocation future. It does not undo effects the tool
+/// has already published, so callers must not blindly retry an interrupted call.
+pub trait TurnHost {
+    fn event(&mut self, event: TurnEvent<'_>) -> io::Result<()>;
+
+    /// Observe the estimate when a request starts and provider usage when it arrives.
+    fn context_report(&mut self, _report: crate::ContextReport) {}
+
+    fn invoke(&mut self, call: &ToolCall) -> impl Future<Output = io::Result<ToolOutcome>> + Send;
+
+    /// Invokes a single tool with exclusive access to session-local state. Hosts
+    /// with session tools must keep those calls out of read-only batches.
+    fn invoke_with_session(
+        &mut self,
+        _session: &mut Session,
+        call: &ToolCall,
+    ) -> impl Future<Output = io::Result<ToolOutcome>> + Send {
+        self.invoke(call)
+    }
+
+    /// A cooperative operation observes the turn's token and must finish cleanup before returning.
+    fn waits_for_cleanup(&self, _call: &ToolCall) -> bool {
+        false
+    }
+
+    /// Only independent read-only invocations may be dispatched in a batch.
+    fn can_batch(&self, _call: &ToolCall) -> bool {
+        false
+    }
+
+    fn tool_selection(&mut self) -> Option<Vec<String>> {
+        None
+    }
+
+    fn invoke_batch(
+        &mut self,
+        calls: &[ToolCall],
+    ) -> impl Future<Output = io::Result<Vec<ToolOutcome>>> + Send {
+        async move {
+            let _ = calls;
+            Err(io::Error::other("batch invocation unsupported"))
+        }
+    }
+}
+
+pub enum TurnOutcome {
+    Finished(FinishReason),
+    /// The call remains pending. Supply its answer to the session before advancing again.
+    NeedsInput {
+        call_id: String,
+        question: Question,
+    },
+}
+
+/// Drives an active session and retains request numbering across question pauses.
+/// The caller owns the session and decides whether to checkpoint or abort on exit.
+/// Use one instance per turn. After `NeedsInput`, submit the answer before calling
+/// `advance` again; an unanswered call is still pending in the session.
+#[derive(Default)]
+pub struct Turn {
+    requests: usize,
+}
+
+impl Turn {
+    pub async fn advance(
+        &mut self,
+        session: &mut Session,
+        provider: &dyn ModelProvider,
+        host: &mut impl TurnHost,
+        cancellation: &CancellationToken,
+    ) -> Result<TurnOutcome, SessionError> {
+        loop {
+            while let Some(call) = session.next_tool().cloned() {
+                check_cancellation(cancellation)?;
+                let batch: Vec<_> = session
+                    .pending_tools()
+                    .take(8)
+                    .take_while(|call| host.can_batch(call))
+                    .cloned()
+                    .collect();
+                if batch.len() > 1 {
+                    for call in &batch {
+                        host.event(TurnEvent::ToolStarted(call))?;
+                    }
+                    let outcomes = tokio::select! {
+                        biased;
+                        () = cancellation.cancelled() => return Err(ModelError::Cancelled.into()),
+                        result = host.invoke_batch(&batch) => result?,
+                    };
+                    check_cancellation(cancellation)?;
+                    if outcomes.len() != batch.len() {
+                        return Err(io::Error::other("invalid batch outcome count").into());
+                    }
+                    for (call, outcome) in batch.iter().zip(outcomes) {
+                        let ToolOutcome::Result { content, ok } = outcome else {
+                            return Err(
+                                io::Error::other("a batched read requested user input").into()
+                            );
+                        };
+                        host.event(TurnEvent::ToolFinished { call, ok })?;
+                        session.submit_result(ToolResult {
+                            tool_call_id: call.id.clone(),
+                            content,
+                        })?;
+                    }
+                    continue;
+                }
+                host.event(TurnEvent::ToolStarted(&call))?;
+                let batch = tracing::info_span!("tool_batch", request_index = self.requests);
+                let waits_for_cleanup = host.waits_for_cleanup(&call);
+                let outcome = tokio::select! {
+                    biased;
+                    () = cancellation.cancelled(), if !waits_for_cleanup => {
+                        batch.in_scope(|| tracing::info!(event = "tool_interrupted", tool_call_id = call.id, tool = call.name));
+                        return Err(ModelError::Cancelled.into());
+                    }
+                    outcome = host.invoke_with_session(session, &call).instrument(batch.clone()) => outcome?,
+                };
+                check_cancellation(cancellation)?;
+                match outcome {
+                    ToolOutcome::Question(question) => {
+                        return Ok(TurnOutcome::NeedsInput {
+                            call_id: call.id.clone(),
+                            question,
+                        });
+                    }
+                    ToolOutcome::Result { content, ok } => {
+                        host.event(TurnEvent::ToolFinished { call: &call, ok })?;
+                        check_cancellation(cancellation)?;
+                        session.submit_result(ToolResult {
+                            tool_call_id: call.id.clone(),
+                            content,
+                        })?;
+                        if let Some(selected) = host.tool_selection() {
+                            session.select_tools(selected);
+                        }
+                    }
+                }
+            }
+
+            check_cancellation(cancellation)?;
+            self.requests = self.requests.saturating_add(1);
+            let span = tracing::info_span!("model_step", request_index = self.requests);
+            let started = std::time::Instant::now();
+            let progress = tokio::select! {
+                biased;
+                () = cancellation.cancelled() => {
+                    span.in_scope(|| tracing::info!(event = "model_step_interrupted"));
+                    return Err(ModelError::Cancelled.into());
+                }
+                progress = session.step_observed(provider, cancellation.clone(), |event| {
+                    match event {
+                        ModelStepEvent::Text(text) => host.event(TurnEvent::TextDelta(text)),
+                        ModelStepEvent::Context(report) => { host.context_report(*report); Ok(()) }
+                    }
+                }).instrument(span.clone()) => progress,
+            };
+            span.in_scope(|| {
+                tracing::info!(
+                    event = "model_step_finished",
+                    ok = progress.is_ok(),
+                    elapsed_ms = started.elapsed().as_millis() as u64
+                )
+            });
+            host.event(TurnEvent::ModelStepEnded)?;
+            if !matches!(progress, Err(SessionError::Output(_))) {
+                check_cancellation(cancellation)?;
+            }
+            if let SessionProgress::Finished(reason) = progress? {
+                return Ok(TurnOutcome::Finished(reason));
+            }
+        }
+    }
+}
+
+fn check_cancellation(cancellation: &CancellationToken) -> Result<(), SessionError> {
+    if cancellation.is_cancelled() {
+        return Err(ModelError::Cancelled.into());
+    }
+    Ok(())
+}

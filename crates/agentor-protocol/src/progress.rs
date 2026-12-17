@@ -1,0 +1,49 @@
+//! Borrowed observations for synchronous in-process sinks. No tool payloads.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress<'a> {
+    TextDelta(&'a str),
+    ModelStepEnded,
+    ToolStarted {
+        id: &'a str,
+        name: &'a str,
+        arguments_json: &'a str,
+    },
+    ToolFinished {
+        id: &'a str,
+        name: &'a str,
+        ok: bool,
+    },
+    ToolSummary {
+        id: &'a str,
+        name: &'a str,
+        summary: ToolSummary<'a>,
+    },
+    HistoryFailure(&'a str),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolSummary<'a> {
+    Done,
+    Count {
+        count: usize,
+        unit: &'static str,
+    },
+    Changes {
+        files: usize,
+        lines: Option<(usize, usize)>,
+    },
+    Process {
+        id: Option<u64>,
+        elapsed_ms: u64,
+    },
+    File {
+        status: &'a str,
+        path: &'a str,
+    },
+    ProcessFailed {
+        status: &'a str,
+        exit_code: Option<i64>,
+    },
+    Error(&'a str),
+}

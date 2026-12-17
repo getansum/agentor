@@ -1,0 +1,790 @@
+mod catalog;
+mod commands;
+mod delegation;
+mod history;
+mod memory;
+
+#[cfg(test)]
+mod skill_tests;
+#[cfg(test)]
+mod tests;
+
+use std::{error::Error, io};
+
+use agentor_core::{
+    DeletionPolicy, PermissionAction, PermissionDecision, PermissionMode, PermissionPolicy,
+    Session, WorkspaceTrust,
+};
+use agentor_model::ToolCall;
+use agentor_protocol::Question;
+use agentor_tools::Workspace;
+use agentor_tools::builtin::rust_source::WorkspaceSymbols;
+use agentor_tools::builtin::{self, Access, FileMutation, Outcome, State, Tool, git, mcp, symbols};
+use serde_json::{Value, json};
+
+use crate::agents::AgentMailbox;
+use crate::git_summary::{GitSummaryError, checked_repository};
+use crate::permissions::PermissionRequests;
+
+pub use agentor_tools::builtin::{Editing, ParseAnswerError, parse_answer};
+pub use catalog::SetPermissionModeError;
+pub(crate) use catalog::configure_catalog;
+use catalog::{Extensions, install_catalog, session_definitions};
+#[cfg(any(test, feature = "test-support"))]
+pub use catalog::{definitions, definitions_for};
+pub use history::{HistoryDispatchError, HistoryRecording};
+
+/// A model-facing tool result or a question that needs a host response.
+pub enum ToolOutput {
+    Data(Value),
+    Question(Question),
+}
+
+enum Dispatched {
+    Output(ToolOutput),
+    Mutation(FileMutation),
+    Batch(Vec<FileMutation>, Value),
+}
+
+impl Dispatched {
+    fn into_output(self) -> ToolOutput {
+        match self {
+            Self::Output(output) => output,
+            Self::Mutation(change) => ToolOutput::Data(change.into_output()),
+            Self::Batch(_, status) => ToolOutput::Data(status),
+        }
+    }
+}
+
+/// Read-only project access with deletion denied and no trust decision.
+pub fn read_only_policy() -> PermissionPolicy {
+    PermissionPolicy::new(
+        PermissionMode::ReadOnly,
+        DeletionPolicy::Deny,
+        WorkspaceTrust::Undecided,
+    )
+}
+
+/// Per-turn dispatcher. Snapshot IDs are valid only in this instance.
+pub struct Dispatcher {
+    local_only: bool,
+    coding_worker: bool,
+    workspace: Workspace,
+    symbols: WorkspaceSymbols,
+    policy: PermissionPolicy,
+    editing: Editing,
+    builtins: State,
+    mailbox: Option<AgentMailbox>,
+    memory: Option<crate::memory::LocalMemory>,
+    mcp: Option<agentor_mcp::McpClient>,
+    lsp: Option<agentor_index::LanguageServer>,
+    delegation: Option<crate::coordination::ModelDelegation>,
+    embeddings: Option<(
+        agentor_model::HttpEmbeddings,
+        Option<agentor_storage::EmbeddingCache>,
+    )>,
+    history_enabled: bool,
+    permissions: Option<PermissionRequests>,
+    cancellation: agentor_model::CancellationToken,
+    processes: commands::Processes,
+    external_actions: Option<crate::journal::ExternalActions>,
+    selected_tools: Option<Vec<String>>,
+}
+
+impl Dispatcher {
+    pub(crate) fn process_registry(&self) -> crate::tasks::ProcessRegistry {
+        self.processes.tasks.clone()
+    }
+
+    pub(crate) fn on_process(
+        &mut self,
+        register: impl Fn(crate::tasks::ProcessTask, String) + Send + Sync + 'static,
+    ) {
+        self.processes.registered = Some(Box::new(register));
+    }
+
+    pub(crate) fn set_external_actions(&mut self, scope: Option<crate::journal::ExternalActions>) {
+        self.processes.set_external_actions(scope.clone());
+        self.external_actions = scope;
+    }
+
+    pub(crate) fn external_actions(&self) -> Option<&crate::journal::ExternalActions> {
+        self.external_actions.as_ref()
+    }
+
+    pub(crate) fn update_action_goal(&mut self, goal: &crate::goal::GoalSnapshot) {
+        if let Some(mut scope) = self.external_actions.clone() {
+            scope.set_goal(goal.id, goal.revision);
+            self.set_external_actions(Some(scope));
+        }
+    }
+    pub fn new(workspace: &Workspace, policy: PermissionPolicy) -> Self {
+        let symbols = WorkspaceSymbols::open(workspace);
+        Self::with_symbols(workspace, policy, symbols)
+    }
+
+    fn with_symbols(
+        workspace: &Workspace,
+        policy: PermissionPolicy,
+        symbols: WorkspaceSymbols,
+    ) -> Self {
+        Self {
+            local_only: false,
+            coding_worker: false,
+            workspace: workspace.clone(),
+            symbols,
+            policy,
+            editing: Editing::default(),
+            builtins: State::default(),
+            mailbox: None,
+            memory: None,
+            mcp: None,
+            lsp: None,
+            delegation: None,
+            embeddings: None,
+            history_enabled: false,
+            permissions: None,
+            cancellation: agentor_model::CancellationToken::new(),
+            processes: commands::Processes::default(),
+            external_actions: None,
+            selected_tools: None,
+        }
+    }
+
+    pub fn with_editing(mut self, editing: Editing) -> Self {
+        self.editing = editing;
+        self
+    }
+
+    pub(crate) fn local_only(mut self) -> Self {
+        self.local_only = true;
+        if !self.coding_worker {
+            self.policy = self.policy.with_mode(PermissionMode::ReadOnly);
+        }
+        self
+    }
+
+    pub(crate) fn for_coding_worker(mut self) -> Self {
+        self.coding_worker = true;
+        self
+    }
+
+    pub(crate) fn is_local_only(&self) -> bool {
+        self.local_only
+    }
+
+    pub(crate) fn attach_mailbox(
+        &mut self,
+        session: &mut Session,
+        mailbox: AgentMailbox,
+    ) -> Result<(), SetPermissionModeError> {
+        install_catalog(
+            session,
+            self.policy,
+            self.editing.format,
+            Extensions {
+                mailbox: true,
+                ..self.extensions()
+            },
+        )?;
+        self.mailbox = Some(mailbox);
+        Ok(())
+    }
+
+    pub(crate) fn set_permission_mode(
+        &mut self,
+        session: &mut Session,
+        mode: PermissionMode,
+    ) -> Result<(), SetPermissionModeError> {
+        if self.local_only && mode != self.policy.mode() {
+            return Err(SetPermissionModeError::LocalOnly);
+        }
+        let updated = self.policy.with_mode(mode);
+        install_catalog(session, updated, self.editing.format, self.extensions())?;
+        tracing::info!(event = "permission_mode_changed", previous = ?self.policy.mode(), current = ?mode);
+        let lowered = mode == PermissionMode::ReadOnly
+            || self.policy.mode() == PermissionMode::Bypass && mode == PermissionMode::ReadWrite;
+        self.policy = updated;
+        if lowered {
+            self.processes.stop_all();
+        }
+        if mode == PermissionMode::ReadOnly {
+            if let Some(mcp) = &mut self.mcp {
+                mcp.disconnect();
+            }
+            if let Some(lsp) = &mut self.lsp {
+                lsp.disconnect();
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn remember_decisions(&self, reply: Option<&str>) {
+        if !self.local_only
+            && self.policy.workspace_trust() != agentor_core::WorkspaceTrust::Untrusted
+            && let (Some(memory), Some(text)) = (&self.memory, reply)
+        {
+            memory.remember_decisions(text);
+        }
+    }
+
+    pub(crate) fn attach_memory(
+        &mut self,
+        session: &mut Session,
+        memory: crate::memory::LocalMemory,
+    ) -> Result<(), SetPermissionModeError> {
+        install_catalog(
+            session,
+            self.policy,
+            self.editing.format,
+            Extensions {
+                memory: true,
+                ..self.extensions()
+            },
+        )?;
+        self.memory = Some(memory);
+        Ok(())
+    }
+
+    pub(crate) fn attach_mcp(
+        &mut self,
+        session: &mut Session,
+        config: agentor_mcp::McpConfig,
+    ) -> Result<(), SetPermissionModeError> {
+        install_catalog(
+            session,
+            self.policy,
+            self.editing.format,
+            Extensions {
+                mcp: true,
+                ..self.extensions()
+            },
+        )?;
+        self.mcp = Some(agentor_mcp::McpClient::new(self.workspace.root(), config));
+        Ok(())
+    }
+
+    pub(crate) fn attach_lsp(
+        &mut self,
+        session: &mut Session,
+        lsp: agentor_index::LanguageServer,
+    ) -> Result<(), SetPermissionModeError> {
+        install_catalog(
+            session,
+            self.policy,
+            self.editing.format,
+            Extensions {
+                lsp: true,
+                ..self.extensions()
+            },
+        )?;
+        self.lsp = Some(lsp);
+        Ok(())
+    }
+
+    pub(crate) fn delegation(&self) -> Option<&crate::coordination::ModelDelegation> {
+        self.delegation.as_ref()
+    }
+
+    pub(crate) fn attach_delegation(
+        &mut self,
+        session: &mut Session,
+        mailbox: Option<AgentMailbox>,
+        delegation: crate::coordination::ModelDelegation,
+    ) -> Result<(), SetPermissionModeError> {
+        install_catalog(
+            session,
+            self.policy,
+            self.editing.format,
+            Extensions {
+                mailbox: true,
+                delegation: true,
+                automatic_delegation: delegation.is_automatic(),
+                ..self.extensions()
+            },
+        )?;
+        self.mailbox = mailbox;
+        self.delegation = Some(delegation);
+        Ok(())
+    }
+
+    pub(crate) fn attach_embeddings(
+        &mut self,
+        session: &mut Session,
+        embeddings: agentor_model::HttpEmbeddings,
+        cache: Option<agentor_storage::EmbeddingCache>,
+    ) -> Result<(), SetPermissionModeError> {
+        install_catalog(
+            session,
+            self.policy,
+            self.editing.format,
+            Extensions {
+                embeddings: true,
+                ..self.extensions()
+            },
+        )?;
+        self.embeddings = Some((embeddings, cache));
+        Ok(())
+    }
+
+    pub(crate) fn enable_history(
+        &mut self,
+        session: &mut Session,
+    ) -> Result<(), SetPermissionModeError> {
+        install_catalog(
+            session,
+            self.policy,
+            self.editing.format,
+            Extensions {
+                history: true,
+                ..self.extensions()
+            },
+        )?;
+        self.history_enabled = true;
+        Ok(())
+    }
+
+    pub(crate) fn history_tool(
+        &self,
+        history: &mut crate::file_history::FileHistory,
+        call: &ToolCall,
+    ) -> Result<Option<ToolOutput>, HistoryDispatchError> {
+        if !builtin::history::Request::handles(&call.name) {
+            return Ok(None);
+        }
+        let request =
+            builtin::history::Request::parse(&call.name, Value::Object(call.arguments.clone()))
+                .map_err(|error| HistoryDispatchError::BeforePublication(Box::new(error)))?;
+        history::invoke(history, &self.workspace, self.policy, request)
+            .map(|value| Some(ToolOutput::Data(value)))
+            .map_err(HistoryDispatchError::BeforePublication)
+    }
+
+    fn extensions(&self) -> Extensions {
+        Extensions {
+            local_only: self.local_only,
+            mailbox: self.mailbox.is_some() || self.delegation.is_some(),
+            memory: self.memory.is_some(),
+            mcp: self.mcp.is_some(),
+            lsp: self.lsp.is_some(),
+            delegation: self.delegation.is_some(),
+            automatic_delegation: self
+                .delegation
+                .as_ref()
+                .is_some_and(crate::coordination::ModelDelegation::is_automatic),
+            embeddings: self.embeddings.is_some(),
+            history: self.history_enabled,
+        }
+    }
+
+    pub(crate) fn policy(&self) -> PermissionPolicy {
+        self.policy
+    }
+
+    pub(crate) fn read_only_fork(&self) -> Self {
+        let mut fork =
+            Self::with_symbols(&self.workspace, read_only_policy(), self.symbols.clone());
+        fork.local_only = self.local_only;
+        fork
+    }
+
+    pub(crate) fn invoke_inspection(&mut self, call: &ToolCall) -> Result<Value, Box<dyn Error>> {
+        let args = Value::Object(call.arguments.clone());
+        match Tool::from_name(&call.name) {
+            Some(tool) => self
+                .builtins
+                .inspect(&self.workspace, tool, args, self.editing.format),
+            None => inspect_symbols(&self.symbols, &call.name, args),
+        }
+    }
+
+    pub(crate) fn reset_turn(&mut self) {
+        self.builtins.reset_turn();
+    }
+
+    pub(crate) fn attach_permissions(&mut self, permissions: PermissionRequests) {
+        self.permissions = Some(permissions);
+    }
+
+    pub(crate) fn scope_permissions(
+        &mut self,
+        instance: agentor_protocol::SessionInstanceId,
+        command: agentor_protocol::CommandId,
+    ) {
+        self.permissions = self
+            .permissions
+            .as_ref()
+            .map(|permissions| permissions.for_turn(instance, command));
+    }
+
+    pub(crate) fn set_cancellation(&mut self, token: &agentor_model::CancellationToken) {
+        self.cancellation = token.clone();
+    }
+
+    pub(crate) fn take_selected_tools(&mut self) -> Option<Vec<String>> {
+        self.selected_tools.take()
+    }
+
+    pub(crate) fn artifacts(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.builtins.artifacts()
+    }
+
+    #[cfg(test)]
+    pub async fn invoke(&mut self, call: &ToolCall) -> Result<ToolOutput, Box<dyn Error>> {
+        self.dispatch(call).await.map(Dispatched::into_output)
+    }
+
+    /// Opts one call into file history. The caller supplies a change-set ID unique across
+    /// workspaces and must associate the history workspace ID with this working tree.
+    /// File publication, blob storage, and journal append are separate operations. A journal
+    /// failure does not undo publication or make it safe to repeat the file operation.
+    #[cfg(test)]
+    pub async fn invoke_with_history(
+        &mut self,
+        call: &ToolCall,
+        recording: HistoryRecording<'_>,
+    ) -> Result<ToolOutput, HistoryDispatchError> {
+        self.invoke_observed(call, Some(recording), |_| {}).await
+    }
+
+    pub(crate) async fn invoke_observed(
+        &mut self,
+        call: &ToolCall,
+        recording: Option<HistoryRecording<'_>>,
+        mut observe: impl FnMut(&mut [FileMutation]),
+    ) -> Result<ToolOutput, HistoryDispatchError> {
+        let mut result = self
+            .dispatch(call)
+            .await
+            .map_err(HistoryDispatchError::BeforePublication)?;
+        match &mut result {
+            Dispatched::Mutation(change) => {
+                let changes = std::slice::from_mut(change);
+                observe(changes);
+                if let Some(recording) = recording {
+                    recording.record(changes)?;
+                }
+            }
+            Dispatched::Batch(changes, status) => {
+                observe(changes);
+                if let Some(recording) = recording
+                    && let Err(error) = recording.record(changes)
+                {
+                    status["history_error"] = json!(error.to_string());
+                    status["retry_safe"] = json!(false);
+                }
+            }
+            Dispatched::Output(_) => (),
+        }
+        Ok(result.into_output())
+    }
+
+    async fn dispatch(&mut self, call: &ToolCall) -> Result<Dispatched, Box<dyn Error>> {
+        if self.mailbox.is_none()
+            && (call.name == "agent_start" || call.name.starts_with("team_"))
+            && let Some(delegation) = &self.delegation
+            && delegation.is_automatic()
+        {
+            let team = delegation
+                .coordination()?
+                .team()
+                .for_automatic_delegation()?;
+            self.mailbox = Some(AgentMailbox::coordinator(team));
+        }
+        if let Some(tool) = Tool::from_name(&call.name) {
+            return Box::pin(self.dispatch_builtin(tool, call)).await;
+        }
+        if call.name == "semantic_search" {
+            authorize(self.policy, PermissionAction::ReadProject)?;
+            let (provider, cache) = self.embeddings.as_mut().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "no embeddings endpoint configured")
+            })?;
+            let data = Box::pin(builtin::semantic_search(
+                provider,
+                cache.as_mut(),
+                self.workspace.clone(),
+                Value::Object(call.arguments.clone()),
+            ))
+            .await?;
+            return Ok(Dispatched::Output(ToolOutput::Data(data)));
+        }
+        if let Some(delegation) = &self.delegation
+            && builtin::delegation::handles(&call.name)
+        {
+            let data = Box::pin(delegation::invoke(
+                delegation,
+                &self.workspace,
+                &self.cancellation,
+                self.policy,
+                self.permissions.as_ref(),
+                builtin::delegation::Request::parse(
+                    &call.name,
+                    Value::Object(call.arguments.clone()),
+                )?,
+                self.external_actions
+                    .as_ref()
+                    .map(|scope| (scope, call.id.as_str())),
+            ))
+            .await?;
+            return Ok(Dispatched::Output(ToolOutput::Data(data)));
+        }
+        if matches!(
+            call.name.as_str(),
+            "definitions" | "references" | "diagnostics" | "rename_symbol" | "apply_rename_symbol"
+        ) {
+            authorize(self.policy, PermissionAction::ActivateExecutableSettings)?;
+            let server = self.lsp.as_mut().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "no language server configured for this session",
+                )
+            })?;
+            if call.name == "apply_rename_symbol" {
+                authorize(self.policy, PermissionAction::WriteProject)?;
+                let outcome = Box::pin(self.builtins.apply_rename(
+                    server,
+                    &self.workspace,
+                    call.arguments.clone(),
+                ))
+                .await?;
+                return Ok(self.accept_outcome(outcome));
+            }
+            let data = Box::pin(builtin::language_server(
+                server,
+                &self.workspace,
+                &call.name,
+                Value::Object(call.arguments.clone()),
+            ))
+            .await?;
+            return Ok(Dispatched::Output(ToolOutput::Data(data)));
+        }
+        if builtin::commands::Process::handles(&call.name) {
+            if !commands::available(self.policy) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "process tools are unavailable in read-only mode",
+                )
+                .into());
+            }
+            let request = builtin::commands::Process::parse(
+                &call.name,
+                Value::Object(call.arguments.clone()),
+            )?;
+            let data = self.processes.query(request).await?;
+            return Ok(Dispatched::Output(ToolOutput::Data(data)));
+        }
+        if let Some(client) = &mut self.mcp
+            && mcp::handles(&call.name)
+        {
+            if !mcp_available(self.policy) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "MCP requires a trusted workspace and a writable session",
+                )
+                .into());
+            }
+            let needs_approval = self.policy.mode() == PermissionMode::ReadWrite;
+            let permissions = self.permissions.as_ref();
+            let cancellation = &self.cancellation;
+            let data = Box::pin(mcp::invoke(
+                client,
+                &call.name,
+                Value::Object(call.arguments.clone()),
+                move |server, tool, arguments| {
+                    let preview = needs_approval.then(|| serde_json::to_string(arguments));
+                    async move {
+                        if let Some(preview) = preview {
+                            let permissions = permissions.ok_or_else(|| {
+                                io::Error::new(
+                                    io::ErrorKind::PermissionDenied,
+                                    "this host cannot approve MCP calls",
+                                )
+                            })?;
+                            permissions
+                                .confirm_mcp_tool(server, tool, preview?, cancellation)
+                                .await?;
+                        }
+                        Ok(())
+                    }
+                },
+            ))
+            .await?;
+            return Ok(Dispatched::Output(ToolOutput::Data(data)));
+        }
+        if let Some(memory) = &self.memory
+            && builtin::memory::Request::handles(&call.name)
+        {
+            let request =
+                builtin::memory::Request::parse(&call.name, Value::Object(call.arguments.clone()))?;
+            let data = memory::invoke(memory, request)?;
+            return Ok(Dispatched::Output(ToolOutput::Data(data)));
+        }
+        if let Some(permissions) = &self.permissions
+            && matches!(call.name.as_str(), "exec" | "shell")
+        {
+            if self.coding_worker
+                && ["background", "pty"]
+                    .iter()
+                    .any(|key| call.arguments.get(*key).and_then(Value::as_bool) == Some(true))
+            {
+                return Err(io::Error::other(
+                    "implementation workers must run checks in the foreground",
+                )
+                .into());
+            }
+            let data = Box::pin(self.processes.invoke(
+                call,
+                self.workspace.root(),
+                self.policy,
+                permissions,
+                self.cancellation.clone(),
+            ))
+            .await?;
+            return Ok(Dispatched::Output(ToolOutput::Data(data)));
+        }
+        if self.coding_worker && matches!(call.name.as_str(), "team_claim" | "team_finish") {
+            return Err(
+                io::Error::other("only the coordinator can accept implementation work").into(),
+            );
+        }
+        if let Some(mailbox) = &self.mailbox
+            && let Some(data) = mailbox.invoke_tool(call)?
+        {
+            return Ok(Dispatched::Output(ToolOutput::Data(data)));
+        }
+        let args = Value::Object(call.arguments.clone());
+        let result = match call.name.as_str() {
+            "symbols" | "project_map" => {
+                authorize(self.policy, PermissionAction::ReadProject)?;
+                inspect_symbols(&self.symbols, &call.name, args)?
+            }
+            name if git::handles(name) => {
+                authorize(self.policy, PermissionAction::ActivateExecutableSettings)?;
+                let root = self.workspace.root().to_path_buf();
+                git::invoke(
+                    move || {
+                        let trust = WorkspaceTrust::Trusted;
+                        checked_repository(&root, trust, GitSummaryError::TrustRequired { trust })
+                    },
+                    name,
+                    args,
+                )
+                .await?
+            }
+            _ => {
+                tracing::warn!(event = "unknown_tool");
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown tool").into());
+            }
+        };
+        Ok(Dispatched::Output(ToolOutput::Data(result)))
+    }
+
+    async fn dispatch_builtin(
+        &mut self,
+        tool: Tool,
+        call: &ToolCall,
+    ) -> Result<Dispatched, Box<dyn Error>> {
+        if !builtin_available(tool, self.local_only) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "external web tools are unavailable in local-only sessions",
+            )
+            .into());
+        }
+        match tool.access() {
+            Access::Read => authorize(self.policy, PermissionAction::ReadProject)?,
+            Access::Write => authorize(self.policy, PermissionAction::WriteProject)?,
+            Access::Delete
+                if matches!(
+                    self.policy.evaluate(PermissionAction::DeleteProject),
+                    PermissionDecision::RequireConfirmation(_)
+                ) =>
+            {
+                let permissions = self.permissions.as_ref().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "this host cannot approve file deletion",
+                    )
+                })?;
+                let path = self
+                    .builtins
+                    .deletion_target(&self.workspace, &call.arguments)?;
+                permissions
+                    .confirm_file_deletion(
+                        self.workspace.root().to_path_buf(),
+                        path,
+                        &self.cancellation,
+                    )
+                    .await?;
+            }
+            Access::Delete => authorize(self.policy, PermissionAction::DeleteProject)?,
+            Access::Question => (),
+        }
+        let policy = self.policy;
+        let editing = self.editing;
+        let extensions = self.extensions();
+        let outcome = self
+            .builtins
+            .invoke(
+                &self.workspace,
+                tool,
+                Value::Object(call.arguments.clone()),
+                editing,
+                allows(policy, PermissionAction::WriteProject),
+                || session_definitions(policy, editing.format, extensions),
+            )
+            .await?;
+        Ok(self.accept_outcome(outcome))
+    }
+
+    fn accept_outcome(&mut self, outcome: Outcome) -> Dispatched {
+        match outcome {
+            Outcome::Data(data) => Dispatched::Output(ToolOutput::Data(data)),
+            Outcome::Question(question) => Dispatched::Output(ToolOutput::Question(question)),
+            Outcome::Mutation(change) => Dispatched::Mutation(change),
+            Outcome::Batch(changes, status) => Dispatched::Batch(changes, status),
+            Outcome::SelectedTools { data, names } => {
+                self.selected_tools = Some(names);
+                Dispatched::Output(ToolOutput::Data(data))
+            }
+        }
+    }
+}
+
+fn builtin_available(tool: Tool, local_only: bool) -> bool {
+    !local_only || !tool.uses_external_web()
+}
+
+fn allows(policy: PermissionPolicy, action: PermissionAction) -> bool {
+    policy.evaluate(action) == PermissionDecision::Allow
+}
+
+fn mcp_available(policy: PermissionPolicy) -> bool {
+    policy.mode() != PermissionMode::ReadOnly
+        && allows(policy, PermissionAction::ActivateExecutableSettings)
+}
+
+fn authorize(policy: PermissionPolicy, action: PermissionAction) -> io::Result<()> {
+    match policy.evaluate(action) {
+        PermissionDecision::Allow => Ok(()),
+        decision => {
+            tracing::warn!(event = "permission_denied", ?action, ?decision, mode = ?policy.mode());
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("permission denied for {action:?}: {decision:?}"),
+            ))
+        }
+    }
+}
+
+fn inspect_symbols(
+    index: &WorkspaceSymbols,
+    name: &str,
+    args: Value,
+) -> Result<Value, Box<dyn Error>> {
+    match name {
+        "symbols" => symbols::find(index, args),
+        "project_map" => symbols::project_map(index, args),
+        _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown tool").into()),
+    }
+}

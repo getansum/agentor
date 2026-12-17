@@ -1,0 +1,1157 @@
+use std::{error::Error, fs, io, path::Path, process::Command, time::Duration};
+
+use agentor_agents::{
+    AgentInstanceId, AgentProfileId, Member, Team, TeamError, TeamId, WorkItemId, WorkItemSpec,
+};
+use agentor_protocol::FinishReason;
+use agentor_runtime::{
+    BootstrapOptions, CancellationToken, DeletionPolicy, PermissionMode, PermissionPolicy,
+    RuntimeError, SessionId, SnapshotPath, Workspace, WorkspaceTrust,
+    file_history::{FileHistory, HistoryMutation, Reversal},
+    isolated::{
+        IsolatedOptions, IsolatedRunError, IsolatedTurnError, IsolatedWorkItemRun,
+        WorkItemRunError, WorkItemSelection, run_isolated, run_work_item,
+    },
+    snapshot_preview::{
+        SnapshotApplyError, SnapshotTransferMode, history::SnapshotApplyWithHistoryError,
+    },
+};
+use agentor_storage::{HistoryWorkspaceId, SessionEntry, SessionPayload, SessionStore};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+    time::timeout,
+};
+
+#[tokio::test]
+async fn interactive_delegation_publishes_worker_edits_without_git_commands()
+-> Result<(), Box<dyn Error>> {
+    verify_interactive_delegation(true).await
+}
+
+#[tokio::test]
+async fn interactive_delegation_publishes_without_a_git_repository() -> Result<(), Box<dyn Error>> {
+    verify_interactive_delegation(false).await
+}
+
+async fn verify_interactive_delegation(in_git: bool) -> Result<(), Box<dyn Error>> {
+    use agentor_runtime::{application::SessionServices, interactive::InteractiveSessions};
+    let fixture = Fixture::with_repository(in_git).await?;
+    let options = fixture.options()?.source;
+    let (interactive, view) = InteractiveSessions::open(
+        options,
+        SessionServices::default(),
+        Some(PermissionMode::Bypass),
+    )?;
+    let run = view.session.send_message("Coordinate this change".into())?;
+    let model = async {
+        let (stream, _) = accept(&fixture.listener).await?;
+        tool(
+            stream,
+            "team_add",
+            json!({"id":"body","expected_result":"Edit body"}),
+        )
+        .await?;
+        let (stream, reply) = accept(&fixture.listener).await?;
+        assert_eq!(tool_result(&reply)?["status"], "added");
+        tool(
+            stream,
+            "agent_start",
+            json!({"id":"editor-1","prompt":"Edit body","item":"body","paths":["file"]}),
+        )
+        .await?;
+        let (owner, worker) = started(&fixture.listener).await?;
+        assert_eq!(tool_result(&owner.1)?["status"], "started");
+        tool(
+            owner.0,
+            "team_add",
+            json!({"id":"footer","expected_result":"Edit footer"}),
+        )
+        .await?;
+        let (stream, reply) = accept(&fixture.listener).await?;
+        assert_eq!(tool_result(&reply)?["status"], "added");
+        tool(
+            stream,
+            "agent_start",
+            json!({"id":"editor-2","prompt":"Edit footer","item":"footer","paths":["file"]}),
+        )
+        .await?;
+        let (owner, other) = started(&fixture.listener).await?;
+        let (worker, reply) = fixture.edit(worker.0, "old body", "agent body").await?;
+        assert_eq!(tool_result(&reply)?["status"], "edited");
+        let (other, reply) = fixture.edit(other.0, "old footer", "agent footer").await?;
+        assert_eq!(tool_result(&reply)?["status"], "edited");
+        fs::write(
+            fixture.source().join("file"),
+            INITIAL.replace("working header", "IDE header"),
+        )?;
+        tool(owner.0, "agent_wait", json!({"id":"editor-1"})).await?;
+        complete(worker, "stop").await?;
+        let (stream, reply) = accept(&fixture.listener).await?;
+        assert_eq!(tool_result(&reply)?["work"]["ready"], true);
+        tool(stream, "agent_publish", json!({"id":"editor-1"})).await?;
+        let (stream, reply) = accept(&fixture.listener).await?;
+        assert!(
+            tool_result(&reply)?["work"]["change_set"].is_string(),
+            "{reply}"
+        );
+        tool(stream, "agent_wait", json!({"id":"editor-2"})).await?;
+        complete(other, "stop").await?;
+        let (stream, reply) = accept(&fixture.listener).await?;
+        assert_eq!(tool_result(&reply)?["work"]["ready"], true);
+        let file = fixture.source().join("file");
+        let before = fs::read_to_string(&file)?;
+        let overlapping = before.replace("old footer", "IDE footer");
+        fs::write(&file, &overlapping)?;
+        tool(stream, "agent_publish", json!({"id":"editor-2"})).await?;
+        let (stream, reply) = accept(&fixture.listener).await?;
+        assert!(
+            tool_result(&reply)?["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("conflict")),
+            "{reply}"
+        );
+        assert_eq!(fs::read_to_string(&file)?, overlapping);
+        fs::write(&file, before)?;
+        tool(stream, "agent_publish", json!({"id":"editor-2"})).await?;
+        let (stream, reply) = accept(&fixture.listener).await?;
+        assert!(
+            tool_result(&reply)?["work"]["change_set"].is_string(),
+            "{reply}"
+        );
+        tool(stream, "agent_accept", json!({"id":"editor-1"})).await?;
+        let (stream, reply) = accept(&fixture.listener).await?;
+        assert!(tool_result(&reply)?["error"].is_string());
+        tool(stream, "shell", json!({"script":"exit 0"})).await?;
+        let (mut stream, reply) = accept(&fixture.listener).await?;
+        assert_eq!(tool_result(&reply)?["exit_code"], 0, "{reply}");
+        for id in ["editor-1", "editor-2"] {
+            tool(stream, "agent_accept", json!({"id":id})).await?;
+            let (next, reply) = accept(&fixture.listener).await?;
+            assert_eq!(tool_result(&reply)?["published"], true, "{reply}");
+            stream = next;
+        }
+        complete(stream, "stop").await
+    };
+    let (outcome, model) = timeout(Duration::from_secs(20), async {
+        tokio::join!(run.wait(), model)
+    })
+    .await?;
+    model?;
+    outcome?;
+    assert_eq!(
+        fs::read_to_string(fixture.source().join("file"))?,
+        EDITED
+            .replace("working header", "IDE header")
+            .replace("old footer", "agent footer")
+    );
+    if in_git {
+        assert_eq!(
+            fs::read(fixture.source().join(".git/index"))?,
+            fixture.index
+        );
+    } else {
+        assert!(!fixture.source().join(".git").exists());
+    }
+    let local = fixture.source().join(".agentor/local");
+    let saved = agentor_runtime::saved_sessions::SavedSessions::new(
+        fixture.source(),
+        local.join("sessions.sqlite3"),
+    )?;
+    let first = saved
+        .external_actions(&interactive.current().id)?
+        .into_iter()
+        .find_map(|action| action.publication.filter(|p| p.work_item == "body"))
+        .ok_or("missing body publication")?;
+    let mut history = FileHistory::open(
+        local.join("history.sqlite3"),
+        local.join("versions.sqlite3"),
+        HistoryWorkspaceId::new("project")?,
+    )?;
+    assert!(matches!(
+        history.reverse(
+            Reversal::Undo,
+            &view.workspace,
+            fixture.options()?.source.policy,
+            agentor_storage::ChangeSetId::new(first.change_set)?,
+            &fixture.paths[0]
+        )?,
+        HistoryMutation::Applied(_)
+    ));
+    assert_eq!(
+        fs::read_to_string(fixture.source().join("file"))?,
+        INITIAL
+            .replace("working header", "IDE header")
+            .replace("old footer", "agent footer")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_implementation_worker_cannot_publish() -> Result<(), Box<dyn Error>> {
+    use agentor_runtime::{application::SessionServices, interactive::InteractiveSessions};
+    let fixture = Fixture::new().await?;
+    let (_interactive, view) = InteractiveSessions::open(
+        fixture.options()?.source,
+        SessionServices::default(),
+        Some(PermissionMode::ReadWrite),
+    )?;
+    let run = view.session.send_message("Delegate one edit".into())?;
+    let model = async {
+        let (stream, _) = accept(&fixture.listener).await?;
+        tool(
+            stream,
+            "team_add",
+            json!({"id":"body","expected_result":"Edit body"}),
+        )
+        .await?;
+        let (stream, reply) = accept(&fixture.listener).await?;
+        assert_eq!(tool_result(&reply)?["status"], "added");
+        tool(
+            stream,
+            "agent_start",
+            json!({"id":"editor","prompt":"Edit body","item":"body","paths":["file"]}),
+        )
+        .await?;
+        let (owner, worker) = started(&fixture.listener).await?;
+        let (worker, reply) = fixture.edit(worker.0, "old body", "agent body").await?;
+        assert_eq!(tool_result(&reply)?["status"], "edited");
+        view.session
+            .coordination()
+            .cancel(&AgentInstanceId("editor".into()))
+            .await
+            .map_err(io::Error::other)?;
+        drop(worker);
+        tool(owner.0, "agent_publish", json!({"id":"editor"})).await?;
+        let (stream, reply) = accept(&fixture.listener).await?;
+        assert!(
+            tool_result(&reply)?["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("no publishable")),
+            "{reply}"
+        );
+        tool(stream, "team_rework", json!({"id":"editor","item":"body"})).await?;
+        let (stream, reply) = accept(&fixture.listener).await?;
+        assert_eq!(tool_result(&reply)?["status"], "ready", "{reply}");
+        tool(
+            stream,
+            "agent_start",
+            json!({"id":"replacement","prompt":"Rework body","item":"body","paths":["file"]}),
+        )
+        .await?;
+        let (owner, worker) = started(&fixture.listener).await?;
+        let (worker, reply) = fixture.edit(worker.0, "old body", "agent body").await?;
+        assert_eq!(tool_result(&reply)?["status"], "edited");
+        tool(owner.0, "agent_wait", json!({"id":"replacement"})).await?;
+        complete(worker, "stop").await?;
+        let (stream, _) = accept(&fixture.listener).await?;
+        tool(stream, "agent_publish", json!({"id":"replacement"})).await?;
+        let (stream, reply) = accept(&fixture.listener).await?;
+        assert!(
+            tool_result(&reply)?["work"]["change_set"].is_string(),
+            "{reply}"
+        );
+        complete(stream, "stop").await
+    };
+    let (outcome, model) = timeout(Duration::from_secs(20), async {
+        tokio::join!(run.wait(), model)
+    })
+    .await?;
+    model?;
+    outcome?;
+    assert_eq!(fs::read_to_string(fixture.source().join("file"))?, EDITED);
+    Ok(())
+}
+
+#[tokio::test]
+async fn normally_completed_work_can_publish_after_reopening_the_dialogue()
+-> Result<(), Box<dyn Error>> {
+    use agentor_runtime::{application::SessionServices, interactive::InteractiveSessions};
+    let fixture = Fixture::new().await?;
+    let open = || {
+        InteractiveSessions::open(
+            fixture.options()?.source,
+            SessionServices::default(),
+            Some(PermissionMode::ReadWrite),
+        )
+    };
+    let (interactive, view) = open()?;
+    let number = interactive.current().number;
+    let run = view.session.send_message("Delegate body".into())?;
+    let model = async {
+        let (stream, _) = accept(&fixture.listener).await?;
+        tool(
+            stream,
+            "team_add",
+            json!({"id":"body","expected_result":"Edit body"}),
+        )
+        .await?;
+        let (stream, _) = accept(&fixture.listener).await?;
+        tool(
+            stream,
+            "agent_start",
+            json!({"id":"editor","prompt":"Edit body","item":"body","paths":["file"]}),
+        )
+        .await?;
+        let (owner, worker) = started(&fixture.listener).await?;
+        let checkout = tool_result(&owner.1)?["work"]["checkout"]
+            .as_str()
+            .ok_or_else(|| io::Error::other("missing checkout"))?
+            .to_owned();
+        let (worker, reply) = fixture.edit(worker.0, "old body", "agent body").await?;
+        assert_eq!(tool_result(&reply)?["status"], "edited");
+        tool(owner.0, "agent_wait", json!({"id":"editor"})).await?;
+        complete(worker, "stop").await?;
+        let (stream, reply) = accept(&fixture.listener).await?;
+        assert_eq!(tool_result(&reply)?["work"]["ready"], true);
+        complete(stream, "stop").await?;
+        Ok::<_, io::Error>(checkout)
+    };
+    let (result, checkout) = timeout(Duration::from_secs(20), async {
+        tokio::join!(run.wait(), model)
+    })
+    .await?;
+    result?;
+    let checkout = checkout?;
+    drop(view);
+    drop(interactive);
+    fs::write(
+        Path::new(&checkout).join("file"),
+        INITIAL.replace("old body", "late checkout edit"),
+    )?;
+    let (mut reopened, view) = open()?;
+    let view = if reopened.current().number == number {
+        view
+    } else {
+        reopened.switch(number)?
+    };
+    let run = view
+        .session
+        .send_message("Publish the saved result".into())?;
+    let permissions = view.session.permissions();
+    let approve_cleanup = || async {
+        let mut updates = permissions.subscribe();
+        let mut requests = updates.snapshot();
+        while requests.is_empty() {
+            requests = updates
+                .changed()
+                .await
+                .ok_or_else(|| io::Error::other("permission queue closed"))?;
+        }
+        let [request] = requests.as_slice() else {
+            panic!("expected one cleanup request")
+        };
+        assert!(
+            matches!(&request.operation, agentor_runtime::PermissionOperation::DeleteFile { path, .. } if path == Path::new(&checkout))
+        );
+        permissions
+            .resolve(request.id, agentor_runtime::PermissionResponse::Approve)
+            .map_err(io::Error::other)
+    };
+    let model = async {
+        let (stream, _) = accept(&fixture.listener).await?;
+        tool(stream, "agent_publish", json!({"id":"editor"})).await?;
+        let (stream, reply) = accept(&fixture.listener).await?;
+        assert!(
+            tool_result(&reply)?["work"]["change_set"].is_string(),
+            "{reply}"
+        );
+        tool(stream, "agent_publish", json!({"id":"editor"})).await?;
+        let (stream, reply) = accept(&fixture.listener).await?;
+        assert!(tool_result(&reply)?["error"].is_string(), "{reply}");
+        tool(stream, "agent_cleanup", json!({"id":"editor"})).await?;
+        approve_cleanup().await?;
+        let (stream, reply) = accept(&fixture.listener).await?;
+        assert!(tool_result(&reply)?["error"].is_string(), "{reply}");
+        let target = Path::new(&checkout);
+        git(target, &["update-index", "--assume-unchanged", "file"])
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        tool(stream, "agent_cleanup", json!({"id":"editor"})).await?;
+        approve_cleanup().await?;
+        let (stream, reply) = accept(&fixture.listener).await?;
+        assert!(
+            tool_result(&reply)?["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("Git may skip")),
+            "{reply}"
+        );
+        assert!(fs::read_to_string(target.join("file"))?.contains("late checkout edit"));
+        git(target, &["update-index", "--no-assume-unchanged", "file"])
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        git(Path::new(&checkout), &["restore", "--", "file"])
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        let key = serde_json::to_vec(&(reopened.current().id.as_str(), "editor"))?;
+        let lease = fs::OpenOptions::new().read(true).write(true).open(
+            fixture
+                .source()
+                .join(".agentor/local")
+                .join(format!("coding-lease-{}.lock", blake3::hash(&key))),
+        )?;
+        lease.try_lock().map_err(io::Error::from)?;
+        tool(stream, "agent_cleanup", json!({"id":"editor"})).await?;
+        approve_cleanup().await?;
+        let (stream, reply) = accept(&fixture.listener).await?;
+        assert!(
+            tool_result(&reply)?["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("checkout lease")),
+            "{reply}"
+        );
+        assert!(target.exists());
+        drop(lease);
+        tool(stream, "agent_cleanup", json!({"id":"editor"})).await?;
+        approve_cleanup().await?;
+        let (stream, reply) = accept(&fixture.listener).await?;
+        assert_eq!(tool_result(&reply)?["status"], "removed", "{reply}");
+        assert!(!Path::new(&checkout).exists());
+        complete(stream, "stop").await
+    };
+    let (result, model) = timeout(Duration::from_secs(20), async {
+        tokio::join!(run.wait(), model)
+    })
+    .await?;
+    result?;
+    model?;
+    assert_eq!(fs::read_to_string(fixture.source().join("file"))?, EDITED);
+    Ok(())
+}
+
+async fn started(listener: &TcpListener) -> io::Result<((TcpStream, Value), (TcpStream, Value))> {
+    let first = accept(listener).await?;
+    let owner_first = if let Ok(result) = tool_result(&first.1) {
+        assert_eq!(result["status"], "started", "{result}");
+        true
+    } else {
+        false
+    };
+    let second = accept(listener).await?;
+    Ok(if owner_first {
+        (first, second)
+    } else {
+        (second, first)
+    })
+}
+
+const INITIAL: &str = "working header\nheader anchor 1\nheader anchor 2\nheader anchor 3\nheader anchor 4\nold body\nfooter anchor 1\nfooter anchor 2\nfooter anchor 3\nfooter anchor 4\nold footer\n";
+const EDITED: &str = "working header\nheader anchor 1\nheader anchor 2\nheader anchor 3\nheader anchor 4\nagent body\nfooter anchor 1\nfooter anchor 2\nfooter anchor 3\nfooter anchor 4\nold footer\n";
+
+#[tokio::test]
+async fn durable_items_publish_once_with_independent_undo_and_no_index_writes()
+-> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new().await?;
+    let session = fixture.create_board(None)?;
+    let selection = |id: &str| WorkItemSelection {
+        session_number: session.number,
+        item: WorkItemId(id.into()),
+    };
+    let token = CancellationToken::new();
+    let file = fixture.source().join("file");
+    let first = fixture
+        .plan_item(
+            selection("body"),
+            &fixture.checkout,
+            "old body",
+            "agent body",
+            &token,
+        )
+        .await?;
+    let stale = fixture
+        .plan_item(
+            selection("body"),
+            &fixture.directory.path().join("stale"),
+            "old body",
+            "agent body",
+            &token,
+        )
+        .await?;
+    let duplicate = fixture
+        .plan_item(
+            selection("body"),
+            &fixture.directory.path().join("duplicate"),
+            "old body",
+            "agent body",
+            &token,
+        )
+        .await?;
+    let denied = fixture
+        .plan_item(
+            selection("body"),
+            &fixture.directory.path().join("denied"),
+            "old body",
+            "agent body",
+            &token,
+        )
+        .await?;
+    let policy = fixture.options()?.source.policy;
+    assert_eq!(fs::read_to_string(&file)?, INITIAL);
+    let read_only = policy.with_mode(PermissionMode::ReadOnly);
+    assert!(matches!(
+        denied.publish_confirmed(read_only, &token),
+        Err(WorkItemRunError::Isolated(IsolatedRunError::Mode(
+            PermissionMode::ReadOnly
+        )))
+    ));
+    assert_eq!(fs::read_to_string(&file)?, INITIAL);
+    fs::write(&file, INITIAL.replace("old body", "IDE body"))?;
+    assert!(matches!(
+        stale.publish_confirmed(policy, &token),
+        Err(WorkItemRunError::Publication(
+            SnapshotApplyWithHistoryError::Apply {
+                source: SnapshotApplyError::DestinationChanged { .. },
+                ..
+            }
+        ))
+    ));
+    assert_eq!(
+        fs::read_to_string(&file)?,
+        INITIAL.replace("old body", "IDE body")
+    );
+    fs::write(&file, INITIAL)?;
+    let first_id = first
+        .publish_confirmed(policy, &token)?
+        .recorded_change_set
+        .ok_or("missing first change set")?;
+    let saved = agentor_runtime::saved_sessions::SavedSessions::new(
+        fixture.source(),
+        fixture.source().join(".agentor/local/sessions.sqlite3"),
+    )?;
+    let actions = saved.external_actions(&session.id)?;
+    let [action] = actions.as_slice() else {
+        panic!("expected only the confirmed publication: {actions:?}");
+    };
+    use agentor_runtime::saved_sessions::{ExternalActionKind, ExternalActionStatus};
+    assert_eq!(action.kind, ExternalActionKind::WorkItemPublication);
+    assert_eq!(action.status, ExternalActionStatus::Completed);
+    assert_eq!(action.executor.as_deref(), Some("body-worker"));
+    let publication = action.publication.as_ref().expect("publication metadata");
+    assert_eq!(publication.work_item, "body");
+    assert_eq!(publication.change_set, first_id.as_str());
+    assert_eq!(fs::read_to_string(&file)?, EDITED);
+
+    // The same file can contain disjoint contributions from separate assignments.
+    let second = fixture
+        .plan_item(
+            selection("footer"),
+            &fixture.directory.path().join("second"),
+            "old footer",
+            "second footer",
+            &token,
+        )
+        .await?;
+    let second_id = second
+        .publish_confirmed(policy, &token)?
+        .recorded_change_set
+        .ok_or("missing second change set")?;
+    assert_ne!(first_id, second_id);
+    fs::write(
+        &file,
+        EDITED
+            .replace("working header", "IDE header")
+            .replace("old footer", "second footer"),
+    )?;
+
+    let local = fixture.source().join(".agentor/local");
+    let mut history = FileHistory::open(
+        local.join("history.sqlite3"),
+        local.join("versions.sqlite3"),
+        HistoryWorkspaceId::new("project")?,
+    )?;
+    let workspace = Workspace::new(fixture.source())?;
+    assert!(matches!(
+        history.reverse(
+            Reversal::Undo,
+            &workspace,
+            policy,
+            first_id,
+            &fixture.paths[0]
+        )?,
+        HistoryMutation::Applied(_)
+    ));
+    let expected = INITIAL
+        .replace("working header", "IDE header")
+        .replace("old footer", "second footer");
+    assert_eq!(fs::read_to_string(&file)?, expected);
+    assert!(matches!(
+        duplicate.publish_confirmed(policy, &token),
+        Err(WorkItemRunError::AlreadyAttempted(_))
+    ));
+    let retry = fixture.directory.path().join("retry");
+    let mut options = fixture.options()?;
+    options.checkout = &retry;
+    assert!(matches!(
+        run_work_item(options, selection("body"), &token).await,
+        Err(WorkItemRunError::AlreadyAttempted(_))
+    ));
+    assert!(!retry.exists());
+    assert_eq!(fs::read_to_string(&file)?, expected);
+    assert_eq!(
+        fs::read(fixture.source().join(".git/index"))?,
+        fixture.index
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_work_item_reservation_blocks_replay_without_history()
+-> Result<(), Box<dyn Error>> {
+    verify_interrupted_reservation(false).await
+}
+
+#[tokio::test]
+async fn interrupted_publication_intent_blocks_replay_before_marker() -> Result<(), Box<dyn Error>>
+{
+    verify_interrupted_reservation(true).await
+}
+
+async fn verify_interrupted_reservation(intent_only: bool) -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new().await?;
+    let session = fixture.create_board(None)?;
+    let selection = || WorkItemSelection {
+        session_number: session.number,
+        item: WorkItemId("body".into()),
+    };
+    let token = CancellationToken::new();
+    let plan = fixture
+        .plan_item(
+            selection(),
+            &fixture.checkout,
+            "old body",
+            "agent body",
+            &token,
+        )
+        .await?;
+    // Simulate interruption after the durable write reservation but before
+    // publication or the history append. A fresh invocation cannot replay it.
+    let key = serde_json::to_vec(&(session.id.as_str(), "body"))?;
+    let local = fixture.source().join(".agentor/local");
+    let change_set = format!("work-item-{}", blake3::hash(&key));
+    if intent_only {
+        drop(SessionStore::begin_external_action(
+            &local.join("sessions.sqlite3"),
+            &session.id,
+            b".",
+            &serde_json::to_vec(&json!({
+                "kind":"work_item_publication", "execution":"foreground", "executor":"editor",
+                "publication":{"work_item":"body", "change_set":change_set}
+            }))?,
+        )?);
+    } else {
+        fs::File::create_new(local.join(format!("{change_set}.attempted")))?.sync_all()?;
+    }
+    assert!(matches!(
+        plan.publish_confirmed(fixture.options()?.source.policy, &token),
+        Err(WorkItemRunError::AlreadyAttempted(_))
+    ));
+    let replacement = fixture.directory.path().join("replacement");
+    let mut options = fixture.options()?;
+    options.checkout = &replacement;
+    assert!(matches!(
+        run_work_item(options, selection(), &token).await,
+        Err(WorkItemRunError::AlreadyAttempted(_))
+    ));
+    assert!(!replacement.exists());
+    assert_eq!(fs::read_to_string(fixture.checkout.join("file"))?, EDITED);
+    assert_eq!(fs::read_to_string(fixture.source().join("file"))?, INITIAL);
+    Ok(())
+}
+
+#[tokio::test]
+async fn confirmed_publication_rejects_saved_goal_changes_before_writing()
+-> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new().await?;
+    let session = fixture.create_board(Some(agentor_agents::WorkGoal { id: 1, revision: 1 }))?;
+    let local = fixture.source().join(".agentor/local");
+    let mut store = SessionStore::open(local.join("sessions.sqlite3"))?;
+    let goal = |revision, status| -> Result<SessionPayload, serde_json::Error> {
+        Ok(SessionPayload {
+            version: 1,
+            bytes: serde_json::to_vec(&json!({
+                "root": ".", "messages": [], "goal": {
+                    "id": 1, "revision": revision, "status": status,
+                    "spec": {"outcome": "Make independent edits", "constraints": []}
+                }
+            }))?,
+        })
+    };
+    let initial = goal(1, "active")?;
+    let token = CancellationToken::new();
+    let policy = fixture.options()?.source.policy;
+    for (revision, status) in [(2, "active"), (2, "completed")] {
+        store.save(&session.id, &initial)?;
+        let result = fixture
+            .plan_item(
+                WorkItemSelection {
+                    session_number: session.number,
+                    item: WorkItemId("body".into()),
+                },
+                &fixture.directory.path().join(status),
+                "old body",
+                "agent body",
+                &token,
+            )
+            .await?;
+        let changed = goal(revision, status)?;
+        store.save(&session.id, &changed)?;
+        assert!(matches!(
+            result.publish_confirmed(policy, &token),
+            Err(WorkItemRunError::GoalChanged)
+        ));
+        assert_eq!(store.load(&session.id)?, Some(changed));
+        assert_eq!(fs::read_to_string(fixture.source().join("file"))?, INITIAL);
+        assert!(!local.join("history.sqlite3").exists());
+        assert!(!local.join("isolated-publication.lock").exists());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn applies_an_explicitly_approved_plan_from_a_configured_foreground_turn()
+-> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new().await?;
+    let token = CancellationToken::new();
+    let options = fixture.options()?;
+    let model = async {
+        let (stream, request) = fixture.after_edit().await?;
+        assert_eq!(tool_result(&request)?["status"], "edited");
+        fs::write(
+            fixture.source().join("file"),
+            INITIAL.replace("old footer", "IDE footer"),
+        )?;
+        complete(stream, "stop").await
+    };
+    let (result, model) = timeout(Duration::from_secs(20), async {
+        tokio::join!(run_isolated(options, &token), model)
+    })
+    .await?;
+    model?;
+    let result = result?;
+    assert_eq!(result.text.as_deref(), Some("Fixture finished"));
+    assert_eq!(fs::read_to_string(result.checkout.join("file"))?, EDITED);
+    let file = fixture.source().join("file");
+    assert_eq!(
+        fs::read_to_string(&file)?,
+        INITIAL.replace("old footer", "IDE footer")
+    );
+    assert_eq!(
+        result.transfer.paths().collect::<Vec<_>>(),
+        [&fixture.paths[0]]
+    );
+    assert_eq!(result.transfer.publish()?, fixture.paths);
+    assert_eq!(
+        fs::read_to_string(file)?,
+        EDITED.replace("old footer", "IDE footer")
+    );
+    assert_eq!(
+        fs::read(fixture.source().join(".git/index"))?,
+        fixture.index
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn retains_agent_edits_without_a_plan_on_question_incomplete_or_permission_request()
+-> Result<(), Box<dyn Error>> {
+    for finish in ["question", "length", "shell", "failure", "cancel"] {
+        let fixture = Fixture::new().await?;
+        let token = CancellationToken::new();
+        let options = fixture.options()?;
+        let model = async {
+            let (mut stream, request) = fixture.after_edit().await?;
+            assert_eq!(tool_result(&request)?["status"], "edited");
+            match finish {
+                "question" => tool(stream, "question", json!({"question":"Continue?"})).await,
+                "shell" => tool(stream, "shell", json!({"script":"echo no > denied-marker"})).await,
+                "failure" => stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await,
+                "cancel" => {
+                    token.cancel();
+                    assert_eq!(stream.read(&mut [0]).await?, 0);
+                    Ok(())
+                }
+                reason => complete(stream, reason).await,
+            }
+        };
+        let (result, model) = timeout(Duration::from_secs(20), async {
+            tokio::join!(run_isolated(options, &token), model)
+        })
+        .await?;
+        model?;
+        let Err(IsolatedRunError::AfterCheckout { checkout, source }) = result else {
+            panic!("expected no publication plan for {finish}");
+        };
+        assert!(matches!(
+            (finish, *source),
+            ("question", IsolatedTurnError::WaitingForAnswer(_))
+                | (
+                    "length",
+                    IsolatedTurnError::Incomplete(FinishReason::Length)
+                )
+                | ("shell", IsolatedTurnError::PermissionRequired)
+                | (
+                    "failure",
+                    IsolatedTurnError::Runtime(RuntimeError::Session(_))
+                )
+                | (
+                    "cancel",
+                    IsolatedTurnError::Runtime(RuntimeError::Cancelled)
+                )
+        ));
+        assert_eq!(fs::read_to_string(checkout.join("file"))?, EDITED);
+        assert!(!checkout.join("denied-marker").exists());
+        assert_eq!(fs::read_to_string(fixture.source().join("file"))?, INITIAL);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejects_missing_trust_and_non_read_write_without_creating_a_checkout()
+-> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new().await?;
+    let token = CancellationToken::new();
+    for (mode, trust) in [
+        (PermissionMode::ReadWrite, WorkspaceTrust::Undecided),
+        (PermissionMode::ReadWrite, WorkspaceTrust::Untrusted),
+        (PermissionMode::ReadOnly, WorkspaceTrust::Trusted),
+        (PermissionMode::Bypass, WorkspaceTrust::Trusted),
+    ] {
+        let mut options = fixture.options()?;
+        options.source.policy = PermissionPolicy::new(mode, DeletionPolicy::Deny, trust);
+        let result = run_isolated(options, &token).await;
+        if trust == WorkspaceTrust::Trusted {
+            assert!(matches!(result, Err(IsolatedRunError::Mode(actual)) if actual == mode));
+        } else {
+            assert!(matches!(result, Err(IsolatedRunError::TrustRequired)));
+        }
+        assert!(!fixture.checkout.exists());
+    }
+    let mut options = fixture.options()?;
+    options.commit_oid = "HEAD";
+    assert!(matches!(
+        run_isolated(options, &token).await,
+        Err(IsolatedRunError::Repository(
+            agentor_runtime::git_summary::GitSummaryError::InvalidCommit(_)
+        ))
+    ));
+    assert!(!fixture.checkout.exists());
+    token.cancel();
+    assert!(matches!(
+        run_isolated(fixture.options()?, &token).await,
+        Err(IsolatedRunError::BeforeCheckout(RuntimeError::Cancelled))
+    ));
+    assert!(!fixture.checkout.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn dropping_the_foreground_turn_releases_its_connection_without_publication()
+-> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new().await?;
+    let token = CancellationToken::new();
+    let options = fixture.options()?;
+    let (mut stream, request) = timeout(Duration::from_secs(20), async {
+        tokio::select! {
+            result = run_isolated(options, &token) => panic!("turn terminated before its third request: {:?}", result.err()),
+            request = fixture.after_edit() => request,
+        }
+    })
+    .await??;
+    assert_eq!(tool_result(&request)?["status"], "edited");
+    assert_eq!(
+        timeout(Duration::from_secs(5), stream.read(&mut [0])).await??,
+        0
+    );
+    assert_eq!(fs::read_to_string(fixture.checkout.join("file"))?, EDITED);
+    assert_eq!(fs::read_to_string(fixture.source().join("file"))?, INITIAL);
+    Ok(())
+}
+
+struct Fixture {
+    directory: tempfile::TempDir,
+    checkout: std::path::PathBuf,
+    source: std::path::PathBuf,
+    commit: String,
+    paths: [SnapshotPath; 1],
+    listener: TcpListener,
+    index: Vec<u8>,
+}
+
+impl Fixture {
+    fn create_board(
+        &self,
+        goal: Option<agentor_agents::WorkGoal>,
+    ) -> Result<SessionEntry, Box<dyn Error>> {
+        let local = self.source.join(".agentor/local");
+        fs::create_dir_all(&local)?;
+        let database = local.join("sessions.sqlite3");
+        let session = SessionStore::open(&database)?.create_session(".", "Fixture board", None)?;
+        let coordinator = AgentInstanceId("local".into());
+        let team = Team::new(
+            TeamId("fixture".into()),
+            "Make independent edits".into(),
+            Member {
+                instance_id: coordinator.clone(),
+                profile_id: AgentProfileId("fixture".into()),
+                identity_id: None,
+            },
+        )
+        .with_goal_source(move || Ok(goal));
+        for name in ["body", "footer"] {
+            let worker = AgentInstanceId(format!("{name}-worker"));
+            team.add_member(Member {
+                instance_id: worker.clone(),
+                profile_id: AgentProfileId("editor".into()),
+                identity_id: None,
+            })?;
+            let id = WorkItemId(name.into());
+            team.add_work_item(WorkItemSpec {
+                id: id.clone(),
+                expected_result: format!("Update the {name} only"),
+                dependencies: Default::default(),
+            })?;
+            team.assign_work_item(&coordinator, &id, &worker)?;
+        }
+        let id = session.id.clone();
+        team.with_persistence(move |snapshot| {
+            let bytes = serde_json::to_vec(snapshot).map_err(|_| TeamError::Persistence)?;
+            SessionStore::open(&database)
+                .and_then(|mut store| store.save_team(b".", &id, None, &bytes))
+                .map_err(|_| TeamError::Persistence)?
+                .ok_or(TeamError::Persistence)?;
+            Ok(())
+        })?;
+        Ok(session)
+    }
+
+    async fn plan_item(
+        &self,
+        item: WorkItemSelection,
+        checkout: &Path,
+        old: &str,
+        new: &str,
+        token: &CancellationToken,
+    ) -> Result<IsolatedWorkItemRun, Box<dyn Error>> {
+        let mut options = self.options()?;
+        options.checkout = checkout;
+        options.source.profile = None;
+        let prompt = format!("Update the {} only", item.item.0);
+        let model = async {
+            let (stream, request) = accept(&self.listener).await?;
+            assert!(
+                request["messages"][0]["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("configured isolated editor profile"))
+            );
+            assert!(
+                request["messages"][1]["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(&prompt))
+            );
+            let (stream, request) = self.edit(stream, old, new).await?;
+            assert_eq!(tool_result(&request)?["status"], "edited");
+            complete(stream, "stop").await
+        };
+        let (run, model) = timeout(Duration::from_secs(20), async {
+            tokio::join!(run_work_item(options, item, token), model)
+        })
+        .await?;
+        model?;
+        Ok(run?)
+    }
+
+    async fn new() -> Result<Self, Box<dyn Error>> {
+        Self::with_repository(true).await
+    }
+
+    async fn with_repository(in_git: bool) -> Result<Self, Box<dyn Error>> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("source");
+        fs::create_dir(&source)?;
+        let (commit, index) = if in_git {
+            git(&source, &["init", "--quiet"])?;
+            git(&source, &["config", "core.autocrlf", "false"])?;
+            fs::write(source.join("file"), INITIAL.replace("working", "commit"))?;
+            git(&source, &["add", "--", "file"])?;
+            git(&source, &["commit", "--quiet", "-m", "base"])?;
+            let commit = git(&source, &["rev-parse", "HEAD"])?.trim().to_owned();
+            fs::write(source.join("file"), INITIAL.replace("working", "staged"))?;
+            git(&source, &["add", "--", "file"])?;
+            (commit, fs::read(source.join(".git/index"))?)
+        } else {
+            (String::new(), Vec::new())
+        };
+        fs::write(source.join("file"), INITIAL)?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        fs::write(
+            directory.path().join("config.toml"),
+            format!(
+                r#"
+[defaults]
+model = 'fixture/default'
+[providers.fixture]
+type = 'openai-compatible'
+base_url = 'http://{}/v1'
+api_key = 'fixture'
+[providers.fixture.models.default]
+id = 'local'
+edit_format = 'exact'
+[agents.editor]
+model = 'fixture/default'
+instructions = 'Use the configured isolated editor profile.'
+"#,
+                listener.local_addr()?
+            ),
+        )?;
+        let checkout = directory.path().join("checkout");
+        Ok(Self {
+            directory,
+            checkout,
+            source,
+            commit,
+            paths: [SnapshotPath::new("file")?],
+            listener,
+            index,
+        })
+    }
+
+    fn source(&self) -> &Path {
+        &self.source
+    }
+
+    fn options(&self) -> Result<IsolatedOptions<'_>, agentor_storage::StorageError> {
+        Ok(IsolatedOptions {
+            source: BootstrapOptions {
+                directory: &self.source,
+                home: Some(self.directory.path()),
+                config_path: Some(Path::new("../config.toml")),
+                profile: Some("editor"),
+                policy: PermissionPolicy::new(
+                    PermissionMode::ReadWrite,
+                    DeletionPolicy::Deny,
+                    WorkspaceTrust::Trusted,
+                ),
+            },
+            commit_oid: &self.commit,
+            checkout: &self.checkout,
+            paths: &self.paths,
+            session_id: SessionId::new("isolated")?,
+            prompt: "Edit the body".into(),
+            mode: SnapshotTransferMode::AutoMerge,
+        })
+    }
+
+    async fn after_edit(&self) -> io::Result<(TcpStream, Value)> {
+        let (stream, request) = accept(&self.listener).await?;
+        assert!(
+            request["messages"][0]["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("configured isolated editor profile"))
+        );
+        self.edit(stream, "old body", "agent body").await
+    }
+
+    async fn edit(
+        &self,
+        stream: TcpStream,
+        old: &str,
+        new: &str,
+    ) -> io::Result<(TcpStream, Value)> {
+        tool(stream, "read", json!({"path":"file","for_edit":true})).await?;
+        let (stream, request) = accept(&self.listener).await?;
+        let read = tool_result(&request)?;
+        assert_eq!(
+            read["text"],
+            fs::read_to_string(self.source().join("file"))?
+        );
+        tool(
+            stream,
+            "edit",
+            json!({
+                "path":"file", "snapshot_id":read["snapshot_id"],
+                "changes":[{"old":old,"new":new}]
+            }),
+        )
+        .await?;
+        accept(&self.listener).await
+    }
+}
+
+async fn accept(listener: &TcpListener) -> io::Result<(TcpStream, Value)> {
+    let (mut stream, _) = listener.accept().await?;
+    let mut reader = BufReader::new(&mut stream);
+    let mut length = None;
+    loop {
+        let mut header = String::new();
+        if reader.read_line(&mut header).await? == 0 {
+            return Err(io::Error::other("fixture request headers ended early"));
+        }
+        if header == "\r\n" {
+            break;
+        }
+        if let Some((name, value)) = header.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            length = Some(value.trim().parse().map_err(io::Error::other)?);
+        }
+    }
+    let mut body = vec![0; length.ok_or_else(|| io::Error::other("missing content length"))?];
+    reader.read_exact(&mut body).await?;
+    Ok((stream, serde_json::from_slice(&body)?))
+}
+
+fn tool_result(request: &Value) -> io::Result<Value> {
+    let content = request["messages"]
+        .as_array()
+        .and_then(|messages| messages.last())
+        .and_then(|message| message["content"].as_str())
+        .ok_or_else(|| io::Error::other("missing tool result"))?;
+    Ok(serde_json::from_str(content)?)
+}
+
+async fn tool(stream: TcpStream, name: &str, args: Value) -> io::Result<()> {
+    send(
+        stream,
+        json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+        "index":0,"id":format!("call-{name}"),"type":"function",
+        "function":{"name":name,"arguments":args.to_string()}
+    }]},"finish_reason":"tool_calls"}]}),
+    )
+    .await
+}
+
+async fn complete(stream: TcpStream, reason: &str) -> io::Result<()> {
+    send(stream, json!({"choices":[{"index":0,"delta":{"content":"Fixture finished"},"finish_reason":reason}]})).await
+}
+
+async fn send(mut stream: TcpStream, chunk: Value) -> io::Result<()> {
+    let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(response.as_bytes()).await
+}
+
+fn git(root: &Path, arguments: &[&str]) -> io::Result<String> {
+    let output = Command::new("git")
+        .current_dir(root)
+        .env("GIT_CONFIG_GLOBAL", root.join("missing-global-config"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args([
+            "-c",
+            "user.name=Agentor Test",
+            "-c",
+            "user.email=agentor@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=missing-hooks",
+        ])
+        .args(arguments)
+        .output()?;
+    assert!(
+        output.status.success(),
+        "git {arguments:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).map_err(io::Error::other)
+}

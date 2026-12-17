@@ -1,0 +1,6 @@
+/target/
+/.agentor/
+/.opencode/
+.env
+.env.*
+!.env.example

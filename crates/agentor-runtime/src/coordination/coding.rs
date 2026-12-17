@@ -1,0 +1,612 @@
+//! Worktree ownership and integration of managed coding turns.
+use std::{
+    error::Error,
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use agentor_git::{CommitOid, Repository, WorktreeHead};
+use agentor_tools::Workspace;
+use serde_json::{Value, json};
+
+use super::{AgentInstanceId, Coordination, ExternalActions};
+use crate::{
+    CancellationToken, PermissionMode, PermissionPolicy, SnapshotPath, WorkspaceRoot,
+    WorkspaceTrust,
+    git_startup_apply::prepare_worktree,
+    isolated::IsolatedWorkItemRun,
+    snapshot_preview::{FrozenSnapshot, SnapshotBaseline},
+    team::{WorkItemId, WorkOutcome},
+};
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+pub(super) struct CodingWork {
+    // Held until the managed session is closed, including pending user input.
+    _checkout_lease: File,
+    item: WorkItemId,
+    root: WorkspaceRoot,
+    checkout: PathBuf,
+    baseline: Arc<SnapshotBaseline>,
+    dispatch: ExternalActions,
+    ready: bool,
+    cancelled: bool,
+    publication: Option<Option<String>>,
+}
+
+impl CodingWork {
+    pub(super) fn prepare(
+        workspace: &Workspace,
+        policy: PermissionPolicy,
+        item: WorkItemId,
+        paths: Vec<String>,
+        dispatch: &ExternalActions,
+        id: &AgentInstanceId,
+    ) -> Result<Self> {
+        authorize(policy)?;
+        let root = WorkspaceRoot::new(workspace.root())?;
+        if dispatch
+            .project_owner(&root.as_path().join(crate::project_data::SESSION_PATH))
+            .is_none()
+        {
+            return Err("coding delegation requires the project-local session journal".into());
+        }
+        let lease = checkout_lease(&root, dispatch, id)?;
+        let ownership = record_path(&root, dispatch, id, "checkout")?;
+        match ownership.symlink_metadata() {
+            Ok(_) => return Err("worker id already owns a checkout; choose a new id".into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+        }
+        let selected = paths
+            .into_iter()
+            .map(SnapshotPath::new)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if selected.is_empty() || selected.len() > 64 {
+            return Err("select 1–64 project files".into());
+        }
+        for path in &selected {
+            workspace.resolve(path.as_path())?;
+        }
+        let (checkout, git) = match Repository::discover(root.as_path())? {
+            Some(repository) => prepare_git_checkout(&root, workspace, &repository, &selected)?,
+            None => (prepare_plain_checkout(&root, &selected)?, None),
+        };
+        save_record(
+            &ownership,
+            &OwnedCheckout {
+                checkout: checkout.clone(),
+                git,
+            },
+        )?;
+        let baseline = SnapshotBaseline::capture(&checkout, &selected)
+            .map_err(|error| format!("worktree retained at {}: {error}", checkout.display()))?;
+        Ok(Self {
+            _checkout_lease: lease,
+            item,
+            root,
+            checkout,
+            baseline: Arc::new(baseline),
+            dispatch: dispatch.clone(),
+            ready: false,
+            cancelled: false,
+            publication: None,
+        })
+    }
+}
+
+fn prepare_plain_checkout(root: &WorkspaceRoot, selected: &[SnapshotPath]) -> Result<PathBuf> {
+    use agentor_workspace::{SnapshotChange, SnapshotPlan};
+    let plan = SnapshotPlan::capture(root, selected.iter().cloned(), 1024 * 1024)?;
+    let directory = tempfile::Builder::new()
+        .prefix("agentor-copy-")
+        .tempdir_in(root.as_path().parent().ok_or("workspace has no parent")?)?;
+    for entry in plan.entries() {
+        let SnapshotChange::Contents(bytes) = &entry.change else {
+            return Err("plain-directory workers require existing files".into());
+        };
+        let path = directory.path().join(entry.path.as_path());
+        std::fs::create_dir_all(path.parent().ok_or("missing file parent")?)?;
+        std::fs::write(path, bytes)?;
+    }
+    Ok(directory.keep().canonicalize()?)
+}
+
+fn prepare_git_checkout(
+    root: &WorkspaceRoot,
+    workspace: &Workspace,
+    repository: &Repository,
+    selected: &[SnapshotPath],
+) -> Result<(PathBuf, Option<GitCheckout>)> {
+    if WorkspaceRoot::new(repository.root())? != *root {
+        return Err("coding delegation needs the Git worktree root as its workspace".into());
+    }
+    let commit: CommitOid = repository
+        .worktrees()?
+        .into_iter()
+        .find(|tree| WorkspaceRoot::new(&tree.path).is_ok_and(|candidate| candidate == *root))
+        .and_then(|tree| match tree.head {
+            WorktreeHead::Branch { commit, .. } | WorktreeHead::Detached { commit } => commit,
+            WorktreeHead::Bare => None,
+        })
+        .ok_or("coding delegation requires a Git commit")?
+        .parse()?;
+    let mut startup = selected.to_vec();
+    for entry in repository.status()?.entries() {
+        let path = entry.path();
+        if path.starts_with(".agentor/local") {
+            continue;
+        }
+        let path = SnapshotPath::new(path)?;
+        if !startup.contains(&path) {
+            startup.push(path);
+        }
+        if let agentor_git::StatusEntry::RenamedOrCopied { original_path, .. } = entry {
+            let path = SnapshotPath::new(original_path)?;
+            if !startup.contains(&path) {
+                startup.push(path);
+            }
+        }
+        if matches!(entry, agentor_git::StatusEntry::Unmerged { .. }) {
+            return Err("resolve Git index conflicts before delegating writes".into());
+        }
+    }
+    if startup.len() > 128 {
+        return Err("too many dirty paths for a bounded worktree snapshot".into());
+    }
+    for path in &startup {
+        workspace.resolve(path.as_path())?;
+    }
+    let parent = tempfile::Builder::new()
+        .prefix("agentor-work-")
+        .tempdir_in(root.as_path().parent().ok_or("workspace has no parent")?)?;
+    let destination = parent.keep().join("checkout");
+    let (checkout, _) = prepare_worktree(repository, &commit, &destination, &startup)?;
+    let checkout = repository.check_detached_worktree(&commit, &checkout)?;
+    let git_dir = Repository::discover(&checkout)?
+        .ok_or("missing worker repository")?
+        .git_dir()
+        .to_owned();
+    Ok((
+        checkout,
+        Some(GitCheckout {
+            git_dir,
+            commit: commit.as_str().into(),
+        }),
+    ))
+}
+
+impl CodingWork {
+    pub(super) fn freeze_result(&self, id: &AgentInstanceId) -> FreezeResult {
+        FreezeResult {
+            root: self.root.clone(),
+            dispatch: self.dispatch.clone(),
+            item: self.item.clone(),
+            checkout: self.checkout.clone(),
+            baseline: self.baseline.clone(),
+            id: id.clone(),
+        }
+    }
+
+    pub(super) fn checkout(&self) -> &Path {
+        &self.checkout
+    }
+    pub(super) fn item(&self) -> &WorkItemId {
+        &self.item
+    }
+    pub(super) fn cancel(&mut self) {
+        self.cancelled = true;
+    }
+    pub(super) fn observe(&mut self, ready: bool) {
+        self.ready = ready;
+    }
+
+    pub(super) fn details(&self) -> Value {
+        json!({"item":self.item.0,"checkout":self.checkout,"ready":self.ready && !self.cancelled,"published":self.publication.is_some(),"change_set":self.publication.as_ref().and_then(Option::as_ref)})
+    }
+}
+
+fn authorize(policy: PermissionPolicy) -> Result<()> {
+    if policy.workspace_trust() != WorkspaceTrust::Trusted
+        || policy.mode() == PermissionMode::ReadOnly
+    {
+        return Err("coding delegation requires a trusted writable workspace".into());
+    }
+    Ok(())
+}
+
+impl Coordination {
+    pub(crate) fn worker_work(&self, id: &AgentInstanceId) -> Option<Value> {
+        self.agents()
+            .ok()?
+            .get(id)?
+            .coding
+            .as_ref()
+            .map(CodingWork::details)
+    }
+
+    pub(crate) fn rework(
+        &self,
+        item: &WorkItemId,
+        id: &AgentInstanceId,
+        workspace: &Workspace,
+        policy: PermissionPolicy,
+        scope: &ExternalActions,
+    ) -> Result<Value> {
+        authorize(policy)?;
+        let agents = self.agents()?;
+        if let Some(agent) = agents.get(id) {
+            use futures_util::FutureExt;
+            if agent.coding.as_ref().is_none_or(|work| work.item() != item)
+                || agent
+                    .turn
+                    .as_ref()
+                    .is_some_and(|turn| turn.done.clone().now_or_never().is_none())
+                || matches!(
+                    agent.handle.phase(),
+                    agentor_protocol::SessionPhase::Running
+                        | agentor_protocol::SessionPhase::WaitingForAnswer(_)
+                        | agentor_protocol::SessionPhase::AnswerRecorded(_)
+                )
+            {
+                return Err("stop the assigned worker before returning the item".into());
+            }
+        }
+        let root = WorkspaceRoot::new(workspace.root())?;
+        let _publication = IsolatedWorkItemRun::lock_unpublished(&root, scope, item)?;
+        let team = self.team().shared_team()?;
+        team.unassign_expected(team.coordinator(), item, id)?;
+        Ok(json!({"status":"ready", "item":item.0}))
+    }
+
+    pub(crate) fn cleanup_worker(
+        &self,
+        id: &AgentInstanceId,
+        workspace: &Workspace,
+        policy: PermissionPolicy,
+        scope: &ExternalActions,
+        confirmed: &Path,
+    ) -> Result<Value> {
+        authorize(policy)?;
+        let agents = self.agents()?;
+        if agents.contains_key(id) {
+            return Err("close the worker session before cleanup".into());
+        }
+        let root = WorkspaceRoot::new(workspace.root())?;
+        let _lease = checkout_lease(&root, scope, id)?;
+        let work: OwnedCheckout = load_record(&record_path(&root, scope, id, "checkout")?)?;
+        if work.checkout != confirmed {
+            return Err("approved checkout changed".into());
+        }
+        let git = work
+            .git
+            .ok_or("plain-directory checkout is retained for manual inspection")?;
+        let repository =
+            Repository::discover(root.as_path())?.ok_or("missing source repository")?;
+        repository.remove_clean_detached(&git.commit.parse()?, &work.checkout, &git.git_dir)?;
+        if let Some(parent) = work.checkout.parent() {
+            let _ = std::fs::remove_dir(parent);
+        }
+        Ok(json!({"status":"removed", "checkout":work.checkout}))
+    }
+
+    pub(crate) fn cleanup_target(
+        &self,
+        id: &AgentInstanceId,
+        workspace: &Workspace,
+        policy: PermissionPolicy,
+        scope: &ExternalActions,
+    ) -> Result<PathBuf> {
+        authorize(policy)?;
+        if self.agents()?.contains_key(id) {
+            return Err("close the worker session before cleanup".into());
+        }
+        let root = WorkspaceRoot::new(workspace.root())?;
+        let work: OwnedCheckout = load_record(&record_path(&root, scope, id, "checkout")?)?;
+        if work.git.is_none() {
+            return Err("plain-directory checkout is retained for manual inspection".into());
+        }
+        Ok(work.checkout)
+    }
+
+    pub(crate) fn saved_worker(
+        &self,
+        id: &AgentInstanceId,
+        workspace: &Workspace,
+        scope: &ExternalActions,
+    ) -> Option<Value> {
+        let root = WorkspaceRoot::new(workspace.root()).ok()?;
+        let work = SavedWork::load(&root, scope, id).ok()?;
+        let actions = scope.actions().ok()?;
+        let action = actions.iter().rev().find(|action| {
+            action.executor.as_deref() == Some(&id.0)
+                && action
+                    .publication
+                    .as_ref()
+                    .is_some_and(|p| p.work_item == work.item.0)
+        });
+        let change_set = action
+            .filter(|a| a.status == crate::journal::ExternalActionStatus::Completed)
+            .and_then(|a| a.publication.as_ref())
+            .map(|p| p.change_set.as_str());
+        let mut details = work.details(change_set);
+        details["publication_status"] = json!(action.map(|a| &a.status));
+        Some(details)
+    }
+
+    pub(crate) fn publish_worker(
+        &self,
+        id: &AgentInstanceId,
+        workspace: &Workspace,
+        policy: PermissionPolicy,
+        cancellation: &CancellationToken,
+        scope: &ExternalActions,
+    ) -> Result<Value> {
+        authorize(policy)?;
+        let mut agents = self.agents()?;
+        let live = agents.get_mut(id).and_then(|agent| agent.coding.as_mut());
+        if live
+            .as_ref()
+            .is_some_and(|work| !work.ready || work.cancelled)
+        {
+            return Err("worker has no publishable normal completion; wait for it first".into());
+        }
+        let root = WorkspaceRoot::new(workspace.root())?;
+        let work = SavedWork::load(&root, scope, id)?;
+        let transfer = work.snapshot.prepare(workspace)?;
+        let plan = IsolatedWorkItemRun::from_managed(
+            root,
+            scope,
+            &work.item,
+            id,
+            work.checkout.clone(),
+            transfer,
+        )?;
+        let result = match plan.publish_to(workspace, policy, cancellation) {
+            Ok(result) => result,
+            Err(crate::isolated::WorkItemRunError::Publication(error))
+                if !error.confirmed().is_empty() =>
+            {
+                return Ok(json!({
+                    "error": error.to_string(),
+                    "status": "partial_publication",
+                    "retry_safe": false,
+                    "checkout": work.checkout,
+                    "confirmed_paths": error.confirmed().iter().map(SnapshotPath::as_path).collect::<Vec<_>>(),
+                    "recorded_change_set": error.recorded_change_set().map(|id| id.as_str()),
+                    "publication_stop": error.publication_stop().map(ToString::to_string),
+                }));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let change_set = result.recorded_change_set.map(|id| id.as_str().to_owned());
+        if let Some(live) = live {
+            live.publication = Some(change_set.clone());
+        }
+        Ok(
+            json!({"work":work.details(change_set.as_deref()),"paths":result.confirmed.iter().map(SnapshotPath::as_path).collect::<Vec<_>>() }),
+        )
+    }
+
+    pub(crate) fn accept_worker(
+        &self,
+        id: &AgentInstanceId,
+        policy: PermissionPolicy,
+        scope: &ExternalActions,
+        workspace: &Workspace,
+    ) -> Result<Value> {
+        authorize(policy)?;
+        let root = WorkspaceRoot::new(workspace.root())?;
+        let work = SavedWork::load(&root, scope, id)?;
+        let goal = scope.owner_goal(&root)?;
+        if goal.as_ref().map(|goal| (goal.id, goal.revision)) != scope.goal_reference()
+            || goal.is_some_and(|goal| goal.status != agentor_core::GoalStatus::Active)
+        {
+            return Err("coordinator goal changed".into());
+        }
+        if work.snapshot.prepare(workspace)?.paths().len() != 0 {
+            return Err(
+                "published changes are no longer present in the coordinator workspace".into(),
+            );
+        }
+        let actions = scope.actions()?;
+        let publication = actions.iter().rev().find(|action| {
+            action.executor.as_deref() == Some(&id.0)
+                && action
+                    .publication
+                    .as_ref()
+                    .is_some_and(|p| p.work_item == work.item.0)
+                && action.status == crate::journal::ExternalActionStatus::Completed
+        });
+        let publication =
+            publication.ok_or("acceptance requires a recorded nonempty publication")?;
+        let after = publication.id;
+        let change_set = &publication
+            .publication
+            .as_ref()
+            .ok_or("missing publication metadata")?
+            .change_set;
+        let last_check = actions.iter().rev().find(|action| {
+            action.id > after
+                && action.goal == scope.goal_reference()
+                && matches!(
+                    action.kind,
+                    crate::journal::ExternalActionKind::Exec
+                        | crate::journal::ExternalActionKind::Shell
+                )
+        });
+        if !last_check.is_some_and(|action| {
+            matches!(
+                action.status,
+                crate::journal::ExternalActionStatus::Exited {
+                    success: true,
+                    exit_code: Some(0)
+                }
+            )
+        }) {
+            return Err(
+                "run a successful integration check in the coordinator after publication".into(),
+            );
+        }
+        let team = self.team().shared_team()?;
+        team.finish_work_item(
+            id,
+            &work.item,
+            WorkOutcome::Completed,
+            vec![change_set.clone()],
+        )?;
+        Ok(work.details(Some(change_set)))
+    }
+}
+
+const MAX_SAVED_BYTES: u64 = 9 * 1024 * 1024;
+
+pub(super) struct FreezeResult {
+    root: WorkspaceRoot,
+    dispatch: ExternalActions,
+    item: WorkItemId,
+    checkout: PathBuf,
+    baseline: Arc<SnapshotBaseline>,
+    id: AgentInstanceId,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedWork {
+    version: u8,
+    attempt: i64,
+    item: WorkItemId,
+    checkout: PathBuf,
+    goal: Option<(agentor_core::GoalId, agentor_core::GoalRevision)>,
+    snapshot: FrozenSnapshot,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct OwnedCheckout {
+    checkout: PathBuf,
+    git: Option<GitCheckout>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct GitCheckout {
+    git_dir: PathBuf,
+    commit: String,
+}
+
+impl FreezeResult {
+    pub(super) fn save(self, attempt: i64) -> Result<()> {
+        let path = record_path(&self.root, &self.dispatch, &self.id, "result")?;
+        let data = SavedWork {
+            version: 1,
+            attempt,
+            item: self.item,
+            checkout: self.checkout,
+            goal: self.dispatch.goal_reference(),
+            snapshot: self.baseline.freeze()?,
+        };
+        save_record(&path, &data)
+    }
+}
+
+fn save_record(path: &Path, data: &impl serde::Serialize) -> Result<()> {
+    use std::io::Write;
+    let bytes = serde_json::to_vec(data)?;
+    if bytes.len() as u64 > MAX_SAVED_BYTES {
+        return Err("coding result exceeds storage limit".into());
+    }
+    let parent = path.parent().ok_or("missing project data directory")?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(&bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist_noclobber(path)?;
+    #[cfg(unix)]
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+impl SavedWork {
+    fn load(root: &WorkspaceRoot, scope: &ExternalActions, id: &AgentInstanceId) -> Result<Self> {
+        let path = record_path(root, scope, id, "result")?;
+        let result: Self = load_record(&path)?;
+        if result.version != 1 || result.goal != scope.goal_reference() {
+            return Err("saved coding result belongs to a different goal or format".into());
+        }
+        if !scope.actions()?.iter().any(|action| {
+            action.id == result.attempt
+                && action.executor.as_deref() == Some(&id.0)
+                && action.goal == result.goal
+                && action.kind == crate::journal::ExternalActionKind::AgentTurn
+                && action.status == crate::journal::ExternalActionStatus::Completed
+        }) {
+            return Err("coding completion was not committed to the journal".into());
+        }
+        Ok(result)
+    }
+
+    fn details(&self, change_set: Option<&str>) -> Value {
+        json!({"item":self.item.0,"checkout":self.checkout,"ready":true,"published":change_set.is_some(),"change_set":change_set})
+    }
+}
+
+fn load_record<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    let metadata = path.symlink_metadata().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            std::io::Error::other("worker has no publishable normal completion")
+        } else {
+            error
+        }
+    })?;
+    if !metadata.is_file() || metadata.len() > MAX_SAVED_BYTES {
+        return Err("invalid saved coding result".into());
+    }
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(MAX_SAVED_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_SAVED_BYTES {
+        return Err("saved coding result exceeds size limit".into());
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn checkout_lease(
+    root: &WorkspaceRoot,
+    scope: &ExternalActions,
+    id: &AgentInstanceId,
+) -> Result<File> {
+    let path = record_path(root, scope, id, "lease")?.with_extension("lock");
+    match path.symlink_metadata() {
+        Ok(metadata) if !metadata.is_file() => return Err("invalid checkout lease file".into()),
+        Ok(_) => (),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error.into()),
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    file.try_lock()
+        .map_err(|error| format!("cannot acquire checkout lease: {error}"))?;
+    Ok(file)
+}
+
+fn record_path(
+    root: &WorkspaceRoot,
+    scope: &ExternalActions,
+    id: &AgentInstanceId,
+    kind: &str,
+) -> Result<PathBuf> {
+    let database = root.as_path().join(crate::project_data::SESSION_PATH);
+    let owner = scope
+        .project_owner(&database)
+        .ok_or("coding delegation requires the project-local journal")?;
+    let parent = database.parent().ok_or("missing project data directory")?;
+    if parent.canonicalize()? != parent || database.canonicalize()? != database {
+        return Err("project journal path changed".into());
+    }
+    let key = serde_json::to_vec(&(owner.as_str(), &id.0))?;
+    Ok(parent.join(format!("coding-{kind}-{}.json", blake3::hash(&key))))
+}

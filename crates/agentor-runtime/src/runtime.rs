@@ -1,0 +1,1617 @@
+//! Application API for embedding an Agentor dialogue without a terminal.
+
+use std::{
+    collections::HashMap,
+    io,
+    num::NonZeroUsize,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+
+use agentor_core::{CompactionClearOutcome, ContextReport, Session, SessionError, TurnOutcome};
+use agentor_model::{Message, ModelError, ModelProvider};
+use tokio::{
+    runtime::Handle,
+    sync::{broadcast, watch},
+};
+
+pub use agentor_core::{DeletionPolicy, PermissionMode, PermissionPolicy, WorkspaceTrust};
+pub use agentor_model::CancellationToken;
+use agentor_protocol::{
+    ActiveTool, AnswerQuestion, DialogueMessage, Progress, SessionEvent, SessionEventKind,
+    SessionPhase, SessionSnapshot,
+};
+pub use agentor_storage::SessionId;
+use agentor_tools::Workspace;
+use tracing::Instrument;
+
+mod queue;
+mod task_updates;
+mod usage;
+pub use agentor_protocol::{
+    CommandId, CommandResult, QueryResult, SessionCommand, SessionInstanceId, SessionQuery,
+    SessionUpdate,
+};
+use queue::Queue;
+pub use queue::{RunningTurn, SessionSubscription};
+
+#[cfg(any(test, feature = "test-support"))]
+use crate::tools::Editing;
+use crate::{
+    BootstrapOptions, SetupError,
+    agents::{AgentError, AgentMailbox},
+    background::{PromptTaskHandle, WorkflowTaskHandle},
+    bootstrap,
+    compaction::{self, CompactionTaskHandle},
+    execution::{
+        Checkpoints, ContinueError, Execution, FinishError, abort_and_save, check_cancellation,
+        checkpoint_question, completed, continue_question, record_answer,
+    },
+    file_history::FileHistory,
+    goal::{self, GoalSnapshot, GoalTransition, GoalUpdateError},
+    journal::{
+        ExternalActionKind, ExternalActionStatus, ExternalActions, Journal, QuestionCheckpoint,
+    },
+    tasks::{CancelOutcome, TaskKey, TaskOwner, TaskService, TaskSummary, TaskType},
+    tools::{self, Dispatcher},
+};
+
+/// An in-process application. Each opened session has one writer; independent
+/// sessions can run concurrently. Dropping an event receiver does not stop work.
+#[derive(Clone, Default)]
+pub struct Runtime {
+    pub(crate) coordination: Arc<crate::coordination::CoordinationState>,
+    sessions: Arc<Mutex<Registry>>,
+    permissions: crate::permissions::PermissionRequests,
+}
+
+type Registry = HashMap<(PathBuf, SessionId), RegisteredSession>;
+
+/// Delegation must survive replacing a view handle, but must not retain the
+/// registry containing its own dispatcher.
+pub(crate) struct WeakRuntime {
+    sessions: std::sync::Weak<Mutex<Registry>>,
+    coordination: std::sync::Weak<crate::coordination::CoordinationState>,
+    permissions: crate::permissions::PermissionRequests,
+}
+
+impl WeakRuntime {
+    pub(crate) fn upgrade(&self) -> Option<Runtime> {
+        Some(Runtime {
+            sessions: self.sessions.upgrade()?,
+            coordination: self.coordination.upgrade()?,
+            permissions: self.permissions.clone(),
+        })
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RuntimeError {
+    #[error(transparent)]
+    Setup(#[from] SetupError),
+    #[error(transparent)]
+    Permission(#[from] crate::permissions::PermissionError),
+    #[error("session is already open in this runtime")]
+    AlreadyOpen,
+    #[error("session is already executing a command")]
+    Busy,
+    #[error("session is waiting for an answer")]
+    WaitingForAnswer,
+    #[error("session has no recorded answer")]
+    NoRecordedAnswer,
+    #[error("session must be reopened after a failed write or continuation")]
+    ReopenRequired,
+    #[error("session is closed")]
+    Closed,
+    #[error("starting a command requires an active Tokio runtime")]
+    NoExecutor,
+    #[error("invalid answer: {0}")]
+    InvalidAnswer(#[from] agentor_protocol::InvalidAnswer),
+    #[error(transparent)]
+    Session(#[from] SessionError),
+    #[error(transparent)]
+    PermissionMode(#[from] tools::SetPermissionModeError),
+    #[error(transparent)]
+    Goal(#[from] GoalUpdateError),
+    #[error(transparent)]
+    BackgroundPrompt(#[from] crate::background::PromptError),
+    #[error(transparent)]
+    Compaction(#[from] crate::compaction::CompactionStartError),
+    #[error(transparent)]
+    GenerateCompaction(#[from] crate::compaction::GenerateCompactionError),
+    #[error(transparent)]
+    InstallCompaction(#[from] crate::compaction::CompactionInstallError),
+    #[error("could not persist session: {0}")]
+    Persistence(String),
+    #[error("turn cancelled")]
+    Cancelled,
+    #[error("runtime worker stopped: {0}")]
+    Worker(#[from] tokio::task::JoinError),
+}
+
+/// Session configuration. Omit `journal_path` for an in-memory session.
+pub struct SessionOptions<'a> {
+    pub bootstrap: BootstrapOptions<'a>,
+    pub id: SessionId,
+    pub journal_path: Option<PathBuf>,
+    pub history: Option<FileHistory>,
+}
+
+impl Runtime {
+    pub(crate) fn downgrade(&self) -> WeakRuntime {
+        WeakRuntime {
+            sessions: Arc::downgrade(&self.sessions),
+            coordination: Arc::downgrade(&self.coordination),
+            permissions: self.permissions.clone(),
+        }
+    }
+    /// A fresh foreground registry permits preparing a replacement for the same
+    /// session ID without disturbing the workspace team or permission queue.
+    pub(crate) fn foreground_scope(&self) -> Self {
+        Self {
+            coordination: self.coordination.clone(),
+            permissions: self.permissions.clone(),
+            sessions: Arc::default(),
+        }
+    }
+
+    pub(crate) fn conversation_scope(&self) -> Self {
+        Self {
+            coordination: Arc::default(),
+            permissions: self.permissions.clone(),
+            sessions: Arc::default(),
+        }
+    }
+
+    /// Pending permission decisions across this runtime's workspaces.
+    pub fn permissions(&self) -> &crate::permissions::PermissionRequests {
+        &self.permissions
+    }
+
+    /// Prepares or restores a session without contacting the model.
+    pub fn open_session(&self, options: SessionOptions<'_>) -> Result<SessionHandle, RuntimeError> {
+        self.open_session_registered(options, None, || Ok(()))
+    }
+
+    /// Binds the session's mailbox before restoring a checkpoint. Registration
+    /// must succeed before any caller can retrieve or start the session.
+    pub(crate) fn open_session_with_mailbox(
+        &self,
+        options: SessionOptions<'_>,
+        mailbox: AgentMailbox,
+        register: impl FnOnce() -> Result<(), agentor_agents::TeamError>,
+    ) -> Result<SessionHandle, AgentError> {
+        self.open_session_registered(options, Some(mailbox), || {
+            register().map_err(AgentError::from)
+        })
+    }
+
+    fn open_session_registered<E: From<RuntimeError>>(
+        &self,
+        options: SessionOptions<'_>,
+        mailbox: Option<AgentMailbox>,
+        register: impl FnOnce() -> Result<(), E>,
+    ) -> Result<SessionHandle, E> {
+        let policy = options.bootstrap.policy;
+        let directory = options.bootstrap.directory;
+        let setup = bootstrap(options.bootstrap).map_err(RuntimeError::from)?;
+        let dispatcher = Dispatcher::new(&setup.workspace, policy).with_editing(setup.editing);
+        let journal_path = options.journal_path.map(|path| directory.join(path));
+        self.register_prepared(
+            setup,
+            dispatcher,
+            options.id,
+            (journal_path, options.history),
+            mailbox,
+            register,
+        )
+    }
+
+    pub(crate) fn register_prepared<E: From<RuntimeError>>(
+        &self,
+        mut setup: crate::Setup,
+        mut dispatcher: Dispatcher,
+        id: SessionId,
+        (journal_path, history): (Option<PathBuf>, Option<FileHistory>),
+        mailbox: Option<AgentMailbox>,
+        register: impl FnOnce() -> Result<(), E>,
+    ) -> Result<SessionHandle, E> {
+        let key = (setup.root.as_path().to_path_buf(), id);
+        let mut sessions = self.sessions.lock().map_err(|_| RuntimeError::Closed)?;
+        if sessions.contains_key(&key) {
+            return Err(RuntimeError::AlreadyOpen.into());
+        }
+        let journal = journal_path
+            .map(|path| Journal::open(path, key.1.as_str(), setup.root))
+            .transpose()
+            .map_err(|error| RuntimeError::Persistence(error.to_string()))?;
+        let agent_id = mailbox
+            .as_ref()
+            .map(|mailbox| mailbox.instance_id().0.clone());
+        if let Some(mailbox) = mailbox {
+            dispatcher = dispatcher.local_only();
+            SessionHandle::attach_mailbox(&mut setup.session, &mut dispatcher, mailbox)?;
+        }
+        let handle = SessionHandle::restore(
+            Arc::new(self.clone()),
+            setup.session,
+            Arc::new(setup.provider),
+            setup.workspace,
+            dispatcher,
+            journal,
+            history,
+        )?;
+        register()?;
+        Self::bind(&mut sessions, key, &handle, agent_id);
+        Ok(handle)
+    }
+
+    /// Register a freshly built, exclusively owned session before exposing it to clients.
+    pub(crate) fn register_configured(
+        &self,
+        root: PathBuf,
+        id: SessionId,
+        handle: SessionHandle,
+        agent_id: Option<String>,
+    ) -> Result<SessionHandle, RuntimeError> {
+        let mut sessions = self.sessions.lock().map_err(|_| RuntimeError::Closed)?;
+        let key = (root, id);
+        if sessions.contains_key(&key) || Arc::strong_count(&handle.inner.state) != 1 {
+            return Err(RuntimeError::AlreadyOpen);
+        }
+        debug_assert!(Arc::ptr_eq(&self.sessions, &handle.runtime.sessions));
+        Self::bind(&mut sessions, key, &handle, agent_id);
+        Ok(handle)
+    }
+
+    fn bind(
+        sessions: &mut Registry,
+        key: (PathBuf, SessionId),
+        handle: &SessionHandle,
+        agent_id: Option<String>,
+    ) {
+        handle.inner.span.record("session_id", key.1.as_str());
+        handle.inner.view.snapshot.send_modify(|snapshot| {
+            snapshot.session_id = Some(key.1.as_str().to_owned());
+            snapshot.agent_id = agent_id;
+        });
+        sessions.insert(key, handle.inner.clone());
+    }
+
+    /// Retrieves the handle for an open session by its canonical workspace path.
+    pub fn session(&self, workspace: &std::path::Path, id: &SessionId) -> Option<SessionHandle> {
+        self.sessions
+            .lock()
+            .ok()?
+            .get(&(workspace.to_path_buf(), id.clone()))
+            .cloned()
+            .map(|inner| SessionHandle {
+                inner,
+                runtime: Arc::new(self.clone()),
+            })
+    }
+
+    /// Closes a session that is not running, invalidating all its handles.
+    pub fn close_session(&self, handle: &SessionHandle) -> Result<(), RuntimeError> {
+        self.close_after(handle, false, || Ok(()))
+    }
+
+    /// Commit catalog changes with new turns and tasks excluded. A failed
+    /// write leaves all handles valid and the old session registered.
+    pub(crate) fn close_after<E: From<RuntimeError>>(
+        &self,
+        handle: &SessionHandle,
+        preserve_work: bool,
+        commit: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut sessions = self.sessions.lock().map_err(|_| RuntimeError::Closed)?;
+        let Some(key) = sessions.iter().find_map(|(key, opened)| {
+            Arc::ptr_eq(&opened.state, &handle.inner.state).then(|| key.clone())
+        }) else {
+            return Err(RuntimeError::Closed.into());
+        };
+        let mut state = handle
+            .inner
+            .state
+            .try_lock()
+            .map_err(|_| RuntimeError::Busy)?;
+        let mut tasks = handle
+            .inner
+            .tasks
+            .lock()
+            .map_err(|_| RuntimeError::Closed)?;
+        if preserve_work
+            && (handle.workflow()?.active().is_some()
+                || tasks.as_ref().is_some_and(|service| {
+                    service.list().iter().any(|task| task.finished_at.is_none())
+                }))
+        {
+            return Err(RuntimeError::Busy.into());
+        }
+        commit()?;
+        *state = None;
+        *tasks = None;
+        sessions.remove(&key);
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub struct SessionHandle {
+    runtime: Arc<Runtime>,
+    inner: RegisteredSession,
+}
+
+// The runtime registry owns sessions but never a reference back to the runtime.
+#[derive(Clone)]
+struct RegisteredSession {
+    local_only: bool,
+    unresolved_attempts: Arc<[crate::saved_sessions::ExternalAction]>,
+    workflow: Arc<Mutex<crate::workflow::ManualWorkflowRuns>>,
+    state: Arc<tokio::sync::Mutex<Option<LiveSession>>>,
+    queue: Queue,
+    view: View,
+    tasks: Arc<Mutex<Option<TaskService>>>,
+    task_journal: Option<ExternalActions>,
+    span: tracing::Span,
+}
+
+/// An explicit process bound to the session's current permission policy.
+pub struct SessionLocalCommand {
+    command: crate::permissions::PreparedLocalCommand,
+    action_kind: crate::process::ExternalActionKind,
+    external_actions: Option<crate::journal::ExternalActions>,
+    _guard: tokio::sync::OwnedMutexGuard<Option<LiveSession>>,
+}
+
+impl SessionLocalCommand {
+    pub fn request_id(&self) -> Option<agentor_protocol::PermissionRequestId> {
+        self.command.request_id()
+    }
+
+    pub async fn run(
+        self,
+        cancellation: CancellationToken,
+    ) -> Result<crate::process::ExecOutcome, crate::permissions::PermissionError> {
+        crate::process::run_prepared(
+            self.command,
+            self.external_actions.as_ref(),
+            self.action_kind,
+            cancellation,
+        )
+        .await
+    }
+}
+
+impl SessionHandle {
+    /// Coordinates agents with this session as the owner of their operation records.
+    pub fn coordination(&self) -> crate::coordination::Coordination {
+        self.runtime()
+            .coordination()
+            .with_journal(self.inner.task_journal.clone())
+    }
+    /// Attempts without a committed outcome when the journal was opened. These
+    /// are not live tasks, and may still be running in another process.
+    pub fn unresolved_attempts_at_open(&self) -> &[crate::saved_sessions::ExternalAction] {
+        &self.inner.unresolved_attempts
+    }
+
+    /// Shares the original registry and permission requests with background agents.
+    pub fn runtime(&self) -> Arc<Runtime> {
+        Arc::clone(&self.runtime)
+    }
+
+    /// Test fixture with an injected provider, outside the application registry.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn from_parts(
+        session: Session,
+        provider: Arc<dyn ModelProvider>,
+        workspace: Workspace,
+        policy: PermissionPolicy,
+        editing: Editing,
+        journal: Option<Journal>,
+        history: Option<FileHistory>,
+    ) -> Result<Self, RuntimeError> {
+        let dispatcher = Dispatcher::new(&workspace, policy).with_editing(editing);
+        Self::restore(
+            Arc::new(Runtime::default()),
+            session,
+            provider,
+            workspace,
+            dispatcher,
+            journal,
+            history,
+        )
+    }
+
+    /// Sets up both sides of model coordination before restoring a journal.
+    pub(crate) fn attach_mailbox(
+        session: &mut Session,
+        dispatcher: &mut Dispatcher,
+        mailbox: AgentMailbox,
+    ) -> Result<(), RuntimeError> {
+        Ok(dispatcher.attach_mailbox(session, mailbox)?)
+    }
+
+    pub(crate) fn restore(
+        runtime: Arc<Runtime>,
+        mut session: Session,
+        provider: Arc<dyn ModelProvider>,
+        workspace: Workspace,
+        mut dispatcher: Dispatcher,
+        journal: Option<Journal>,
+        history: Option<FileHistory>,
+    ) -> Result<Self, RuntimeError> {
+        if history.is_some() {
+            dispatcher.enable_history(&mut session)?;
+        }
+        let unresolved_attempts = journal
+            .as_ref()
+            .map(Journal::unresolved_attempts)
+            .transpose()
+            .map_err(|error| RuntimeError::Persistence(error.to_string()))?
+            .unwrap_or_default();
+        let (checkpoints, pending) = Checkpoints::restore_owned(journal, &mut session)
+            .map_err(|error| RuntimeError::Persistence(error.to_string()))?;
+        let (phase, messages) = match &pending {
+            Some(checkpoint) => {
+                let question = checkpoint.question.clone();
+                let phase = if checkpoint.answer.is_some() {
+                    SessionPhase::AnswerRecorded(question)
+                } else {
+                    SessionPhase::WaitingForAnswer(question)
+                };
+                (
+                    phase,
+                    session.history_at_question(&checkpoint.tool_call_id)?,
+                )
+            }
+            None => (SessionPhase::Idle, session.history()?),
+        };
+        static NEXT_INSTANCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let view = View::new(
+            SessionSnapshot {
+                instance_id: SessionInstanceId(
+                    NEXT_INSTANCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                ),
+                session_id: None,
+                agent_id: None,
+                tasks: Vec::new(),
+                active_command: None,
+                queued_commands: Vec::new(),
+                revision: 0,
+                phase,
+                messages: dialogue(messages),
+                partial_answer: String::new(),
+                active_tool: None,
+            },
+            session.goal().map(agentor_core::Goal::snapshot),
+        );
+        let mut tasks = TaskService::new(
+            workspace.root(),
+            Arc::clone(&provider),
+            session.model(),
+            TaskOwner::Runtime,
+        );
+        let registry = dispatcher.process_registry();
+        let process_key = tasks.bind_processes(registry.clone());
+        let process_view = view.clone();
+        dispatcher.on_process(move |handle, label| {
+            let key = process_key(handle.id());
+            if let Ok(mut labels) = process_view.process_labels.lock() {
+                labels.insert(key.identity(), label);
+            }
+            process_view.monitor_task((key, handle), None);
+        });
+        let coordinator = dispatcher.delegation().map(|_| runtime.downgrade());
+        session.prepend_turn_context_source(move |_| {
+            let mut notes = task_updates::process_context(&registry);
+            if let Some(runtime) = coordinator.as_ref().and_then(WeakRuntime::upgrade)
+                && let Ok(agents) = Arc::new(runtime).coordination().list()
+            {
+                for agent in agents {
+                    let phase = match agent.phase {
+                        SessionPhase::Idle => "idle; collect result with agent_status",
+                        SessionPhase::Running | SessionPhase::AnswerRecorded(_) => "working",
+                        SessionPhase::WaitingForAnswer(_) => "needs input",
+                        SessionPhase::Failed => "failed",
+                    };
+                    notes.push(format!("Agent {:?}: {phase}", agent.member.instance_id.0));
+                }
+            }
+            notes
+        });
+        let task_journal = checkpoints
+            .external_actions(&session, None, None)
+            .map(ExternalActions::without_goal);
+        let span = tracing::info_span!("runtime_session", workspace = %workspace.root().display(), session_id = tracing::field::Empty);
+        let local_only = dispatcher.is_local_only();
+        dispatcher.attach_permissions(runtime.permissions.clone());
+        let state = LiveSession {
+            session,
+            provider: Arc::new(usage::Metered {
+                inner: provider,
+                totals: runtime.coordination.usage.clone(),
+            }),
+            workspace,
+            checkpoints,
+            pending,
+            execution: Execution::default(),
+            dispatcher,
+            restored: true,
+            failed: false,
+            history,
+        };
+        Ok(Self {
+            runtime,
+            inner: RegisteredSession {
+                local_only,
+                unresolved_attempts: unresolved_attempts.into(),
+                workflow: Arc::default(),
+                state: Arc::new(tokio::sync::Mutex::new(Some(state))),
+                queue: Queue::default(),
+                view,
+                tasks: Arc::new(Mutex::new(Some(tasks))),
+                task_journal,
+                span,
+            },
+        })
+    }
+
+    /// The session owns the manual run across view changes. Only hold this
+    /// short-lived guard while applying a synchronous workflow operation.
+    pub(crate) fn workflow(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, crate::workflow::ManualWorkflowRuns>, RuntimeError> {
+        self.inner.workflow.try_lock().map_err(|error| match error {
+            std::sync::TryLockError::WouldBlock => RuntimeError::Busy,
+            std::sync::TryLockError::Poisoned(_) => RuntimeError::Closed,
+        })
+    }
+
+    pub fn snapshot(&self) -> SessionSnapshot {
+        self.inner.view.snapshot.borrow().clone()
+    }
+
+    /// Lightweight projection for clients watching multiple conversations.
+    pub fn task_projections(&self) -> Vec<crate::tasks::TaskProjection> {
+        self.inner.view.snapshot.borrow().tasks.clone()
+    }
+
+    pub fn phase(&self) -> SessionPhase {
+        self.inner.view.snapshot.borrow().phase.clone()
+    }
+
+    pub fn permissions(&self) -> &crate::permissions::PermissionRequests {
+        self.runtime.permissions()
+    }
+
+    /// Holds the session's operation slot through approval and process cleanup.
+    /// A mode change or session close cannot race the authorizing policy.
+    pub fn prepare_local_command(
+        &self,
+        command: crate::process::LocalCommand,
+    ) -> Result<SessionLocalCommand, RuntimeError> {
+        let guard = Arc::clone(&self.inner.state)
+            .try_lock_owned()
+            .map_err(|_| RuntimeError::Busy)?;
+        let state = guard.as_ref().ok_or(RuntimeError::Closed)?;
+        if state.failed {
+            return Err(RuntimeError::ReopenRequired);
+        }
+        let action_kind = command.action_kind();
+        let external_actions = state.checkpoints.external_actions(
+            &state.session,
+            self.inner.view.snapshot.borrow().agent_id.as_deref(),
+            None,
+        );
+        let command = self.permissions().prepare_local_command(
+            state.workspace.root().to_path_buf(),
+            state.dispatcher.policy(),
+            command,
+        )?;
+        Ok(SessionLocalCommand {
+            command,
+            action_kind,
+            external_actions,
+            _guard: guard,
+        })
+    }
+
+    /// Subscribe before reading a snapshot and ignore events at or below its
+    /// revision. If the receiver lags, obtain another snapshot.
+    pub fn subscribe(&self) -> broadcast::Receiver<SessionEvent> {
+        self.inner.view.events.subscribe()
+    }
+
+    fn register_turn_task(&self) -> Result<(TaskKey, crate::tasks::TurnExecution), RuntimeError> {
+        let (owner, is_agent) = {
+            let snapshot = self.inner.view.snapshot.borrow();
+            let agent = snapshot.agent_id.as_ref().filter(|_| self.inner.local_only);
+            (
+                agent
+                    .cloned()
+                    .or_else(|| snapshot.session_id.clone())
+                    .unwrap_or_else(|| format!("instance {}", snapshot.instance_id.0)),
+                agent.is_some(),
+            )
+        };
+        self.with_tasks(|tasks| {
+            let (key, execution) = tasks.register_turn(owner, is_agent);
+            self.inner
+                .view
+                .monitor_task((key, execution.handle().clone()), None);
+            Ok((key, execution))
+        })
+    }
+
+    pub fn list_tasks(&self) -> Result<Vec<TaskSummary>, RuntimeError> {
+        let mut tasks = self.with_tasks(|tasks| Ok(tasks.list()))?;
+        for worker in self.coordination().worker_sessions() {
+            tasks.extend(worker.with_tasks(|tasks| Ok(tasks.list()))?);
+        }
+        Ok(tasks)
+    }
+
+    /// Full task summaries for one family, in the same order as `list_tasks`.
+    pub fn tasks_by_type(&self, task_type: TaskType) -> Result<Vec<TaskSummary>, RuntimeError> {
+        let mut tasks = self.list_tasks()?;
+        tasks.retain(|task| task.key.task_type() == task_type);
+        Ok(tasks)
+    }
+
+    pub fn cancel_task(&self, key: TaskKey) -> Result<CancelOutcome, RuntimeError> {
+        let result = self.cancel_owned_task(key)?;
+        if result != CancelOutcome::NotFound {
+            return Ok(result);
+        }
+        for worker in self.coordination().worker_sessions() {
+            let result = worker.cancel_owned_task(key)?;
+            if result != CancelOutcome::NotFound {
+                return Ok(result);
+            }
+        }
+        Ok(CancelOutcome::NotFound)
+    }
+
+    fn cancel_owned_task(&self, key: TaskKey) -> Result<CancelOutcome, RuntimeError> {
+        self.with_tasks(|tasks| {
+            let outcome = tasks.cancel(key);
+            if let Some(summary) = tasks.get(key) {
+                self.inner
+                    .view
+                    .observe_task(key, summary.status, summary.started_at.is_some());
+            }
+            Ok(outcome)
+        })
+    }
+
+    /// Looks up an ID displayed by a client within a particular task family.
+    pub fn task_key(
+        &self,
+        task_type: TaskType,
+        number: usize,
+    ) -> Result<Option<TaskKey>, RuntimeError> {
+        self.with_tasks(|tasks| Ok(tasks.key_by_number(task_type, number)))
+    }
+
+    pub fn prompt_task(&self, key: TaskKey) -> Result<Option<PromptTaskHandle>, RuntimeError> {
+        self.with_tasks(|tasks| Ok(tasks.prompt(key)))
+    }
+
+    /// Wait without holding the session writer or consuming the captured output.
+    pub async fn wait_process(
+        &self,
+        key: TaskKey,
+    ) -> Result<
+        Option<Arc<crate::tasks::TaskOutcome<serde_json::Value, serde_json::Value>>>,
+        RuntimeError,
+    > {
+        let Some(handle) = self.with_tasks(|tasks| Ok(tasks.process(key)))? else {
+            return Ok(None);
+        };
+        Ok(Some(handle.wait().await))
+    }
+
+    pub fn workflow_task(&self, key: TaskKey) -> Result<Option<WorkflowTaskHandle>, RuntimeError> {
+        self.with_tasks(|tasks| Ok(tasks.workflow(key)))
+    }
+
+    pub fn current_compaction(&self) -> Result<Option<CompactionTaskHandle>, RuntimeError> {
+        self.with_tasks(|tasks| Ok(tasks.compaction().current().cloned()))
+    }
+
+    pub fn start_background_prompt(
+        &self,
+        prompt: &str,
+    ) -> Result<(TaskKey, PromptTaskHandle), RuntimeError> {
+        Handle::try_current().map_err(|_| RuntimeError::NoExecutor)?;
+        self.start_tracked_task(ExternalActionKind::BackgroundPrompt, |tasks| {
+            Ok(tasks.start_prompt(prompt)?)
+        })
+    }
+
+    pub fn start_workflow_check(
+        &self,
+        path: PathBuf,
+    ) -> Result<(TaskKey, WorkflowTaskHandle), RuntimeError> {
+        Handle::try_current().map_err(|_| RuntimeError::NoExecutor)?;
+        self.start_tracked_task(ExternalActionKind::WorkflowCheck, |tasks| {
+            Ok(tasks.start_workflow_check(path))
+        })
+    }
+
+    pub fn start_compaction(
+        &self,
+        count: NonZeroUsize,
+    ) -> Result<(TaskKey, CompactionTaskHandle), RuntimeError> {
+        Handle::try_current().map_err(|_| RuntimeError::NoExecutor)?;
+        self.with_idle(|state| {
+            self.start_tracked_task(ExternalActionKind::Compaction, |tasks| {
+                Ok(tasks.start_compaction(&state.session, count)?)
+            })
+        })
+    }
+
+    fn start_tracked_task<T: Send + Sync + 'static, E: Send + Sync + 'static>(
+        &self,
+        kind: ExternalActionKind,
+        start: impl FnOnce(
+            &mut TaskService,
+        ) -> Result<(TaskKey, agentor_tasks::TaskHandle<T, E>), RuntimeError>,
+    ) -> Result<(TaskKey, agentor_tasks::TaskHandle<T, E>), RuntimeError> {
+        self.with_tasks(|tasks| {
+            let attempt = self
+                .inner
+                .task_journal
+                .clone()
+                .map(|mut scope| {
+                    if let Some(goal) = self.inner.view.goal.borrow().as_ref() {
+                        scope.set_goal(goal.id, goal.revision);
+                    }
+                    scope.begin(kind, agentor_protocol::CommandExecution::Background, None)
+                })
+                .transpose()
+                .map_err(|error| RuntimeError::Persistence(error.to_string()))?;
+            match start(tasks) {
+                Ok(task) => Ok(self.inner.view.monitor_task(task, attempt)),
+                Err(error) => {
+                    if let Some(attempt) = attempt {
+                        attempt.finish_turn(ExternalActionStatus::Failed);
+                    }
+                    Err(error)
+                }
+            }
+        })
+    }
+
+    pub fn install_compaction(&self, key: TaskKey) -> Result<bool, RuntimeError> {
+        self.with_idle(|state| {
+            let installed =
+                self.with_tasks(|tasks| Ok(tasks.install_compaction(&mut state.session, key)?))?;
+            if installed {
+                state.save_change(&self.inner.view, SessionEventKind::CompactionChanged)?;
+            }
+            Ok(installed)
+        })
+    }
+
+    pub fn install_summary(
+        &self,
+        count: NonZeroUsize,
+        summary: String,
+    ) -> Result<(), RuntimeError> {
+        self.with_idle(|state| {
+            compaction::install_summary(&mut state.session, count, summary)?;
+            state.save_change(&self.inner.view, SessionEventKind::CompactionChanged)
+        })
+    }
+
+    pub fn clear_compaction(&self) -> Result<CompactionClearOutcome, RuntimeError> {
+        self.with_idle(|state| {
+            let outcome = state.session.clear_compaction();
+            if outcome == CompactionClearOutcome::Cleared {
+                state.save_change(&self.inner.view, SessionEventKind::CompactionChanged)?;
+            }
+            Ok(outcome)
+        })
+    }
+
+    pub async fn generate_compaction(&self, count: NonZeroUsize) -> Result<(), RuntimeError> {
+        let mut state = self
+            .inner
+            .state
+            .try_lock()
+            .map_err(|_| RuntimeError::Busy)?;
+        let state = Self::idle_state(&mut state)?;
+        compaction::generate_and_install(
+            &mut state.session,
+            count,
+            state.provider.as_ref(),
+            &CancellationToken::new(),
+        )
+        .await?;
+        state.save_change(&self.inner.view, SessionEventKind::CompactionChanged)
+    }
+
+    pub fn context_report(&self) -> Result<Option<ContextReport>, RuntimeError> {
+        self.context_status().map(|(_, report)| report)
+    }
+
+    /// Provider-reported totals across this runtime's sessions and workers,
+    /// including completed/closed workers and automatic summaries.
+    pub fn runtime_usage(&self) -> agentor_model::TokenUsage {
+        *self
+            .runtime
+            .coordination
+            .usage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Last recorded tool when a conversation ended without a closing reply.
+    /// Excludes arguments other than the project path and excludes raw output.
+    pub fn trailing_tool(&self) -> Option<(String, Option<String>, String)> {
+        let state = self.inner.state.try_lock().ok()?;
+        let messages = state.as_ref()?.session.history().ok()?;
+        let Message::Tool(result) = messages.last()? else {
+            return None;
+        };
+        let call = messages.iter().rev().find_map(|m| match m {
+            Message::Assistant(a) => a.tool_calls.iter().find(|t| t.id == result.tool_call_id),
+            _ => None,
+        })?;
+        let value = serde_json::from_str::<serde_json::Value>(&result.content).ok();
+        let status = match value.as_ref() {
+            Some(v) if v.get("error").is_some_and(|e| !e.is_null()) => "error".into(),
+            Some(v) if v["exit_code"].is_number() => format!("exit {}", v["exit_code"]),
+            Some(v) => v["status"].as_str().unwrap_or("result recorded").to_owned(),
+            None => "result recorded".into(),
+        };
+        Some((
+            call.name.clone(),
+            call.arguments
+                .get("path")
+                .and_then(|p| p.as_str())
+                .map(str::to_owned),
+            status,
+        ))
+    }
+
+    /// Subscribe to context estimates and provider counts without locking the active turn.
+    pub fn subscribe_context(&self) -> watch::Receiver<Option<ContextReport>> {
+        self.inner.view.context.subscribe()
+    }
+
+    /// Observe the current goal, including changes made by the running model.
+    pub fn subscribe_goal(&self) -> watch::Receiver<Option<GoalSnapshot>> {
+        self.inner.view.goal.subscribe()
+    }
+
+    /// Short command label for a process in this session's task projection.
+    pub fn process_label(&self, id: crate::tasks::TaskIdentity) -> Option<String> {
+        self.inner
+            .view
+            .process_labels
+            .lock()
+            .ok()?
+            .get(&id)
+            .cloned()
+    }
+
+    /// Configured model window and the last request's usage, read together while idle.
+    pub fn context_status(&self) -> Result<(Option<u64>, Option<ContextReport>), RuntimeError> {
+        let state = self
+            .inner
+            .state
+            .try_lock()
+            .map_err(|_| RuntimeError::Busy)?;
+        let session = &state.as_ref().ok_or(RuntimeError::Closed)?.session;
+        Ok((
+            session.context_window_tokens(),
+            session.last_context_report().copied(),
+        ))
+    }
+
+    /// Runs a synchronous file-history operation while the session is idle,
+    /// with the same workspace and policy that model tools use.
+    pub(crate) fn with_file_history<T>(
+        &self,
+        operation: impl FnOnce(Option<&mut FileHistory>, &Workspace, PermissionPolicy) -> T,
+    ) -> Result<T, RuntimeError> {
+        self.with_idle(|state| {
+            Ok(operation(
+                state.history.as_mut(),
+                &state.workspace,
+                state.dispatcher.policy(),
+            ))
+        })
+    }
+
+    pub fn permission_policy(&self) -> Result<PermissionPolicy, RuntimeError> {
+        let state = self
+            .inner
+            .state
+            .try_lock()
+            .map_err(|_| RuntimeError::Busy)?;
+        Ok(state
+            .as_ref()
+            .ok_or(RuntimeError::Closed)?
+            .dispatcher
+            .policy())
+    }
+
+    pub(crate) fn with_tasks<T>(
+        &self,
+        operation: impl FnOnce(&mut TaskService) -> Result<T, RuntimeError>,
+    ) -> Result<T, RuntimeError> {
+        let mut tasks = self.inner.tasks.lock().map_err(|_| RuntimeError::Closed)?;
+        let tasks = tasks.as_mut().ok_or(RuntimeError::Closed)?;
+        self.inner.span.in_scope(|| operation(tasks))
+    }
+
+    pub fn set_permission_mode(&self, mode: PermissionMode) -> Result<(), RuntimeError> {
+        self.change_mode(mode, || Ok(()))
+    }
+
+    pub(crate) fn change_mode(
+        &self,
+        mode: PermissionMode,
+        save: impl FnOnce() -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        self.with_idle(|state| {
+            let previous = state.dispatcher.policy().mode();
+            if previous != mode && self.coordination().has_live_coding_worker() {
+                return Err(RuntimeError::Busy);
+            }
+            state
+                .dispatcher
+                .set_permission_mode(&mut state.session, mode)?;
+            if let Err(error) = save() {
+                state
+                    .dispatcher
+                    .set_permission_mode(&mut state.session, previous)?;
+                return Err(error);
+            }
+            Ok(())
+        })
+    }
+
+    /// Create the local team and bind its coordinator to this idle session.
+    pub fn create_team(
+        &self,
+        goal: &str,
+        home: Option<PathBuf>,
+        config: Option<PathBuf>,
+        profile: Option<String>,
+    ) -> Result<(), crate::coordination::CoordinationError> {
+        let mut guard = self
+            .inner
+            .state
+            .try_lock()
+            .map_err(|_| RuntimeError::Busy)?;
+        let state = Self::idle_state(&mut guard)?;
+        let coordination = self.runtime().coordination();
+        if self.inner.view.snapshot.borrow().agent_id.is_some() {
+            return Err(crate::coordination::CoordinationError::AlreadyBound);
+        }
+        coordination.team().create(goal)?;
+        let team = coordination.team().shared_team()?;
+        let mailbox = AgentMailbox::coordinator(team);
+        let id = mailbox.instance_id().0.clone();
+        if state.dispatcher.delegation().is_some() {
+            state
+                .dispatcher
+                .attach_mailbox(&mut state.session, mailbox)
+                .map_err(RuntimeError::from)?;
+        } else {
+            let delegation = coordination.model_delegate(home, config, profile);
+            state
+                .dispatcher
+                .attach_delegation(&mut state.session, Some(mailbox), delegation)
+                .map_err(RuntimeError::from)?;
+        }
+        self.inner
+            .view
+            .publish(SessionEventKind::TeamCreated, |snapshot| {
+                snapshot.agent_id = Some(id)
+            });
+        Ok(())
+    }
+
+    pub(crate) fn retain_coordinator(
+        &self,
+        previous: &Self,
+        profile: Option<String>,
+    ) -> Result<(), RuntimeError> {
+        let guard = previous
+            .inner
+            .state
+            .try_lock()
+            .map_err(|_| RuntimeError::Busy)?;
+        let Some(settings) = guard
+            .as_ref()
+            .ok_or(RuntimeError::Closed)?
+            .dispatcher
+            .delegation()
+        else {
+            return Ok(());
+        };
+        let coordination = self.runtime().coordination();
+        let team = coordination
+            .team()
+            .shared_team()
+            .map_err(|_| RuntimeError::Closed)?;
+        let mailbox = AgentMailbox::coordinator(team);
+        let id = mailbox.instance_id().0.clone();
+        let delegation =
+            coordination.model_delegate(settings.home.clone(), settings.config.clone(), profile);
+        self.with_idle(|state| {
+            state
+                .dispatcher
+                .attach_delegation(&mut state.session, Some(mailbox), delegation)?;
+            self.inner
+                .view
+                .snapshot
+                .send_modify(|snapshot| snapshot.agent_id = Some(id));
+            Ok(())
+        })
+    }
+
+    pub fn goal(&self) -> Result<Option<GoalSnapshot>, RuntimeError> {
+        let state = self
+            .inner
+            .state
+            .try_lock()
+            .map_err(|_| RuntimeError::Busy)?;
+        Ok(state
+            .as_ref()
+            .ok_or(RuntimeError::Closed)?
+            .session
+            .goal()
+            .map(agentor_core::Goal::snapshot))
+    }
+
+    pub fn set_goal(&self, outcome: &str) -> Result<GoalSnapshot, RuntimeError> {
+        self.with_idle(|state| {
+            let goal = goal::set_outcome(&mut state.session, outcome)?;
+            state.save_change(&self.inner.view, SessionEventKind::GoalChanged)?;
+            Ok(goal)
+        })
+    }
+
+    pub fn transition_goal(
+        &self,
+        transition: GoalTransition,
+    ) -> Result<Option<GoalSnapshot>, RuntimeError> {
+        self.with_idle(|state| {
+            let goal =
+                goal::transition(&mut state.session, transition).map_err(GoalUpdateError::from)?;
+            if goal.is_some() {
+                state.save_change(&self.inner.view, SessionEventKind::GoalChanged)?;
+            }
+            Ok(goal)
+        })
+    }
+
+    fn with_idle<T>(
+        &self,
+        operation: impl FnOnce(&mut LiveSession) -> Result<T, RuntimeError>,
+    ) -> Result<T, RuntimeError> {
+        let mut state = self
+            .inner
+            .state
+            .try_lock()
+            .map_err(|_| RuntimeError::Busy)?;
+        operation(Self::idle_state(&mut state)?)
+    }
+
+    fn idle_state(state: &mut Option<LiveSession>) -> Result<&mut LiveSession, RuntimeError> {
+        let state = state.as_mut().ok_or(RuntimeError::Closed)?;
+        if state.failed {
+            return Err(RuntimeError::ReopenRequired);
+        }
+        if state.pending.is_some() {
+            return Err(RuntimeError::WaitingForAnswer);
+        }
+        Ok(state)
+    }
+
+    /// Starts a turn and returns immediately. Requires an active Tokio runtime.
+    pub fn send_message(&self, message: String) -> Result<RunningTurn, RuntimeError> {
+        self.try_submit(SessionCommand::Send(message))
+    }
+
+    /// Validates and saves an answer, then continues the original turn.
+    pub fn answer_question(&self, answer: AnswerQuestion) -> Result<RunningTurn, RuntimeError> {
+        self.try_submit(SessionCommand::Answer(answer))
+    }
+
+    /// Continues a session whose answer was recorded before it was opened.
+    pub fn resume(&self) -> Result<RunningTurn, RuntimeError> {
+        self.try_submit(SessionCommand::Resume)
+    }
+
+    /// Drives a turn with a borrowed progress sink. The caller should request
+    /// cancellation through `token` and await completion. Dropping the future
+    /// during execution requires reopening the session.
+    pub async fn execute_turn(
+        &self,
+        command: SessionCommand,
+        token: &CancellationToken,
+        progress: impl for<'event> FnMut(Progress<'event>) -> io::Result<()> + Send,
+    ) -> Result<CommandResult, RuntimeError> {
+        let token = token.child_token();
+        let (id, receiver) = self.reserve(&command, &token, false)?;
+        let mut slot = receiver.await.map_err(|_| RuntimeError::Cancelled)?;
+        let state = slot.state()?;
+        let view = self.inner.view.for_command(id);
+        let mut guard = ScopedTurn {
+            state,
+            view: &view,
+            finished: false,
+        };
+        let result = guard
+            .state
+            .run(
+                command,
+                &view,
+                &token,
+                CancelRecovery::Abort,
+                None,
+                progress,
+            )
+            .instrument(self.inner.span.clone())
+            .await;
+        guard.finished = true;
+        result
+    }
+
+    /// Whether the failed command left the dialogue ready for another prompt.
+    /// Never automatically replay a failed turn: tools may already have run.
+    pub fn can_continue_after(&self, error: &RuntimeError) -> bool {
+        matches!(
+            error,
+            RuntimeError::Cancelled
+                | RuntimeError::Session(
+                    SessionError::Model(_)
+                        | SessionError::Context(_)
+                        | SessionError::ScopedInstructions(_)
+                        | SessionError::InvalidResponse
+                )
+        ) && matches!(self.phase(), SessionPhase::Idle)
+    }
+}
+
+enum CancelRecovery {
+    Abort,
+    KeepCheckpoint,
+}
+
+struct ScopedTurn<'a> {
+    state: &'a mut LiveSession,
+    view: &'a View,
+    finished: bool,
+}
+
+impl Drop for ScopedTurn<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.state.failed = true;
+            self.view.publish(SessionEventKind::Failed, |snapshot| {
+                snapshot.phase = SessionPhase::Failed;
+                snapshot.partial_answer.clear();
+                snapshot.active_tool = None;
+            });
+        }
+    }
+}
+
+struct LiveSession {
+    session: Session,
+    provider: Arc<dyn ModelProvider>,
+    workspace: Workspace,
+    checkpoints: Checkpoints<'static>,
+    pending: Option<QuestionCheckpoint>,
+    execution: Execution,
+    dispatcher: Dispatcher,
+    restored: bool,
+    failed: bool,
+    history: Option<FileHistory>,
+}
+
+impl LiveSession {
+    fn save_change(&mut self, view: &View, event: SessionEventKind) -> Result<(), RuntimeError> {
+        if let Err(error) = self.checkpoints.save(&self.session, None) {
+            self.failed = true;
+            view.publish(SessionEventKind::Failed, |snapshot| {
+                snapshot.phase = SessionPhase::Failed
+            });
+            return Err(RuntimeError::Persistence(error.to_string()));
+        }
+        if matches!(event, SessionEventKind::GoalChanged) {
+            view.goal
+                .send_replace(self.session.goal().map(agentor_core::Goal::snapshot));
+        }
+        view.publish(event, |_| {});
+        Ok(())
+    }
+
+    fn validate(&self, command: &SessionCommand) -> Result<(), RuntimeError> {
+        if self.failed {
+            return Err(RuntimeError::ReopenRequired);
+        }
+        match (command, &self.pending) {
+            (SessionCommand::Send(_), Some(_)) => Err(RuntimeError::WaitingForAnswer),
+            (SessionCommand::Answer(answer), Some(checkpoint)) if checkpoint.answer.is_none() => {
+                Ok(checkpoint.question.validate_answer(answer)?)
+            }
+            (SessionCommand::Resume, Some(checkpoint)) if checkpoint.answer.is_some() => Ok(()),
+            (SessionCommand::Answer(_) | SessionCommand::Resume, _) => {
+                Err(RuntimeError::NoRecordedAnswer)
+            }
+            (SessionCommand::Send(_), None) => Ok(()),
+        }
+    }
+
+    async fn run(
+        &mut self,
+        command: SessionCommand,
+        view: &View,
+        token: &CancellationToken,
+        cancelled: CancelRecovery,
+        admission: Option<i64>,
+        progress: impl for<'event> FnMut(Progress<'event>) -> io::Result<()> + Send,
+    ) -> Result<CommandResult, RuntimeError> {
+        if token.is_cancelled() {
+            view.publish(SessionEventKind::Cancelled, |_| {});
+            return Err(RuntimeError::Cancelled);
+        }
+        let mut actions = self.checkpoints.external_actions(
+            &self.session,
+            view.snapshot.borrow().agent_id.as_deref(),
+            view.command_id,
+        );
+        let question = if matches!(command, SessionCommand::Send(_)) {
+            None
+        } else {
+            self.pending
+                .as_ref()
+                .map(|checkpoint| checkpoint.question.id)
+        };
+        let attempt = actions
+            .as_mut()
+            .map(|actions| {
+                actions.queued_under(admission);
+                self.checkpoints.begin_turn_attempt(actions, question)
+            })
+            .transpose()
+            .map_err(|error| {
+                view.publish(SessionEventKind::Failed, |_| {});
+                RuntimeError::Persistence(error.to_string())
+            })?;
+        if let Some(command) = view.command_id {
+            let instance = view.snapshot.borrow().instance_id;
+            self.dispatcher.scope_permissions(instance, command);
+        }
+        let mut invoked_tool = false;
+        let mut progress = progress;
+        let mut result = self
+            .execute(command, view, token, actions, |event| {
+                invoked_tool |= matches!(event, Progress::ToolStarted { .. });
+                progress(event)
+            })
+            .await;
+        if let Err(error) = &result {
+            if matches!(error, RuntimeError::Persistence(_)) {
+                self.failed = true;
+            } else {
+                // A partially executed turn may have durable tool effects already.
+                // Preserve a recorded answer for a restored checkpoint; otherwise
+                // commit the consistent prefix available after aborting.
+                let abort_on_cancel = matches!(cancelled, CancelRecovery::Abort)
+                    && token.is_cancelled()
+                    && matches!(error, RuntimeError::Cancelled);
+                if self.pending.is_some() && self.checkpoints.is_persistent() && !abort_on_cancel {
+                    self.failed = true;
+                } else {
+                    self.pending = None;
+                    if let Err(error) = abort_and_save(&mut self.session, &mut self.checkpoints) {
+                        self.failed = true;
+                        result = Err(RuntimeError::Persistence(error.to_string()));
+                    }
+                }
+            }
+            view.publish(
+                if matches!(result, Err(RuntimeError::Cancelled)) {
+                    SessionEventKind::Cancelled
+                } else {
+                    SessionEventKind::Failed
+                },
+                |snapshot| {
+                    snapshot.phase = if self.failed {
+                        SessionPhase::Failed
+                    } else {
+                        SessionPhase::Idle
+                    };
+                    if let Ok(messages) = self.session.history() {
+                        snapshot.messages = dialogue(messages);
+                    }
+                    snapshot.partial_answer.clear();
+                    snapshot.active_tool = None;
+                },
+            );
+        }
+        if let Some(attempt) = attempt {
+            let status = match &result {
+                Ok(CommandResult::Completed { .. }) => Some(ExternalActionStatus::Completed),
+                Ok(CommandResult::WaitingForAnswer(_)) => Some(ExternalActionStatus::NeedsInput),
+                Err(_) if question.is_some() && invoked_tool && self.pending.is_some() => {
+                    Some(ExternalActionStatus::EffectsUnconfirmed)
+                }
+                Err(RuntimeError::Cancelled) => Some(ExternalActionStatus::Cancelled),
+                Err(RuntimeError::Persistence(_)) => None,
+                Err(_) => Some(ExternalActionStatus::Failed),
+            };
+            if let Some(status) = status {
+                attempt.finish_turn(status);
+            }
+        }
+        result
+    }
+
+    async fn execute(
+        &mut self,
+        command: SessionCommand,
+        view: &View,
+        token: &CancellationToken,
+        actions: Option<crate::journal::ExternalActions>,
+        mut progress: impl for<'event> FnMut(Progress<'event>) -> io::Result<()> + Send,
+    ) -> Result<CommandResult, RuntimeError> {
+        match command {
+            SessionCommand::Send(message) => {
+                self.session.start_turn(message.clone())?;
+                self.execution = Execution::default();
+                self.dispatcher.reset_turn();
+                self.restored = false;
+                view.publish(SessionEventKind::Started, |snapshot| {
+                    snapshot.messages.push(DialogueMessage::User(message));
+                    snapshot.phase = SessionPhase::Running;
+                });
+                self.checkpoints
+                    .save(&self.session, None)
+                    .map_err(|error| RuntimeError::Persistence(error.to_string()))?;
+                if token.is_cancelled() {
+                    return Err(RuntimeError::Cancelled);
+                }
+            }
+            SessionCommand::Answer(_) | SessionCommand::Resume => {
+                let checkpoint = self
+                    .pending
+                    .as_mut()
+                    .ok_or(RuntimeError::NoRecordedAnswer)?;
+                if let SessionCommand::Answer(answer) = command {
+                    record_answer(&self.session, &mut self.checkpoints, checkpoint, answer)
+                        .map_err(|error| RuntimeError::Persistence(error.to_string()))?;
+                }
+                continue_question(&mut self.session, checkpoint, self.restored, token).map_err(
+                    |error| match error {
+                        ContinueError::Session(SessionError::Model(ModelError::Cancelled)) => {
+                            RuntimeError::Cancelled
+                        }
+                        ContinueError::Session(error) => RuntimeError::Session(error),
+                        error => RuntimeError::Persistence(error.to_string()),
+                    },
+                )?;
+                self.restored = false;
+                view.publish(SessionEventKind::QuestionAnswered, |snapshot| {
+                    snapshot.phase = SessionPhase::Running
+                });
+            }
+        }
+        self.execution.set_external_actions(actions);
+        self.execution.set_context_observer(view.context.clone());
+        let goal_view = view.clone();
+        self.execution
+            .set_goal_observer(move |goal| goal_view.update_goal(goal));
+        let outcome = self
+            .execution
+            .advance(
+                &mut self.session,
+                self.provider.as_ref(),
+                &mut self.dispatcher,
+                crate::execution::TurnStorage {
+                    history: self.history.as_mut(),
+                    checkpoints: Some(&mut self.checkpoints),
+                },
+                token,
+                |event| {
+                    view.progress(&event);
+                    progress(event)
+                },
+            )
+            .await
+            .map_err(|error| match error {
+                SessionError::Model(ModelError::Cancelled) => RuntimeError::Cancelled,
+                error => RuntimeError::Session(error),
+            })?;
+        match outcome {
+            TurnOutcome::Finished(finish_reason) => {
+                let result = self
+                    .checkpoints
+                    .finish(&self.session, token)
+                    .map_err(|error| match error {
+                        FinishError::Session(SessionError::Model(ModelError::Cancelled)) => {
+                            RuntimeError::Cancelled
+                        }
+                        FinishError::Session(error) => RuntimeError::Session(error),
+                        FinishError::Save(error) => RuntimeError::Persistence(error.to_string()),
+                    })?;
+                if finish_reason == agentor_model::FinishReason::Stop {
+                    self.dispatcher.remember_decisions(result.as_deref());
+                }
+                self.pending = None;
+                let messages = self.session.history()?;
+                view.publish(SessionEventKind::Completed, |snapshot| {
+                    snapshot.phase = SessionPhase::Idle;
+                    snapshot.messages = dialogue(messages);
+                    snapshot.partial_answer.clear();
+                    snapshot.active_tool = None;
+                });
+                Ok(completed(result, finish_reason))
+            }
+            TurnOutcome::NeedsInput { call_id, question } => {
+                check_cancellation(token).map_err(|_| RuntimeError::Cancelled)?;
+                let (checkpoint, _) =
+                    checkpoint_question(&self.session, &mut self.checkpoints, call_id, question)
+                        .map_err(|error| RuntimeError::Persistence(error.to_string()))?;
+                let question = checkpoint.question.clone();
+                let messages =
+                    dialogue(self.session.history_at_question(&checkpoint.tool_call_id)?);
+                self.pending = Some(checkpoint);
+                view.publish(
+                    SessionEventKind::QuestionAsked(question.clone()),
+                    |snapshot| {
+                        snapshot.phase = SessionPhase::WaitingForAnswer(question.clone());
+                        snapshot.messages = messages;
+                        snapshot.partial_answer.clear();
+                        snapshot.active_tool = None;
+                    },
+                );
+                Ok(CommandResult::WaitingForAnswer(question))
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct View {
+    command_id: Option<CommandId>,
+    snapshot: watch::Sender<SessionSnapshot>,
+    events: broadcast::Sender<SessionEvent>,
+    context: watch::Sender<Option<ContextReport>>,
+    goal: watch::Sender<Option<GoalSnapshot>>,
+    process_labels: Arc<Mutex<std::collections::HashMap<crate::tasks::TaskIdentity, String>>>,
+}
+
+impl View {
+    fn new(snapshot: SessionSnapshot, goal: Option<GoalSnapshot>) -> Self {
+        let (snapshot, _) = watch::channel(snapshot);
+        let (events, _) = broadcast::channel(128);
+        Self {
+            snapshot,
+            events,
+            context: watch::channel(None).0,
+            goal: watch::channel(goal).0,
+            process_labels: Arc::default(),
+            command_id: None,
+        }
+    }
+
+    fn update_goal(&self, goal: GoalSnapshot) {
+        self.goal.send_replace(Some(goal));
+        self.publish(SessionEventKind::GoalChanged, |_| {});
+    }
+
+    fn for_command(&self, id: CommandId) -> Self {
+        Self {
+            command_id: Some(id),
+            ..self.clone()
+        }
+    }
+
+    fn publish(&self, kind: SessionEventKind, update: impl FnOnce(&mut SessionSnapshot)) {
+        self.publish_if(kind, |snapshot| {
+            update(snapshot);
+            true
+        });
+    }
+
+    fn publish_if(
+        &self,
+        kind: SessionEventKind,
+        update: impl FnOnce(&mut SessionSnapshot) -> bool,
+    ) {
+        self.snapshot.send_if_modified(|snapshot| {
+            if !update(snapshot) {
+                return false;
+            }
+            snapshot.revision += 1;
+            if let Some(id) = self.command_id {
+                match kind {
+                    SessionEventKind::Queued => snapshot.queued_commands.push(id),
+                    SessionEventKind::Started | SessionEventKind::QuestionAnswered => {
+                        snapshot.queued_commands.retain(|item| *item != id);
+                        snapshot.active_command = Some(id);
+                    }
+                    SessionEventKind::Completed
+                    | SessionEventKind::Cancelled
+                    | SessionEventKind::Failed
+                    | SessionEventKind::QuestionAsked(_) => {
+                        snapshot.queued_commands.retain(|item| *item != id);
+                        if snapshot.active_command == Some(id) {
+                            snapshot.active_command = None;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let _ = self.events.send(SessionEvent {
+                instance_id: snapshot.instance_id,
+                session_id: snapshot.session_id.clone(),
+                agent_id: snapshot.agent_id.clone(),
+                command_id: self.command_id,
+                revision: snapshot.revision,
+                kind,
+            });
+            true
+        });
+    }
+
+    fn progress(&self, event: &Progress<'_>) {
+        match event {
+            Progress::TextDelta(text) => {
+                self.publish(SessionEventKind::TextDelta((*text).into()), |snapshot| {
+                    snapshot.partial_answer.push_str(text)
+                });
+            }
+            Progress::ToolStarted { id, name, .. } => {
+                let tool = ActiveTool {
+                    id: (*id).into(),
+                    name: (*name).into(),
+                };
+                self.publish(SessionEventKind::ToolStarted(tool.clone()), |snapshot| {
+                    snapshot.active_tool = Some(tool)
+                });
+            }
+            Progress::ToolFinished { id, ok, .. } => {
+                self.publish(
+                    SessionEventKind::ToolFinished {
+                        id: (*id).into(),
+                        ok: *ok,
+                    },
+                    |snapshot| snapshot.active_tool = None,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+fn dialogue(messages: &[Message]) -> Vec<DialogueMessage> {
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::User { content } => Some(DialogueMessage::User(content.clone())),
+            Message::Assistant(message) => message
+                .content
+                .as_ref()
+                .map(|content| DialogueMessage::Agent(content.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+#[path = "runtime_tests.rs"]
+mod tests;

@@ -1,0 +1,23 @@
+//! Ядро: агентский цикл, цели, сессии и координация задач.
+
+mod goal;
+mod permissions;
+mod questions;
+mod session;
+mod turn;
+
+pub use goal::{
+    Goal, GoalError, GoalId, GoalRevision, GoalSnapshot, GoalSpec, GoalStatus, GoalVerification,
+};
+pub use permissions::{
+    CommandAllowRule, CommandInvocation, CommandInvocationError, CommandRule, ConfirmationReason,
+    DeletionPolicy, DenialReason, PermissionAction, PermissionDecision, PermissionMode,
+    PermissionPolicy, WorkspaceTrust,
+};
+pub use questions::{PendingQuestions, QuestionResolutionError};
+pub use session::{
+    CompactionCandidate, CompactionClearOutcome, CompactionSnapshot, ContextInputEstimate,
+    ContextReport, ContextReportBudget, RequestBudgetError, Session, SessionError, SessionProgress,
+    validate_request_budget,
+};
+pub use turn::{ToolOutcome, Turn, TurnEvent, TurnHost, TurnOutcome};

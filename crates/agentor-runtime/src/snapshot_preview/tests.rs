@@ -1,0 +1,899 @@
+use std::fs;
+use std::path::PathBuf;
+
+use agentor_storage::{
+    ChangeSetId, FileChange, FileHistoryError, FileHistoryStore, FileVersionStore, HistoryPath,
+    HistoryWorkspaceId,
+};
+use agentor_tools::MutationError;
+
+use super::*;
+use crate::tools::HistoryRecording;
+use SnapshotTransferMode::{AutoMerge, Strict};
+use history::{SnapshotApplyWithHistory, SnapshotApplyWithHistoryError, SnapshotHistoryError};
+
+struct Trees {
+    _directory: tempfile::TempDir,
+    base: PathBuf,
+    proposed: PathBuf,
+    current: PathBuf,
+}
+
+impl Trees {
+    fn new() -> std::io::Result<Self> {
+        let directory = tempfile::tempdir()?;
+        let base = directory.path().join("base");
+        let proposed = directory.path().join("proposed");
+        let current = directory.path().join("current");
+        for tree in [&base, &proposed, &current] {
+            fs::create_dir(tree)?;
+        }
+        Ok(Self {
+            _directory: directory,
+            base,
+            proposed,
+            current,
+        })
+    }
+
+    fn check(&self, paths: &[&str]) -> Result<SnapshotPreview, SnapshotPreviewError> {
+        check(
+            &self.base,
+            &self.proposed,
+            &self.current,
+            paths_for(paths),
+            Strict,
+        )
+    }
+
+    fn check_publication(&self, paths: &[&str]) -> Result<usize, SnapshotCheckError> {
+        check_publication(&self.base, &self.proposed, &self.current, paths_for(paths))
+    }
+
+    fn apply(&self, paths: &[&str]) -> Result<Vec<SnapshotPath>, SnapshotApplyError> {
+        apply(
+            &self.base,
+            &self.proposed,
+            &self.current,
+            paths_for(paths),
+            Strict,
+        )
+    }
+
+    fn capture(&self, paths: &[&str]) -> Result<TransferSnapshots, SnapshotPreviewError> {
+        TransferSnapshots::capture(&self.base, &self.proposed, &self.current, &paths_for(paths))
+    }
+
+    fn modified_file(&self, path: &str) -> io::Result<()> {
+        fs::write(self.base.join(path), b"original contents\r\n")?;
+        fs::write(self.current.join(path), b"original contents\r\n")?;
+        fs::write(self.proposed.join(path), b"proposed contents\n")
+    }
+}
+
+fn paths_for(paths: &[&str]) -> Vec<SnapshotPath> {
+    paths
+        .iter()
+        .map(|path| SnapshotPath::new(path).unwrap())
+        .collect()
+}
+
+struct Journal {
+    history: FileHistoryStore,
+    versions: FileVersionStore,
+    workspace: HistoryWorkspaceId,
+}
+
+impl Journal {
+    fn open(trees: &Trees) -> Result<Self, Box<dyn std::error::Error>> {
+        Ok(Self {
+            history: FileHistoryStore::open(trees._directory.path().join("history.sqlite3"))?,
+            versions: FileVersionStore::open(trees._directory.path().join("versions.sqlite3"))?,
+            workspace: HistoryWorkspaceId::new("current workspace")?,
+        })
+    }
+
+    fn recording<'a>(&'a mut self, change_set: &'a ChangeSetId) -> HistoryRecording<'a> {
+        HistoryRecording {
+            history: &mut self.history,
+            versions: &mut self.versions,
+            workspace: &self.workspace,
+            change_set,
+        }
+    }
+
+    fn apply(
+        &mut self,
+        trees: &Trees,
+        paths: &[&str],
+        change_set: &ChangeSetId,
+    ) -> Result<SnapshotApplyWithHistory, SnapshotApplyWithHistoryError> {
+        history::apply_with_history(
+            &trees.base,
+            &trees.proposed,
+            &trees.current,
+            paths_for(paths),
+            Strict,
+            self.recording(change_set),
+        )
+    }
+}
+
+#[test]
+fn returns_only_pending_changes_in_path_order() -> Result<(), Box<dyn std::error::Error>> {
+    let trees = Trees::new()?;
+    let created = "a new\u{202e}.bin";
+    fs::write(trees.proposed.join(created), b"\0private bytes\xff")?;
+    for tree in [&trees.base, &trees.current] {
+        fs::write(tree.join("b"), b"before")?;
+        fs::write(tree.join("c"), b"delete me")?;
+    }
+    fs::write(trees.proposed.join("b"), b"after")?;
+    for tree in [&trees.proposed, &trees.current] {
+        fs::write(tree.join("applied"), b"already applied")?;
+    }
+    fs::write(trees.current.join("unaffected"), b"current-only change")?;
+    fs::create_dir(trees.proposed.join("not-listed"))?;
+
+    let summary = trees.check(&["c", "applied", "unaffected", "b", created])?;
+    assert_eq!(
+        summary.changes(),
+        [
+            (SnapshotPath::new(created)?, ChangeKind::Create),
+            (SnapshotPath::new("b")?, ChangeKind::Modify),
+            (SnapshotPath::new("c")?, ChangeKind::Delete),
+        ]
+    );
+    assert!(!trees.current.join(created).exists());
+    assert_eq!(fs::read(trees.current.join("b"))?, b"before");
+    assert_eq!(fs::read(trees.current.join("c"))?, b"delete me");
+
+    assert!(
+        trees
+            .check(&["applied", "unaffected"])?
+            .changes()
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn reports_a_strict_conflict_in_current() -> Result<(), Box<dyn std::error::Error>> {
+    let trees = Trees::new()?;
+    fs::write(trees.proposed.join("a"), b"pending creation")?;
+    fs::write(trees.base.join("b"), b"before")?;
+    fs::write(trees.proposed.join("b"), b"after")?;
+    fs::write(trees.current.join("b"), b"diverged")?;
+
+    assert!(matches!(
+        trees.check(&["b", "a"]),
+        Err(SnapshotPreviewError::Transfer(StrictTransferError::Conflict { path }))
+            if path.as_str() == "b"
+    ));
+    assert!(!trees.current.join("a").exists());
+    assert_eq!(fs::read(trees.current.join("b"))?, b"diverged");
+    Ok(())
+}
+
+#[test]
+fn publication_check_counts_only_pending_modifications_without_writing()
+-> Result<(), Box<dyn std::error::Error>> {
+    let trees = Trees::new()?;
+    trees.modified_file("pending")?;
+    for tree in [&trees.proposed, &trees.current] {
+        fs::write(tree.join("already-created"), b"\0\xff")?;
+    }
+
+    assert_eq!(trees.check_publication(&["pending", "already-created"])?, 1);
+    assert_eq!(trees.check_publication(&["already-created"])?, 0);
+    assert_eq!(
+        fs::read(trees.current.join("pending"))?,
+        b"original contents\r\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn publication_check_distinguishes_unsupported_changes() -> Result<(), Box<dyn std::error::Error>> {
+    use SnapshotPublicationPreflightError::{Create, Delete, InvalidModify};
+
+    let trees = Trees::new()?;
+    fs::write(trees.proposed.join("added"), b"new")?;
+    for tree in [&trees.base, &trees.current] {
+        fs::write(tree.join("removed"), b"old")?;
+        fs::write(tree.join("binary"), b"old")?;
+    }
+    fs::write(trees.proposed.join("binary"), b"with\0nul")?;
+
+    assert!(matches!(
+        trees.check_publication(&["added"]),
+        Err(SnapshotCheckError::Publication(Create { path })) if path.as_str() == "added"
+    ));
+    assert!(matches!(
+        trees.check_publication(&["removed"]),
+        Err(SnapshotCheckError::Publication(Delete { path })) if path.as_str() == "removed"
+    ));
+    assert!(matches!(
+        trees.check_publication(&["binary"]),
+        Err(SnapshotCheckError::Publication(InvalidModify {
+            path,
+            reason: SnapshotPublicationError::InvalidText(_),
+        })) if path.as_str() == "binary"
+    ));
+    Ok(())
+}
+
+#[test]
+fn startup_publication_check_rejects_checkout_drift_on_an_unchanged_source_path()
+-> Result<(), Box<dyn std::error::Error>> {
+    let trees = Trees::new()?;
+    trees.modified_file("pending")?;
+    for tree in [&trees.base, &trees.proposed] {
+        fs::write(tree.join("unchanged"), b"shared contents")?;
+    }
+    fs::write(trees.current.join("unchanged"), b"checkout drift")?;
+
+    let paths = ["unchanged", "pending"];
+    let startup_check = || {
+        check_startup_publication(
+            &trees.base,
+            &trees.proposed,
+            &trees.current,
+            paths_for(&paths),
+        )
+    };
+    assert_eq!(trees.check_publication(&paths)?, 1);
+    assert!(matches!(
+        startup_check(),
+        Err(SnapshotCheckError::Transfer(SnapshotPreviewError::Transfer(
+            StrictTransferError::Conflict { path }
+        ))) if path.as_str() == "unchanged"
+    ));
+    assert_eq!(
+        fs::read(trees.current.join("unchanged"))?,
+        b"checkout drift"
+    );
+
+    fs::write(trees.current.join("unchanged"), b"shared contents")?;
+    assert_eq!(startup_check()?, 1);
+    assert_eq!(
+        fs::read(trees.current.join("pending"))?,
+        b"original contents\r\n"
+    );
+
+    fs::write(trees.proposed.join("pending"), b"with\0nul")?;
+    assert!(matches!(
+        startup_check(),
+        Err(SnapshotCheckError::Publication(SnapshotPublicationPreflightError::InvalidModify {
+            path,
+            reason: SnapshotPublicationError::InvalidText(_),
+        })) if path.as_str() == "pending"
+    ));
+    assert_eq!(
+        fs::read(trees.current.join("pending"))?,
+        b"original contents\r\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn rejects_empty_input_before_resolving_roots_and_labels_root_errors()
+-> Result<(), Box<dyn std::error::Error>> {
+    let trees = Trees::new()?;
+    let missing = trees.base.join("missing");
+    assert!(matches!(
+        check(&missing, &missing, &missing, vec![], Strict),
+        Err(SnapshotPreviewError::NoPaths)
+    ));
+    for (base, proposed, current, expected) in [
+        (
+            &missing,
+            &trees.proposed,
+            &trees.current,
+            SnapshotTree::Base,
+        ),
+        (
+            &trees.base,
+            &missing,
+            &trees.current,
+            SnapshotTree::Proposed,
+        ),
+        (
+            &trees.base,
+            &trees.proposed,
+            &missing,
+            SnapshotTree::Current,
+        ),
+    ] {
+        assert!(matches!(
+            check(base, proposed, current, vec![SnapshotPath::new("file")?], Strict),
+            Err(SnapshotPreviewError::Root { tree, source: WorkspaceRootError::Inspect { .. } })
+                if tree == expected
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn enforces_a_separate_aggregate_budget_per_tree() -> Result<(), Box<dyn std::error::Error>> {
+    let trees = Trees::new()?;
+    let half = vec![0; MAX_SNAPSHOT_BYTES / 2];
+    for tree in [&trees.base, &trees.proposed, &trees.current] {
+        fs::write(tree.join("a"), &half)?;
+        fs::write(tree.join("b"), &half)?;
+    }
+    assert!(trees.check(&["b", "a"])?.changes().is_empty());
+
+    let over = vec![0; half.len() + 1];
+    for (root, expected) in [
+        (&trees.base, SnapshotTree::Base),
+        (&trees.proposed, SnapshotTree::Proposed),
+        (&trees.current, SnapshotTree::Current),
+    ] {
+        fs::write(root.join("b"), &over)?;
+        assert!(matches!(
+            trees.check(&["b", "a"]),
+            Err(SnapshotPreviewError::Capture {
+                tree,
+                source: SnapshotCaptureError::TooLarge { path, max_bytes: MAX_SNAPSHOT_BYTES },
+            }) if tree == expected && path.as_str() == "b"
+        ));
+        fs::write(root.join("b"), &half)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn applies_pending_modifications_to_current_and_can_be_retried()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut trees = Trees::new()?;
+    trees.current.push(".");
+    for path in ["z", "a file", "applied"] {
+        trees.modified_file(path)?;
+    }
+    fs::write(trees.current.join("applied"), b"proposed contents\n")?;
+    fs::write(trees.current.join("unrelated"), b"local contents")?;
+
+    let paths = ["z", "applied", "unrelated", "a file"];
+    assert_eq!(trees.apply(&paths)?, paths_for(&["a file", "z"]));
+    for path in ["a file", "z"] {
+        assert_eq!(fs::read(trees.current.join(path))?, b"proposed contents\n");
+        assert_eq!(fs::read(trees.base.join(path))?, b"original contents\r\n");
+        assert_eq!(fs::read(trees.proposed.join(path))?, b"proposed contents\n");
+    }
+    assert_eq!(
+        fs::read(trees.current.join("unrelated"))?,
+        b"local contents"
+    );
+    assert!(trees.apply(&paths)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn apply_refuses_conflicts_before_writing() -> Result<(), Box<dyn std::error::Error>> {
+    let trees = Trees::new()?;
+    trees.modified_file("a")?;
+    trees.modified_file("z")?;
+    fs::write(trees.current.join("z"), b"conflicting contents")?;
+
+    assert!(matches!(
+        trees.apply(&["z", "a"]),
+        Err(SnapshotApplyError::Preflight(SnapshotPreviewError::Transfer(
+            StrictTransferError::Conflict { path }
+        ))) if path.as_str() == "z"
+    ));
+    assert_eq!(fs::read(trees.current.join("a"))?, b"original contents\r\n");
+    Ok(())
+}
+
+#[test]
+fn apply_validates_every_pending_change_before_writing() -> Result<(), Box<dyn std::error::Error>> {
+    let trees = Trees::new()?;
+    trees.modified_file("a")?;
+    fs::write(trees.proposed.join("z"), b"pending creation")?;
+    assert!(matches!(
+        trees.apply(&["z", "a"]),
+        Err(SnapshotApplyError::InvalidChange {
+            path,
+            reason: SnapshotPublicationError::UnsupportedTransition,
+        }) if path.as_str() == "z"
+    ));
+    assert!(!trees.current.join("z").exists());
+
+    trees.modified_file("z")?;
+    fs::write(trees.proposed.join("z"), b"binary\0contents")?;
+    assert!(matches!(
+        trees.apply(&["a", "z"]),
+        Err(SnapshotApplyError::InvalidChange {
+            path,
+            reason: SnapshotPublicationError::InvalidText(_),
+        }) if path.as_str() == "z"
+    ));
+    assert_eq!(fs::read(trees.current.join("a"))?, b"original contents\r\n");
+    Ok(())
+}
+
+#[test]
+fn auto_merge_previews_and_applies_independent_late_changes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let trees = Trees::new()?;
+    let base = b"old title\r\nunchanged\r\nold footer\r\n";
+    let proposed = b"new title\r\nunchanged\r\nold footer\r\n";
+    let current = b"old title\r\nunchanged\r\nlocal footer";
+    let merged = b"new title\r\nunchanged\r\nlocal footer";
+    for path in ["a", "b"] {
+        fs::write(trees.base.join(path), base)?;
+        fs::write(trees.proposed.join(path), proposed)?;
+        fs::write(trees.current.join(path), current)?;
+    }
+
+    let summary = check(
+        &trees.base,
+        &trees.proposed,
+        &trees.current,
+        paths_for(&["b", "a"]),
+        AutoMerge,
+    )?;
+    assert_eq!(
+        summary.changes(),
+        [
+            (SnapshotPath::new("a")?, ChangeKind::Modify),
+            (SnapshotPath::new("b")?, ChangeKind::Modify),
+        ]
+    );
+    assert_eq!(fs::read(trees.current.join("a"))?, current);
+    assert_eq!(fs::read(trees.current.join("b"))?, current);
+
+    let apply_a = || {
+        apply(
+            &trees.base,
+            &trees.proposed,
+            &trees.current,
+            paths_for(&["a"]),
+            AutoMerge,
+        )
+    };
+    assert_eq!(apply_a()?, paths_for(&["a"]));
+    assert_eq!(fs::read(trees.current.join("a"))?, merged);
+    assert!(apply_a()?.is_empty());
+
+    let mut journal = Journal::open(&trees)?;
+    let id = ChangeSetId::new("merged transfer")?;
+    let result = history::apply_with_history(
+        &trees.base,
+        &trees.proposed,
+        &trees.current,
+        paths_for(&["b", "a"]),
+        AutoMerge,
+        journal.recording(&id),
+    )?;
+    assert_eq!(result.confirmed, paths_for(&["b"]));
+    assert_eq!(result.recorded_change_set.as_ref(), Some(&id));
+    assert_eq!(fs::read(trees.current.join("b"))?, merged);
+    let entries = journal.history.change_set(&journal.workspace, &id)?;
+    let [entry] = entries.as_slice() else {
+        panic!("expected one confirmed entry");
+    };
+    let FileChange::Modified { before, after } = &entry.change else {
+        panic!("expected a modification");
+    };
+    assert_eq!(before.path.as_str(), "b");
+    assert_eq!(
+        journal.versions.load(&before.version)?.as_deref(),
+        Some(current.as_slice())
+    );
+    assert_eq!(
+        journal.versions.load(&after.version)?.as_deref(),
+        Some(merged.as_slice())
+    );
+    Ok(())
+}
+
+#[test]
+fn auto_merge_reports_conflicts_before_publishing_any_change()
+-> Result<(), Box<dyn std::error::Error>> {
+    let trees = Trees::new()?;
+    trees.modified_file("a")?;
+    trees.modified_file("z")?;
+    let conflict = b"late conflicting contents\r\n";
+    fs::write(trees.current.join("z"), conflict)?;
+    let paths = || paths_for(&["z", "a"]);
+
+    assert!(matches!(
+        check(&trees.base, &trees.proposed, &trees.current, paths(), AutoMerge),
+        Err(SnapshotPreviewError::AutoMerge(SnapshotAutoMergeError::Conflict { path, .. }))
+            if path.as_str() == "z"
+    ));
+    assert!(matches!(
+        apply(&trees.base, &trees.proposed, &trees.current, paths(), AutoMerge),
+        Err(SnapshotApplyError::Preflight(SnapshotPreviewError::AutoMerge(
+            SnapshotAutoMergeError::Conflict { path, .. }
+        ))) if path.as_str() == "z"
+    ));
+    assert_eq!(fs::read(trees.current.join("a"))?, b"original contents\r\n");
+    assert_eq!(fs::read(trees.current.join("z"))?, conflict);
+    Ok(())
+}
+
+#[test]
+fn prepares_an_agents_delta_and_records_the_actual_destination_versions()
+-> Result<(), Box<dyn std::error::Error>> {
+    let trees = Trees::new()?;
+    let initial = b"local title\nold middle\nunchanged\nold footer\n";
+    let agent = b"local title\nagent middle\nunchanged\nold footer\n";
+    let destination = b"local title\nold middle\nunchanged\nIDE footer\n";
+    let merged = b"local title\nagent middle\nunchanged\nIDE footer\n";
+    fs::write(trees.proposed.join("file"), initial)?;
+    fs::write(trees.proposed.join("untouched"), b"initial")?;
+    let baseline = SnapshotBaseline::capture(&trees.proposed, &paths_for(&["untouched", "file"]))?;
+    fs::write(trees.proposed.join("file"), agent)?;
+    fs::write(trees.current.join("file"), destination)?;
+    fs::write(trees.current.join("untouched"), b"IDE change")?;
+
+    assert!(matches!(
+        baseline.prepare(&trees.current, Strict),
+        Err(SnapshotApplyError::Preflight(SnapshotPreviewError::Transfer(
+            StrictTransferError::Conflict { path }
+        ))) if path.as_str() == "file"
+    ));
+    let plan = baseline.prepare(&trees.current, AutoMerge)?;
+    assert_eq!(
+        plan.paths().cloned().collect::<Vec<_>>(),
+        paths_for(&["file"])
+    );
+    assert_eq!(fs::read(trees.current.join("file"))?, destination);
+    fs::write(trees.proposed.join("file"), b"changed after prepare")?;
+
+    let mut journal = Journal::open(&trees)?;
+    let id = ChangeSetId::new("agent task")?;
+    let result = plan.publish_with_history(journal.recording(&id))?;
+    assert_eq!(result.confirmed, paths_for(&["file"]));
+    assert_eq!(result.recorded_change_set, Some(id.clone()));
+    assert_eq!(fs::read(trees.current.join("file"))?, merged);
+    assert_eq!(fs::read(trees.current.join("untouched"))?, b"IDE change");
+    let entries = journal.history.change_set(&journal.workspace, &id)?;
+    let [entry] = entries.as_slice() else {
+        panic!("expected one change for the task");
+    };
+    let FileChange::Modified { before, after } = &entry.change else {
+        panic!("expected a modification");
+    };
+    assert_eq!(
+        journal.versions.load(&before.version)?.as_deref(),
+        Some(destination.as_slice())
+    );
+    assert_eq!(
+        journal.versions.load(&after.version)?.as_deref(),
+        Some(merged.as_slice())
+    );
+
+    fs::write(trees.proposed.join("file"), agent)?;
+    let retry_id = ChangeSetId::new("retry agent task")?;
+    let result = baseline
+        .prepare(&trees.current, AutoMerge)?
+        .publish_with_history(journal.recording(&retry_id))?;
+    assert!(result.confirmed.is_empty());
+    assert_eq!(result.recorded_change_set, None);
+    assert!(
+        journal
+            .history
+            .change_set(&journal.workspace, &retry_id)?
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn prepared_transfer_stops_at_late_destination_drift_and_retries_from_baseline()
+-> Result<(), Box<dyn std::error::Error>> {
+    let trees = Trees::new()?;
+    let paths = paths_for(&["z", "b", "a"]);
+    for path in &paths {
+        for root in [&trees.proposed, &trees.current] {
+            fs::write(root.join(path.as_path()), b"baseline")?;
+        }
+    }
+    let baseline = SnapshotBaseline::capture(&trees.proposed, &paths)?;
+    for path in &paths {
+        fs::write(trees.proposed.join(path.as_path()), b"agent")?;
+    }
+
+    let plan = baseline.prepare(&trees.current, Strict)?;
+    fs::write(trees.current.join("b"), b"late IDE change")?;
+    let mut journal = Journal::open(&trees)?;
+    let id = ChangeSetId::new("partially published agent task")?;
+    assert!(matches!(
+        plan.publish_with_history(journal.recording(&id)),
+        Err(SnapshotApplyWithHistoryError::Apply {
+            source: SnapshotApplyError::Publication {
+                confirmed, path, reason: SnapshotPublicationError::Mutation(MutationError::StaleRead),
+            },
+            recorded_change_set: Some(recorded),
+        }) if confirmed == paths_for(&["a"]) && path.as_str() == "b" && recorded == id
+    ));
+    assert_eq!(
+        journal.history.change_set(&journal.workspace, &id)?.len(),
+        1
+    );
+    assert_eq!(fs::read(trees.current.join("b"))?, b"late IDE change");
+    assert_eq!(fs::read(trees.current.join("z"))?, b"baseline");
+    fs::write(trees.current.join("b"), b"baseline")?;
+    assert_eq!(
+        baseline.prepare(&trees.current, Strict)?.publish()?,
+        paths_for(&["b", "z"])
+    );
+    Ok(())
+}
+
+#[test]
+fn baseline_prepare_rejects_unsupported_transitions_before_publication()
+-> Result<(), Box<dyn std::error::Error>> {
+    let trees = Trees::new()?;
+    for root in [&trees.proposed, &trees.current] {
+        fs::write(root.join("a"), b"initial")?;
+        fs::write(root.join("delete"), b"initial")?;
+    }
+    let baseline =
+        SnapshotBaseline::capture(&trees.proposed, &paths_for(&["delete", "create", "a"]))?;
+    fs::write(trees.proposed.join("a"), b"agent")?;
+    fs::write(trees.proposed.join("create"), b"new file")?;
+    fs::remove_file(trees.proposed.join("delete"))?;
+    let rejected_transition = |path| {
+        assert!(matches!(
+            baseline.prepare(&trees.current, Strict),
+            Err(SnapshotApplyError::InvalidChange {
+                path: rejected,
+                reason: SnapshotPublicationError::UnsupportedTransition,
+            }) if rejected.as_str() == path
+        ));
+    };
+    rejected_transition("create");
+    assert!(!trees.current.join("create").exists());
+    fs::write(trees.current.join("create"), b"new file")?;
+    rejected_transition("delete");
+    assert_eq!(fs::read(trees.current.join("a"))?, b"initial");
+    assert_eq!(fs::read(trees.current.join("delete"))?, b"initial");
+    Ok(())
+}
+
+#[test]
+fn reports_only_the_confirmed_prefix_on_publication_failure()
+-> Result<(), Box<dyn std::error::Error>> {
+    let trees = Trees::new()?;
+    for path in ["a", "b", "c", "z"] {
+        trees.modified_file(path)?;
+    }
+    let snapshots = trees.capture(&["z", "c", "b", "a"])?;
+    fs::write(trees.current.join("c"), b"changed after capture")?;
+
+    let error = snapshots.publish(Strict)?.into_result().unwrap_err();
+    assert!(!format!("{error:?}").contains("contents"));
+    assert!(matches!(
+        error,
+        SnapshotApplyError::Publication {
+            confirmed,
+            path,
+            reason: SnapshotPublicationError::Mutation(MutationError::StaleRead),
+        } if confirmed == paths_for(&["a", "b"]) && path.as_str() == "c"
+    ));
+    for path in ["a", "b"] {
+        assert_eq!(fs::read(trees.current.join(path))?, b"proposed contents\n");
+    }
+    assert_eq!(fs::read(trees.current.join("c"))?, b"changed after capture");
+    assert_eq!(fs::read(trees.current.join("z"))?, b"original contents\r\n");
+
+    fs::write(trees.current.join("c"), b"original contents\r\n")?;
+    assert_eq!(trees.apply(&["z", "c", "b", "a"])?, paths_for(&["c", "z"]));
+    Ok(())
+}
+
+#[test]
+fn records_exact_confirmed_versions_in_one_change_set() -> Result<(), Box<dyn std::error::Error>> {
+    let trees = Trees::new()?;
+    let mut journal = Journal::open(&trees)?;
+    let id = ChangeSetId::new("transfer")?;
+    for path in ["a", "applied"] {
+        trees.modified_file(path)?;
+    }
+    for tree in [&trees.base, &trees.proposed, &trees.current] {
+        fs::create_dir(tree.join("dir"))?;
+    }
+    let before = b"\xef\xbb\xbfbefore\r\n";
+    let after = b"\xef\xbb\xbfafter";
+    fs::write(trees.base.join("dir/z"), before)?;
+    fs::write(trees.current.join("dir/z"), before)?;
+    fs::write(trees.proposed.join("dir/z"), after)?;
+    fs::write(trees.current.join("applied"), b"proposed contents\n")?;
+
+    let paths = ["dir/z", "applied", "a"];
+    let result = journal.apply(&trees, &paths, &id)?;
+    assert_eq!(result.confirmed, paths_for(&["a", "dir/z"]));
+    assert_eq!(result.recorded_change_set.as_ref(), Some(&id));
+
+    let retry_id = ChangeSetId::new("retry")?;
+    let retry = journal.apply(&trees, &paths, &retry_id)?;
+    assert!(retry.confirmed.is_empty());
+    assert_eq!(retry.recorded_change_set, None);
+    drop(journal);
+
+    let journal = Journal::open(&trees)?;
+    let entries = journal.history.change_set(&journal.workspace, &id)?;
+    assert_eq!(entries.len(), 2);
+    for (entry, (path, old, new)) in entries.iter().zip([
+        (
+            "a",
+            b"original contents\r\n".as_slice(),
+            b"proposed contents\n".as_slice(),
+        ),
+        ("dir/z", before.as_slice(), after.as_slice()),
+    ]) {
+        assert_eq!(entry.change_set_id, id);
+        assert_eq!(entry.workspace, journal.workspace);
+        let FileChange::Modified { before, after } = &entry.change else {
+            panic!("expected a modification");
+        };
+        assert_eq!(before.path.as_str(), path);
+        assert_eq!(after.path, before.path);
+        assert_eq!(
+            journal.versions.load(&before.version)?.as_deref(),
+            Some(old)
+        );
+        assert_eq!(journal.versions.load(&after.version)?.as_deref(), Some(new));
+        assert_eq!(fs::read(trees.current.join(path))?, new);
+    }
+    assert!(
+        journal
+            .history
+            .change_set(&journal.workspace, &retry_id)?
+            .is_empty()
+    );
+    assert!(
+        journal
+            .history
+            .history(&journal.workspace, &HistoryPath::new("applied")?)?
+            .is_empty()
+    );
+    assert!(
+        journal
+            .history
+            .change_set(&HistoryWorkspaceId::new("other workspace")?, &id)?
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn records_a_partial_publication_but_not_a_failure_before_confirmation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let trees = Trees::new()?;
+    let mut journal = Journal::open(&trees)?;
+    let id = ChangeSetId::new("partial")?;
+    for path in ["a", "b", "z"] {
+        trees.modified_file(path)?;
+    }
+    let snapshots = trees.capture(&["z", "b", "a"])?;
+    fs::write(trees.current.join("b"), b"changed after capture")?;
+
+    assert!(matches!(
+        history::publish(&snapshots, Strict, journal.recording(&id)),
+        Err(SnapshotApplyWithHistoryError::Apply {
+            source: SnapshotApplyError::Publication {
+                confirmed, path, reason: SnapshotPublicationError::Mutation(MutationError::StaleRead),
+            },
+            recorded_change_set: Some(recorded),
+        }) if confirmed == paths_for(&["a"]) && path.as_str() == "b" && recorded == id
+    ));
+    let entries = journal.history.change_set(&journal.workspace, &id)?;
+    assert_eq!(entries.len(), 1);
+    let FileChange::Modified { before, after } = &entries[0].change else {
+        panic!("expected a modification");
+    };
+    assert_eq!(before.path.as_str(), "a");
+    assert_eq!(after.path, before.path);
+    assert_eq!(
+        journal.versions.load(&before.version)?.as_deref(),
+        Some(b"original contents\r\n".as_slice())
+    );
+    assert_eq!(
+        journal.versions.load(&after.version)?.as_deref(),
+        Some(b"proposed contents\n".as_slice())
+    );
+    assert_eq!(fs::read(trees.current.join("b"))?, b"changed after capture");
+    assert_eq!(fs::read(trees.current.join("z"))?, b"original contents\r\n");
+
+    assert!(matches!(
+        history::publish(&snapshots, Strict, journal.recording(&id)),
+        Err(SnapshotApplyWithHistoryError::Apply {
+            source: SnapshotApplyError::Publication { confirmed, path, .. },
+            recorded_change_set: None,
+        }) if confirmed.is_empty() && path.as_str() == "a"
+    ));
+    assert_eq!(
+        journal.history.change_set(&journal.workspace, &id)?,
+        entries
+    );
+    Ok(())
+}
+
+#[test]
+fn journal_failure_preserves_complete_and_partial_publication_results()
+-> Result<(), Box<dyn std::error::Error>> {
+    let trees = Trees::new()?;
+    let mut journal = Journal::open(&trees)?;
+    let id = ChangeSetId::new("already in use")?;
+    for path in ["seed", "a", "b", "z"] {
+        trees.modified_file(path)?;
+    }
+    journal.apply(&trees, &["seed"], &id)?;
+    let existing = journal.history.change_set(&journal.workspace, &id)?;
+
+    let snapshots = trees.capture(&["a", "b", "z"])?;
+    fs::write(trees.current.join("b"), b"changed after capture")?;
+    let error = history::publish(&snapshots, Strict, journal.recording(&id)).unwrap_err();
+    assert_eq!(error.confirmed(), paths_for(&["a"]));
+    assert!(error.recorded_change_set().is_none());
+    assert!(error.publication_stop().is_some());
+    assert!(matches!(
+        error,
+        SnapshotApplyWithHistoryError::History {
+            change_set,
+            publication: Err(SnapshotApplyError::Publication {
+                confirmed, path, reason: SnapshotPublicationError::Mutation(MutationError::StaleRead),
+            }),
+            source,
+        } if change_set == id && confirmed == paths_for(&["a"]) && path.as_str() == "b"
+            && matches!(*source, SnapshotHistoryError::Journal(FileHistoryError::DuplicateChangeSet))
+    ));
+    assert_eq!(fs::read(trees.current.join("a"))?, b"proposed contents\n");
+    assert_eq!(fs::read(trees.current.join("b"))?, b"changed after capture");
+    assert_eq!(fs::read(trees.current.join("z"))?, b"original contents\r\n");
+
+    assert!(matches!(
+        journal.apply(&trees, &["z"], &id),
+        Err(SnapshotApplyWithHistoryError::History {
+            change_set,
+            publication: Ok(confirmed),
+            source,
+        }) if change_set == id && confirmed == paths_for(&["z"])
+            && matches!(*source, SnapshotHistoryError::Journal(FileHistoryError::DuplicateChangeSet))
+    ));
+    assert_eq!(fs::read(trees.current.join("z"))?, b"proposed contents\n");
+    let retry = journal.apply(&trees, &["a", "z"], &id)?;
+    assert!(retry.confirmed.is_empty());
+    assert_eq!(retry.recorded_change_set, None);
+    assert_eq!(
+        journal.history.change_set(&journal.workspace, &id)?,
+        existing
+    );
+    Ok(())
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn rejects_redirection_of_the_captured_canonical_root() -> Result<(), Box<dyn std::error::Error>> {
+    let trees = Trees::new()?;
+    trees.modified_file("file")?;
+    let snapshots = trees.capture(&["file"])?;
+    let moved = trees.current.with_file_name("moved");
+    fs::rename(&trees.current, &moved)?;
+
+    #[cfg(unix)]
+    let link = std::os::unix::fs::symlink(&moved, &trees.current);
+    #[cfg(windows)]
+    let link = std::os::windows::fs::symlink_dir(&moved, &trees.current);
+    #[cfg(windows)]
+    if link
+        .as_ref()
+        .is_err_and(|error| error.raw_os_error() == Some(1314))
+    {
+        return Ok(()); // Windows may require Developer Mode or elevated privileges.
+    }
+    link?;
+
+    assert!(matches!(
+        snapshots.publish(Strict),
+        Err(SnapshotApplyError::CurrentRootChanged)
+    ));
+    assert_eq!(fs::read(moved.join("file"))?, b"original contents\r\n");
+    Ok(())
+}

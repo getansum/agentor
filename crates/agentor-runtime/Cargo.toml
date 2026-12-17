@@ -1,0 +1,42 @@
+[package]
+name = "agentor-runtime"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+test-support = []
+
+[dependencies]
+similar = "2"
+blake3 = "1.8"
+cap-fs-ext = "4.0.3"
+cap-std = "4.0.3"
+tracing.workspace = true
+agentor-agents = { path = "../agentor-agents" }
+agentor-config.workspace = true
+agentor-core.workspace = true
+agentor-git = { path = "../agentor-git" }
+agentor-hooks = { path = "../agentor-hooks" }
+agentor-index.workspace = true
+agentor-mcp = { path = "../agentor-mcp" }
+agentor-memory = { path = "../agentor-memory" }
+agentor-model.workspace = true
+agentor-process = { path = "../agentor-process" }
+agentor-protocol.workspace = true
+agentor-storage.workspace = true
+agentor-tasks = { path = "../agentor-tasks" }
+agentor-tools = { workspace = true, features = ["builtin"] }
+agentor-workflows = { path = "../agentor-workflows" }
+agentor-workspace.workspace = true
+getrandom = "0.4"
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+
+tempfile = "3"
+
+[lints]
+workspace = true

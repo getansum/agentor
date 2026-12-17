@@ -1,0 +1,827 @@
+use std::{
+    collections::{HashSet, VecDeque},
+    error::Error,
+    fs::File,
+    io,
+    ops::Range,
+    path::{Path, PathBuf},
+};
+
+use crate::{
+    DirectoryEntryKind, EditFile, MutationError, PlannedEdit, ReadOptions, ReadResult, Replacement,
+    StreamEdit, Workspace, WriteMode,
+};
+use agentor_config::{EditConflictStrategy, EditFormat};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::{Editing, Tool, decode, hashline};
+
+const MERGE_BYTES: usize = 128 * 1024;
+const SNAPSHOTS_PER_TURN: usize = 8;
+const VIEW_BYTES: usize = 16 * 1024;
+const VIEW_LINES: usize = 200;
+
+pub(super) fn read_definition(can_edit: bool, format: EditFormat) -> Value {
+    let mut definition = json!({
+        "name":Tool::Read.name(), "description":"Read UTF-8 lines or list a project directory. Use next_after as after to continue listing.", "parameters":{
+            "type":"object", "required":["path"], "additionalProperties":false,
+            "properties":{"path":{"type":"string"}, "start_line":{"type":"integer","minimum":1}, "end_line":{"type":"integer","minimum":1}, "after":{"type":"string"}}
+        }
+    });
+    if can_edit {
+        let contents = match format {
+            EditFormat::Exact => "exact text",
+            EditFormat::Hashline => "lines with a label and exact text including any line ending",
+        };
+        definition["description"] = json!(format!(
+            "Read UTF-8 lines or list a directory. Pass next_after as after to continue listing. For a file, set for_edit to true to get {contents} and a snapshot_id ({SNAPSHOTS_PER_TURN} recent snapshots per turn). Pages contain up to {VIEW_LINES} lines or {VIEW_BYTES} text bytes. Use start_line and end_line to select lines. Continue with next_line, or for a truncated first line keep start_line and pass next_byte as start_byte."
+        ));
+        definition["parameters"]["properties"]["for_edit"] = json!({"type":"boolean"});
+        definition["parameters"]["properties"]["start_byte"] = json!({"type":"integer","minimum":0,"description":"Zero-based UTF-8 byte offset in start_line; only with for_edit."});
+        definition["parameters"]["properties"]["snapshot_id"] = json!({"type":"string","pattern":"^[0-9a-f]{32}$","description":"Continue the same read-for-edit snapshot at next_line/next_byte; only with for_edit."});
+    }
+    definition
+}
+
+pub(super) fn read_batch_definition() -> Value {
+    json!({
+        "name":Tool::ReadBatch.name(),
+        "description":"Read UTF-8 lines from several project files, with the same optional line range for each. Returns a result or error for each path in input order. Use read to get an edit snapshot.",
+        "parameters":{
+            "type":"object", "required":["paths"], "additionalProperties":false,
+            "properties":{
+                "paths":{"type":"array", "maxItems": Workspace::MAX_READ_BATCH_SIZE,
+                    "items":{"type":"string"}},
+                "start_line":{"type":"integer", "minimum":1},
+                "end_line":{"type":"integer", "minimum":1}
+            }
+        }
+    })
+}
+
+pub(super) fn mutation_definitions(format: EditFormat) -> [Value; 3] {
+    let exact_change = json!({"type":"object","required":["old","new"],"additionalProperties":false,
+        "properties":{"old":{"type":"string","minLength":1},"new":{"type":"string"}}});
+    let (description, change_schema) = match format {
+        EditFormat::Exact => (
+            "Apply exact, non-overlapping replacements. Each old string must occur once in the whole file and lie within the returned page. Use the path and snapshot_id returned by read with for_edit in this turn.",
+            exact_change.clone(),
+        ),
+        EditFormat::Hashline => hashline::definition(),
+    };
+    [
+        json!({
+            "name":Tool::Write.name(), "description":"Create a UTF-8 file, or replace it with a snapshot_id from a complete read for edit. Without snapshot_id an existing target is rejected.", "parameters":{
+                "type":"object", "required":["path","text"], "additionalProperties":false,
+                "properties":{"path":{"type":"string"}, "text":{"type":"string"}, "snapshot_id":{"type":"string","pattern":"^[0-9a-f]{32}$"}}
+            }
+        }),
+        json!({
+            "name":Tool::Edit.name(), "description": description, "parameters":{
+                "type":"object", "required":["path","snapshot_id","changes"], "additionalProperties":false,
+                "properties":{"path":{"type":"string"}, "snapshot_id":{"type":"string","pattern":"^[0-9a-f]{32}$"},
+                    "changes":{"type":"array","minItems":1,"items":change_schema}}
+            }
+        }),
+        json!({"name":Tool::ApplyPatch.name(), "description":"Apply exact replacements to multiple existing UTF-8 files. Obtain a read-for-edit snapshot for every file. All files are checked before writing. A publication failure reports which paths were written.", "parameters":{
+            "type":"object","required":["files"],"additionalProperties":false,
+            "properties":{"files":{"type":"array","minItems":1,"maxItems":SNAPSHOTS_PER_TURN,"items":{
+                "type":"object","required":["path","snapshot_id","changes"],"additionalProperties":false,
+                "properties":{"path":{"type":"string"},"snapshot_id":{"type":"string","pattern":"^[0-9a-f]{32}$"},
+                    "changes":{"type":"array","minItems":1,"items":exact_change}}
+            }}}
+        }}),
+    ]
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadArgs {
+    path: String,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+    start_byte: Option<u64>,
+    after: Option<String>,
+    snapshot_id: Option<String>,
+    #[serde(default)]
+    for_edit: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadBatchArgs {
+    paths: Vec<String>,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WriteArgs {
+    path: String,
+    text: String,
+    snapshot_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PathArgs {
+    path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteArgs {
+    path: String,
+    snapshot_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MoveArgs {
+    path: String,
+    snapshot_id: String,
+    destination: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditArgs {
+    path: String,
+    snapshot_id: String,
+    changes: Vec<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Change {
+    old: String,
+    new: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PatchArgs {
+    files: Vec<PatchFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PatchFile {
+    path: String,
+    snapshot_id: String,
+    changes: Vec<Change>,
+}
+
+struct Snapshot {
+    id: String,
+    path: String,
+    file: EditFile,
+    shown: Range<u64>,
+}
+
+#[derive(Default)]
+pub(super) struct Snapshots(VecDeque<Snapshot>);
+
+/// A confirmed filesystem operation and the versions available for history recording.
+pub struct FileMutation {
+    pub path: PathBuf,
+    pub versions: Versions,
+    requested_path: String,
+}
+
+pub enum Versions {
+    Created(String),
+    Edited {
+        before: String,
+        after: String,
+    },
+    Streamed(File, File),
+    Deleted(File),
+    Moved {
+        destination: PathBuf,
+        requested_destination: String,
+        version: File,
+    },
+    Unchanged,
+}
+
+impl FileMutation {
+    pub fn into_output(self) -> Value {
+        let status = match self.versions {
+            Versions::Created(_) => "created",
+            Versions::Deleted(_) => "deleted",
+            Versions::Moved {
+                requested_destination,
+                ..
+            } => {
+                return json!({"status":"moved","path":self.requested_path,"destination":requested_destination});
+            }
+            _ => "edited",
+        };
+        json!({"status":status, "path":self.requested_path})
+    }
+}
+
+impl Snapshots {
+    pub(super) fn deletion_target(
+        &self,
+        workspace: &Workspace,
+        args: &serde_json::Map<String, Value>,
+    ) -> Result<PathBuf, Box<dyn Error>> {
+        let args: DeleteArgs = decode(Value::Object(args.clone()))?;
+        let index = self.snapshot_index(&args.path, &args.snapshot_id)?;
+        Ok(workspace.preflight_patch_target(Path::new(&args.path), &self.0[index].file)?)
+    }
+
+    pub(super) fn read(
+        &mut self,
+        workspace: &Workspace,
+        args: Value,
+        can_edit: bool,
+        format: EditFormat,
+    ) -> Result<Value, Box<dyn Error>> {
+        if !can_edit && (args.get("for_edit").is_some() || args.get("snapshot_id").is_some()) {
+            tracing::warn!(event = "read_rejected", reason = "edit_permission_required");
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "read for edit is unavailable without project write permission",
+            )
+            .into());
+        }
+        let args: ReadArgs = decode(args)?;
+        tracing::info!(
+            event = "read_requested",
+            path = args.path,
+            for_edit = args.for_edit,
+            start_line = args.start_line,
+            end_line = args.end_line
+        );
+        if args.for_edit {
+            if args.after.is_some() {
+                return Err(invalid_read_options().into());
+            }
+            return self.capture(workspace, args, format);
+        }
+        if args.start_byte.is_some() || args.snapshot_id.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "start_byte and snapshot_id require for_edit: true",
+            )
+            .into());
+        }
+        Ok(read_lines(workspace, args)?)
+    }
+
+    fn capture(
+        &mut self,
+        workspace: &Workspace,
+        args: ReadArgs,
+        format: EditFormat,
+    ) -> Result<Value, Box<dyn Error>> {
+        let ReadArgs {
+            path,
+            start_line,
+            end_line,
+            start_byte,
+            snapshot_id,
+            ..
+        } = args;
+        let start = start_line.unwrap_or(1);
+        let end = end_line.unwrap_or(usize::MAX);
+        if start == 0 || end < start {
+            tracing::warn!(
+                event = "read_rejected",
+                reason = "invalid_line_range",
+                start,
+                end
+            );
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid line range").into());
+        }
+        let (id, page) = if let Some(id) = snapshot_id {
+            let index = self.snapshot_index(&path, &id)?;
+            let snapshot = &mut self.0[index];
+            let page =
+                snapshot
+                    .file
+                    .page(start, end, start_byte.unwrap_or(0), VIEW_LINES, VIEW_BYTES)?;
+            if page.shown.start != snapshot.shown.end || page.shown.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "continue the snapshot at the next line or byte returned by read",
+                )
+                .into());
+            }
+            snapshot.shown.end = page.shown.end;
+            (id, page)
+        } else {
+            let mut file = workspace.capture_edit_file(&path)?;
+            let page = file.page(start, end, start_byte.unwrap_or(0), VIEW_LINES, VIEW_BYTES)?;
+            // The model gets the ID from the result, not from guessing within a tool batch.
+            let mut bytes = [0; 16];
+            getrandom::fill(&mut bytes).map_err(|error| io::Error::other(error.to_string()))?;
+            let id = format!("{:032x}", u128::from_be_bytes(bytes));
+            if self.0.len() == SNAPSHOTS_PER_TURN
+                && let Some(evicted) = self.0.pop_front()
+            {
+                tracing::debug!(
+                    event = "edit_snapshot_evicted",
+                    path = evicted.path,
+                    snapshot_ref = &evicted.id[..12]
+                );
+            }
+            self.0.push_back(Snapshot {
+                id: id.clone(),
+                path: path.clone(),
+                file,
+                shown: page.shown.clone(),
+            });
+            (id, page)
+        };
+        tracing::debug!(
+            event = "edit_snapshot_page",
+            start,
+            end_line,
+            lines = page.lines.len(),
+            next_line = page.next_line,
+            truncated = page.lines.iter().any(|line| line.truncated)
+        );
+
+        tracing::debug!(event = "edit_snapshot_issued", snapshot_ref = &id[..12]);
+        let mut output = json!({"path":path, "snapshot_id":id});
+        if let Some(next_line) = page.next_line {
+            output["next_line"] = json!(next_line);
+        }
+        if let Some(next_byte) = page.next_byte {
+            // A long line continues on this page's starting line, regardless of EOF.
+            output["next_line"] = json!(start);
+            output["next_byte"] = json!(next_byte);
+        }
+        match format {
+            EditFormat::Exact => {
+                if page.lines.iter().any(|line| line.truncated) {
+                    output["truncated"] = json!(true);
+                }
+                let view: String = page.lines.into_iter().map(|line| line.text).collect();
+                output["text"] = Value::String(view);
+            }
+            EditFormat::Hashline => output["lines"] = json!(hashline::lines(page.lines)),
+        }
+        Ok(output)
+    }
+
+    pub(super) fn edit(
+        &mut self,
+        workspace: &Workspace,
+        args: Value,
+        editing: Editing,
+    ) -> Result<FileMutation, Box<dyn Error>> {
+        let args: EditArgs = decode(args)?;
+        tracing::info!(event = "edit_requested", path = args.path, replacements = args.changes.len(), format = ?editing.format, conflicts = ?editing.conflicts);
+        if args.changes.is_empty() {
+            tracing::warn!(event = "edit_rejected", reason = "empty_changes");
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "edit requires at least one change",
+            )
+            .into());
+        }
+        let index = self
+            .snapshot_index(&args.path, &args.snapshot_id)
+            .inspect_err(|_| {
+                tracing::warn!(
+                    event = "edit_rejected",
+                    path = args.path,
+                    reason = "snapshot_unavailable"
+                );
+            })?;
+        tracing::debug!(
+            event = "edit_snapshot_selected",
+            snapshot_ref = &self.0[index].id[..12]
+        );
+        let snapshot = &mut self.0[index];
+        let base = &mut snapshot.file;
+        let shown = snapshot.shown.clone();
+        let path = Path::new(&args.path);
+        let merge = editing.conflicts == EditConflictStrategy::AutoMerge;
+        let mut stale = false;
+        let result = (|| -> Result<_, Box<dyn Error>> {
+            match editing.format {
+                EditFormat::Exact => {
+                    let changes = args
+                        .changes
+                        .into_iter()
+                        .map(decode::<Change>)
+                        .collect::<io::Result<Vec<_>>>()?;
+                    let replacements = changes
+                        .iter()
+                        .map(|change| Replacement {
+                            old: &change.old,
+                            new: &change.new,
+                        })
+                        .collect::<Vec<_>>();
+                    let result = workspace.edit_file_exact_in(path, base, &replacements, shown);
+                    stale = matches!(result, Err(MutationError::StaleRead));
+                    if stale && merge {
+                        tracing::info!(event = "edit_auto_merge_started");
+                        let base = base.load_for_merge(MERGE_BYTES)?;
+                        let result = workspace.edit_auto_merge_confirmed(
+                            path,
+                            &base,
+                            &replacements,
+                            MERGE_BYTES,
+                        )?;
+                        return Ok(merged_versions(result));
+                    }
+                    Ok(streamed_versions(result?))
+                }
+                EditFormat::Hashline => {
+                    let changes = hashline::decode_changes(args.changes)?;
+                    let result = workspace.edit_file_lines_in(
+                        path,
+                        base,
+                        &hashline::line_edits(&changes),
+                        shown,
+                    );
+                    stale = matches!(result, Err(MutationError::StaleRead));
+                    if stale && merge {
+                        tracing::info!(event = "edit_auto_merge_started");
+                        let base = base.load_for_merge(MERGE_BYTES)?;
+                        let replacements = hashline::resolve_changes(base.text(), &changes)?;
+                        let result = workspace.edit_hashline_confirmed(
+                            path,
+                            &base,
+                            &replacements,
+                            hashline::merge_mode(MERGE_BYTES),
+                        )?;
+                        return Ok(merged_versions(result));
+                    }
+                    Ok(streamed_versions(result?))
+                }
+            }
+        })();
+        if stale || result.is_ok() {
+            self.0.remove(index);
+        }
+        let (path, versions) = result?;
+        Ok(FileMutation {
+            path,
+            versions,
+            requested_path: args.path,
+        })
+    }
+}
+
+fn streamed_versions(edit: StreamEdit) -> (PathBuf, Versions) {
+    let versions = edit
+        .versions
+        .map_or(Versions::Unchanged, |(before, after)| {
+            Versions::Streamed(before, after)
+        });
+    (edit.path, versions)
+}
+
+fn merged_versions(edit: crate::ConfirmedEdit) -> (PathBuf, Versions) {
+    let (path, before, after) = edit.into_parts();
+    let versions = if before == after {
+        Versions::Unchanged
+    } else {
+        Versions::Edited { before, after }
+    };
+    (path, versions)
+}
+
+fn read_lines(workspace: &Workspace, args: ReadArgs) -> io::Result<Value> {
+    if let Some(page) = workspace.read_directory(Path::new(&args.path), args.after.as_deref())? {
+        if args.start_line.is_some() || args.end_line.is_some() {
+            return Err(invalid_read_options());
+        }
+        let entries = page
+            .entries
+            .into_iter()
+            .map(|(name, kind)| {
+                let kind = match kind {
+                    DirectoryEntryKind::File => "file",
+                    DirectoryEntryKind::Directory => "directory",
+                    DirectoryEntryKind::Link => "link",
+                    DirectoryEntryKind::Other => "other",
+                };
+                json!({"name":name,"kind":kind})
+            })
+            .collect::<Vec<_>>();
+        return Ok(json!({"entries":entries,"next_after":page.next_after}));
+    }
+    if args.after.is_some() {
+        return Err(invalid_read_options());
+    }
+    let result = workspace.read(
+        args.path,
+        ReadOptions {
+            start_line: args.start_line,
+            end_line: args.end_line,
+            ..ReadOptions::default()
+        },
+    )?;
+    tracing::debug!(
+        event = "read_completed",
+        lines = result.lines.len(),
+        next_line = result.next_line
+    );
+    Ok(read_output(result))
+}
+
+fn invalid_read_options() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "line and edit options apply to files; after applies to directories",
+    )
+}
+
+pub(super) async fn read_batch(workspace: &Workspace, args: Value) -> io::Result<Value> {
+    let args: ReadBatchArgs = decode(args)?;
+    tracing::info!(
+        event = "read_batch_requested",
+        file_count = args.paths.len(),
+        start_line = args.start_line,
+        end_line = args.end_line
+    );
+    let results = workspace
+        .read_batch(
+            &args.paths,
+            ReadOptions {
+                start_line: args.start_line,
+                end_line: args.end_line,
+                ..ReadOptions::default()
+            },
+        )
+        .await?;
+    let results = args
+        .paths
+        .into_iter()
+        .zip(results)
+        .map(|(path, result)| match result {
+            Ok(result) => json!({"path":path, "result":read_output(result)}),
+            Err(error) => {
+                tracing::warn!(event = "read_batch_item_failed", path, kind = ?error.kind(), os_code = error.raw_os_error());
+                json!({"path":path, "error":error.to_string()})
+            }
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({"results":results}))
+}
+
+fn read_output(result: ReadResult) -> Value {
+    let lines = result
+        .lines
+        .into_iter()
+        .map(|line| json!({"number":line.number, "text":line.text, "truncated":line.truncated}))
+        .collect::<Vec<_>>();
+    json!({"lines":lines, "next_line":result.next_line})
+}
+
+pub(super) fn mkdir(workspace: &Workspace, args: Value) -> Result<Value, Box<dyn Error>> {
+    let args: PathArgs = decode(args)?;
+    workspace.create_directory(Path::new(&args.path))?;
+    Ok(json!({"status":"created","path":args.path}))
+}
+
+impl Snapshots {
+    fn snapshot_index(&self, path: &str, id: &str) -> io::Result<usize> {
+        self.0
+            .iter()
+            .position(|snapshot| snapshot.id == id && snapshot.path == path)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "snapshot unavailable for this path; use read with for_edit: true and retry",
+                )
+            })
+    }
+
+    pub(super) fn apply_patch(
+        &mut self,
+        workspace: &Workspace,
+        args: Value,
+    ) -> Result<(Vec<FileMutation>, Value), Box<dyn Error>> {
+        let args: PatchArgs = decode(args)?;
+        if args.files.is_empty() || args.files.len() > SNAPSHOTS_PER_TURN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "patch must contain 1 to 8 files",
+            )
+            .into());
+        }
+        let mut targets = HashSet::new();
+        let mut plans = Vec::new();
+        for file in &args.files {
+            if file.changes.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "each patch file must contain a replacement",
+                )
+                .into());
+            }
+            let path = Path::new(&file.path);
+            let index = self.snapshot_index(&file.path, &file.snapshot_id)?;
+            let snapshot = &mut self.0[index];
+            if !targets.insert(workspace.preflight_patch_target(path, &snapshot.file)?) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "patch repeats the same target",
+                )
+                .into());
+            }
+            let changes = file
+                .changes
+                .iter()
+                .map(|change| Replacement {
+                    old: &change.old,
+                    new: &change.new,
+                })
+                .collect::<Vec<_>>();
+            let plan = workspace.plan_exact_edit(
+                path,
+                &mut snapshot.file,
+                &changes,
+                snapshot.shown.clone(),
+            )?;
+            plans.push((file.path.clone(), index, plan));
+        }
+        self.publish_batch(workspace, plans)
+    }
+
+    pub(super) fn apply_structural_edits(
+        &mut self,
+        workspace: &Workspace,
+        edits: Vec<super::lsp::FileEdits>,
+        bases: Vec<(String, String)>,
+    ) -> Result<(Vec<FileMutation>, Value), Box<dyn Error>> {
+        if edits.is_empty() || edits.len() > SNAPSHOTS_PER_TURN || edits.len() != bases.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "provide one complete snapshot for every affected file (1–8)",
+            )
+            .into());
+        }
+        let mut snapshots = std::collections::HashMap::new();
+        for (path, id) in bases {
+            let index = self.snapshot_index(&path, &id)?;
+            let target = workspace.preflight_patch_target(Path::new(&path), &self.0[index].file)?;
+            if snapshots.insert(target, (path, index)).is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "duplicate rename snapshot target",
+                )
+                .into());
+            }
+        }
+        let mut plans = Vec::with_capacity(edits.len());
+        for edit in edits {
+            let target = workspace.resolve_file(&edit.path)?;
+            let (path, index) = snapshots.remove(&target).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("missing snapshot for rename target {target:?}"),
+                )
+            })?;
+            let snapshot = &mut self.0[index];
+            let base = snapshot.file.load_for_merge(super::lsp::MAX_SOURCE)?;
+            let after = edit.apply(base.text())?;
+            let plan = workspace.plan_replace_edit_file(
+                Path::new(&path),
+                &mut snapshot.file,
+                &after,
+                snapshot.shown.clone(),
+            )?;
+            plans.push((path, index, plan));
+        }
+        self.publish_batch(workspace, plans)
+    }
+
+    fn publish_batch(
+        &mut self,
+        workspace: &Workspace,
+        plans: Vec<(String, usize, PlannedEdit)>,
+    ) -> Result<(Vec<FileMutation>, Value), Box<dyn Error>> {
+        for (path, index, _) in &plans {
+            workspace.preflight_patch_target(Path::new(path), &self.0[*index].file)?;
+        }
+        let mut confirmed = Vec::new();
+        let mut written = Vec::new();
+        let mut unchanged = Vec::new();
+        let mut files = plans.into_iter();
+        let mut failure = None;
+        for (file, index, plan) in files.by_ref() {
+            match workspace.publish_planned_edit(Path::new(&file), &self.0[index].file, plan) {
+                Ok(edit) => {
+                    if edit.versions.is_some() {
+                        written.push(file.clone());
+                    } else {
+                        unchanged.push(file.clone());
+                    }
+                    let (path, versions) = streamed_versions(edit);
+                    confirmed.push(FileMutation {
+                        path,
+                        versions,
+                        requested_path: file,
+                    });
+                }
+                Err(error) => {
+                    failure = Some((file, error));
+                    break;
+                }
+            }
+        }
+        self.0.retain(|snapshot| {
+            !confirmed
+                .iter()
+                .any(|file| file.requested_path == snapshot.path)
+        });
+        let status = if let Some((failed, error)) = failure {
+            json!({"status":"publication_failed","written":written,"unchanged":unchanged,"failed":failed,
+                "remaining":files.map(|(path, _, _)| path).collect::<Vec<_>>(),"error":error.to_string()})
+        } else {
+            json!({"status":"applied","written":written,"unchanged":unchanged})
+        };
+        Ok((confirmed, status))
+    }
+
+    pub(super) fn delete(
+        &mut self,
+        workspace: &Workspace,
+        args: Value,
+    ) -> Result<FileMutation, Box<dyn Error>> {
+        let args: DeleteArgs = decode(args)?;
+        let index = self.snapshot_index(&args.path, &args.snapshot_id)?;
+        let (path, before) =
+            workspace.delete_edit_file(Path::new(&args.path), &mut self.0[index].file)?;
+        self.0.remove(index);
+        Ok(FileMutation {
+            path,
+            versions: Versions::Deleted(before),
+            requested_path: args.path,
+        })
+    }
+
+    pub(super) fn move_file(
+        &mut self,
+        workspace: &Workspace,
+        args: Value,
+    ) -> Result<FileMutation, Box<dyn Error>> {
+        let args: MoveArgs = decode(args)?;
+        let index = self.snapshot_index(&args.path, &args.snapshot_id)?;
+        let (path, destination, version) = workspace.move_edit_file(
+            Path::new(&args.path),
+            Path::new(&args.destination),
+            &mut self.0[index].file,
+        )?;
+        self.0.remove(index);
+        Ok(FileMutation {
+            path,
+            versions: Versions::Moved {
+                destination,
+                requested_destination: args.destination,
+                version,
+            },
+            requested_path: args.path,
+        })
+    }
+
+    pub(super) fn write(
+        &mut self,
+        workspace: &Workspace,
+        args: Value,
+    ) -> Result<FileMutation, Box<dyn Error>> {
+        let args: WriteArgs = decode(args)?;
+        tracing::info!(
+            event = "write_requested",
+            path = args.path,
+            bytes = args.text.len()
+        );
+        let (path, versions) = if let Some(id) = args.snapshot_id {
+            let index = self.snapshot_index(&args.path, &id)?;
+            let snapshot = &mut self.0[index];
+            let result = workspace.replace_edit_file(
+                Path::new(&args.path),
+                &mut snapshot.file,
+                &args.text,
+                snapshot.shown.clone(),
+            );
+            if result.is_ok() || matches!(result, Err(MutationError::StaleRead)) {
+                self.0.remove(index);
+            }
+            streamed_versions(result?)
+        } else {
+            let (path, after) = workspace
+                .write_confirmed(&args.path, args.text, WriteMode::Create)?
+                .into_parts();
+            (path, Versions::Created(after))
+        };
+        Ok(FileMutation {
+            path,
+            versions,
+            requested_path: args.path,
+        })
+    }
+}

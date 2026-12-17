@@ -1,0 +1,627 @@
+use std::fmt;
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Output, Stdio};
+use std::thread;
+
+use thiserror::Error;
+
+use crate::oid::CommitOid;
+use crate::path::{git_path, worktree_argument};
+use crate::status::RepositoryStatus;
+use crate::worktree::Worktree;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitOperation {
+    Discover,
+    Status,
+    Diff,
+    Log,
+    Show,
+    ListWorktrees,
+    VerifyFileCommit,
+    FindCommitFile,
+    ReadCommitBlob,
+    VerifyWorktreeCommit,
+    CheckWorktreeDestination,
+    AddDetachedWorktree,
+    RemoveDetachedWorktree,
+}
+
+impl fmt::Display for GitOperation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Discover => "discover repository",
+            Self::Status => "read status",
+            Self::Diff => "read diff",
+            Self::Log => "read commit log",
+            Self::Show => "show commit",
+            Self::ListWorktrees => "list worktrees",
+            Self::VerifyFileCommit => "verify the file's commit",
+            Self::FindCommitFile => "find the file in the commit tree",
+            Self::ReadCommitBlob => "read the committed blob",
+            Self::VerifyWorktreeCommit => "verify the worktree commit",
+            Self::CheckWorktreeDestination => "check the worktree destination",
+            Self::AddDetachedWorktree => "add a detached worktree",
+            Self::RemoveDetachedWorktree => "remove a detached worktree",
+        })
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum GitError {
+    #[error("cannot run Git to {operation} in {directory:?}: {source}")]
+    Run {
+        operation: GitOperation,
+        directory: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("Git failed to {operation} in {directory:?} ({exit_status}): {stderr}")]
+    Failed {
+        operation: GitOperation,
+        directory: PathBuf,
+        exit_status: ExitStatus,
+        stderr: String,
+    },
+    #[error("the Git repository at {directory:?} has no working tree at the given location")]
+    NoWorkTree { directory: PathBuf },
+    #[error("invalid Git output while attempting to {operation} in {directory:?}: {reason}")]
+    InvalidOutput {
+        operation: GitOperation,
+        directory: PathBuf,
+        reason: &'static str,
+    },
+}
+
+#[derive(Debug, Error)]
+pub enum AddWorktreeError {
+    #[error("expected an absolute worktree destination with a file name usable by Git: {path:?}")]
+    InvalidDestination { path: PathBuf },
+    #[error("cannot inspect {path:?} while preparing the worktree: {source}")]
+    InspectPath {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("worktree destination is inside the source worktree: {path:?}")]
+    InsideSource { path: PathBuf },
+    #[error("worktree destination already exists: {path:?}")]
+    DestinationExists { path: PathBuf },
+    #[error("{oid:?} does not resolve to a commit with that exact object ID")]
+    CommitMismatch { oid: CommitOid },
+    #[error(transparent)]
+    Git(#[from] GitError),
+}
+
+/// Локальное рабочее дерево Git. Хранит пути, обнаруженные Git, и не держит
+/// индекс открытым. Каждое чтение статуса запускает отдельный процесс.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Repository {
+    root: PathBuf,
+    git_dir: PathBuf,
+}
+
+impl Repository {
+    /// Returns bounded porcelain output for a trusted caller.
+    pub fn status_text(&self, max_bytes: usize) -> Result<Vec<u8>, GitError> {
+        self.read_bounded(
+            self.command().args([
+                "-c",
+                "core.fsmonitor=false",
+                "status",
+                "--porcelain=v2",
+                "--branch",
+                "--untracked-files=all",
+            ]),
+            GitOperation::Status,
+            max_bytes,
+        )
+    }
+
+    pub fn diff_text(&self, staged: bool, max_bytes: usize) -> Result<Vec<u8>, GitError> {
+        let mut command = self.command();
+        command.args([
+            "-c",
+            "core.fsmonitor=false",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+        ]);
+        if staged {
+            command.arg("--cached");
+        }
+        self.read_bounded(command.arg("--"), GitOperation::Diff, max_bytes)
+    }
+
+    pub fn log_text(&self, count: u32, max_bytes: usize) -> Result<Vec<u8>, GitError> {
+        self.read_bounded(
+            self.object_command().args([
+                "log",
+                "--format=%H %aI %s",
+                "--no-color",
+                "--max-count",
+                &count.to_string(),
+                "HEAD",
+                "--",
+            ]),
+            GitOperation::Log,
+            max_bytes,
+        )
+    }
+
+    pub fn show_text(&self, commit: &CommitOid, max_bytes: usize) -> Result<Vec<u8>, GitError> {
+        self.read_bounded(
+            self.object_command().args([
+                "show",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--format=fuller",
+                commit.as_str(),
+                "--",
+            ]),
+            GitOperation::Show,
+            max_bytes,
+        )
+    }
+
+    pub fn worktrees_text(&self, max_bytes: usize) -> Result<Vec<u8>, GitError> {
+        self.read_bounded(
+            self.command().args(["worktree", "list", "--porcelain"]),
+            GitOperation::ListWorktrees,
+            max_bytes,
+        )
+    }
+    /// Ищет рабочее дерево из существующего каталога, в том числе из его
+    /// подкаталога или связанного worktree. Возвращает `Ok(None)` только вне
+    /// репозитория; bare-репозиторий и каталог метаданных дают `NoWorkTree`.
+    pub fn discover(directory: impl AsRef<Path>) -> Result<Option<Self>, GitError> {
+        let directory = directory.as_ref();
+        let operation = GitOperation::Discover;
+        let mut git = command(directory);
+        let output = run(
+            git.args(["rev-parse", "--show-toplevel"]),
+            operation,
+            directory,
+        )?;
+        if !output.status.success() {
+            if output.stderr.starts_with(b"fatal: not a git repository (") {
+                return Ok(None);
+            }
+            if output
+                .stderr
+                .starts_with(b"fatal: this operation must be run in a work tree")
+            {
+                return Err(GitError::NoWorkTree {
+                    directory: directory.into(),
+                });
+            }
+            return Err(failed(output, operation, directory));
+        }
+        let root = discovery_path(&output.stdout, directory)?;
+
+        let output = run(
+            command(&root).args(["rev-parse", "--absolute-git-dir"]),
+            operation,
+            &root,
+        )?;
+        if !output.status.success() {
+            return Err(failed(output, operation, &root));
+        }
+        let git_dir = discovery_path(&output.stdout, &root)?;
+        Ok(Some(Self { root, git_dir }))
+    }
+
+    /// Абсолютный путь к корню рабочего дерева.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Абсолютный путь к каталогу метаданных именно этого рабочего дерева.
+    pub fn git_dir(&self) -> &Path {
+        &self.git_dir
+    }
+
+    /// Читает текущий статус без опциональной записи индекса. Возвращает все
+    /// неигнорируемые неотслеживаемые файлы. Git может вызывать настроенные
+    /// clean-фильтры; вызывающий код определяет доверие к репозиторию.
+    pub fn status(&self) -> Result<RepositoryStatus, GitError> {
+        let operation = GitOperation::Status;
+        let output = run(
+            self.command().args([
+                "-c",
+                "core.fsmonitor=false",
+                "status",
+                "--porcelain=v2",
+                "-z",
+                "--untracked-files=all",
+                "--ignore-submodules=none",
+                "--renames",
+            ]),
+            operation,
+            &self.root,
+        )?;
+        if !output.status.success() {
+            return Err(failed(output, operation, &self.root));
+        }
+        RepositoryStatus::parse(&output.stdout).map_err(|reason| GitError::InvalidOutput {
+            operation,
+            directory: self.root.clone(),
+            reason,
+        })
+    }
+
+    /// Читает список рабочих деревьев в порядке Git, включая основную запись
+    /// (в том числе bare) и зарегистрированные деревья с отсутствующими путями.
+    /// Запускает отдельный процесс Git и не меняет метаданные рабочих деревьев.
+    pub fn worktrees(&self) -> Result<Vec<Worktree>, GitError> {
+        let operation = GitOperation::ListWorktrees;
+        let output = run(
+            self.command()
+                .args(["worktree", "list", "--porcelain", "-z"]),
+            operation,
+            &self.root,
+        )?;
+        if !output.status.success() {
+            return Err(failed(output, operation, &self.root));
+        }
+        Worktree::parse_list(&output.stdout).map_err(|reason| GitError::InvalidOutput {
+            operation,
+            directory: self.root.clone(),
+            reason,
+        })
+    }
+
+    /// Создаёт связанное рабочее дерево в detached HEAD ровно на `commit`.
+    /// Возвращает абсолютный путь с каноническим родителем. Git извлекает
+    /// только содержимое коммита, используя отдельный индекс нового дерева.
+    ///
+    /// Вызывающий код отвечает за доверие и подтверждение операции. Хуки
+    /// Git отключены для этой команды; checkout может вызывать фильтры.
+    /// Родитель должен существовать, а сам путь — отсутствовать и находиться
+    /// вне исходного рабочего дерева. Проверка путей не атомарна с запуском
+    /// Git: при гонке Git проверяет назначение по своим правилам (например,
+    /// допускает пустой каталог). Вызывающий код контролирует назначения и
+    /// их родителей до завершения операции. Agentor не удаляет остатки при
+    /// сбое; Git может выполнить собственную очистку.
+    pub fn add_detached_worktree(
+        &self,
+        commit: &CommitOid,
+        destination: impl AsRef<Path>,
+    ) -> Result<PathBuf, AddWorktreeError> {
+        if !self.verify_exact_commit(commit, GitOperation::VerifyWorktreeCommit)? {
+            return Err(AddWorktreeError::CommitMismatch {
+                oid: commit.clone(),
+            });
+        }
+
+        let destination = self.new_worktree_destination(destination.as_ref())?;
+        let argument = worktree_argument(&destination).ok_or_else(|| {
+            AddWorktreeError::InvalidDestination {
+                path: destination.clone(),
+            }
+        })?;
+        let operation = GitOperation::AddDetachedWorktree;
+        let output = run(
+            self.command()
+                .args([
+                    "--no-replace-objects",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "worktree",
+                    "add",
+                    "--detach",
+                    "--",
+                ])
+                .arg(&argument)
+                .arg(commit.as_str()),
+            operation,
+            &self.root,
+        )?;
+        if !output.status.success() {
+            return Err(failed(output, operation, &self.root).into());
+        }
+        Ok(argument)
+    }
+
+    /// Removes a verified clean linked checkout without force. The caller owns
+    /// the checkout and must exclude external writers for the entire operation.
+    pub fn remove_clean_detached(
+        &self,
+        commit: &CommitOid,
+        destination: &Path,
+        expected_git_dir: &Path,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let checked = self.check_detached_worktree(commit, destination)?;
+        if checked != destination || self.root.starts_with(&checked) {
+            return Err(io::Error::other("worktree identity changed").into());
+        }
+        let target =
+            Self::discover(&checked)?.ok_or_else(|| io::Error::other("missing worktree"))?;
+        if target.git_dir() != expected_git_dir || !target.status()?.is_clean() {
+            return Err(io::Error::other("worktree changed or is not clean").into());
+        }
+        let operation = GitOperation::RemoveDetachedWorktree;
+        let index = run(
+            target.command().args(["ls-files", "-v", "-z"]),
+            operation,
+            &checked,
+        )?;
+        if !index.status.success() {
+            return Err(failed(index, operation, &checked).into());
+        }
+        if index
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty())
+            .any(|entry| !entry.starts_with(b"H "))
+        {
+            return Err(io::Error::other("worktree index contains entries Git may skip").into());
+        }
+        // Without exclude rules, ls-files reports ignored files as well.
+        let output = run(
+            target
+                .command()
+                .args(["ls-files", "--others", "--directory", "-z"]),
+            operation,
+            &checked,
+        )?;
+        if !output.status.success() {
+            return Err(failed(output, operation, &checked).into());
+        }
+        if !output.stdout.is_empty() {
+            return Err(io::Error::other("worktree contains untracked or ignored content").into());
+        }
+        let argument =
+            worktree_argument(&checked).ok_or_else(|| io::Error::other("invalid worktree path"))?;
+        let output = run(
+            self.command()
+                .args(["-c", "core.fsmonitor=false", "worktree", "remove", "--"])
+                .arg(argument),
+            operation,
+            &self.root,
+        )?;
+        if !output.status.success() {
+            return Err(failed(output, operation, &self.root).into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_exact_commit(
+        &self,
+        commit: &CommitOid,
+        operation: GitOperation,
+    ) -> Result<bool, GitError> {
+        let revision = format!("{}^{{commit}}", commit.as_str());
+        let stdout = self.read_bounded(
+            self.object_command()
+                .args(["rev-parse", "--verify", "--end-of-options"])
+                .arg(revision),
+            operation,
+            65,
+        )?;
+        Ok(stdout.strip_suffix(b"\n") == Some(commit.as_str().as_bytes()))
+    }
+
+    pub(crate) fn object_command(&self) -> Command {
+        let mut command = self.command();
+        command.arg("--no-replace-objects");
+        command
+    }
+
+    pub(crate) fn read_bounded(
+        &self,
+        command: &mut Command,
+        operation: GitOperation,
+        limit: usize,
+    ) -> Result<Vec<u8>, GitError> {
+        let started = std::time::Instant::now();
+        tracing::info!(event = "git_started", ?operation, directory = %self.root.display(), limit_bytes = limit);
+        let output = bounded_output(command, limit)
+            .inspect_err(
+                |error| tracing::warn!(event = "git_failed", ?operation, kind = ?error.kind()),
+            )
+            .map_err(|source| GitError::Run {
+                operation,
+                directory: self.root.clone(),
+                source,
+            })?
+            .ok_or_else(|| {
+                tracing::warn!(
+                    event = "git_failed",
+                    ?operation,
+                    reason = "stdout_limit",
+                    limit_bytes = limit
+                );
+                self.invalid_output(operation, "stdout exceeded its byte limit")
+            })?;
+        tracing::info!(event = "git_finished", ?operation, status = ?output.status, elapsed_ms = started.elapsed().as_millis() as u64, stdout_bytes = output.stdout.len(), stderr_bytes = output.stderr.len());
+        if !output.status.success() {
+            return Err(failed(output, operation, &self.root));
+        }
+        Ok(output.stdout)
+    }
+
+    pub(crate) fn invalid_output(&self, operation: GitOperation, reason: &'static str) -> GitError {
+        GitError::InvalidOutput {
+            operation,
+            directory: self.root.clone(),
+            reason,
+        }
+    }
+
+    fn new_worktree_destination(&self, path: &Path) -> Result<PathBuf, AddWorktreeError> {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(AddWorktreeError::InvalidDestination { path: path.into() });
+        };
+        if !path.is_absolute() {
+            return Err(AddWorktreeError::InvalidDestination { path: path.into() });
+        }
+        let root = self
+            .root
+            .canonicalize()
+            .map_err(|source| inspect_path(&self.root, source))?;
+        let parent = parent
+            .canonicalize()
+            .map_err(|source| inspect_path(parent, source))?;
+        if !parent
+            .metadata()
+            .map_err(|source| inspect_path(&parent, source))?
+            .is_dir()
+        {
+            return Err(inspect_path(&parent, io::ErrorKind::NotADirectory.into()));
+        }
+        let destination = parent.join(name);
+        if destination.starts_with(root) {
+            return Err(AddWorktreeError::InsideSource { path: destination });
+        }
+        match fs::symlink_metadata(&destination) {
+            Ok(_) => Err(AddWorktreeError::DestinationExists { path: destination }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(destination),
+            Err(source) => Err(inspect_path(&destination, source)),
+        }
+    }
+
+    fn command(&self) -> Command {
+        let mut git = command(&self.root);
+        git.arg("--git-dir")
+            .arg(&self.git_dir)
+            .arg("--work-tree")
+            .arg(&self.root);
+        git
+    }
+}
+
+fn inspect_path(path: &Path, source: io::Error) -> AddWorktreeError {
+    AddWorktreeError::InspectPath {
+        path: path.into(),
+        source,
+    }
+}
+
+fn discovery_path(output: &[u8], directory: &Path) -> Result<PathBuf, GitError> {
+    output
+        .strip_suffix(b"\n")
+        .and_then(|path| git_path(path).ok())
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| GitError::InvalidOutput {
+            operation: GitOperation::Discover,
+            directory: directory.into(),
+            reason: "expected an absolute path followed by a newline",
+        })
+}
+
+fn command(directory: &Path) -> Command {
+    let mut command = Command::new("git");
+    command
+        .current_dir(directory)
+        .stdin(Stdio::null())
+        .env("LC_ALL", "C")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .args(["--no-pager", "--no-optional-locks"]);
+    // Команды должны относиться к переданному каталогу, даже если Agentor
+    // запущен из Git-хука с окружением другого репозитория.
+    for name in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_PREFIX",
+    ] {
+        command.env_remove(name);
+    }
+    command
+}
+
+fn run(
+    command: &mut Command,
+    operation: GitOperation,
+    directory: &Path,
+) -> Result<Output, GitError> {
+    let started = std::time::Instant::now();
+    tracing::info!(event = "git_started", ?operation, directory = %directory.display());
+    let result = command.output();
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    match &result {
+        Ok(output) => {
+            tracing::info!(event = "git_finished", ?operation, status = ?output.status, elapsed_ms, stdout_bytes = output.stdout.len(), stderr_bytes = output.stderr.len())
+        }
+        Err(error) => {
+            tracing::warn!(event = "git_failed", ?operation, kind = ?error.kind(), elapsed_ms)
+        }
+    }
+    result.map_err(|source| GitError::Run {
+        operation,
+        directory: directory.into(),
+        source,
+    })
+}
+
+fn bounded_output(command: &mut Command, limit: usize) -> io::Result<Option<Output>> {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let (Some(mut stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        unreachable!("both Git output streams are piped");
+    };
+    thread::scope(|scope| {
+        // Drain stderr concurrently so it cannot block a command writing stdout.
+        let stderr_reader = thread::Builder::new().spawn_scoped(scope, move || {
+            let mut diagnostics = Vec::new();
+            (&mut stderr).take(8192).read_to_end(&mut diagnostics)?;
+            io::copy(&mut stderr, &mut io::sink())?;
+            Ok::<_, io::Error>(diagnostics)
+        });
+        let stderr_reader = match stderr_reader {
+            Ok(reader) => reader,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        };
+
+        let mut bytes = Vec::new();
+        let within_limit = (&mut stdout)
+            .take(limit as u64)
+            .read_to_end(&mut bytes)
+            .and_then(|_| match stdout.read_exact(&mut [0]) {
+                Ok(()) => Ok(false),
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(true),
+                Err(error) => Err(error),
+            });
+        if !matches!(within_limit, Ok(true)) {
+            let _ = child.kill();
+        }
+        let status = child.wait();
+        let stderr = stderr_reader
+            .join()
+            .map_err(|_| io::Error::other("Git stderr reader panicked"))??;
+        let status = status?;
+        Ok(within_limit?.then_some(Output {
+            status,
+            stdout: bytes,
+            stderr,
+        }))
+    })
+}
+
+fn failed(output: Output, operation: GitOperation, directory: &Path) -> GitError {
+    GitError::Failed {
+        operation,
+        directory: directory.into(),
+        exit_status: output.status,
+        stderr: String::from_utf8_lossy(&output.stderr).trim_end().into(),
+    }
+}

@@ -1,0 +1,858 @@
+//! Runtime-wide local team and managed, in-memory background sessions.
+
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{Arc, Mutex, MutexGuard},
+};
+
+use agentor_config::Config;
+use agentor_protocol::{AnswerQuestion, CommandId, SessionSnapshot};
+use agentor_protocol::{QuestionId, SessionPhase};
+use futures_util::{
+    FutureExt,
+    future::{BoxFuture, Shared},
+};
+
+use crate::{
+    BootstrapOptions, PermissionMode, PermissionPolicy, Runtime, RuntimeError, SessionCommand,
+    SessionId, SessionOptions,
+    agents::{AgentError, AgentHandle, AgentIdentityId, AgentTurn},
+    bootstrap_configured,
+    journal::{ExternalActionAttempt, ExternalActionStatus, ExternalActions},
+    team::{AgentInstanceId, AgentProfileId, LocalTeam, LocalTeamError, Member},
+    tools::{ParseAnswerError, parse_answer},
+};
+
+mod coding;
+
+#[derive(Default)]
+pub(crate) struct CoordinationState {
+    pub(crate) usage: Arc<Mutex<agentor_model::TokenUsage>>,
+    team: LocalTeam,
+    agents: Mutex<BTreeMap<AgentInstanceId, ManagedAgent>>,
+}
+
+struct ManagedAgent {
+    handle: AgentHandle,
+    turn: Option<TrackedTurn>,
+    coding: Option<coding::CodingWork>,
+}
+
+// Waiting must not consume the cancellation capability, even when a host
+// abandons the wait future or several hosts await the same command.
+#[derive(Clone)]
+struct TrackedTurn {
+    id: CommandId,
+    done: Shared<BoxFuture<'static, Result<bool, Arc<RuntimeError>>>>,
+}
+
+impl TrackedTurn {
+    fn monitor(&self) {
+        let done = self.done.clone();
+        tokio::spawn(async move {
+            let _ = done.await;
+        });
+    }
+
+    fn observe(
+        turn: AgentTurn,
+        attempt: Option<ExternalActionAttempt>,
+        freeze: Option<coding::FreezeResult>,
+    ) -> Self {
+        Self {
+            id: turn.command_id(),
+            done: async move {
+                let result = turn.wait().await;
+                let ready = matches!(
+                    &result,
+                    Ok(crate::CommandResult::Completed {
+                        finish_reason: agentor_protocol::FinishReason::Stop,
+                        ..
+                    })
+                );
+                if ready && let Some(freeze) = freeze {
+                    freeze
+                        .save(
+                            attempt
+                                .as_ref()
+                                .ok_or_else(|| {
+                                    Arc::new(RuntimeError::Persistence(
+                                        "missing coding attempt".into(),
+                                    ))
+                                })?
+                                .id(),
+                        )
+                        .map_err(|error| Arc::new(RuntimeError::Persistence(error.to_string())))?;
+                }
+                if let Some(attempt) = attempt {
+                    use crate::CommandResult;
+                    let status = match &result {
+                        Ok(CommandResult::Completed { .. }) => {
+                            Some(ExternalActionStatus::Completed)
+                        }
+                        Ok(CommandResult::WaitingForAnswer(_)) => {
+                            Some(ExternalActionStatus::NeedsInput)
+                        }
+                        Err(RuntimeError::Cancelled) => Some(ExternalActionStatus::Cancelled),
+                        Err(RuntimeError::Persistence(_)) => None,
+                        Err(_) => Some(ExternalActionStatus::Failed),
+                    };
+                    if let Some(status) = status {
+                        let reply = match &result {
+                            Ok(CommandResult::Completed { text, .. }) => {
+                                text.as_ref().map(|text| text.chars().take(8000).collect())
+                            }
+                            _ => None,
+                        };
+                        attempt.finish_result(status, reply).map_err(|error| {
+                            Arc::new(RuntimeError::Persistence(error.to_string()))
+                        })?;
+                    }
+                }
+                result.map(|_| ready).map_err(Arc::new)
+            }
+            .boxed()
+            .shared(),
+        }
+    }
+}
+
+impl Drop for ManagedAgent {
+    fn drop(&mut self) {
+        if let Some(turn) = &self.turn {
+            self.handle.cancel_command(turn.id);
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CoordinationError {
+    #[error("a team member cannot be rebound as a coordinator")]
+    AlreadyBound,
+    #[error("the delegated prompt must contain text")]
+    InvalidPrompt,
+    #[error("automatic delegation uses the foreground profile and model")]
+    ProfileOverride,
+    #[error("automatic delegation is disabled for a workspace explicitly marked untrusted")]
+    UntrustedWorkspace,
+    #[error(transparent)]
+    Team(#[from] LocalTeamError),
+    #[error(transparent)]
+    Agent(#[from] AgentError),
+    #[error(transparent)]
+    Runtime(#[from] RuntimeError),
+    #[error(transparent)]
+    Worker(#[from] Arc<RuntimeError>),
+    #[error(transparent)]
+    InvalidSessionId(#[from] agentor_storage::StorageError),
+    #[error(transparent)]
+    Answer(#[from] ParseAnswerError),
+    #[error("Agent {:?} is not waiting for an answer.", .0.0)]
+    NotWaiting(AgentInstanceId),
+    #[error("Agent {:?} is waiting for question {}.", .0.0, .1.0)]
+    WrongQuestion(AgentInstanceId, QuestionId),
+    #[error("Agent {:?} has no turn to cancel.", .0.0)]
+    NoTurn(AgentInstanceId),
+    #[error("Agent {:?} has no running turn to cancel.", .0.0)]
+    AlreadyFinished(AgentInstanceId),
+}
+
+pub struct AgentSummary {
+    pub member: Member,
+    pub phase: SessionPhase,
+}
+
+pub struct AgentStatus {
+    pub member: Member,
+    pub snapshot: SessionSnapshot,
+}
+
+/// Views share the runtime registry and receipts. Dropping one view leaves work
+/// running; dropping the last runtime owner requests cancellation of all turns.
+#[derive(Clone)]
+pub struct Coordination(Arc<Runtime>, Option<ExternalActions>);
+
+impl Runtime {
+    pub fn coordination(self: &Arc<Self>) -> Coordination {
+        Coordination(Arc::clone(self), None)
+    }
+}
+
+impl Coordination {
+    pub(crate) fn with_journal(mut self, scope: Option<ExternalActions>) -> Self {
+        self.1 = scope;
+        self
+    }
+
+    pub(crate) fn model_delegate(
+        self,
+        home: Option<std::path::PathBuf>,
+        config: Option<std::path::PathBuf>,
+        profile: Option<String>,
+    ) -> ModelDelegation {
+        ModelDelegation {
+            runtime: self.0.downgrade(),
+            home,
+            config,
+            profile,
+            automatic: None,
+        }
+    }
+
+    pub(crate) fn automatic_delegate(self, settings: AutomaticDelegation) -> ModelDelegation {
+        let mut delegate = self.model_delegate(None, None, settings.profile.clone());
+        delegate.automatic = Some(settings);
+        delegate
+    }
+
+    pub fn team(&self) -> LocalTeam {
+        self.0.coordination.team.clone()
+    }
+
+    fn agents(
+        &self,
+    ) -> Result<MutexGuard<'_, BTreeMap<AgentInstanceId, ManagedAgent>>, CoordinationError> {
+        if !self.0.coordination.team.exists() {
+            return Err(LocalTeamError::NoTeam.into());
+        }
+        Ok(self
+            .0
+            .coordination
+            .agents
+            .lock()
+            .map_err(|_| RuntimeError::Closed)?)
+    }
+
+    /// Open a read-only worker, restoring its conversation and its recorded
+    /// identity, if any, for a journaled owner. New workers have no identity.
+    pub fn open<'a>(
+        &self,
+        id: AgentInstanceId,
+        bootstrap: BootstrapOptions<'a>,
+        profile: Option<&'a str>,
+    ) -> Result<AgentSummary, CoordinationError> {
+        self.open_explicit(id, bootstrap, profile, None)
+    }
+
+    /// Open a read-only instance of a user-selected persistent identity. Each
+    /// instance has its own conversation; the identity shares memory across them.
+    pub fn open_named<'a>(
+        &self,
+        id: AgentInstanceId,
+        bootstrap: BootstrapOptions<'a>,
+        profile: Option<&'a str>,
+        identity: AgentIdentityId,
+    ) -> Result<AgentSummary, CoordinationError> {
+        self.open_explicit(id, bootstrap, profile, Some(identity))
+    }
+
+    fn open_explicit<'a>(
+        &self,
+        id: AgentInstanceId,
+        bootstrap: BootstrapOptions<'a>,
+        profile: Option<&'a str>,
+        identity: Option<AgentIdentityId>,
+    ) -> Result<AgentSummary, CoordinationError> {
+        let remembered = if self.1.is_some() || identity.is_some() {
+            self.team()
+                .shared_team()?
+                .members()
+                .map_err(AgentError::from)?
+                .into_iter()
+                .find(|member| member.instance_id == id)
+        } else {
+            None
+        };
+        let profile = match (profile, remembered.as_ref()) {
+            (Some(profile), _) => Some(profile),
+            (None, Some(member)) if member.profile_id.0 == "default" => None,
+            (None, Some(member)) => Some(member.profile_id.0.as_str()),
+            (None, None) => bootstrap.profile,
+        };
+        let identity = identity.or_else(|| {
+            remembered
+                .as_ref()
+                .and_then(|member| member.identity_id.clone())
+        });
+        let bootstrap = BootstrapOptions {
+            profile,
+            policy: bootstrap.policy.with_mode(PermissionMode::ReadOnly),
+            ..bootstrap
+        };
+        self.open_managed(
+            id,
+            bootstrap.profile,
+            identity,
+            None,
+            |runtime, team, member, id| {
+                let (id, journal_path) = worker_journal(self.1.as_ref(), &member, id)?;
+                AgentHandle::open(
+                    runtime,
+                    team,
+                    member,
+                    SessionOptions {
+                        bootstrap,
+                        id,
+                        journal_path,
+                        history: None,
+                    },
+                )
+            },
+        )
+    }
+
+    fn open_managed(
+        &self,
+        id: AgentInstanceId,
+        profile: Option<&str>,
+        identity_id: Option<AgentIdentityId>,
+        kickoff: Option<DelegatedPrompt<'_>>,
+        open: impl FnOnce(
+            &Runtime,
+            &Arc<crate::team::Team>,
+            Member,
+            SessionId,
+        ) -> Result<AgentHandle, AgentError>,
+    ) -> Result<AgentSummary, CoordinationError> {
+        let team = self.team().shared_team()?;
+        let mut agents = self.agents()?;
+        // `agent_start` creates a new assignment; restoring or continuing an
+        // existing worker must not silently submit its old prompt again.
+        if agents.contains_key(&id)
+            || (kickoff.is_some()
+                && team
+                    .members()
+                    .map_err(AgentError::from)?
+                    .iter()
+                    .any(|member| member.instance_id == id))
+        {
+            return Err(AgentError::from(crate::team::TeamError::MemberExists(id)).into());
+        }
+        let member = Member {
+            instance_id: id.clone(),
+            profile_id: AgentProfileId(profile.unwrap_or("default").into()),
+            identity_id,
+        };
+        let session_id = SessionId::new(format!("background-agent/{}", id.0))?;
+        // Share the registry without letting the agent retain its owning map.
+        let mut registry = self.0.as_ref().clone();
+        registry.coordination = Arc::new(CoordinationState {
+            usage: self.0.coordination.usage.clone(),
+            ..Default::default()
+        });
+        let handle = open(&registry, &team, member.clone(), session_id)?;
+        let phase = handle.phase();
+        let mut coding = None;
+        let turn = match kickoff {
+            Some(kickoff) => {
+                coding = kickoff.coding;
+                if let Some(work) = &coding
+                    && let Err(error) = self.team().assign(work.item(), &id)
+                {
+                    handle.close()?;
+                    return Err(error.into());
+                }
+                let attempt = match kickoff
+                    .journal
+                    .map(|(scope, call)| scope.begin_agent(&id.0, Some(call)))
+                    .transpose()
+                {
+                    Ok(attempt) => attempt,
+                    Err(error) => {
+                        if let Some(work) = &coding {
+                            self.team().unassign(work.item())?;
+                        }
+                        handle.close()?;
+                        return Err(RuntimeError::Persistence(error.to_string()).into());
+                    }
+                };
+                match handle.start(SessionCommand::Send(kickoff.text)) {
+                    Ok(turn) => {
+                        let journaled = attempt.is_some();
+                        let freeze = coding.as_ref().map(|work| work.freeze_result(&id));
+                        let turn = TrackedTurn::observe(turn, attempt, freeze);
+                        if journaled {
+                            turn.monitor();
+                        }
+                        Some(turn)
+                    }
+                    Err(error) => {
+                        if let Some(attempt) = attempt {
+                            attempt.finish_turn(ExternalActionStatus::Failed);
+                        }
+                        if let Some(work) = &coding {
+                            self.team().unassign(work.item())?;
+                        }
+                        handle.close()?;
+                        return Err(error.into());
+                    }
+                }
+            }
+            None => None,
+        };
+        agents.insert(
+            id,
+            ManagedAgent {
+                handle,
+                turn,
+                coding,
+            },
+        );
+        Ok(AgentSummary { member, phase })
+    }
+
+    pub(crate) fn worker_sessions(&self) -> Vec<crate::SessionHandle> {
+        self.agents()
+            .map(|agents| {
+                agents
+                    .values()
+                    .map(|agent| agent.handle.session().clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn list(&self) -> Result<Vec<AgentSummary>, CoordinationError> {
+        Ok(self
+            .agents()?
+            .values()
+            .map(|agent| AgentSummary {
+                member: agent.handle.member().clone(),
+                phase: agent.handle.phase(),
+            })
+            .collect())
+    }
+
+    /// Reports a completed worker's error once, without waiting on live work.
+    pub async fn status(&self, id: &AgentInstanceId) -> Result<AgentStatus, CoordinationError> {
+        let (handle, finished) = {
+            let mut agents = self.agents()?;
+            let agent = lookup(&mut agents, id)?;
+            (
+                agent.handle.clone(),
+                agent
+                    .turn
+                    .take_if(|turn| turn.done.clone().now_or_never().is_some()),
+            )
+        };
+        if let Some(turn) = finished {
+            let ready = turn.done.await?;
+            self.observe_coding(id, ready)?;
+        }
+        Ok(AgentStatus {
+            member: handle.member().clone(),
+            snapshot: handle.snapshot(),
+        })
+    }
+
+    /// Accepts typed prompts, answers or a resume request. A rejected command
+    /// leaves the current cancellation receipt intact.
+    pub fn start(
+        &self,
+        id: &AgentInstanceId,
+        input: SessionCommand,
+    ) -> Result<(), CoordinationError> {
+        let mut agents = self.agents()?;
+        let agent = lookup(&mut agents, id)?;
+        self.start_managed(agent, id, input)?;
+        Ok(())
+    }
+
+    /// Convenience for hosts accepting option numbers or free text.
+    pub fn answer(
+        &self,
+        id: &AgentInstanceId,
+        number: QuestionId,
+        text: &str,
+    ) -> Result<(), CoordinationError> {
+        let mut agents = self.agents()?;
+        let agent = lookup(&mut agents, id)?;
+        let SessionPhase::WaitingForAnswer(question) = agent.handle.phase() else {
+            return Err(CoordinationError::NotWaiting(id.clone()));
+        };
+        if number != question.id {
+            return Err(CoordinationError::WrongQuestion(id.clone(), question.id));
+        }
+        let input = SessionCommand::Answer(AnswerQuestion {
+            question_id: question.id,
+            answer: parse_answer(&question, text)?,
+        });
+        self.start_managed(agent, id, input)?;
+        Ok(())
+    }
+
+    fn start_managed(
+        &self,
+        agent: &mut ManagedAgent,
+        id: &AgentInstanceId,
+        input: SessionCommand,
+    ) -> Result<(), CoordinationError> {
+        if agent.coding.is_some() && matches!(input, SessionCommand::Send(_)) {
+            return Err(RuntimeError::Persistence(
+                "start a new work item for coding follow-up".into(),
+            )
+            .into());
+        }
+        let scope = self
+            .1
+            .as_ref()
+            .map(|scope| {
+                let mut scope = scope.clone();
+                let goal = if matches!(&input, SessionCommand::Send(_)) {
+                    self.team()
+                        .shared_team()?
+                        .current_goal()
+                        .map_err(LocalTeamError::from)?
+                        .map(|goal| {
+                            (
+                                agentor_core::GoalId(goal.id),
+                                agentor_core::GoalRevision(goal.revision),
+                            )
+                        })
+                } else {
+                    scope
+                        .latest_agent(&id.0)
+                        .map_err(|error| RuntimeError::Persistence(error.to_string()))?
+                        .and_then(|attempt| attempt.goal)
+                };
+                if let Some((id, revision)) = goal {
+                    scope.set_goal(id, revision);
+                }
+                Ok::<_, CoordinationError>(scope)
+            })
+            .transpose()?;
+        let attempt = scope
+            .as_ref()
+            .map(|scope| scope.begin_agent(&id.0, None))
+            .transpose()
+            .map_err(|error| RuntimeError::Persistence(error.to_string()))?;
+        let turn = match agent.handle.start(input) {
+            Ok(turn) => turn,
+            Err(error) => {
+                if let Some(attempt) = attempt {
+                    attempt.finish_turn(ExternalActionStatus::Failed);
+                }
+                return Err(error.into());
+            }
+        };
+        let journaled = attempt.is_some();
+        let freeze = agent.coding.as_ref().map(|work| work.freeze_result(id));
+        let turn = TrackedTurn::observe(turn, attempt, freeze);
+        if journaled || agent.coding.is_some() {
+            turn.monitor();
+        }
+        agent.turn = Some(turn);
+        Ok(())
+    }
+
+    /// Requests cancellation of this exact command and observes its outcome.
+    /// A later command on the same agent cannot be cancelled by this request.
+    pub async fn cancel(&self, id: &AgentInstanceId) -> Result<(), CoordinationError> {
+        let turn = {
+            let mut agents = self.agents()?;
+            let agent = lookup(&mut agents, id)?;
+            if agent
+                .turn
+                .as_ref()
+                .is_some_and(|turn| turn.done.clone().now_or_never().is_some())
+            {
+                return Err(CoordinationError::AlreadyFinished(id.clone()));
+            }
+            let turn = agent
+                .turn
+                .take()
+                .ok_or_else(|| CoordinationError::NoTurn(id.clone()))?;
+            agent.handle.cancel_command(turn.id);
+            turn
+        };
+        match turn.done.await {
+            Err(error) if matches!(error.as_ref(), RuntimeError::Cancelled) => {
+                let mut agents = self.agents()?;
+                if let Some(work) = lookup(&mut agents, id)?.coding.as_mut() {
+                    work.cancel();
+                }
+                Ok(())
+            }
+            Err(error) => Err(error.into()),
+            Ok(ready) => {
+                self.observe_coding(id, ready)?;
+                Err(CoordinationError::AlreadyFinished(id.clone()))
+            }
+        }
+    }
+
+    /// Wait for the command admitted at call time, even before its first event.
+    pub async fn wait(&self, id: &AgentInstanceId) -> Result<AgentStatus, CoordinationError> {
+        let (handle, turn) = {
+            let mut agents = self.agents()?;
+            let agent = lookup(&mut agents, id)?;
+            (agent.handle.clone(), agent.turn.clone())
+        };
+        if let Some(turn) = turn {
+            let ready = turn.done.await?;
+            self.observe_coding(id, ready)?;
+        }
+        Ok(AgentStatus {
+            member: handle.member().clone(),
+            snapshot: handle.snapshot(),
+        })
+    }
+
+    fn observe_coding(&self, id: &AgentInstanceId, ready: bool) -> Result<(), CoordinationError> {
+        let mut agents = self.agents()?;
+        if let Some(work) = lookup(&mut agents, id)?.coding.as_mut() {
+            work.observe(ready);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn has_live_coding_worker(&self) -> bool {
+        self.agents().is_ok_and(|agents| {
+            agents.values().any(|agent| {
+                agent.coding.is_some()
+                    && matches!(
+                        agent.handle.phase(),
+                        SessionPhase::Running
+                            | SessionPhase::WaitingForAnswer(_)
+                            | SessionPhase::AnswerRecorded(_)
+                    )
+                    || agent.coding.is_some()
+                        && agent
+                            .turn
+                            .as_ref()
+                            .is_some_and(|turn| turn.done.clone().now_or_never().is_none())
+            })
+        })
+    }
+
+    /// Refuses busy sessions. Membership, assignments and mail survive closure.
+    pub fn close(&self, id: &AgentInstanceId) -> Result<(), CoordinationError> {
+        let mut agents = self.agents()?;
+        lookup(&mut agents, id)?.handle.close()?;
+        agents.remove(id);
+        Ok(())
+    }
+}
+
+pub(crate) struct ModelDelegation {
+    runtime: crate::runtime::WeakRuntime,
+    pub(crate) home: Option<PathBuf>,
+    pub(crate) config: Option<PathBuf>,
+    profile: Option<String>,
+    automatic: Option<AutomaticDelegation>,
+}
+
+struct DelegatedPrompt<'a> {
+    text: String,
+    coding: Option<coding::CodingWork>,
+    journal: Option<(&'a ExternalActions, &'a str)>,
+}
+
+fn worker_journal(
+    scope: Option<&ExternalActions>,
+    member: &Member,
+    fallback: SessionId,
+) -> Result<(SessionId, Option<PathBuf>), RuntimeError> {
+    match scope {
+        Some(scope) => scope
+            .worker_journal(&member.instance_id.0)
+            .map(|(id, path)| (id, Some(path)))
+            .map_err(|error| RuntimeError::Persistence(error.to_string())),
+        None => Ok((fallback, None)),
+    }
+}
+
+/// Uses the already loaded configuration and pins every worker to the model
+/// selected by the user for this conversation. Children never receive a delegate.
+pub(crate) struct AutomaticDelegation {
+    pub(crate) config: Arc<Config>,
+    pub(crate) instructions: Arc<[(PathBuf, String)]>,
+    pub(crate) profile: Option<String>,
+    pub(crate) model: String,
+}
+
+impl AutomaticDelegation {
+    pub(crate) fn authorize(policy: PermissionPolicy) -> Result<(), CoordinationError> {
+        use agentor_core::{DenialReason, PermissionAction, PermissionDecision};
+
+        match policy.evaluate(PermissionAction::ActivateExecutableSettings) {
+            PermissionDecision::Deny(DenialReason::UntrustedWorkspace) => {
+                Err(CoordinationError::UntrustedWorkspace)
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+impl ModelDelegation {
+    pub(crate) fn is_automatic(&self) -> bool {
+        self.automatic.is_some()
+    }
+
+    pub(crate) fn coordination(&self) -> Result<Coordination, RuntimeError> {
+        self.runtime
+            .upgrade()
+            .map(|runtime| Coordination(Arc::new(runtime), None))
+            .ok_or(RuntimeError::Closed)
+    }
+
+    pub(crate) fn start(
+        &self,
+        workspace: &agentor_tools::Workspace,
+        policy: PermissionPolicy,
+        args: agentor_tools::builtin::delegation::Start,
+        journal: Option<(&ExternalActions, &str)>,
+    ) -> Result<(), CoordinationError> {
+        let root = workspace.root();
+        let agentor_tools::builtin::delegation::Start {
+            id,
+            prompt,
+            profile,
+            item,
+            paths,
+        } = args;
+        let id = AgentInstanceId(id);
+        let profile = profile.as_deref();
+        AutomaticDelegation::authorize(policy)?;
+        if item.is_none() != paths.is_empty() || item.is_some() && self.automatic.is_none() {
+            return Err(RuntimeError::Persistence(
+                "implementation requires automatic delegation, a board item and selected paths"
+                    .into(),
+            )
+            .into());
+        }
+        let coordination = self.coordination()?;
+        tokio::runtime::Handle::try_current().map_err(|_| RuntimeError::NoExecutor)?;
+        if prompt.trim().is_empty() {
+            return Err(CoordinationError::InvalidPrompt);
+        }
+        let prompt = match journal {
+            Some((scope, _)) if scope.goal_reference().is_some() => {
+                let workspace = agentor_workspace::WorkspaceRoot::new(root)
+                    .map_err(|error| RuntimeError::Persistence(error.to_string()))?;
+                let goal = scope
+                    .owner_goal(&workspace)
+                    .map_err(|error| RuntimeError::Persistence(error.to_string()))?
+                    .filter(|goal| {
+                        goal.status == agentor_core::GoalStatus::Active
+                            && Some((goal.id, goal.revision)) == scope.goal_reference()
+                    })
+                    .ok_or_else(|| {
+                        RuntimeError::Persistence(
+                            "delegation goal changed or is no longer active".into(),
+                        )
+                    })?;
+                format!(
+                    "Coordinator goal at dispatch ({} / {}):\n{}\nConstraints: {}\n\nAssignment:\n{prompt}",
+                    goal.id.0,
+                    goal.revision.0,
+                    goal.spec.outcome,
+                    goal.spec.constraints.join("; ")
+                )
+            }
+            _ => prompt,
+        };
+        if let Some(settings) = &self.automatic {
+            if profile.is_some_and(|profile| Some(profile) != settings.profile.as_deref()) {
+                return Err(CoordinationError::ProfileOverride);
+            }
+            let coding = item
+                .map(|item| {
+                    let (scope, _) = journal.ok_or_else(|| {
+                        RuntimeError::Persistence("coding requires a saved conversation".into())
+                    })?;
+                    coding::CodingWork::prepare(
+                        workspace,
+                        policy,
+                        crate::team::WorkItemId(item),
+                        paths,
+                        scope,
+                        &id,
+                    )
+                    .map_err(|error| RuntimeError::Persistence(error.to_string()))
+                })
+                .transpose()?;
+            let is_coding = coding.is_some();
+            let policy = if is_coding {
+                policy
+            } else {
+                crate::read_only_policy()
+            };
+            let directory = coding
+                .as_ref()
+                .map_or_else(|| root.to_owned(), |work| work.checkout().to_owned());
+            let kickoff = DelegatedPrompt {
+                text: prompt,
+                coding,
+                journal,
+            };
+            coordination.open_managed(
+                id,
+                settings.profile.as_deref(),
+                None,
+                Some(kickoff),
+                |runtime, team, member, id| {
+                    let setup = bootstrap_configured(
+                        &directory,
+                        &settings.config,
+                        settings.profile.as_deref(),
+                        policy,
+                        Some(&settings.model),
+                        &settings.instructions,
+                    )
+                    .map_err(RuntimeError::from)?;
+                    let journal = worker_journal(journal.map(|(scope, _)| scope), &member, id)?;
+                    AgentHandle::open_prepared(
+                        runtime, team, member, journal, setup, policy, is_coding,
+                    )
+                },
+            )?;
+        } else {
+            let policy = policy.with_mode(PermissionMode::ReadOnly);
+            let profile = profile.or(self.profile.as_deref());
+            let kickoff = DelegatedPrompt {
+                text: prompt,
+                coding: None,
+                journal,
+            };
+            coordination.open_managed(
+                id,
+                profile,
+                None,
+                Some(kickoff),
+                |runtime, team, member, id| {
+                    let (id, journal_path) =
+                        worker_journal(journal.map(|(scope, _)| scope), &member, id)?;
+                    AgentHandle::open(
+                        runtime,
+                        team,
+                        member,
+                        SessionOptions {
+                            bootstrap: BootstrapOptions {
+                                directory: root,
+                                home: self.home.as_deref(),
+                                config_path: self.config.as_deref(),
+                                profile,
+                                policy,
+                            },
+                            id,
+                            journal_path,
+                            history: None,
+                        },
+                    )
+                },
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn lookup<'a>(
+    agents: &'a mut BTreeMap<AgentInstanceId, ManagedAgent>,
+    id: &AgentInstanceId,
+) -> Result<&'a mut ManagedAgent, AgentError> {
+    agents
+        .get_mut(id)
+        .ok_or_else(|| AgentError::UnknownAgent(id.clone()))
+}

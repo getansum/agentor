@@ -1,0 +1,133 @@
+//! Estimate the normalized request, not the provider-specific wire framing.
+use std::borrow::Cow;
+
+use agentor_model::{Message, ModelRequest};
+use serde::Serialize;
+
+pub(super) struct Counter(Option<&'static tiktoken_rs::CoreBPE>);
+
+impl Counter {
+    pub(super) fn new(model: &str) -> Self {
+        let model = model.rsplit('/').next().unwrap_or(model);
+        // New GPT aliases may precede the tokenizer's model table. Do not
+        // silently apply the OpenAI vocabulary to unrelated providers.
+        Self(tiktoken_rs::bpe_for_model(model).ok().or_else(|| {
+            model
+                .starts_with("gpt-6")
+                .then(tiktoken_rs::o200k_base_singleton)
+        }))
+    }
+
+    pub(super) fn count(&self, value: &(impl Serialize + ?Sized)) -> serde_json::Result<u64> {
+        let json = serde_json::to_string(value)?;
+        Ok(self.0.map_or(json.len(), |bpe| bpe.count_ordinary(&json)) as u64)
+    }
+
+    pub(super) fn required(
+        &self,
+        envelope: &ModelRequest,
+        current: &[Message],
+    ) -> serde_json::Result<u64> {
+        Ok(self.count(envelope)?.saturating_add(self.count(current)?))
+    }
+
+    /// Only reduce the outgoing projection. Keep the user, tool calls, answers
+    /// to questions and effects intact. Prefer old observations to recent ones.
+    pub(super) fn fit<'a>(
+        &self,
+        envelope: &ModelRequest,
+        current: &'a [Message],
+        available: u64,
+    ) -> serde_json::Result<(Cow<'a, [Message]>, u64)> {
+        let base = self.count(envelope)?;
+        let mut cost = base.saturating_add(self.count(current)?);
+        // Leave headroom for further tool rounds. Keep the request prefix stable
+        // between reductions rather than rewriting it for each small addition.
+        let target = available / 2;
+        let mut projected = Cow::Borrowed(current);
+        if cost <= available - available / 3 || base >= available {
+            return Ok((projected, cost));
+        }
+        let mut calls = &[][..];
+        let mut saved = 0u64;
+        let mut reduced = 0;
+        let active = super::last_turn_start(current);
+        let last_batch = current[active..]
+            .iter()
+            .rposition(|m| matches!(m, Message::Assistant(_)))
+            .map_or(current.len(), |offset| active + offset);
+        for (index, message) in current.iter().enumerate() {
+            if index == last_batch && reduced > 0 {
+                cost = base.saturating_add(self.count(projected.as_ref())?);
+                saved = 0;
+            }
+            if index >= last_batch && cost <= available {
+                break;
+            }
+            let result = match message {
+                Message::Assistant(a) => {
+                    calls = &a.tool_calls;
+                    continue;
+                }
+                Message::Tool(result) if result.content.len() > 512 => result,
+                _ => continue,
+            };
+            let Some(call) = calls.iter().find(|c| c.id == result.tool_call_id) else {
+                continue;
+            };
+            let text = match call.name.as_str() {
+                "read" | "read_batch" | "glob" | "grep" | "symbols" | "project_map"
+                | "process_output" | "process_wait" | "shell" | "exec" => &result.content,
+                _ => continue,
+            };
+            let mut summary = serde_json::json!({"output_omitted":true,"original_bytes":text.len(),"note":"Earlier output shortened. Re-read files if needed; do not repeat side effects."});
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
+                for key in [
+                    "path",
+                    "success",
+                    "exit_code",
+                    "id",
+                    "status",
+                    "error",
+                    "total",
+                    "truncated",
+                ] {
+                    if let Some(field) = value.get(key)
+                        && field.to_string().len() <= 128
+                    {
+                        summary[key] = field.clone();
+                    }
+                }
+            }
+            let replacement = summary.to_string();
+            let gain = self.count(text)?.saturating_sub(self.count(&replacement)?);
+            if gain == 0 {
+                continue;
+            }
+            if let Message::Tool(tool) = &mut projected.to_mut()[index] {
+                tool.content = replacement;
+            }
+            reduced += 1;
+            saved += gain;
+            if cost.saturating_sub(saved) <= target {
+                cost = base.saturating_add(self.count(projected.as_ref())?);
+                saved = 0;
+                if cost <= target {
+                    break;
+                }
+            }
+        }
+        if saved != 0 {
+            cost = base.saturating_add(self.count(projected.as_ref())?);
+        }
+        if reduced > 0 {
+            tracing::info!(
+                event = "turn_context_reduced",
+                reduced,
+                input_tokens = cost,
+                available
+            );
+        }
+        Ok((projected, cost))
+    }
+}

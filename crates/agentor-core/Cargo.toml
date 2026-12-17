@@ -1,0 +1,24 @@
+[package]
+name = "agentor-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+tracing.workspace = true
+agentor-context.workspace = true
+agentor-model.workspace = true
+agentor-protocol.workspace = true
+agentor-tools.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tiktoken-rs = "0.12.1"
+tokio = { version = "1", features = ["macros"] }
+
+[dev-dependencies]
+futures-util = "0.3"
+tokio = { version = "1", features = ["macros", "rt"] }
+
+[lints]
+workspace = true
