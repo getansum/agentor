@@ -68,6 +68,35 @@ tools! {
 }
 
 impl Tool {
+    /// Whether an invocation leaves the goal's deliverables unchanged. This is
+    /// deliberately separate from access: some read-authorized tools write data.
+    pub fn preserves_goal_evidence(self) -> bool {
+        match self {
+            Self::ArtifactWrite
+            | Self::WebDownload
+            | Self::Write
+            | Self::Edit
+            | Self::ApplyPatch
+            | Self::Mkdir
+            | Self::Move
+            | Self::Delete => false,
+            Self::Read
+            | Self::ReadBatch
+            | Self::Glob
+            | Self::Grep
+            | Self::ToolSearch
+            | Self::ToolList
+            | Self::SkillsList
+            | Self::SkillRead
+            | Self::ArtifactRead
+            | Self::ArtifactList
+            | Self::WebSearch
+            | Self::WebFetch
+            | Self::GithubSearchRepos
+            | Self::Question => true,
+        }
+    }
+
     /// This tool can send requests to external websites or web services.
     pub fn uses_external_web(self) -> bool {
         matches!(

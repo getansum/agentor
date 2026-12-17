@@ -773,6 +773,7 @@ async fn rejects_saved_questions_without_calling_the_model_or_replacing_the_snap
                 options: vec![],
                 multiple: false,
             },
+            assignment_attached: None,
             answer,
         };
         journal.save_question(&session, &checkpoint).unwrap();

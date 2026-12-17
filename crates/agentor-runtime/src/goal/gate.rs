@@ -1,6 +1,6 @@
 //! Live policy for a turn attached to a durable assignment. No recovery replay.
 use std::{
-    collections::VecDeque,
+    collections::HashSet,
     hash::{DefaultHasher, Hash, Hasher},
 };
 
@@ -18,7 +18,8 @@ pub(crate) struct Gate {
     pub engaged: bool,
     pub candidate: Option<Revision>,
     pub blocker: Option<Revision>,
-    recent: VecDeque<u64>,
+    seen: HashSet<u64>,
+    replanned: bool,
     novelty: bool,
     repeats: usize,
     stops: usize,
@@ -28,30 +29,67 @@ impl Gate {
     pub fn observe(&mut self, call: &ToolCall, value: &Value) {
         let mut hash = DefaultHasher::new();
         call.name.hash(&mut hash);
-        if value.get("error").is_some() || value["success"] == false {
+        if value.get("error").is_some()
+            || value.get("history_error").is_some()
+            || value["success"] == false
+            || value["isError"] == true
+            || value["status"] == "publication_failed"
+        {
+            return;
+        }
+        if matches!(
+            call.name.as_str(),
+            "process_status" | "process_output" | "process_wait" | "agent_status" | "agent_wait"
+        ) {
+            // Polling parameters, new handles and interim output are not progress.
+            // Allow a transition to a terminal state to count, once per observation kind.
+            value["status"].hash(&mut hash);
+            value["state"].hash(&mut hash);
+            self.record(hash.finish());
             return;
         }
         for (key, value) in &call.arguments {
             if !matches!(
                 key.as_str(),
-                "snapshot_id" | "evidence" | "coverage" | "check_ids"
+                "snapshot_id"
+                    | "evidence"
+                    | "coverage"
+                    | "check_ids"
+                    | "timeout_ms"
+                    | "for_edit"
+                    | "limit"
+                    | "max_bytes"
+                    | "max_output_bytes"
             ) {
                 key.hash(&mut hash);
                 value.hash(&mut hash);
             }
         }
-        // Include changed inspection results, but avoid volatile snapshot or process IDs.
-        if matches!(call.name.as_str(), "read" | "glob" | "grep" | "symbols")
-            && call.arguments.get("for_edit").is_none()
-        {
-            value.hash(&mut hash);
+        // Read-for-edit issues a new snapshot ID even for identical content.
+        if matches!(
+            call.name.as_str(),
+            "read" | "read_batch" | "glob" | "grep" | "symbols"
+        ) {
+            if let Some(fields) = value.as_object() {
+                for (key, value) in fields {
+                    if key != "snapshot_id" {
+                        key.hash(&mut hash);
+                        value.hash(&mut hash);
+                    }
+                }
+            } else {
+                value.hash(&mut hash);
+            }
         }
         value["status"].hash(&mut hash);
-        let key = hash.finish();
-        self.novelty |= !self.recent.contains(&key);
-        self.recent.push_back(key);
-        if self.recent.len() > 96 {
-            self.recent.pop_front();
+        self.record(hash.finish());
+    }
+
+    fn record(&mut self, key: u64) {
+        // Do not evict old fingerprints: a cycle longer than an eviction window
+        // would otherwise look productive forever. Bound memory per turn.
+        if self.seen.len() < 4096 && self.seen.insert(key) {
+            self.novelty = true;
         }
     }
 
@@ -65,13 +103,16 @@ impl Gate {
         }
         if std::mem::take(&mut self.novelty) {
             self.repeats = 0;
+            self.stops = 0;
+            self.replanned = false;
         } else {
             self.repeats += 1;
         }
         if self.repeats >= 8 || self.stops >= 4 {
             return Err("no progress after a change-of-approach request");
         }
-        if self.repeats == 4 || self.stops == 2 {
+        if !self.replanned && (self.repeats >= 4 || self.stops >= 2) {
+            self.replanned = true;
             session.set_control_notice(Some("Repeated observations or incomplete reports without progress. Do not repeat the same action. Choose an independent check or a materially different approach; report a concrete blocker only if no authorized action remains.".into()));
             tracing::info!(event = "completion_gate", decision = "replan");
         }
@@ -79,31 +120,10 @@ impl Gate {
     }
 
     pub fn retry_stop(&mut self, session: &mut Session, reason: &str) {
-        self.stops = if self.novelty { 1 } else { self.stops + 1 };
+        self.stops += 1;
         session.set_control_notice(Some(format!("The previous response is an interim report. Completion gate: {reason}. Continue the same assignment now; take the next authorized action, wait for dependent work with the appropriate tool, or ask a concrete question if input is necessary. Verify the complete original assignment before requesting complete.")));
         tracing::info!(event = "completion_gate", decision = "continue", reason);
     }
-}
-
-pub(crate) fn changes_result(call: &ToolCall) -> bool {
-    matches!(
-        call.name.as_str(),
-        "exec"
-            | "shell"
-            | "delete"
-            | "write"
-            | "edit"
-            | "apply_patch"
-            | "apply_rename_symbol"
-            | "file_undo"
-            | "file_redo"
-            | "agent_start"
-            | "agent_publish"
-            | "agent_accept"
-            | "mcp_call"
-            | "process_input"
-            | "web_download"
-    )
 }
 
 /// A revision identifies the scope, not the freshness of a result. Require
@@ -128,21 +148,113 @@ pub(crate) fn eligible(
             .map_err(|_| "cannot inspect operation journal")?;
         if actions.iter().any(|action| {
             action.goal.is_some_and(|(id, _)| id == goal.id)
-                && matches!(
+                && (matches!(
                     action.kind,
                     Kind::Exec
                         | Kind::Shell
                         | Kind::AgentTurn
                         | Kind::WorkItemPublication
                         | Kind::WorkflowCheck
-                )
-                && matches!(
+                        | Kind::WorkflowRun
+                        | Kind::WorkflowStep
+                ) && matches!(
                     action.status,
                     Status::OutcomeUnknown | Status::EffectsUnconfirmed | Status::NeedsInput
-                )
+                ) || action.status == Status::EffectsUnconfirmed)
         }) {
             return Err("dependent operations have an outstanding or unconfirmed result".into());
         }
     }
     tool::validate_checks(journal, Some(goal), &verification.check_ids, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn fixture() -> (Gate, Session) {
+        let mut session = Session::new("fixture".into(), String::new(), vec![]);
+        session.set_goal(
+            crate::goal::new_goal(
+                None,
+                agentor_core::GoalSpec {
+                    outcome: "finish work".into(),
+                    constraints: vec![],
+                },
+            )
+            .unwrap(),
+        );
+        (
+            Gate {
+                engaged: true,
+                ..Gate::default()
+            },
+            session,
+        )
+    }
+
+    fn observe(gate: &mut Gate, name: &str, args: Value, result: Value) {
+        gate.observe(
+            &ToolCall {
+                id: String::new(),
+                name: name.into(),
+                arguments: args.as_object().unwrap().clone(),
+            },
+            &result,
+        );
+    }
+
+    #[test]
+    fn long_observation_cycle_does_not_refresh_progress() {
+        let (mut gate, mut session) = fixture();
+        for i in 0..97 {
+            observe(
+                &mut gate,
+                "read",
+                json!({"path":format!("{i}.txt")}),
+                json!({"text":"same"}),
+            );
+            assert!(gate.before_model(&mut session).is_ok());
+        }
+        for i in 0..8 {
+            observe(
+                &mut gate,
+                "read",
+                json!({"path":format!("{i}.txt"), "for_edit":true}),
+                json!({"text":"same", "snapshot_id":i}),
+            );
+            assert_eq!(gate.before_model(&mut session).is_err(), i == 7);
+        }
+    }
+
+    #[test]
+    fn polling_noise_does_not_count_as_progress() {
+        let (mut gate, mut session) = fixture();
+        for i in 0..9 {
+            observe(
+                &mut gate,
+                "process_output",
+                json!({"id":i, "timeout_ms":i}),
+                json!({"status":"Running","terminal":i}),
+            );
+            assert_eq!(gate.before_model(&mut session).is_err(), i == 8);
+        }
+    }
+
+    #[test]
+    fn fresh_work_resets_the_partial_stop_streak() {
+        let (mut gate, mut session) = fixture();
+        for i in 0..10 {
+            observe(
+                &mut gate,
+                "write",
+                json!({"path":format!("{i}.txt")}),
+                json!({"status":"created"}),
+            );
+            assert!(gate.before_model(&mut session).is_ok());
+            gate.retry_stop(&mut session, "still working");
+            assert!(gate.before_model(&mut session).is_ok());
+        }
+    }
 }

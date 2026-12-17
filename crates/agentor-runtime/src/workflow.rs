@@ -118,7 +118,7 @@ impl SessionHandle {
         &self,
         command: WorkflowCommand<'_>,
     ) -> Result<WorkflowResponse, WorkflowCommandError> {
-        self.with_file_history(|_, workspace, policy| {
+        self.with_file_history(false, |_, workspace, policy| {
             self.workflow()?.execute(command, workspace, policy)
         })?
     }

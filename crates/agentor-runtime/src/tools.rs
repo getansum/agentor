@@ -782,6 +782,42 @@ impl Dispatcher {
     }
 }
 
+/// Effect on goal evidence, independent of tool permissions.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResultEffect {
+    Preserves,
+    MayChange,
+    CheckCommand,
+}
+
+/// Preserve evidence only for known observations. Extension tools default to
+/// MayChange, including future tools and opaque external operations.
+pub(crate) fn result_effect(call: &ToolCall) -> ResultEffect {
+    use ResultEffect::{CheckCommand, MayChange, Preserves};
+
+    if let Some(tool) = Tool::from_name(&call.name) {
+        return if tool.preserves_goal_evidence() {
+            Preserves
+        } else {
+            MayChange
+        };
+    }
+    match call.name.as_str() {
+        "exec" | "shell"
+            if !["background", "pty"]
+                .iter()
+                .any(|key| call.arguments.get(*key) == Some(&Value::Bool(true))) =>
+        {
+            CheckCommand
+        }
+        name if git::handles(name) => Preserves,
+        "file_history" | "symbols" | "project_map" | "semantic_search" | "memory_search"
+        | "agent_status" | "agent_wait" | "team_board" | "team_members" | "process_status"
+        | "process_output" | "process_wait" | "mcp_servers" => Preserves,
+        _ => MayChange,
+    }
+}
+
 fn builtin_available(tool: Tool, local_only: bool) -> bool {
     !local_only || !tool.uses_external_web()
 }

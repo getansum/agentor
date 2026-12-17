@@ -228,7 +228,8 @@ where
         call: &ToolCall,
     ) -> io::Result<ToolOutcome> {
         if call.name != goal::tool::NAME {
-            if goal::gate::changes_result(call) {
+            let effect = crate::tools::result_effect(call);
+            if effect != crate::tools::ResultEffect::Preserves {
                 if let Some(goal) = session
                     .goal()
                     .filter(|g| g.has_assignment() && g.status() == goal::GoalStatus::Active)
@@ -243,9 +244,9 @@ where
                         .and_then(|actions| actions.iter().map(|a| a.id).max());
                     // A series of commands before verification can jointly furnish evidence.
                     // After verification an opaque command may change the checked result.
-                    let is_command = matches!(call.name.as_str(), "exec" | "shell");
                     if snapshot.verification.is_some()
-                        || (!is_command && floor > snapshot.checks_after)
+                        || (effect != crate::tools::ResultEffect::CheckCommand
+                            && floor > snapshot.checks_after)
                     {
                         let mut next = agentor_core::Goal::from_snapshot(snapshot)
                             .map_err(io::Error::other)?;
@@ -259,12 +260,26 @@ where
             return self.invoke(call).await;
         }
         let started = Instant::now();
-        let (data, changed) = goal::tool::invoke(
-            session,
-            call,
-            self.dispatcher.external_actions(),
-            &mut *self.persist_goal,
-        );
+        let dependency_error = (call.arguments.get("action").and_then(Value::as_str)
+            == Some("verify")
+            && call.arguments.get("passed") == Some(&Value::Bool(true)))
+        .then(|| session.goal().filter(|g| g.has_assignment()))
+        .flatten()
+        .and_then(|g| {
+            self.dispatcher
+                .check_completion_dependencies(&g.snapshot())
+                .err()
+        });
+        let (data, changed) = if let Some(error) = dependency_error {
+            (json!({"error": error}), None)
+        } else {
+            goal::tool::invoke(
+                session,
+                call,
+                self.dispatcher.external_actions(),
+                &mut *self.persist_goal,
+            )
+        };
         if let Some(goal) = changed {
             self.dispatcher.update_action_goal(&goal);
             if let Some(observe) = self.goal_observer {
@@ -286,10 +301,12 @@ where
                 Some("complete") => {
                     self.gate.engaged = true;
                     self.gate.candidate = Some(revision);
+                    self.gate.blocker = None;
                 }
                 Some("blocked") => {
                     self.gate.engaged = true;
                     self.gate.blocker = Some(revision);
+                    self.gate.candidate = None;
                 }
                 _ => {}
             }
@@ -576,10 +593,18 @@ impl Default for Execution {
 }
 
 impl Execution {
-    pub(crate) fn resume_assignment(&mut self, session: &Session) {
-        self.gate.engaged |= session
-            .goal()
-            .is_some_and(agentor_core::Goal::has_assignment);
+    pub(crate) fn assignment_attached(&self) -> bool {
+        self.gate.engaged
+    }
+
+    pub(crate) fn resume_assignment(&mut self, session: &Session, checkpoint: &QuestionCheckpoint) {
+        self.gate.engaged = checkpoint.assignment_attached.unwrap_or_else(|| {
+            session
+                .goal()
+                .is_some_and(agentor_core::Goal::has_assignment)
+        });
+        self.gate.candidate = None;
+        self.gate.blocker = None;
     }
 
     pub(crate) fn take_verified_goal(&mut self) -> Option<agentor_core::Goal> {
@@ -968,6 +993,7 @@ pub fn checkpoint_question(
     checkpoints: &mut Checkpoints<'_>,
     call_id: String,
     mut question: agentor_protocol::Question,
+    assignment_attached: bool,
 ) -> Result<(QuestionCheckpoint, bool), QuestionCheckpointError> {
     let id = QuestionId(
         checkpoints
@@ -980,6 +1006,7 @@ pub fn checkpoint_question(
         tool_call_id: call_id,
         question,
         answer: None,
+        assignment_attached: Some(assignment_attached),
     };
     let saved = checkpoints.save(session, Some(&checkpoint))?;
     tracing::info!(
@@ -1014,6 +1041,7 @@ pub fn record_answer(
         tool_call_id: checkpoint.tool_call_id.clone(),
         question: checkpoint.question.clone(),
         answer: Some(SavedAnswer::from(response.answer)),
+        assignment_attached: checkpoint.assignment_attached,
     };
     let saved = checkpoints.save(session, Some(&answered))?;
     tracing::info!(
@@ -1149,7 +1177,7 @@ pub async fn run_once(
 ) -> Result<CommandResult, OneShotError> {
     check_cancellation(cancellation)?;
     let continuing = matches!(input, OneShot::Resume(_));
-    let (mut checkpoints, question) = match input {
+    let (mut checkpoints, checkpoint) = match input {
         OneShot::Send { prompt, journal } => {
             let (checkpoints, pending) =
                 Checkpoints::restore(journal, &mut session).map_err(|_| OneShotError::Restore)?;
@@ -1170,17 +1198,19 @@ pub async fn run_once(
                     error => OneShotError::Continue(error),
                 }
             })?;
-            (checkpoints, Some(checkpoint.question.id))
+            (checkpoints, Some(checkpoint))
         }
     };
     let mut actions = checkpoints.external_actions(&session, None, None);
     let attempt = actions
         .as_mut()
-        .map(|actions| checkpoints.begin_turn_attempt(actions, question))
+        .map(|actions| {
+            checkpoints.begin_turn_attempt(actions, checkpoint.as_ref().map(|q| q.question.id))
+        })
         .transpose()?;
     let mut invoked_tool = false;
     let mut progress = progress;
-    let result = async {
+    let mut result = async {
         if !continuing {
             checkpoints
                 .save(&session, None)
@@ -1188,8 +1218,8 @@ pub async fn run_once(
             check_cancellation(cancellation)?;
         }
         let mut execution = Execution::default();
-        if continuing {
-            execution.resume_assignment(&session);
+        if let Some(checkpoint) = &checkpoint {
+            execution.resume_assignment(&session, checkpoint);
         }
         execution.set_external_actions(actions);
         match execution
@@ -1223,19 +1253,34 @@ pub async fn run_once(
             }
             TurnOutcome::NeedsInput { call_id, question } => {
                 check_cancellation(cancellation)?;
-                let (checkpoint, _) =
-                    checkpoint_question(&session, &mut checkpoints, call_id, question)
-                        .map_err(OneShotError::Checkpoint)?;
+                let (checkpoint, _) = checkpoint_question(
+                    &session,
+                    &mut checkpoints,
+                    call_id,
+                    question,
+                    execution.assignment_attached(),
+                )
+                .map_err(OneShotError::Checkpoint)?;
                 Ok(CommandResult::WaitingForAnswer(checkpoint.question))
             }
         }
     }
     .await;
+    if matches!(
+        result,
+        Err(OneShotError::Session(SessionError::IncompleteAssignment(_)))
+    ) && let Err(error) = abort_and_save(&mut session, &mut checkpoints)
+    {
+        result = Err(OneShotError::Save(SaveError::Storage(error)));
+    }
     if let Some(attempt) = attempt {
         use crate::journal::ExternalActionStatus as Status;
         let status = match &result {
             Ok(CommandResult::Completed { .. }) => Some(Status::Completed),
             Ok(CommandResult::WaitingForAnswer(_)) => Some(Status::NeedsInput),
+            Err(OneShotError::Session(SessionError::IncompleteAssignment(_))) => {
+                Some(Status::Failed)
+            }
             Err(_) if continuing && invoked_tool => Some(Status::EffectsUnconfirmed),
             Err(OneShotError::Session(SessionError::Model(ModelError::Cancelled))) => {
                 Some(Status::Cancelled)

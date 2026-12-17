@@ -67,7 +67,7 @@ impl SessionHandle {
         path: &HistoryPath,
         limit: u32,
     ) -> Result<RecentFileHistory, FileOperationError> {
-        self.with_file_history(|history, _, _| {
+        self.with_file_history(false, |history, _, _| {
             history
                 .ok_or(FileOperationError::Disabled)?
                 .recent_history(path, limit)
@@ -85,7 +85,7 @@ impl SessionHandle {
         old: &FileVersionId,
         new: &FileVersionId,
     ) -> Result<FileComparison, FileOperationError> {
-        let (old, new) = self.with_file_history(|history, _, _| {
+        let (old, new) = self.with_file_history(false, |history, _, _| {
             history
                 .ok_or(FileOperationError::Disabled)?
                 .load_pair(path, old, new, MAX_VERSION_BYTES)
@@ -110,7 +110,7 @@ impl SessionHandle {
         &self,
         path: &HistoryPath,
     ) -> Result<Option<FileUndoPreview>, FileOperationError> {
-        self.with_file_history(|history, workspace, _| {
+        self.with_file_history(false, |history, workspace, _| {
             let history = history.ok_or(FileOperationError::Disabled)?;
             let root = WorkspaceRoot::new(workspace.root())?;
             if root.as_path() != workspace.root() {
@@ -159,7 +159,7 @@ impl SessionHandle {
         current: &FileVersionId,
         target: &FileVersionId,
     ) -> Result<HistoryMutation, FileOperationError> {
-        self.with_file_history(|history, workspace, policy| {
+        self.with_file_history(true, |history, workspace, policy| {
             Ok(history
                 .ok_or(FileOperationError::Disabled)?
                 .restore(workspace, policy, path, current, target)?)
@@ -173,7 +173,7 @@ impl SessionHandle {
         source: ChangeSetId,
         path: &SnapshotPath,
     ) -> Result<HistoryMutation, FileOperationError> {
-        self.with_file_history(|history, workspace, policy| {
+        self.with_file_history(true, |history, workspace, policy| {
             Ok(history
                 .ok_or(FileOperationError::Disabled)?
                 .reverse(reversal, workspace, policy, source, path)?)

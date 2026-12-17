@@ -142,6 +142,9 @@ pub struct QuestionCheckpoint {
     pub tool_call_id: String,
     pub question: Question,
     pub answer: Option<SavedAnswer>,
+    /// None denotes a checkpoint saved before attachment was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignment_attached: Option<bool>,
 }
 
 /// Checkpoints store answers in the same format sent to the model.
@@ -992,6 +995,7 @@ mod tests {
                 }],
                 multiple: false,
             },
+            assignment_attached: None,
             answer: None,
         };
         for (answer, expected, label) in [
@@ -1097,6 +1101,7 @@ mod tests {
         let mut checkpoint = QuestionCheckpoint {
             tool_call_id: "q".into(),
             question: question.clone(),
+            assignment_attached: None,
             answer: None,
         };
         journal.save(&session).unwrap();
@@ -1265,6 +1270,7 @@ mod tests {
                 options: vec![],
                 multiple: false,
             },
+            assignment_attached: None,
             answer: None,
         };
         session
@@ -1306,6 +1312,7 @@ mod tests {
                 options: vec![],
                 multiple: false,
             },
+            assignment_attached: None,
             answer: Some(SavedAnswer::Skipped),
         };
         journal.save_question(&session, &checkpoint).unwrap();
@@ -1515,6 +1522,7 @@ mod tests {
         };
         let mut checkpoint = QuestionCheckpoint {
             tool_call_id: "call-1".into(),
+            assignment_attached: None,
             question,
             answer: Some(
                 serde_json::from_value(json!({"status":"answered","selected":["invalid"]}))

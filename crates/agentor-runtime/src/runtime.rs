@@ -938,9 +938,13 @@ impl SessionHandle {
     /// with the same workspace and policy that model tools use.
     pub(crate) fn with_file_history<T>(
         &self,
+        may_write: bool,
         operation: impl FnOnce(Option<&mut FileHistory>, &Workspace, PermissionPolicy) -> T,
     ) -> Result<T, RuntimeError> {
         self.with_idle(|state| {
+            if may_write && state.history.is_some() {
+                state.invalidate_goal_evidence(&self.inner.view)?;
+            }
             Ok(operation(
                 state.history.as_mut(),
                 &state.workspace,
@@ -1243,6 +1247,32 @@ struct LiveSession {
 }
 
 impl LiveSession {
+    fn invalidate_goal_evidence(&mut self, view: &View) -> Result<(), RuntimeError> {
+        let Some(goal) = self
+            .session
+            .goal()
+            .filter(|goal| goal.has_assignment() && goal.status() == goal::GoalStatus::Active)
+        else {
+            return Ok(());
+        };
+        let floor = self
+            .checkpoints
+            .external_actions(&self.session, None, None)
+            .map(|journal| journal.actions())
+            .transpose()
+            .map_err(|error| RuntimeError::Persistence(error.to_string()))?
+            .and_then(|actions| actions.last().map(|action| action.id));
+        let snapshot = goal.snapshot();
+        if snapshot.verification.is_some() || floor > snapshot.checks_after {
+            let mut next =
+                agentor_core::Goal::from_snapshot(snapshot).map_err(GoalUpdateError::from)?;
+            next.invalidate_checks(floor);
+            self.session.set_goal(next);
+            self.save_change(view, SessionEventKind::GoalChanged)?;
+        }
+        Ok(())
+    }
+
     fn save_change(&mut self, view: &View, event: SessionEventKind) -> Result<(), RuntimeError> {
         if let Err(error) = self.checkpoints.save(&self.session, None) {
             self.failed = true;
@@ -1334,7 +1364,15 @@ impl LiveSession {
                 let abort_on_cancel = matches!(cancelled, CancelRecovery::Abort)
                     && token.is_cancelled()
                     && matches!(error, RuntimeError::Cancelled);
-                if self.pending.is_some() && self.checkpoints.is_persistent() && !abort_on_cancel {
+                let assignment_paused = matches!(
+                    error,
+                    RuntimeError::Session(SessionError::IncompleteAssignment(_))
+                );
+                if self.pending.is_some()
+                    && self.checkpoints.is_persistent()
+                    && !abort_on_cancel
+                    && !assignment_paused
+                {
                     self.failed = true;
                 } else {
                     self.pending = None;
@@ -1425,7 +1463,7 @@ impl LiveSession {
                         error => RuntimeError::Persistence(error.to_string()),
                     },
                 )?;
-                self.execution.resume_assignment(&self.session);
+                self.execution.resume_assignment(&self.session, checkpoint);
                 self.restored = false;
                 view.publish(SessionEventKind::QuestionAnswered, |snapshot| {
                     snapshot.phase = SessionPhase::Running
@@ -1491,9 +1529,14 @@ impl LiveSession {
             }
             TurnOutcome::NeedsInput { call_id, question } => {
                 check_cancellation(token).map_err(|_| RuntimeError::Cancelled)?;
-                let (checkpoint, _) =
-                    checkpoint_question(&self.session, &mut self.checkpoints, call_id, question)
-                        .map_err(|error| RuntimeError::Persistence(error.to_string()))?;
+                let (checkpoint, _) = checkpoint_question(
+                    &self.session,
+                    &mut self.checkpoints,
+                    call_id,
+                    question,
+                    self.execution.assignment_attached(),
+                )
+                .map_err(|error| RuntimeError::Persistence(error.to_string()))?;
                 let question = checkpoint.question.clone();
                 let messages =
                     dialogue(self.session.history_at_question(&checkpoint.tool_call_id)?);

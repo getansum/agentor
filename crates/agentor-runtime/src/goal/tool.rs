@@ -306,6 +306,18 @@ pub(super) fn validate_checks(
     if passed != all_passed {
         return Err("reported verification disagrees with the recorded check exits".into());
     }
+    if passed && goal.is_some_and(|goal| goal.assignment.is_some()) {
+        // We cannot tell a foreground check from a command that rewrites the
+        // deliverable. Do not accept a set that omits a later command.
+        if actions
+            .last()
+            .is_some_and(|latest| !unique.contains(&latest.id))
+        {
+            return Err(
+                "verification must include the latest command in this goal revision".into(),
+            );
+        }
+    }
     Ok(())
 }
 

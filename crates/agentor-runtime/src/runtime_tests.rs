@@ -133,13 +133,13 @@ fn reply() -> ModelResponse {
     }
 }
 
-fn goal_call(id: &str, args: serde_json::Value) -> ModelResponse {
+fn model_tool(id: &str, name: &str, args: serde_json::Value) -> ModelResponse {
     ModelResponse {
         message: AssistantMessage {
             content: None,
             tool_calls: vec![ToolCall {
                 id: id.into(),
-                name: "session_goal".into(),
+                name: name.into(),
                 arguments: args.as_object().unwrap().clone(),
             }],
         },
@@ -148,17 +148,15 @@ fn goal_call(id: &str, args: serde_json::Value) -> ModelResponse {
     }
 }
 
-#[cfg(unix)]
+fn goal_call(id: &str, args: serde_json::Value) -> ModelResponse {
+    model_tool(id, "session_goal", args)
+}
+
 #[tokio::test]
 async fn completion_gate_continues_partial_stop_in_the_same_command() {
     use serde_json::json;
     let dir = tempfile::tempdir().unwrap();
     let root = WorkspaceRoot::new(dir.path()).unwrap();
-    let shell = |id, script| {
-        let mut response = goal_call(id, json!({"script":script}));
-        response.message.tool_calls[0].name = "shell".into();
-        response
-    };
     let provider = Arc::new(Script(Mutex::new(VecDeque::from([
         goal_call(
             "start",
@@ -168,16 +166,23 @@ async fn completion_gate_continues_partial_stop_in_the_same_command() {
             "plan",
             json!({"action":"revise", "id":1, "revision":1, "outcome":"Implement A", "constraints":[]}),
         ),
-        shell("first-half", "printf ready > a.txt"),
+        model_tool(
+            "first-half",
+            "write",
+            json!({"path":"a.txt", "text":"ready"}),
+        ),
         goal_call(
             "partial",
             json!({"action":"verify", "id":1, "revision":2, "passed":true, "coverage":["A works"], "evidence":"Only A works"}),
         ),
         reply(),
-        shell(
+        model_tool(
             "second-half",
-            "printf ready > b.txt; test \"$(cat a.txt)$(cat b.txt)\" = readyready",
+            "write",
+            json!({"path":"b.txt", "text":"ready"}),
         ),
+        model_tool("inspect-a", "read", json!({"path":"a.txt"})),
+        model_tool("inspect-b", "read", json!({"path":"b.txt"})),
         goal_call(
             "verified",
             json!({"action":"verify", "id":1, "revision":2, "passed":true, "coverage":["A works", "B works"], "evidence":"Both artifacts observed"}),
@@ -219,6 +224,225 @@ async fn completion_gate_continues_partial_stop_in_the_same_command() {
 }
 
 #[tokio::test]
+async fn completion_gate_rejects_stale_checks_after_workspace_and_artifact_changes() {
+    use crate::journal::{ExternalActionKind, ExternalActionStatus};
+    use serde_json::{Value, json};
+
+    for operation in [
+        "move",
+        "mkdir",
+        "file_restore",
+        "artifact_write",
+        "not_a_known_tool",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot::new(dir.path()).unwrap();
+        let db = dir.path().join("sessions.db");
+        let history = FileHistory::open(
+            dir.path().join("history.db"),
+            dir.path().join("versions.db"),
+            agentor_storage::HistoryWorkspaceId::new("fixture").unwrap(),
+        )
+        .unwrap();
+        let policy = tools::read_only_policy();
+        let editing = Editing::default();
+        let journal = Journal::open(db.clone(), "fixture", root.clone()).unwrap();
+        struct MutationScript {
+            operation: &'static str,
+            journal: Mutex<Journal>,
+            step: Mutex<usize>,
+        }
+        impl ModelProvider for MutationScript {
+            fn stream(&self, req: ModelRequest, _: CancellationToken) -> ModelStream {
+                let mut step = self.step.lock().unwrap();
+                let tool_result = |id: &str| -> Value {
+                    let text = req
+                        .messages
+                        .iter()
+                        .rev()
+                        .find_map(|msg| match msg {
+                            Message::Tool(result) if result.tool_call_id == id => {
+                                Some(result.content.as_str())
+                            }
+                            _ => None,
+                        })
+                        .unwrap();
+                    serde_json::from_str(text).unwrap()
+                };
+                let complete =
+                    |id| goal_call(id, json!({"action":"complete", "id":1, "revision":1}));
+                let verify = |id, check| {
+                    goal_call(
+                        id,
+                        json!({"action":"verify", "id":1,"revision":1,"passed":true,"coverage":["Observed original result"],"evidence":"fixture check succeeded","check_ids":[check]}),
+                    )
+                };
+                let response = match *step {
+                    0 => goal_call(
+                        "start",
+                        json!({"action":"start","outcome":"Keep result.txt ready"}),
+                    ),
+                    1 => model_tool("old", "write", json!({"path":"result.txt","text":"old"})),
+                    2 => model_tool(
+                        "read-old",
+                        "read",
+                        json!({"path":"result.txt","for_edit":true}),
+                    ),
+                    3 => model_tool(
+                        "ready",
+                        "write",
+                        json!({"path":"result.txt","text":"ready","snapshot_id":tool_result("read-old")["snapshot_id"]}),
+                    ),
+                    4 => model_tool(
+                        "snapshot",
+                        "read",
+                        json!({"path":"result.txt","for_edit":true}),
+                    ),
+                    5 => model_tool("history", "file_history", json!({"path":"result.txt"})),
+                    6 => {
+                        let mut scope = self.journal.lock().unwrap().operation_scope();
+                        scope.set_goal(agentor_core::GoalId(1), agentor_core::GoalRevision(1));
+                        let check = scope
+                            .begin(
+                                ExternalActionKind::Exec,
+                                agentor_protocol::CommandExecution::Foreground,
+                                None,
+                            )
+                            .unwrap();
+                        let id = check.id();
+                        check
+                            .finish(ExternalActionStatus::Exited {
+                                success: true,
+                                exit_code: Some(0),
+                            })
+                            .unwrap();
+                        verify("verify", id)
+                    }
+                    7 => {
+                        assert_eq!(
+                            tool_result("verify")["goal"]["verification"]["passed"],
+                            true
+                        );
+                        complete("candidate")
+                    }
+                    8 => {
+                        assert!(tool_result("candidate").get("error").is_none());
+                        let args = match self.operation {
+                            "move" => {
+                                json!({"path":"result.txt","destination":"renamed.txt","snapshot_id":tool_result("snapshot")["snapshot_id"]})
+                            }
+                            "mkdir" => json!({"path":"new-dir"}),
+                            "file_restore" => {
+                                let history = tool_result("history");
+                                json!({"path":"result.txt","current":history["entries"].as_array().unwrap().iter().find(|entry| entry["before"].is_object()).unwrap()["after"]["version"],"target":history["entries"].as_array().unwrap().iter().find(|entry| entry["before"].is_object()).unwrap()["before"]["version"]})
+                            }
+                            "artifact_write" => json!({"id":"deliverable","text":"new"}),
+                            _ => json!({}),
+                        };
+                        model_tool("mutation", self.operation, args)
+                    }
+                    9 => {
+                        if self.operation != "not_a_known_tool" {
+                            assert!(
+                                tool_result("mutation").get("error").is_none(),
+                                "{}: {}",
+                                self.operation,
+                                tool_result("mutation")
+                            );
+                        }
+                        reply()
+                    }
+                    10 => {
+                        assert!(
+                            req.instructions
+                                .as_deref()
+                                .is_some_and(|text| text.contains("interim report"))
+                        );
+                        verify(
+                            "stale",
+                            tool_result("verify")["goal"]["verification"]["check_ids"][0]
+                                .as_i64()
+                                .unwrap(),
+                        )
+                    }
+                    11 => {
+                        assert!(
+                            tool_result("stale")["error"]
+                                .as_str()
+                                .unwrap()
+                                .contains("predates")
+                        );
+                        complete("stale-complete")
+                    }
+                    12 => {
+                        assert!(tool_result("stale-complete").get("error").is_some());
+                        goal_call(
+                            "blocked",
+                            json!({"action":"blocked","id":1,"revision":1,"evidence":"Fixture ended without a fresh check"}),
+                        )
+                    }
+                    13 => reply(),
+                    _ => panic!("unexpected model step"),
+                };
+                *step += 1;
+                Box::pin(futures_util::stream::iter([Ok(ModelEvent::Completed(
+                    response,
+                ))]))
+            }
+        }
+        let provider = Arc::new(MutationScript {
+            operation,
+            journal: Mutex::new(Journal::open(db.clone(), "fixture", root.clone()).unwrap()),
+            step: Mutex::new(0),
+        });
+        let session = SessionHandle::from_parts(
+            Session::new(
+                "script".into(),
+                String::new(),
+                tools::definitions_for(policy, editing.format).unwrap(),
+            ),
+            provider.clone(),
+            Workspace::new(&root).unwrap(),
+            policy,
+            editing,
+            Some(journal),
+            Some(history),
+        )
+        .unwrap();
+        session
+            .set_permission_mode(agentor_core::PermissionMode::Bypass)
+            .unwrap();
+        assert!(matches!(
+            session
+                .send_message("Keep result.txt ready".into())
+                .unwrap()
+                .wait()
+                .await,
+            Err(RuntimeError::Session(SessionError::IncompleteAssignment(_)))
+        ));
+        assert_eq!(*provider.step.lock().unwrap(), 14);
+        let goal = session.goal().unwrap().unwrap();
+        assert_eq!(goal.status, crate::goal::GoalStatus::Active);
+        assert!(goal.verification.is_none());
+        assert_eq!(
+            Journal::saved_goal(&db, &SessionId::new("fixture").unwrap(), &root).unwrap(),
+            Some(goal)
+        );
+        match operation {
+            "move" => assert!(
+                !dir.path().join("result.txt").exists() && dir.path().join("renamed.txt").is_file()
+            ),
+            "mkdir" => assert!(dir.path().join("new-dir").is_dir()),
+            "file_restore" => assert_eq!(
+                std::fs::read(dir.path().join("result.txt")).unwrap(),
+                b"old"
+            ),
+            _ => (),
+        }
+    }
+}
+
+#[tokio::test]
 async fn completion_gate_pauses_stalled_assignment_without_restart_on_discussion() {
     use serde_json::json;
     let dir = tempfile::tempdir().unwrap();
@@ -255,6 +479,126 @@ async fn completion_gate_pauses_stalled_assignment_without_restart_on_discussion
         session.goal().unwrap().unwrap().status,
         crate::goal::GoalStatus::Active
     );
+}
+
+#[tokio::test]
+async fn completion_gate_preserves_question_attachment_and_saves_a_pause_after_answer() {
+    use serde_json::json;
+    for restored in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot::new(dir.path()).unwrap();
+        let db = dir.path().join("sessions.db");
+        let provider = Arc::new(Script(Mutex::new(VecDeque::from([
+            goal_call("start", json!({"action":"start","outcome":"Implement A"})),
+            question(),
+            reply(),
+            reply(),
+            reply(),
+            reply(),
+            question(),
+            reply(),
+        ]))));
+        let session = open_with_provider(&root, provider.clone(), Some(&db));
+        let CommandResult::WaitingForAnswer(q) = session
+            .send_message("Implement A".into())
+            .unwrap()
+            .wait()
+            .await
+            .unwrap()
+        else {
+            panic!("expected assignment question")
+        };
+        let session = if restored {
+            drop(session);
+            open_with_provider(&root, provider.clone(), Some(&db))
+        } else {
+            session
+        };
+        let error = session
+            .answer_question(AnswerQuestion {
+                question_id: q.id,
+                answer: QuestionAnswer::Text("A".into()),
+            })
+            .unwrap()
+            .wait()
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            RuntimeError::Session(SessionError::IncompleteAssignment(_))
+        ));
+        assert!(session.can_continue_after(&error));
+        let CommandResult::WaitingForAnswer(q) = session
+            .send_message("Unrelated question".into())
+            .unwrap()
+            .wait()
+            .await
+            .unwrap()
+        else {
+            panic!("expected side question")
+        };
+        let session = if restored {
+            drop(session);
+            open_with_provider(&root, provider.clone(), Some(&db))
+        } else {
+            session
+        };
+        assert!(matches!(
+            session
+                .answer_question(AnswerQuestion {
+                    question_id: q.id,
+                    answer: QuestionAnswer::Text("B".into())
+                })
+                .unwrap()
+                .wait()
+                .await
+                .unwrap(),
+            CommandResult::Completed { .. }
+        ));
+        assert_eq!(
+            session.goal().unwrap().unwrap().status,
+            crate::goal::GoalStatus::Active
+        );
+        assert!(provider.0.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn completion_gate_does_not_commit_candidate_on_non_stop_finish() {
+    use serde_json::json;
+    for reason in [
+        FinishReason::Length,
+        FinishReason::ContentFilter,
+        FinishReason::Other,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot::new(dir.path()).unwrap();
+        let provider = Arc::new(Script(Mutex::new(VecDeque::from([
+            goal_call("start", json!({"action":"start","outcome":"Implement A"})),
+            goal_call(
+                "verify",
+                json!({"action":"verify","id":1,"revision":1,"passed":true,"coverage":["A"],"evidence":"observed A"}),
+            ),
+            goal_call("complete", json!({"action":"complete","id":1,"revision":1})),
+            ModelResponse {
+                finish_reason: reason,
+                ..reply()
+            },
+        ]))));
+        let session = open_with_provider(&root, provider.clone(), None);
+        assert!(
+            session
+                .send_message("Implement A".into())
+                .unwrap()
+                .wait()
+                .await
+                .is_err()
+        );
+        let goal = session.goal().unwrap().unwrap();
+        assert_eq!(goal.status, crate::goal::GoalStatus::Active);
+        assert!(goal.verification.unwrap().passed);
+        assert!(provider.0.lock().unwrap().is_empty());
+    }
 }
 
 #[tokio::test]
@@ -323,6 +667,7 @@ async fn model_maintains_a_journalled_goal_across_compaction_and_reopen()
     let stale_check = record(1, Some(0))?;
     let failed_check = record(2, Some(1))?;
     let interrupted_check = record(2, None)?;
+    let earlier_success = record(2, Some(0))?;
     let passed_check = record(2, Some(0))?;
     drop(journal);
     let provider = Arc::new(GoalScript {
@@ -370,6 +715,10 @@ async fn model_maintains_a_journalled_goal_across_compaction_and_reopen()
                 (
                     "unknown-check",
                     json!({"action":"verify", "id":1, "revision":2, "passed":true, "evidence":"claim", "coverage":["Observed recovery"], "check_ids":[interrupted_check]}),
+                ),
+                (
+                    "superseded-check",
+                    json!({"action":"verify", "id":1, "revision":2, "passed":true, "evidence":"claim", "coverage":["Observed recovery"], "check_ids":[earlier_success]}),
                 ),
                 (
                     "verified",
@@ -442,6 +791,7 @@ async fn model_maintains_a_journalled_goal_across_compaction_and_reopen()
         ("forged", "disagrees with the recorded check exits"),
         ("old-check", "not a process in the current goal revision"),
         ("unknown-check", "has no recorded exit"),
+        ("superseded-check", "must include the latest command"),
     ] {
         assert!(seen[7].0.messages.iter().any(|message| matches!(message,
             Message::Tool(result) if result.tool_call_id == id && result.content.contains(reason)
