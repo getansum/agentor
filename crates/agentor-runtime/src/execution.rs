@@ -115,6 +115,7 @@ struct Host<'a, F> {
     progress: F,
     context: Option<&'a tokio::sync::watch::Sender<Option<agentor_core::ContextReport>>>,
     goal_observer: Option<&'a GoalObserver>,
+    gate: &'a mut goal::gate::Gate,
     persist_goal: &'a mut (dyn FnMut(&GoalSnapshot) -> Result<(), String> + Send),
 }
 
@@ -122,6 +123,12 @@ impl<F> TurnHost for Host<'_, F>
 where
     F: for<'event> FnMut(Progress<'event>) -> io::Result<()> + Send,
 {
+    fn before_model(&mut self, session: &mut Session) -> Result<(), SessionError> {
+        self.gate
+            .before_model(session)
+            .map_err(SessionError::IncompleteAssignment)
+    }
+
     fn context_report(&mut self, report: agentor_core::ContextReport) {
         if let Some(context) = self.context {
             context.send_replace(Some(report));
@@ -193,6 +200,7 @@ where
             .zip(results)
             .map(|(call, result)| {
                 let data = result.map_err(io::Error::other)?;
+                self.gate.observe(call, &data);
                 (self.progress)(tool_summary(call, &data, None, 0))?;
                 Ok(ToolOutcome::Result {
                     ok: data.get("error").is_none(),
@@ -220,6 +228,34 @@ where
         call: &ToolCall,
     ) -> io::Result<ToolOutcome> {
         if call.name != goal::tool::NAME {
+            if goal::gate::changes_result(call) {
+                if let Some(goal) = session
+                    .goal()
+                    .filter(|g| g.has_assignment() && g.status() == goal::GoalStatus::Active)
+                {
+                    let snapshot = goal.snapshot();
+                    let floor = self
+                        .dispatcher
+                        .external_actions()
+                        .map(|journal| journal.actions())
+                        .transpose()
+                        .map_err(io::Error::other)?
+                        .and_then(|actions| actions.iter().map(|a| a.id).max());
+                    // A series of commands before verification can jointly furnish evidence.
+                    // After verification an opaque command may change the checked result.
+                    let is_command = matches!(call.name.as_str(), "exec" | "shell");
+                    if snapshot.verification.is_some()
+                        || (!is_command && floor > snapshot.checks_after)
+                    {
+                        let mut next = agentor_core::Goal::from_snapshot(snapshot)
+                            .map_err(io::Error::other)?;
+                        next.invalidate_checks(floor);
+                        self.publish_goal(session, next).map_err(io::Error::other)?;
+                    }
+                }
+                self.gate.candidate = None;
+                self.gate.blocker = None;
+            }
             return self.invoke(call).await;
         }
         let started = Instant::now();
@@ -235,6 +271,30 @@ where
                 observe(goal);
             }
         }
+        if data.get("error").is_none()
+            && let Some(current) = session
+                .goal()
+                .filter(|g| g.status() == goal::GoalStatus::Active)
+        {
+            let revision = (current.id(), current.revision());
+            match call.arguments.get("action").and_then(Value::as_str) {
+                Some("start" | "continue" | "revise" | "verify") => {
+                    self.gate.engaged = true;
+                    self.gate.candidate = None;
+                    self.gate.blocker = None;
+                }
+                Some("complete") => {
+                    self.gate.engaged = true;
+                    self.gate.candidate = Some(revision);
+                }
+                Some("blocked") => {
+                    self.gate.engaged = true;
+                    self.gate.blocker = Some(revision);
+                }
+                _ => {}
+            }
+        }
+        self.gate.observe(call, &data);
         (self.progress)(tool_summary(
             call,
             &data,
@@ -252,6 +312,26 @@ impl<F> Host<'_, F>
 where
     F: for<'event> FnMut(Progress<'event>) -> io::Result<()> + Send,
 {
+    fn publish_goal(
+        &mut self,
+        session: &mut Session,
+        goal: agentor_core::Goal,
+    ) -> Result<(), String> {
+        let snapshot = goal.snapshot();
+        (self.persist_goal)(&snapshot)?;
+        session.set_goal(goal);
+        self.dispatcher.update_action_goal(&snapshot);
+        if let Some(observe) = self.goal_observer {
+            observe(snapshot);
+        }
+        Ok(())
+    }
+
+    fn completion_eligible(&self, snapshot: &GoalSnapshot) -> Result<(), String> {
+        self.dispatcher.check_completion_dependencies(snapshot)?;
+        goal::gate::eligible(snapshot, self.dispatcher.external_actions())
+    }
+
     async fn invoke_logged(
         &mut self,
         call: &ToolCall,
@@ -310,6 +390,7 @@ where
                 })
             }
         };
+        self.gate.observe(call, &data);
         let ok = data.get("error").is_none()
             && data.get("history_error").is_none()
             && data["status"] != "publication_failed"
@@ -428,6 +509,7 @@ async fn nonzero_shell_exit_reaches_model_and_progress_as_failure() {
         context: None,
         goal_observer: None,
         persist_goal: &mut |_| Ok(()),
+        gate: &mut goal::gate::Gate::default(),
         progress: |event: Progress<'_>| {
             if let Progress::ToolSummary {
                 summary:
@@ -462,6 +544,8 @@ async fn nonzero_shell_exit_reaches_model_and_progress_as_failure() {
 /// State of one turn, retained while it waits for user input.
 pub struct Execution {
     turn: Turn,
+    gate: goal::gate::Gate,
+    verified_goal: Option<agentor_core::Goal>,
     id: u64,
     external_actions: Option<ExternalActions>,
     context: Option<tokio::sync::watch::Sender<Option<agentor_core::ContextReport>>>,
@@ -481,6 +565,8 @@ impl Default for Execution {
         static NEXT_TURN: AtomicU64 = AtomicU64::new(1);
         Self {
             turn: Turn::default(),
+            gate: goal::gate::Gate::default(),
+            verified_goal: None,
             id: NEXT_TURN.fetch_add(1, Ordering::Relaxed),
             external_actions: None,
             context: None,
@@ -490,6 +576,16 @@ impl Default for Execution {
 }
 
 impl Execution {
+    pub(crate) fn resume_assignment(&mut self, session: &Session) {
+        self.gate.engaged |= session
+            .goal()
+            .is_some_and(agentor_core::Goal::has_assignment);
+    }
+
+    pub(crate) fn take_verified_goal(&mut self) -> Option<agentor_core::Goal> {
+        self.verified_goal.take()
+    }
+
     pub(crate) fn set_goal_observer(
         &mut self,
         observe: impl Fn(GoalSnapshot) + Send + Sync + 'static,
@@ -534,15 +630,70 @@ impl Execution {
             context: self.context.as_ref(),
             goal_observer: self.goal_observer.as_deref(),
             persist_goal: &mut persist_goal,
+            gate: &mut self.gate,
         };
         let span = tracing::info_span!("turn", turn_id = self.id, model = session.model());
         async {
             let started = Instant::now();
             tracing::info!(event = "turn_advance_started");
-            let outcome = self
-                .turn
-                .advance(session, provider, &mut host, cancellation)
-                .await;
+            let outcome = async {
+                loop {
+                    let outcome = self
+                        .turn
+                        .advance(session, provider, &mut host, cancellation)
+                        .await?;
+                    let TurnOutcome::Finished(reason) = outcome else {
+                        return Ok(outcome);
+                    };
+                    let Some(current) = session
+                        .goal()
+                        .filter(|g| host.gate.engaged && g.status() == goal::GoalStatus::Active)
+                    else {
+                        tracing::info!(
+                            event = "completion_gate",
+                            decision = "no_active_assignment"
+                        );
+                        return Ok(outcome);
+                    };
+                    let snapshot = current.snapshot();
+                    session.continue_after_stop()?;
+                    check_cancellation(cancellation)?;
+                    if reason != agentor_model::FinishReason::Stop {
+                        return Err(SessionError::IncompleteAssignment(
+                            "provider did not finish normally",
+                        ));
+                    }
+                    let revision = (snapshot.id, snapshot.revision);
+                    if host.gate.blocker == Some(revision) {
+                        return Err(SessionError::IncompleteAssignment(
+                            "agent reported a blocker; see the turn history",
+                        ));
+                    }
+                    let reason = if host.gate.candidate == Some(revision) {
+                        match host.completion_eligible(&snapshot) {
+                            Ok(()) => {
+                                let mut next = agentor_core::Goal::from_snapshot(snapshot)
+                                    .map_err(io::Error::other)?;
+                                next.complete(revision.1).map_err(io::Error::other)?;
+                                self.verified_goal = Some(next);
+                                session.abort_turn()?; // Retains the complete boundary, including final text.
+                                tracing::info!(
+                                    event = "completion_gate",
+                                    decision = "ready_to_commit",
+                                    goal_id = revision.0.0,
+                                    goal_revision = revision.1.0
+                                );
+                                return Ok(outcome);
+                            }
+                            Err(reason) => reason,
+                        }
+                    } else {
+                        "the current assignment has no completion candidate".into()
+                    };
+                    host.gate.retry_stop(session, &reason);
+                }
+            }
+            .await;
             let elapsed_ms = started.elapsed().as_millis() as u64;
             match &outcome {
                 Ok(TurnOutcome::Finished(reason)) => {
@@ -742,15 +893,23 @@ impl<'a> Checkpoints<'a> {
     /// observed before this call leaves the previous saved state intact.
     pub fn finish(
         &mut self,
-        session: &Session,
+        session: &mut Session,
         cancellation: &CancellationToken,
+        verified_goal: Option<agentor_core::Goal>,
     ) -> Result<Option<String>, FinishError> {
         let Some(Message::Assistant(message)) = session.history()?.last() else {
             return Err(SessionError::InvalidResponse.into());
         };
+        let text = message.content.clone();
         check_cancellation(cancellation)?;
-        self.save(session, None)?;
-        Ok(message.content.clone())
+        let previous = verified_goal.and_then(|goal| session.set_goal(goal));
+        if let Err(error) = self.save(session, None) {
+            if let Some(goal) = previous {
+                session.set_goal(goal);
+            }
+            return Err(error.into());
+        }
+        Ok(text)
     }
 }
 
@@ -1029,6 +1188,9 @@ pub async fn run_once(
             check_cancellation(cancellation)?;
         }
         let mut execution = Execution::default();
+        if continuing {
+            execution.resume_assignment(&session);
+        }
         execution.set_external_actions(actions);
         match execution
             .advance(
@@ -1048,13 +1210,12 @@ pub async fn run_once(
             .await?
         {
             TurnOutcome::Finished(finish_reason) => {
-                let text =
-                    checkpoints
-                        .finish(&session, cancellation)
-                        .map_err(|error| match error {
-                            FinishError::Save(error) => OneShotError::Save(error),
-                            FinishError::Session(error) => OneShotError::Session(error),
-                        })?;
+                let text = checkpoints
+                    .finish(&mut session, cancellation, execution.take_verified_goal())
+                    .map_err(|error| match error {
+                        FinishError::Save(error) => OneShotError::Save(error),
+                        FinishError::Session(error) => OneShotError::Session(error),
+                    })?;
                 if finish_reason == agentor_model::FinishReason::Stop {
                     dispatcher.remember_decisions(text.as_deref());
                 }

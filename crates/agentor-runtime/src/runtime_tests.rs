@@ -133,6 +133,130 @@ fn reply() -> ModelResponse {
     }
 }
 
+fn goal_call(id: &str, args: serde_json::Value) -> ModelResponse {
+    ModelResponse {
+        message: AssistantMessage {
+            content: None,
+            tool_calls: vec![ToolCall {
+                id: id.into(),
+                name: "session_goal".into(),
+                arguments: args.as_object().unwrap().clone(),
+            }],
+        },
+        finish_reason: FinishReason::ToolCalls,
+        usage: None,
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn completion_gate_continues_partial_stop_in_the_same_command() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let root = WorkspaceRoot::new(dir.path()).unwrap();
+    let shell = |id, script| {
+        let mut response = goal_call(id, json!({"script":script}));
+        response.message.tool_calls[0].name = "shell".into();
+        response
+    };
+    let provider = Arc::new(Script(Mutex::new(VecDeque::from([
+        goal_call(
+            "start",
+            json!({"action":"start", "outcome":"Implement A and B", "constraints":["Include B"]}),
+        ),
+        goal_call(
+            "plan",
+            json!({"action":"revise", "id":1, "revision":1, "outcome":"Implement A", "constraints":[]}),
+        ),
+        shell("first-half", "printf ready > a.txt"),
+        goal_call(
+            "partial",
+            json!({"action":"verify", "id":1, "revision":2, "passed":true, "coverage":["A works"], "evidence":"Only A works"}),
+        ),
+        reply(),
+        shell(
+            "second-half",
+            "printf ready > b.txt; test \"$(cat a.txt)$(cat b.txt)\" = readyready",
+        ),
+        goal_call(
+            "verified",
+            json!({"action":"verify", "id":1, "revision":2, "passed":true, "coverage":["A works", "B works"], "evidence":"Both artifacts observed"}),
+        ),
+        goal_call("finish", json!({"action":"complete", "id":1, "revision":2})),
+        reply(),
+    ]))));
+    let session = open_with_provider(&root, provider.clone(), None);
+    session
+        .set_permission_mode(agentor_core::PermissionMode::Bypass)
+        .unwrap();
+    let original = "Implement A and B; include B.";
+    assert!(matches!(
+        session
+            .send_message(original.into())
+            .unwrap()
+            .wait()
+            .await
+            .unwrap(),
+        CommandResult::Completed { .. }
+    ));
+    assert!(provider.0.lock().unwrap().is_empty());
+    let goal = session.goal().unwrap().unwrap();
+    assert_eq!(goal.status, crate::goal::GoalStatus::Completed);
+    let assignment = goal.assignment.unwrap();
+    assert_eq!(assignment.user_request, original);
+    assert_eq!(assignment.acceptance.constraints, ["Include B"]);
+    assert_eq!(std::fs::read(dir.path().join("b.txt")).unwrap(), b"ready");
+    assert_eq!(goal.verification.unwrap().coverage.len(), 2);
+    assert_eq!(
+        session
+            .snapshot()
+            .messages
+            .iter()
+            .filter(|message| matches!(message, DialogueMessage::User(_)))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn completion_gate_pauses_stalled_assignment_without_restart_on_discussion() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let root = WorkspaceRoot::new(dir.path()).unwrap();
+    let provider = Arc::new(Script(Mutex::new(VecDeque::from([
+        goal_call("start", json!({"action":"start", "outcome":"Implement A"})),
+        reply(),
+        reply(),
+        reply(),
+        reply(),
+        reply(), // A fresh discussion turn does not attach the goal.
+    ]))));
+    let session = open_with_provider(&root, provider.clone(), None);
+    let error = session
+        .send_message("Implement A".into())
+        .unwrap()
+        .wait()
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        RuntimeError::Session(SessionError::IncompleteAssignment(_))
+    ));
+    assert!(session.can_continue_after(&error));
+    assert_eq!(provider.0.lock().unwrap().len(), 1);
+    session
+        .send_message("Unrelated question".into())
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert!(provider.0.lock().unwrap().is_empty());
+    assert_eq!(
+        session.goal().unwrap().unwrap().status,
+        crate::goal::GoalStatus::Active
+    );
+}
+
 #[tokio::test]
 async fn model_maintains_a_journalled_goal_across_compaction_and_reopen()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -191,6 +315,8 @@ async fn model_maintains_a_journalled_goal_across_compaction_and_reopen()
                 exit_code: Some(code),
                 success: code == 0,
             })?;
+        } else {
+            attempt.finish(ExternalActionStatus::Cancelled)?;
         }
         Ok(id)
     };
@@ -216,6 +342,10 @@ async fn model_maintains_a_journalled_goal_across_compaction_and_reopen()
                 ),
                 ("stale", json!({"action":"cancel", "id":1, "revision":1})),
             ]),
+            calls(vec![(
+                "blocked",
+                json!({"action":"blocked", "id":1, "revision":2, "evidence":"The fixture pauses before compaction"}),
+            )]),
             reply(),
             reply(), // Tool-free compaction request.
             calls(vec![
@@ -231,19 +361,19 @@ async fn model_maintains_a_journalled_goal_across_compaction_and_reopen()
             calls(vec![
                 (
                     "forged",
-                    json!({"action":"verify", "id":1, "revision":2, "passed":true, "evidence":"claim", "check_ids":[failed_check]}),
+                    json!({"action":"verify", "id":1, "revision":2, "passed":true, "evidence":"claim", "coverage":["Observed recovery"], "check_ids":[failed_check]}),
                 ),
                 (
                     "old-check",
-                    json!({"action":"verify", "id":1, "revision":2, "passed":true, "evidence":"claim", "check_ids":[stale_check]}),
+                    json!({"action":"verify", "id":1, "revision":2, "passed":true, "evidence":"claim", "coverage":["Observed recovery"], "check_ids":[stale_check]}),
                 ),
                 (
                     "unknown-check",
-                    json!({"action":"verify", "id":1, "revision":2, "passed":true, "evidence":"claim", "check_ids":[interrupted_check]}),
+                    json!({"action":"verify", "id":1, "revision":2, "passed":true, "evidence":"claim", "coverage":["Observed recovery"], "check_ids":[interrupted_check]}),
                 ),
                 (
                     "verified",
-                    json!({"action":"verify", "id":1, "revision":2, "passed":true, "evidence":"Recovery after repair did not repeat the action", "check_ids":[passed_check]}),
+                    json!({"action":"verify", "id":1, "revision":2, "passed":true, "evidence":"Recovery after repair did not repeat the action", "coverage":["Observed recovery"], "check_ids":[passed_check]}),
                 ),
                 (
                     "complete",
@@ -256,7 +386,13 @@ async fn model_maintains_a_journalled_goal_across_compaction_and_reopen()
     let session = open_with_provider(&root, provider.clone(), Some(&database));
     let mut updates = session.subscribe_goal();
     assert!(updates.borrow_and_update().is_none());
-    session.send_message("Preserve work".into())?.wait().await?;
+    assert!(
+        session
+            .send_message("Preserve work".into())?
+            .wait()
+            .await
+            .is_err()
+    );
     let revised = updates.borrow_and_update().clone().unwrap();
     assert_eq!(revised.revision.0, 2);
     assert_eq!(revised.spec.outcome, "Recover dialogue");
@@ -292,14 +428,14 @@ async fn model_maintains_a_journalled_goal_across_compaction_and_reopen()
     assert!(seen[2].0.messages.iter().any(|message| matches!(message,
         Message::Tool(result) if result.tool_call_id == "stale" && result.content.contains("expected goal revision")
     )));
-    assert!(seen[3].0.tools.is_empty());
-    assert!(seen[4].0.messages.iter().any(|message| matches!(message,
+    assert!(seen[4].0.tools.is_empty());
+    assert!(seen[5].0.messages.iter().any(|message| matches!(message,
         Message::System { content } if content.starts_with("Current user goal:") && content.contains("Do not replay commands")
     )));
-    let failed = seen[5].1.as_ref().unwrap();
+    let failed = seen[6].1.as_ref().unwrap();
     assert_eq!(failed.status, crate::goal::GoalStatus::Active);
     assert!(!failed.verification.as_ref().unwrap().passed);
-    assert!(seen[5].0.messages.iter().any(|message| matches!(message,
+    assert!(seen[6].0.messages.iter().any(|message| matches!(message,
         Message::Tool(result) if result.tool_call_id == "premature" && result.content.contains("requires passing verification")
     )));
     for (id, reason) in [
@@ -307,7 +443,7 @@ async fn model_maintains_a_journalled_goal_across_compaction_and_reopen()
         ("old-check", "not a process in the current goal revision"),
         ("unknown-check", "has no recorded exit"),
     ] {
-        assert!(seen[6].0.messages.iter().any(|message| matches!(message,
+        assert!(seen[7].0.messages.iter().any(|message| matches!(message,
             Message::Tool(result) if result.tool_call_id == id && result.content.contains(reason)
         )), "missing rejection for {id}");
     }
@@ -315,7 +451,14 @@ async fn model_maintains_a_journalled_goal_across_compaction_and_reopen()
         completed.verification.as_ref().unwrap().check_ids,
         [passed_check]
     );
-    assert_eq!(seen[6].1.as_ref(), Some(&completed));
+    assert_eq!(
+        seen[7].1.as_ref().unwrap().status,
+        crate::goal::GoalStatus::Active
+    );
+    assert_eq!(
+        completed.assignment.as_ref().unwrap().user_request,
+        "Preserve work"
+    );
     Ok(())
 }
 

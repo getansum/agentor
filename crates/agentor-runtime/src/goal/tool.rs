@@ -15,28 +15,28 @@ pub(crate) fn definition() -> ToolDefinition {
         name: NAME.into(),
         description: Some(concat!(
             "Maintain the single durable goal for this conversation. For substantive work, set a concise, verifiable ",
-            "user outcome before starting and update it when the user changes the outcome or constraints. ",
+            "user outcome and fixed acceptance criteria (constraints) before starting. The original request is captured verbatim. ",
             "Keep it through side questions, pauses, failed checks, and changes to the plan. Skip it for simple questions. ",
             "Use get for the authoritative state when needed; old tool results and summaries may be stale. ",
-            "Actions: get needs no other fields; checks lists recorded processes for the active revision; start needs outcome; revise needs id, revision, outcome, and the full constraints list; ",
+            "Actions: get shows the fixed assignment; checks lists recorded processes; start needs outcome; revise changes only the working specification; continue attaches an existing assignment to this turn (not for side questions). ",
             "verify needs id, revision, passed, and concrete evidence for the actual user outcome, not just closed tasks. For command-based checks include the journal check_ids; their outcomes are validated independently. ",
-            "complete and cancel need id and revision. Complete requires a passing verification for this revision. ",
+            "For a bound assignment, list concrete coverage in order: original outcome then every fixed acceptance criterion. Read the original request before verifying. Complete requests the gate to commit at model Stop. ",
             "After a failed check, fix the problem and verify again if possible; otherwise keep the goal active. ",
-            "Cancel only if the user abandons or replaces the goal, never just because work stops or is blocked. ",
-            "To replace an active goal with an unrelated one, cancel it and then start a new goal."
+            "Cancellation of bound work is an operator action. For needed input use question; for an objective blocker use blocked with concrete evidence, never for merely unfinished work."
         ).into()),
         parameters: Map::from_iter([
             ("type".into(), json!("object")),
             ("additionalProperties".into(), json!(false)),
             ("required".into(), json!(["action"])),
             ("properties".into(), json!({
-                "action": {"enum": ["get", "checks", "start", "revise", "verify", "complete", "cancel"]},
+                "action": {"enum": ["get", "checks", "start", "revise", "verify", "complete", "cancel", "continue", "blocked"]},
                 "id": {"type": "integer", "minimum": 1},
                 "revision": {"type": "integer", "minimum": 1},
                 "outcome": {"type": "string", "description": "The requested result, in the user's language."},
                 "check_ids": {"type":"array","maxItems":16,"uniqueItems":true,"items":{"type":"integer","minimum":1}},
                 "passed": {"type": "boolean"},
                 "evidence": {"type": "string", "maxLength": 4096},
+                "coverage": {"type": "array", "maxItems": 13, "items": {"type": "string", "maxLength": 512}},
                 "constraints": {"type": "array", "items": {"type": "string"}}
             })),
         ]),
@@ -48,6 +48,15 @@ pub(crate) fn definition() -> ToolDefinition {
 enum Request {
     Get,
     Checks,
+    Continue {
+        id: GoalId,
+        revision: GoalRevision,
+    },
+    Blocked {
+        id: GoalId,
+        revision: GoalRevision,
+        evidence: String,
+    },
     Start {
         outcome: String,
         #[serde(default)]
@@ -64,6 +73,8 @@ enum Request {
         revision: GoalRevision,
         passed: bool,
         evidence: String,
+        #[serde(default)]
+        coverage: Vec<String>,
         #[serde(default)]
         check_ids: Vec<i64>,
     },
@@ -97,11 +108,17 @@ pub(crate) fn invoke(
             None,
         );
     }
+    let start = matches!(&request, Ok(Request::Start { .. }));
     let result = request
         .map_err(|error| error.to_string())
         .and_then(|request| apply(before.as_ref(), request, journal))
         .and_then(|next| {
-            let Some(goal) = next else { return Ok(None) };
+            let Some(mut goal) = next else {
+                return Ok(None);
+            };
+            if start && let Some(message) = session.current_user_request() {
+                goal.bind_assignment(message.to_owned());
+            }
             let snapshot = goal.snapshot();
             persist(&snapshot)?;
             session.set_goal(goal);
@@ -121,6 +138,21 @@ fn apply(
 ) -> Result<Option<Goal>, String> {
     match request {
         Request::Get | Request::Checks => Ok(None),
+        Request::Blocked {
+            id,
+            revision,
+            evidence,
+        } => {
+            require_active(previous, id, revision)?;
+            if evidence.trim().is_empty() || evidence.len() > 4096 {
+                return Err("provide concrete blocker evidence (1–4096 UTF-8 bytes)".into());
+            }
+            Ok(None)
+        }
+        Request::Continue { id, revision } => {
+            require_active(previous, id, revision)?;
+            Ok(None)
+        }
         Request::Start {
             outcome,
             constraints,
@@ -155,6 +187,7 @@ fn apply(
             revision,
             passed,
             evidence,
+            coverage,
             check_ids,
         } => {
             let mut goal = current(previous, id)?;
@@ -162,12 +195,26 @@ fn apply(
             if evidence.is_empty() || evidence.len() > 4096 {
                 return Err("verification evidence must contain 1–4096 UTF-8 bytes".into());
             }
+            if coverage.len() > 13
+                || coverage
+                    .iter()
+                    .any(|text| text.trim().is_empty() || text.len() > 512)
+            {
+                return Err("invalid per-criterion coverage".into());
+            }
+            if passed
+                && let Some(assignment) = previous.and_then(|goal| goal.assignment.as_ref())
+                && coverage.len() != 1 + assignment.acceptance.constraints.len()
+            {
+                return Err("passing verification requires coverage of the original outcome and every fixed acceptance criterion".into());
+            }
             validate_checks(journal, previous, &check_ids, passed)?;
             goal.verify(
                 revision,
                 GoalVerification {
                     passed,
                     evidence: evidence.into(),
+                    coverage,
                     check_ids,
                 },
             )
@@ -175,7 +222,7 @@ fn apply(
             Ok(Some(goal))
         }
         Request::Complete { id, revision } => {
-            let mut goal = current(previous, id)?;
+            require_active(previous, id, revision)?;
             if !previous.is_some_and(|goal| {
                 goal.revision == revision
                     && goal.verification.as_ref().is_some_and(|check| check.passed)
@@ -185,11 +232,13 @@ fn apply(
             if let Some(verification) = previous.and_then(|goal| goal.verification.as_ref()) {
                 validate_checks(journal, previous, &verification.check_ids, true)?;
             }
-            goal.complete(revision).map_err(|error| error.to_string())?;
-            Ok(Some(goal))
+            Ok(None) // Only the stop boundary may commit a model completion request.
         }
         Request::Cancel { id, revision } => {
             let mut goal = current(previous, id)?;
+            if goal.has_assignment() && goal.revision() == revision {
+                return Err("only the operator can cancel a bound assignment".into());
+            }
             goal.cancel(revision).map_err(|error| error.to_string())?;
             Ok(Some(goal))
         }
@@ -215,7 +264,7 @@ fn checks(
     Ok(actions)
 }
 
-fn validate_checks(
+pub(super) fn validate_checks(
     journal: Option<&ExternalActions>,
     goal: Option<&GoalSnapshot>,
     ids: &[i64],
@@ -238,6 +287,15 @@ fn validate_checks(
             .iter()
             .find(|action| action.id == *id)
             .ok_or_else(|| format!("check #{id} is not a process in the current goal revision"))?;
+        if passed
+            && goal
+                .and_then(|goal| goal.checks_after)
+                .is_some_and(|floor| *id <= floor)
+        {
+            return Err(format!(
+                "check #{id} predates a later operation; verify the current result"
+            ));
+        }
         match action.status {
             ExternalActionStatus::Exited { success, exit_code } => {
                 all_passed &= success && exit_code == Some(0)
@@ -247,6 +305,18 @@ fn validate_checks(
     }
     if passed != all_passed {
         return Err("reported verification disagrees with the recorded check exits".into());
+    }
+    Ok(())
+}
+
+fn require_active(
+    previous: Option<&GoalSnapshot>,
+    id: GoalId,
+    revision: GoalRevision,
+) -> Result<(), String> {
+    let goal = current(previous, id)?;
+    if goal.revision() != revision || goal.status() != GoalStatus::Active {
+        return Err("not the current active goal revision".into());
     }
     Ok(())
 }

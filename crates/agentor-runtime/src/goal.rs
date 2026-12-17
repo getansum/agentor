@@ -1,5 +1,6 @@
 //! Goal mutations shared by client adapters and the embedded session.
 
+pub(crate) mod gate;
 pub(crate) mod tool;
 
 use agentor_core::{Goal, GoalError, GoalId, GoalSpec, Session};

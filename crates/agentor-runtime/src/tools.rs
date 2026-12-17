@@ -96,6 +96,37 @@ impl Dispatcher {
         self.processes.tasks.clone()
     }
 
+    pub(crate) fn check_completion_dependencies(
+        &self,
+        goal: &crate::goal::GoalSnapshot,
+    ) -> Result<(), String> {
+        use agentor_tasks::TaskStatus;
+        if self.processes.tasks.list().iter().any(|task| {
+            matches!(
+                task.snapshot().status,
+                TaskStatus::Queued | TaskStatus::Running | TaskStatus::Cancelling
+            )
+        }) {
+            return Err("background processes are still running; wait for their results".into());
+        }
+        if let Some(mailbox) = &self.mailbox {
+            let items = mailbox.work_items().map_err(|error| error.to_string())?;
+            if let Some(item) = items.iter().find(|item| {
+                item.goal.is_some_and(|reference| {
+                    reference.id == goal.id.0
+                        && (reference.revision == goal.revision.0
+                            || matches!(item.status, agentor_agents::WorkStatus::Assigned(_)))
+                }) && !matches!(item.status, agentor_agents::WorkStatus::Completed(_))
+            }) {
+                return Err(format!(
+                    "work item {} is not accepted; resolve or rework it",
+                    item.spec.id.0
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn on_process(
         &mut self,
         register: impl Fn(crate::tasks::ProcessTask, String) + Send + Sync + 'static,

@@ -58,6 +58,11 @@ pub trait TurnHost {
         false
     }
 
+    /// Called at a consistent boundary, before the next model request.
+    fn before_model(&mut self, _session: &mut Session) -> Result<(), SessionError> {
+        Ok(())
+    }
+
     fn tool_selection(&mut self) -> Option<Vec<String>> {
         None
     }
@@ -169,6 +174,7 @@ impl Turn {
             }
 
             check_cancellation(cancellation)?;
+            host.before_model(session)?;
             self.requests = self.requests.saturating_add(1);
             let span = tracing::info_span!("model_step", request_index = self.requests);
             let started = std::time::Instant::now();

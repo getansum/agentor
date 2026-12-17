@@ -1199,6 +1199,7 @@ impl SessionHandle {
                         | SessionError::Context(_)
                         | SessionError::ScopedInstructions(_)
                         | SessionError::InvalidResponse
+                        | SessionError::IncompleteAssignment(_)
                 )
         ) && matches!(self.phase(), SessionPhase::Idle)
     }
@@ -1424,6 +1425,7 @@ impl LiveSession {
                         error => RuntimeError::Persistence(error.to_string()),
                     },
                 )?;
+                self.execution.resume_assignment(&self.session);
                 self.restored = false;
                 view.publish(SessionEventKind::QuestionAnswered, |snapshot| {
                     snapshot.phase = SessionPhase::Running
@@ -1458,9 +1460,11 @@ impl LiveSession {
             })?;
         match outcome {
             TurnOutcome::Finished(finish_reason) => {
+                let verified = self.execution.take_verified_goal();
+                let completed_goal = verified.as_ref().map(agentor_core::Goal::snapshot);
                 let result = self
                     .checkpoints
-                    .finish(&self.session, token)
+                    .finish(&mut self.session, token, verified)
                     .map_err(|error| match error {
                         FinishError::Session(SessionError::Model(ModelError::Cancelled)) => {
                             RuntimeError::Cancelled
@@ -1468,6 +1472,10 @@ impl LiveSession {
                         FinishError::Session(error) => RuntimeError::Session(error),
                         FinishError::Save(error) => RuntimeError::Persistence(error.to_string()),
                     })?;
+                if let Some(goal) = completed_goal {
+                    view.update_goal(goal);
+                    tracing::info!(event = "completion_gate", decision = "verified_complete");
+                }
                 if finish_reason == agentor_model::FinishReason::Stop {
                     self.dispatcher.remember_decisions(result.as_deref());
                 }

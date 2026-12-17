@@ -31,9 +31,19 @@ pub enum GoalStatus {
 pub struct GoalVerification {
     pub passed: bool,
     pub evidence: String,
+    /// Evidence in order: outcome, then each fixed acceptance criterion.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub coverage: Vec<String>,
     /// Operation journal IDs in the owning conversation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub check_ids: Vec<i64>,
+}
+
+/// Original task and acceptance criteria, distinct from its mutable execution plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalAssignment {
+    pub user_request: String,
+    pub acceptance: GoalSpec,
 }
 
 /// Persisted goal data. Validate it with [`Goal::from_snapshot`] before use.
@@ -45,6 +55,10 @@ pub struct GoalSnapshot {
     pub status: GoalStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<GoalVerification>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignment: Option<GoalAssignment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks_after: Option<i64>,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -80,6 +94,8 @@ pub struct Goal {
     spec: GoalSpec,
     status: GoalStatus,
     verification: Option<GoalVerification>,
+    assignment: Option<GoalAssignment>,
+    checks_after: Option<i64>,
 }
 
 impl Goal {
@@ -91,6 +107,8 @@ impl Goal {
             spec,
             status: GoalStatus::Active,
             verification: None,
+            assignment: None,
+            checks_after: None,
         }
     }
 
@@ -102,6 +120,8 @@ impl Goal {
             spec: self.spec.clone(),
             status: self.status,
             verification: self.verification.clone(),
+            assignment: self.assignment.clone(),
+            checks_after: self.checks_after,
         }
     }
 
@@ -113,6 +133,8 @@ impl Goal {
             spec,
             status,
             verification,
+            assignment,
+            checks_after,
         } = snapshot;
         let minimum_revision = match status {
             GoalStatus::Active => 1,
@@ -127,6 +149,8 @@ impl Goal {
             spec,
             status,
             verification,
+            assignment,
+            checks_after,
         })
     }
 
@@ -146,7 +170,25 @@ impl Goal {
         self.status
     }
 
-    /// Replaces the entire specification of an active goal.
+    /// Captures the initiating user message exactly once.
+    pub fn bind_assignment(&mut self, user_request: String) {
+        self.assignment.get_or_insert_with(|| GoalAssignment {
+            user_request,
+            acceptance: self.spec.clone(),
+        });
+    }
+
+    pub fn has_assignment(&self) -> bool {
+        self.assignment.is_some()
+    }
+
+    /// Invalidate an assessment before a known mutation can change the result.
+    pub fn invalidate_checks(&mut self, through: Option<i64>) {
+        self.verification = None;
+        self.checks_after = self.checks_after.max(through);
+    }
+
+    /// Replaces the mutable working specification of an active goal.
     pub fn replace_spec(
         &mut self,
         expected: GoalRevision,
