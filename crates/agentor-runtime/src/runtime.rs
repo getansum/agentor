@@ -389,6 +389,27 @@ impl SessionHandle {
         self.runtime()
             .coordination()
             .with_journal(self.inner.task_journal.clone())
+            .with_owner(self.clone())
+    }
+
+    pub(crate) fn with_delegation<T>(
+        &self,
+        operation: impl FnOnce(&crate::coordination::ModelDelegation, &Workspace, PermissionPolicy) -> T,
+    ) -> Result<T, RuntimeError> {
+        let state = self
+            .inner
+            .state
+            .try_lock()
+            .map_err(|_| RuntimeError::Busy)?;
+        let state = state.as_ref().ok_or(RuntimeError::Closed)?;
+        let delegation = state.dispatcher.delegation().ok_or_else(|| {
+            RuntimeError::Persistence("automatic delegation is unavailable".into())
+        })?;
+        Ok(operation(
+            delegation,
+            &state.workspace,
+            state.dispatcher.policy(),
+        ))
     }
     /// Attempts without a committed outcome when the journal was opened. These
     /// are not live tasks, and may still be running in another process.

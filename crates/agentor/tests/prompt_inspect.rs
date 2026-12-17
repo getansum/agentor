@@ -50,6 +50,7 @@ validation = "validation.md"
     assert!(text.status.success(), "{text:?}");
     let text = String::from_utf8_lossy(&text.stdout);
     for instruction in [
+        "git --no-pager diff --cached --check",
         "Validation override fixture",
         "Profile instruction fixture",
         "Project instruction fixture",

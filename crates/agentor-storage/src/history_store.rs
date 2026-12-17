@@ -2,7 +2,9 @@ use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, Row, Rows, Transaction, params};
 
-use crate::database::{DatabaseOpenError, open_database};
+use crate::database::{
+    DatabaseOpenError, connect_read_only_if_present, open_database, validate_database,
+};
 use crate::history::{
     ChangeSetId, ChangeSetOrigin, FileChange, FileHistoryError, FileRevision, FileVersionId,
     HistoryCoverage, HistoryPath, HistoryWorkspaceId, RecentFileHistory, RecordedFileChange,
@@ -291,6 +293,26 @@ impl FileHistoryStore {
             ],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?)
+    }
+
+    /// Reads a committed batch without creating or migrating the history database.
+    pub fn read_existing_change_set(
+        path: &Path,
+        workspace: &HistoryWorkspaceId,
+        id: &ChangeSetId,
+    ) -> Result<Vec<RecordedFileChange>, FileHistoryError> {
+        let Some(mut connection) = connect_read_only_if_present(path)? else {
+            return Ok(Vec::new());
+        };
+        let transaction = connection.transaction()?;
+        validate_database(&transaction, APPLICATION_ID)?;
+        let changes = {
+            let mut statement = transaction.prepare(SELECT_CHANGE_SET)?;
+            let rows = statement.query(params![workspace.as_str(), id.as_str()])?;
+            read_changes(rows, workspace)?
+        };
+        transaction.commit()?;
+        Ok(changes)
     }
 
     /// Возвращает записи одного пакета в порядке, в котором они были переданы на запись.

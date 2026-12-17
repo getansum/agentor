@@ -86,6 +86,19 @@ impl Workspace {
         Ok(path)
     }
 
+    /// Checks that a selected file is inside the workspace, allowing an absent leaf.
+    pub fn check_snapshot_path(&self, path: &agentor_workspace::SnapshotPath) -> io::Result<()> {
+        let path = path.as_path();
+        match self.resolve(path) {
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let target = self.mutation_path(path)?;
+                self.relative(&target).map(drop)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Разрешает только родительский каталог: конечный элемент может ещё не существовать.
     pub(crate) fn mutation_path(&self, path: &Path) -> io::Result<PathBuf> {
         let last = path

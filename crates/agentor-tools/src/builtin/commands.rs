@@ -7,13 +7,13 @@ use super::decode;
 
 pub fn definitions() -> [Value; 8] {
     [
-        json!({"name":"exec","description":"Run a local executable from the workspace without a shell. Requires an absolute program path and may require user approval.","parameters":{
+        json!({"name":"exec","description":"Run a local executable from the workspace without a shell. Use non-interactive arguments unless interaction is needed; for Git, put --no-pager before the subcommand. Requires an absolute program path and may require user approval.","parameters":{
             "type":"object","required":["program","args"],"additionalProperties":false,
-            "properties":{"program":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"background":{"type":"boolean"},"pty":{"type":"boolean"}}
+            "properties":{"program":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"background":{"type":"boolean"},"pty":{"type":"boolean","description":"Defaults to false. Set true only when the command needs a terminal."}}
         }}),
-        json!({"name":"shell","description":format!("Run builds, tests or other commands in the workspace. Prefer read/read_batch, glob, grep and symbols for project inspection. Omit shell to use {}. Use that shell's syntax. For background:true verify completion with process_wait. May require user approval.", default_shell_name()),"parameters":{
+        json!({"name":"shell","description":format!("Run builds, tests or other commands in the workspace. Prefer read/read_batch, glob, grep and symbols for project inspection. Omit shell to use {}. Use that shell's syntax. Avoid pagers, editors and input prompts (e.g. git --no-pager diff --cached --check). For background:true verify completion with process_wait. May require user approval.", default_shell_name()),"parameters":{
             "type":"object","required":["script"],"additionalProperties":false,
-            "properties":{"shell":{"type":"string","description":"Optional absolute path to a supported shell executable."},"script":{"type":"string"},"background":{"type":"boolean"},"pty":{"type":"boolean"}}
+            "properties":{"shell":{"type":"string","description":"Optional absolute path to a supported shell executable."},"script":{"type":"string"},"background":{"type":"boolean"},"pty":{"type":"boolean","description":"Defaults to false. Set true only when the command needs a terminal."}}
         }}),
         process_definition(
             "process_status",

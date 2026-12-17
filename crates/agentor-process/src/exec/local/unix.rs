@@ -68,6 +68,14 @@ impl Child {
         observe(leader)?;
         match self.inner.start_kill() {
             Err(error) if error.raw_os_error() == Some(Errno::SRCH.raw_os_error()) => Ok(()),
+            #[cfg(target_os = "macos")]
+            Err(error)
+                if error.raw_os_error() == Some(Errno::PERM.raw_os_error())
+                    && matches!(observe(leader), Ok(Some(_)))
+                    && only_group_member_is_leader(leader) =>
+            {
+                Ok(())
+            }
             result => result,
         }
     }
@@ -83,6 +91,25 @@ impl Drop for Child {
     fn drop(&mut self) {
         let _ = self.stop();
     }
+}
+
+#[cfg(target_os = "macos")]
+fn only_group_member_is_leader(leader: Pid) -> bool {
+    // Darwin's killpg can return EPERM for a group containing only a zombie.
+    // The caller has confirmed that the leader exited without reaping it. Require
+    // a positive match so that lookup failures or other group members keep EPERM.
+    // Two slots distinguish a singleton group from a truncated member list.
+    let mut members: [libc::pid_t; 2] = [0; 2];
+    let leader = leader.as_raw_nonzero().get();
+    // SAFETY: members is a writable buffer of pid_t with the given size in bytes.
+    let count = unsafe {
+        libc::proc_listpgrppids(
+            leader,
+            members.as_mut_ptr().cast(),
+            size_of_val(&members) as libc::c_int,
+        )
+    };
+    count == 1 && members[0] == leader
 }
 
 fn observe(leader: Pid) -> io::Result<Option<WaitIdStatus>> {

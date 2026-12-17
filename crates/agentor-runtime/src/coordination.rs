@@ -171,17 +171,26 @@ pub struct AgentStatus {
 /// Views share the runtime registry and receipts. Dropping one view leaves work
 /// running; dropping the last runtime owner requests cancellation of all turns.
 #[derive(Clone)]
-pub struct Coordination(Arc<Runtime>, Option<ExternalActions>);
+pub struct Coordination(
+    Arc<Runtime>,
+    Option<ExternalActions>,
+    Option<crate::SessionHandle>,
+);
 
 impl Runtime {
     pub fn coordination(self: &Arc<Self>) -> Coordination {
-        Coordination(Arc::clone(self), None)
+        Coordination(Arc::clone(self), None, None)
     }
 }
 
 impl Coordination {
     pub(crate) fn with_journal(mut self, scope: Option<ExternalActions>) -> Self {
         self.1 = scope;
+        self
+    }
+
+    pub(crate) fn with_owner(mut self, owner: crate::SessionHandle) -> Self {
+        self.2 = Some(owner);
         self
     }
 
@@ -459,6 +468,77 @@ impl Coordination {
         Ok(())
     }
 
+    fn restore_question_worker(
+        &self,
+        id: &AgentInstanceId,
+        number: QuestionId,
+        text: &str,
+        agents: &mut BTreeMap<AgentInstanceId, ManagedAgent>,
+    ) -> Result<(), CoordinationError> {
+        let owner = self
+            .2
+            .as_ref()
+            .ok_or_else(|| AgentError::UnknownAgent(id.clone()))?;
+        let scope = self
+            .1
+            .as_ref()
+            .ok_or_else(|| AgentError::UnknownAgent(id.clone()))?;
+        let team = self.team().shared_team()?;
+        let member = team
+            .members()
+            .map_err(AgentError::from)?
+            .into_iter()
+            .find(|member| member.instance_id == *id)
+            .ok_or_else(|| AgentError::UnknownAgent(id.clone()))?;
+        let agent = owner.with_delegation(
+            |delegate, workspace, policy| -> Result<_, CoordinationError> {
+                let settings = delegate
+                    .automatic
+                    .as_ref()
+                    .ok_or(CoordinationError::UntrustedWorkspace)?;
+                let (coding, session, database, question) =
+                    coding::CodingWork::restore(workspace, policy, scope, id, &team)
+                        .map_err(|error| RuntimeError::Persistence(error.to_string()))?;
+                if number != question.id {
+                    return Err(CoordinationError::WrongQuestion(id.clone(), question.id));
+                }
+                parse_answer(&question, text)?;
+                let profile =
+                    (member.profile_id.0 != "default").then_some(member.profile_id.0.as_str());
+                let setup = bootstrap_configured(
+                    coding.checkout(),
+                    &settings.config,
+                    profile,
+                    policy,
+                    Some(&settings.model),
+                    &settings.instructions,
+                )
+                .map_err(RuntimeError::from)?;
+                let mut registry = self.0.as_ref().clone();
+                registry.coordination = Arc::new(CoordinationState {
+                    usage: self.0.coordination.usage.clone(),
+                    ..Default::default()
+                });
+                let handle = AgentHandle::open_prepared(
+                    &registry,
+                    &team,
+                    member,
+                    (session, Some(database)),
+                    setup,
+                    policy,
+                    true,
+                )?;
+                Ok(ManagedAgent {
+                    handle,
+                    turn: None,
+                    coding: Some(coding),
+                })
+            },
+        )??;
+        agents.insert(id.clone(), agent);
+        Ok(())
+    }
+
     /// Convenience for hosts accepting option numbers or free text.
     pub fn answer(
         &self,
@@ -467,6 +547,9 @@ impl Coordination {
         text: &str,
     ) -> Result<(), CoordinationError> {
         let mut agents = self.agents()?;
+        if !agents.contains_key(id) {
+            self.restore_question_worker(id, number, text, &mut agents)?;
+        }
         let agent = lookup(&mut agents, id)?;
         let SessionPhase::WaitingForAnswer(question) = agent.handle.phase() else {
             return Err(CoordinationError::NotWaiting(id.clone()));
@@ -693,7 +776,7 @@ impl ModelDelegation {
     pub(crate) fn coordination(&self) -> Result<Coordination, RuntimeError> {
         self.runtime
             .upgrade()
-            .map(|runtime| Coordination(Arc::new(runtime), None))
+            .map(|runtime| Coordination(Arc::new(runtime), None, None))
             .ok_or(RuntimeError::Closed)
     }
 

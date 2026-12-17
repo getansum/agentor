@@ -170,21 +170,7 @@ impl Workspace {
             |error| tracing::warn!(event = "snapshot_preflight_failed", error = %error),
         )?;
 
-        let mut targets = HashMap::new();
-        for difference in plan {
-            let Some(identity) = inspect_target(self.root(), difference.path.as_path())
-                .ok()
-                .and_then(CheckedTarget::file_identity)
-            else {
-                continue;
-            };
-            if let Some(first) = targets.insert(identity, difference.path) {
-                return Err(SnapshotPlanPublicationError::AliasedTarget {
-                    first: first.clone(),
-                    second: difference.path.clone(),
-                });
-            }
-        }
+        self.check_snapshot_target_aliases(plan)?;
 
         let mut confirmed = Vec::with_capacity(plan.len());
         for &difference in plan {
@@ -210,6 +196,29 @@ impl Workspace {
             published = confirmed.len()
         );
         Ok(confirmed)
+    }
+
+    /// Rejects two snapshot paths that currently name the same file.
+    pub fn check_snapshot_target_aliases(
+        &self,
+        plan: &[SnapshotDifference<'_>],
+    ) -> Result<(), SnapshotPlanPublicationError> {
+        let mut targets = HashMap::new();
+        for difference in plan {
+            let Some(identity) = inspect_target(self.root(), difference.path.as_path())
+                .ok()
+                .and_then(CheckedTarget::file_identity)
+            else {
+                continue;
+            };
+            if let Some(first) = targets.insert(identity, difference.path) {
+                return Err(SnapshotPlanPublicationError::AliasedTarget {
+                    first: first.clone(),
+                    second: difference.path.clone(),
+                });
+            }
+        }
+        Ok(())
     }
 }
 

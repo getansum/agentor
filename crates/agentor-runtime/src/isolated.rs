@@ -19,6 +19,7 @@ use crate::{
 };
 
 mod work_item;
+pub(crate) use work_item::recover_publication;
 pub use work_item::{IsolatedWorkItemRun, WorkItemRunError, WorkItemSelection, run_work_item};
 
 pub struct IsolatedOptions<'a> {

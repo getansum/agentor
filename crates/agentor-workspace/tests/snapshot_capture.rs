@@ -116,7 +116,7 @@ fn does_not_report_an_unsearchable_directory_as_missing() -> Result<(), Box<dyn 
     let dir = root.as_path().join("private");
     fs::create_dir(&dir)?;
     let permissions = dir.metadata()?.permissions();
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0))?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o000))?;
     let system_result = fs::symlink_metadata(dir.join("missing"));
     let result = SnapshotPlan::capture(&root, [SnapshotPath::new("private/missing")?], 0);
     fs::set_permissions(&dir, permissions)?;

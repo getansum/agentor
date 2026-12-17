@@ -315,6 +315,58 @@ impl Workspace {
         })
     }
 
+    /// Deletes only the exact text version approved by the caller.
+    pub fn publish_snapshot_delete(
+        &self,
+        path: &agentor_workspace::SnapshotPath,
+        before: &[u8],
+        max_bytes: usize,
+    ) -> Result<(), MutationError> {
+        let path = path.as_path();
+        let _commit = commit_lock()?;
+        check_target(self.root(), path).map_err(stale_target)?;
+        let mut current = self.read_for_edit_limited(path, max_bytes)?;
+        if current.text().as_bytes() != before {
+            return Err(MutationError::StaleRead);
+        }
+        current.strict_snapshot_path = true;
+        self.check_before_write(self.relative(&current.path)?)?;
+        self.verify_snapshot_path(path, &current)?;
+        verify_contents(&current)?;
+        fs::remove_file(&current.path)?;
+        Ok(())
+    }
+
+    /// Creates a selected snapshot file under an existing, non-linked directory.
+    pub fn publish_snapshot_create(
+        &self,
+        path: &agentor_workspace::SnapshotPath,
+        after: &str,
+    ) -> Result<(), MutationError> {
+        let path = path.as_path();
+        let parent = path.parent().unwrap_or(Path::new(""));
+        check_target(self.root(), parent).map_err(stale_target)?;
+        let target = self.mutation_path(path)?;
+        let relative = self.relative(&target)?;
+        self.check_before_write(relative)?;
+        require_absent(&target)?;
+        let staged = stage(&target, after)?;
+        let _commit = commit_lock()?;
+        check_target(self.root(), parent).map_err(stale_target)?;
+        if self.mutation_path(path)? != target {
+            return Err(MutationError::StaleRead);
+        }
+        self.check_before_write(relative)?;
+        staged.persist_noclobber(&target).map_err(|error| {
+            if error.error.kind() == io::ErrorKind::AlreadyExists {
+                MutationError::AlreadyExists
+            } else {
+                error.error.into()
+            }
+        })?;
+        Ok(())
+    }
+
     /// Проверяет все буквальные замены на одном снимке, затем публикует результат.
     /// Совпадение каждого `old` должно быть единственным во всём снимке, а диапазоны
     /// не должны пересекаться. Байты вне замен сохраняются без преобразований.

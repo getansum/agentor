@@ -39,6 +39,8 @@ fn history_survives_reopen_and_preserves_transaction_and_batch_order()
     let second = ChangeSetId::new("a")?;
     let other_id = ChangeSetId::new("m")?;
 
+    assert!(FileHistoryStore::read_existing_change_set(&database, &workspace, &first)?.is_empty());
+    assert!(!database.exists());
     {
         let mut store = FileHistoryStore::open(&database)?;
         store.record(&first, &workspace, &[created.clone(), edited.clone()])?;
@@ -65,6 +67,14 @@ fn history_survives_reopen_and_preserves_transaction_and_batch_order()
             entry(&second, moved.clone()),
             entry(&second, deleted.clone())
         ],
+    );
+    assert_eq!(
+        FileHistoryStore::read_existing_change_set(&database, &workspace, &second)?,
+        store.change_set(&workspace, &second)?,
+    );
+    assert!(
+        FileHistoryStore::read_existing_change_set(&database, &other_workspace, &second)?
+            .is_empty()
     );
     assert!(store.change_set(&workspace, &other_id)?.is_empty());
     assert!(store.change_set(&other_workspace, &first)?.is_empty());

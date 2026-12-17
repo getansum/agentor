@@ -21,6 +21,9 @@ use crate::{
     team::{WorkItemId, WorkOutcome},
 };
 
+mod plain_checkout;
+use plain_checkout::PlainCheckout;
+
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 pub(super) struct CodingWork {
@@ -68,21 +71,26 @@ impl CodingWork {
             return Err("select 1–64 project files".into());
         }
         for path in &selected {
-            workspace.resolve(path.as_path())?;
+            workspace.check_snapshot_path(path)?;
         }
-        let (checkout, git) = match Repository::discover(root.as_path())? {
+        let owned = match Repository::discover(root.as_path())? {
             Some(repository) => prepare_git_checkout(&root, workspace, &repository, &selected)?,
-            None => (prepare_plain_checkout(&root, &selected)?, None),
+            None => PlainCheckout::prepare(&root, &selected)?,
         };
-        save_record(
-            &ownership,
-            &OwnedCheckout {
-                checkout: checkout.clone(),
-                git,
-            },
-        )?;
+        save_record(&ownership, &owned)?;
+        let checkout = owned.checkout;
         let baseline = SnapshotBaseline::capture(&checkout, &selected)
             .map_err(|error| format!("worktree retained at {}: {error}", checkout.display()))?;
+        let (session, _) = dispatch.worker_journal(&id.0)?;
+        save_record(
+            &record_path(&root, dispatch, id, "baseline")?,
+            &SavedBaseline {
+                item: item.clone(),
+                goal: dispatch.goal_reference(),
+                session: session.as_str().to_owned(),
+                initial: baseline.saved_initial(),
+            },
+        )?;
         Ok(Self {
             _checkout_lease: lease,
             item,
@@ -95,23 +103,93 @@ impl CodingWork {
             publication: None,
         })
     }
+
+    pub(super) fn restore(
+        workspace: &Workspace,
+        policy: PermissionPolicy,
+        scope: &ExternalActions,
+        id: &AgentInstanceId,
+        team: &crate::team::Team,
+    ) -> Result<(Self, crate::SessionId, PathBuf, agentor_protocol::Question)> {
+        authorize(policy)?;
+        let root = WorkspaceRoot::new(workspace.root())?;
+        let baseline_path = record_path(&root, scope, id, "baseline")?;
+        let lease = checkout_lease(&root, scope, id)?;
+        let saved: SavedBaseline = load_record(&baseline_path)?;
+        let attempt = scope.latest_agent(&id.0)?.ok_or("missing worker attempt")?;
+        if attempt.goal != saved.goal
+            || !matches!(
+                attempt.status,
+                crate::journal::ExternalActionStatus::NeedsInput
+                    | crate::journal::ExternalActionStatus::OutcomeUnknown
+            )
+        {
+            return Err("last worker attempt has no resumable question".into());
+        }
+        let assigned = team.work_item(&saved.item)?;
+        let goal = scope.owner_goal(&root)?;
+        if assigned.status != crate::team::WorkStatus::Assigned(id.clone())
+            || assigned.goal.map(|goal| (goal.id, goal.revision))
+                != saved.goal.map(|(id, revision)| (id.0, revision.0))
+            || goal.as_ref().map(|goal| (goal.id, goal.revision)) != saved.goal
+            || goal.is_some_and(|goal| goal.status != agentor_core::GoalStatus::Active)
+        {
+            return Err("worker assignment or goal changed".into());
+        }
+        let mut dispatch = scope.clone();
+        if let Some((goal, revision)) = saved.goal {
+            dispatch.set_goal(goal, revision);
+        }
+        let _publication = IsolatedWorkItemRun::lock_unpublished(&root, &dispatch, &saved.item)?;
+        let owned: OwnedCheckout = load_record(&record_path(&root, scope, id, "checkout")?)?;
+        let checkout = owned.checkout;
+        let checkout_root = WorkspaceRoot::new(&checkout)?;
+        if checkout_root.as_path() != checkout {
+            return Err("worker checkout path changed".into());
+        }
+        match (owned.git, owned.plain) {
+            (Some(git), None) => {
+                let repository =
+                    Repository::discover(root.as_path())?.ok_or("missing source repository")?;
+                repository.check_detached_worktree(&git.commit.parse()?, &checkout)?;
+                let worker = Repository::discover(&checkout)?.ok_or("missing worker repository")?;
+                if worker.git_dir() != git.git_dir {
+                    return Err("worker Git directory changed".into());
+                }
+            }
+            (None, Some(plain)) => plain.check_root(&checkout)?,
+            _ => return Err("no verified checkout identity".into()),
+        }
+        let database = root.as_path().join(crate::project_data::SESSION_PATH);
+        let session = crate::SessionId::new(saved.session)?;
+        let question = crate::journal::Journal::open_question(&database, &session, &checkout_root)?
+            .ok_or("worker has no unanswered saved question")?;
+        let baseline = SnapshotBaseline::restore(checkout_root, saved.initial)?;
+        Ok((
+            Self {
+                _checkout_lease: lease,
+                item: saved.item,
+                root,
+                checkout,
+                baseline: Arc::new(baseline),
+                dispatch,
+                ready: false,
+                cancelled: false,
+                publication: None,
+            },
+            session,
+            database,
+            question,
+        ))
+    }
 }
 
-fn prepare_plain_checkout(root: &WorkspaceRoot, selected: &[SnapshotPath]) -> Result<PathBuf> {
-    use agentor_workspace::{SnapshotChange, SnapshotPlan};
-    let plan = SnapshotPlan::capture(root, selected.iter().cloned(), 1024 * 1024)?;
-    let directory = tempfile::Builder::new()
-        .prefix("agentor-copy-")
-        .tempdir_in(root.as_path().parent().ok_or("workspace has no parent")?)?;
-    for entry in plan.entries() {
-        let SnapshotChange::Contents(bytes) = &entry.change else {
-            return Err("plain-directory workers require existing files".into());
-        };
-        let path = directory.path().join(entry.path.as_path());
-        std::fs::create_dir_all(path.parent().ok_or("missing file parent")?)?;
-        std::fs::write(path, bytes)?;
-    }
-    Ok(directory.keep().canonicalize()?)
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedBaseline {
+    item: WorkItemId,
+    goal: Option<(agentor_core::GoalId, agentor_core::GoalRevision)>,
+    session: String,
+    initial: FrozenSnapshot,
 }
 
 fn prepare_git_checkout(
@@ -119,7 +197,7 @@ fn prepare_git_checkout(
     workspace: &Workspace,
     repository: &Repository,
     selected: &[SnapshotPath],
-) -> Result<(PathBuf, Option<GitCheckout>)> {
+) -> Result<OwnedCheckout> {
     if WorkspaceRoot::new(repository.root())? != *root {
         return Err("coding delegation needs the Git worktree root as its workspace".into());
     }
@@ -157,7 +235,7 @@ fn prepare_git_checkout(
         return Err("too many dirty paths for a bounded worktree snapshot".into());
     }
     for path in &startup {
-        workspace.resolve(path.as_path())?;
+        workspace.check_snapshot_path(path)?;
     }
     let parent = tempfile::Builder::new()
         .prefix("agentor-work-")
@@ -169,13 +247,14 @@ fn prepare_git_checkout(
         .ok_or("missing worker repository")?
         .git_dir()
         .to_owned();
-    Ok((
+    Ok(OwnedCheckout {
         checkout,
-        Some(GitCheckout {
+        git: Some(GitCheckout {
             git_dir,
             commit: commit.as_str().into(),
         }),
-    ))
+        plain: None,
+    })
 }
 
 impl CodingWork {
@@ -280,14 +359,21 @@ impl Coordination {
         if work.checkout != confirmed {
             return Err("approved checkout changed".into());
         }
-        let git = work
-            .git
-            .ok_or("plain-directory checkout is retained for manual inspection")?;
-        let repository =
-            Repository::discover(root.as_path())?.ok_or("missing source repository")?;
-        repository.remove_clean_detached(&git.commit.parse()?, &work.checkout, &git.git_dir)?;
-        if let Some(parent) = work.checkout.parent() {
-            let _ = std::fs::remove_dir(parent);
+        match (work.git, work.plain) {
+            (Some(git), None) => {
+                let repository =
+                    Repository::discover(root.as_path())?.ok_or("missing source repository")?;
+                repository.remove_clean_detached(
+                    &git.commit.parse()?,
+                    &work.checkout,
+                    &git.git_dir,
+                )?;
+                if let Some(parent) = work.checkout.parent() {
+                    let _ = std::fs::remove_dir(parent);
+                }
+            }
+            (None, Some(plain)) => plain.remove(&root, &work.checkout)?,
+            _ => return Err("checkout has no verified cleanup baseline".into()),
         }
         Ok(json!({"status":"removed", "checkout":work.checkout}))
     }
@@ -305,8 +391,8 @@ impl Coordination {
         }
         let root = WorkspaceRoot::new(workspace.root())?;
         let work: OwnedCheckout = load_record(&record_path(&root, scope, id, "checkout")?)?;
-        if work.git.is_none() {
-            return Err("plain-directory checkout is retained for manual inspection".into());
+        if work.git.is_some() == work.plain.is_some() {
+            return Err("checkout has no verified cleanup baseline".into());
         }
         Ok(work.checkout)
     }
@@ -316,6 +402,7 @@ impl Coordination {
         id: &AgentInstanceId,
         workspace: &Workspace,
         scope: &ExternalActions,
+        policy: PermissionPolicy,
     ) -> Option<Value> {
         let root = WorkspaceRoot::new(workspace.root()).ok()?;
         let work = SavedWork::load(&root, scope, id).ok()?;
@@ -333,7 +420,48 @@ impl Coordination {
             .map(|p| p.change_set.as_str());
         let mut details = work.details(change_set);
         details["publication_status"] = json!(action.map(|a| &a.status));
+        if let Some(action) = action.filter(|a| {
+            matches!(
+                a.status,
+                crate::journal::ExternalActionStatus::OutcomeUnknown
+                    | crate::journal::ExternalActionStatus::Failed
+            )
+        }) && let Some(publication) = &action.publication
+        {
+            let result = agentor_storage::ChangeSetId::new(&publication.change_set)
+                .map_err(|error| Box::new(error) as Box<dyn Error>)
+                .and_then(|id| {
+                    if authorize(policy).is_ok()
+                        && action.status == crate::journal::ExternalActionStatus::OutcomeUnknown
+                    {
+                        crate::isolated::recover_publication(&root, &id)?;
+                    }
+                    crate::project_data::recorded_publication(&root, &id)
+                });
+            details["publication_history"] = match result {
+                Ok(entries) if entries.is_empty() => {
+                    json!({"status":"not_recorded", "retry_safe":false})
+                }
+                Ok(entries) => json!({"status":"recorded", "change_set":publication.change_set,
+                    "paths":entries.iter().filter_map(|entry| entry.change.after().or_else(|| entry.change.before())).map(|revision| revision.path.as_str()).collect::<Vec<_>>(), "retry_safe":false}),
+                Err(_) => json!({"status":"unavailable", "retry_safe":false}),
+            };
+        }
         Some(details)
+    }
+
+    pub(crate) fn prepare_worker_publication(
+        &self,
+        id: &AgentInstanceId,
+        workspace: &Workspace,
+        policy: PermissionPolicy,
+        scope: &ExternalActions,
+    ) -> Result<crate::snapshot_preview::PreparedSnapshotTransfer> {
+        authorize(policy)?;
+        let root = WorkspaceRoot::new(workspace.root())?;
+        SavedWork::load(&root, scope, id)?
+            .snapshot
+            .prepare(workspace)
     }
 
     pub(crate) fn publish_worker(
@@ -343,6 +471,7 @@ impl Coordination {
         policy: PermissionPolicy,
         cancellation: &CancellationToken,
         scope: &ExternalActions,
+        transfer: crate::snapshot_preview::PreparedSnapshotTransfer,
     ) -> Result<Value> {
         authorize(policy)?;
         let mut agents = self.agents()?;
@@ -355,7 +484,6 @@ impl Coordination {
         }
         let root = WorkspaceRoot::new(workspace.root())?;
         let work = SavedWork::load(&root, scope, id)?;
-        let transfer = work.snapshot.prepare(workspace)?;
         let plan = IsolatedWorkItemRun::from_managed(
             root,
             scope,
@@ -486,6 +614,7 @@ struct SavedWork {
 struct OwnedCheckout {
     checkout: PathBuf,
     git: Option<GitCheckout>,
+    plain: Option<PlainCheckout>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]

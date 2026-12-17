@@ -342,10 +342,15 @@ impl IsolatedWorkItemRun {
         File::create_new(reservation_path(&local, &self.change_set))?.sync_all()?;
         #[cfg(unix)]
         File::open(&local)?.sync_all()?;
+        let receipts = receipt_directory(&local, &self.change_set);
+        fs::create_dir(&receipts)?;
+        #[cfg(unix)]
+        File::open(&local)?.sync_all()?;
         let result = self.transfer.publish_with_workspace_history(
             workspace,
             || !cancellation.is_cancelled(),
             history.recording(&self.change_set),
+            &receipts,
         );
         match &result {
             Ok(_) => attempt.finish_turn(ExternalActionStatus::Completed),
@@ -460,6 +465,42 @@ fn require_no_intent(
     Ok(())
 }
 
+fn receipt_directory(local: &Path, id: &ChangeSetId) -> PathBuf {
+    local.join(format!("{}.receipts", id.as_str()))
+}
+
+pub(crate) fn recover_publication(
+    root: &WorkspaceRoot,
+    id: &ChangeSetId,
+) -> Result<(), Box<dyn Error>> {
+    if !id
+        .as_str()
+        .strip_prefix("work-item-")
+        .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        return Err("invalid work-item publication identity".into());
+    }
+    let local = local_path(root);
+    let _lock = publication_lock(&local)?;
+    if !crate::project_data::recorded_publication(root, id)?.is_empty() {
+        return Ok(());
+    }
+    let receipts = receipt_directory(&local, id);
+    match receipts.symlink_metadata() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        result => {
+            result?;
+        }
+    }
+    let mut services = SessionServices::default();
+    let _project = open_project(root, &mut services)?;
+    let mut history = services
+        .history
+        .ok_or("missing publication history")?
+        .open()?;
+    crate::snapshot_preview::history::recover_receipts(&receipts, history.recording(id))
+}
+
 fn reservation_path(local: &Path, id: &ChangeSetId) -> PathBuf {
     local.join(format!("{}.attempted", id.as_str()))
 }
@@ -478,7 +519,21 @@ fn check_paths<'a>(
     paths: impl Iterator<Item = &'a SnapshotPath>,
 ) -> Result<(), WorkItemRunError> {
     for path in paths {
-        let resolved = fs::canonicalize(root.as_path().join(path.as_path()));
+        let target = root.as_path().join(path.as_path());
+        if target.starts_with(local) {
+            return Err(WorkItemRunError::ProjectDataPath(path.clone()));
+        }
+        let resolved = fs::canonicalize(&target).or_else(|error| {
+            if error.kind() != io::ErrorKind::NotFound {
+                return Err(error);
+            }
+            let parent = target.parent().ok_or(error)?;
+            Ok(parent.canonicalize()?.join(
+                target
+                    .file_name()
+                    .ok_or_else(|| io::Error::other("missing publication filename"))?,
+            ))
+        });
         match resolved {
             Ok(resolved) if resolved.starts_with(local) => {
                 return Err(WorkItemRunError::ProjectDataPath(path.clone()));

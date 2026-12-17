@@ -17,6 +17,9 @@ stitch-pty = { version = "0.17", default-features = false }
 process-wrap = { version = "11.1.0", default-features = false, features = ["tokio1", "process-group", "kill-on-drop"] }
 rustix = { version = "1.1", features = ["process"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 dunce = "1"
 getrandom = "0.4"

@@ -37,7 +37,29 @@ pub(super) async fn invoke(
                 )) => {}
                 Err(error) => return Err(error.into()),
             }
-            owner.publish_worker(&id, workspace, policy, cancellation, scope)
+            use agentor_core::{PermissionAction, PermissionDecision};
+            let transfer = owner.prepare_worker_publication(&id, workspace, policy, scope)?;
+            for path in transfer.deletions() {
+                match policy.evaluate(PermissionAction::DeleteProject) {
+                    PermissionDecision::Allow => (),
+                    PermissionDecision::RequireConfirmation(_) => {
+                        permissions
+                            .ok_or("this host cannot approve publication deletions")?
+                            .confirm_file_deletion(
+                                workspace.root().to_owned(),
+                                workspace.root().join(path.as_path()),
+                                cancellation,
+                            )
+                            .await?;
+                    }
+                    _ => {
+                        return Err(
+                            "publication deletes a file but deletion is not permitted".into()
+                        );
+                    }
+                }
+            }
+            owner.publish_worker(&id, workspace, policy, cancellation, scope, transfer)
         }
         Request::Accept(id) => {
             let (scope, _) = journal.ok_or("acceptance requires a saved conversation")?;
@@ -51,7 +73,7 @@ pub(super) async fn invoke(
             let id = AgentInstanceId(id);
             let checkout = owner.cleanup_target(&id, workspace, policy, scope)?;
             permissions
-                .ok_or("this host cannot approve worktree removal")?
+                .ok_or("this host cannot approve checkout removal")?
                 .confirm_file_deletion(workspace.root().to_owned(), checkout.clone(), cancellation)
                 .await?;
             if cancellation.is_cancelled() {
@@ -105,7 +127,7 @@ pub(super) async fn invoke(
             let mut result = result_output(&id.0, output, journal)?;
             let owner = delegation.coordination()?;
             result["work"] = json!(owner.worker_work(&id).or_else(|| {
-                journal.and_then(|(scope, _)| owner.saved_worker(&id, workspace, scope))
+                journal.and_then(|(scope, _)| owner.saved_worker(&id, workspace, scope, policy))
             }));
             Ok(result)
         }

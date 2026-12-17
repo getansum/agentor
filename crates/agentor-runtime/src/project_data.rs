@@ -97,6 +97,21 @@ fn database_path(local: &Path, name: &str) -> io::Result<PathBuf> {
     Ok(local.join(format!("{name}.sqlite3")))
 }
 
+pub(crate) fn recorded_publication(
+    root: &WorkspaceRoot,
+    change_set: &agentor_storage::ChangeSetId,
+) -> Result<Vec<agentor_storage::RecordedFileChange>> {
+    let project = root.as_path().join(".agentor");
+    check_directory(&project)?;
+    let local = project.join("local");
+    check_directory(&local)?;
+    Ok(agentor_storage::FileHistoryStore::read_existing_change_set(
+        &database_path(&local, "history")?,
+        &HistoryWorkspaceId::new("project")?,
+        change_set,
+    )?)
+}
+
 fn memory_options(local: &Path) -> Result<MemoryOptions> {
     Ok(MemoryOptions {
         database: database_path(local, "memory")?,

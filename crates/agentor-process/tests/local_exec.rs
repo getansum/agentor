@@ -41,6 +41,7 @@ mod tests {
 
     async fn timeout_tests() -> Result {
         timeout(Duration::from_secs(25), async {
+            exit_without_descendants().await?;
             arguments_stdin_and_limits().await?;
             before_spawn_and_errors().await?;
             process_tree("cancel-tree", ExecTermination::Cancelled).await?;
@@ -87,6 +88,16 @@ mod tests {
             args.push(OsString::from_wide(&[b'x'.into(), 0xd800]));
         }
         args
+    }
+
+    async fn exit_without_descendants() -> Result {
+        // macOS can reject killpg when only the already-exited leader remains.
+        let outcome = exec(request("silent-exit")?, CancellationToken::new()).await?;
+        assert_eq!(outcome.termination, ExecTermination::Exited);
+        assert_eq!(outcome.status.and_then(|status| status.code()), Some(0));
+        assert!(outcome.stdout.bytes.is_empty() && outcome.stderr.bytes.is_empty());
+        assert!(outcome.stdout.reached_eof && outcome.stderr.reached_eof);
+        Ok(())
     }
 
     async fn arguments_stdin_and_limits() -> Result {
@@ -259,6 +270,7 @@ mod tests {
     fn fixture(mode: &OsStr, args: impl Iterator<Item = OsString>) -> Result {
         let args: Vec<_> = args.collect();
         match mode.to_str() {
+            Some("silent-exit") => {}
             Some("io") => {
                 assert_eq!(args, literal_args());
                 assert!(Path::new("working-dir").is_file());

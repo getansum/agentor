@@ -220,6 +220,44 @@ impl SnapshotBaseline {
         Ok(Self { root, initial })
     }
 
+    pub(crate) fn saved_initial(&self) -> FrozenSnapshot {
+        FrozenSnapshot::new(&self.initial, &self.initial)
+    }
+
+    pub(crate) fn restore(
+        root: WorkspaceRoot,
+        saved: FrozenSnapshot,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        use agentor_workspace::{SnapshotChange, SnapshotEntry};
+        if saved.0.is_empty()
+            || saved.0.len() > 64
+            || saved
+                .0
+                .iter()
+                .filter_map(|entry| entry.before.as_ref())
+                .map(Vec::len)
+                .sum::<usize>()
+                > MAX_SNAPSHOT_BYTES
+        {
+            return Err("invalid worker baseline size".into());
+        }
+        let initial = SnapshotPlan::new(
+            saved
+                .0
+                .into_iter()
+                .map(|entry| {
+                    Ok::<_, Box<dyn std::error::Error>>(SnapshotEntry {
+                        path: SnapshotPath::new(entry.path)?,
+                        change: entry
+                            .before
+                            .map_or(SnapshotChange::Delete, SnapshotChange::Contents),
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        )?;
+        Ok(Self { root, initial })
+    }
+
     pub(crate) fn freeze(&self) -> Result<FrozenSnapshot, SnapshotPreviewError> {
         let paths = self
             .initial
@@ -273,8 +311,8 @@ fn prepare_transfer(
             };
             PendingModification {
                 path: difference.path.clone(),
-                before: before.to_vec(),
-                after: after.to_vec(),
+                before: Some(before.to_vec()),
+                after: Some(after.to_vec()),
             }
         })
         .collect();
@@ -348,7 +386,7 @@ impl FrozenSnapshot {
                 .iter()
                 .map(|entry| {
                     let path = SnapshotPath::new(&entry.path)?;
-                    workspace.resolve(path.as_path())?;
+                    workspace.check_snapshot_path(&path)?;
                     let bytes = if after { &entry.after } else { &entry.before };
                     Ok(SnapshotEntry {
                         path,
@@ -360,12 +398,70 @@ impl FrozenSnapshot {
                 .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
             Ok(SnapshotPlan::new(entries)?)
         };
-        Ok(prepare_transfer(
-            &plan(false)?,
-            &plan(true)?,
+        let base = plan(false)?;
+        let proposed = plan(true)?;
+        let (current_root, current) = capture(
+            SnapshotTree::Current,
             workspace.root(),
-            SnapshotTransferMode::AutoMerge,
-        )?)
+            base.entries().iter().map(|entry| entry.path.clone()),
+        )?;
+        let mut edits = Vec::new();
+        let mut ordinary = Vec::new();
+        for ((base, proposed), current) in base
+            .entries()
+            .iter()
+            .zip(proposed.entries())
+            .zip(current.entries())
+        {
+            if base.change == proposed.change || proposed.change == current.change {
+                continue;
+            }
+            let bytes = |change: &SnapshotChange| match change {
+                SnapshotChange::Delete => None,
+                SnapshotChange::Contents(bytes) => Some(bytes.clone()),
+            };
+            if matches!(
+                (&base.change, &proposed.change),
+                (SnapshotChange::Contents(_), SnapshotChange::Contents(_))
+            ) {
+                ordinary.push((base.clone(), proposed.clone(), current.clone()));
+            } else {
+                if base.change != current.change {
+                    return Err(format!("publication conflict at {:?}", base.path.as_path()).into());
+                }
+                let before = bytes(&base.change);
+                let after = bytes(&proposed.change);
+                for version in before.iter().chain(after.iter()) {
+                    if std::str::from_utf8(version)?.contains('\0') {
+                        return Err("snapshot version contains NUL".into());
+                    }
+                }
+                edits.push(PendingModification {
+                    path: base.path.clone(),
+                    before,
+                    after,
+                });
+            }
+        }
+        let base = SnapshotPlan::new(ordinary.iter().map(|entry| entry.0.clone()))?;
+        let proposed = SnapshotPlan::new(ordinary.iter().map(|entry| entry.1.clone()))?;
+        let current = SnapshotPlan::new(ordinary.into_iter().map(|entry| entry.2))?;
+        for edit in preflight_auto_merge_transfer(&base, &proposed, &current)? {
+            let difference = edit.as_difference();
+            let SnapshotTransition::Modify { before, after } = difference.transition else {
+                unreachable!("auto merge prepares only modifications");
+            };
+            edits.push(PendingModification {
+                path: difference.path.clone(),
+                before: Some(before.to_vec()),
+                after: Some(after.to_vec()),
+            });
+        }
+        edits.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(PreparedSnapshotTransfer {
+            current_root,
+            edits,
+        })
     }
 }
 
@@ -378,8 +474,8 @@ pub struct PreparedSnapshotTransfer {
 
 struct PendingModification {
     path: SnapshotPath,
-    before: Vec<u8>,
-    after: Vec<u8>,
+    before: Option<Vec<u8>>,
+    after: Option<Vec<u8>>,
 }
 
 impl PreparedSnapshotTransfer {
@@ -391,7 +487,12 @@ impl PreparedSnapshotTransfer {
     pub(crate) fn oversized_revisions(&self, limit: usize) -> Option<&SnapshotPath> {
         self.edits
             .iter()
-            .find(|edit| edit.before.len() > limit || edit.after.len() > limit)
+            .find(|edit| {
+                edit.before
+                    .iter()
+                    .chain(edit.after.iter())
+                    .any(|version| version.len() > limit)
+            })
             .map(|edit| &edit.path)
     }
 
@@ -404,8 +505,11 @@ impl PreparedSnapshotTransfer {
             self.paths().cloned(),
         )?;
         for (entry, edit) in current.entries().iter().zip(&self.edits) {
-            if !matches!(&entry.change, agentor_workspace::SnapshotChange::Contents(bytes) if *bytes == edit.before)
-            {
+            let bytes = match &entry.change {
+                agentor_workspace::SnapshotChange::Contents(bytes) => Some(bytes),
+                agentor_workspace::SnapshotChange::Delete => None,
+            };
+            if bytes != edit.before.as_ref() {
                 return Err(SnapshotApplyError::DestinationChanged {
                     path: edit.path.clone(),
                 });
@@ -418,7 +522,7 @@ impl PreparedSnapshotTransfer {
     /// reread the proposed tree. Rechecks destination versions and returns a
     /// confirmed prefix on failure as in [`apply`]. Consumes the prepared transfer.
     pub fn publish(self) -> Result<Vec<SnapshotPath>, SnapshotApplyError> {
-        self.publish_changes(None, || true)?.into_result()
+        publish(&self.current_root, &self.differences())?.into_result()
     }
 
     /// Publishes the captured versions and records the confirmed prefix as one
@@ -430,7 +534,7 @@ impl PreparedSnapshotTransfer {
         self,
         recording: crate::tools::HistoryRecording<'_>,
     ) -> Result<history::SnapshotApplyWithHistory, history::SnapshotApplyWithHistoryError> {
-        history::record_publication(self.publish_changes(None, || true), recording)
+        history::record_publication(publish(&self.current_root, &self.differences()), recording)
     }
 
     pub(crate) fn publish_with_workspace_history(
@@ -438,31 +542,43 @@ impl PreparedSnapshotTransfer {
         workspace: &Workspace,
         proceed: impl FnMut() -> bool,
         recording: crate::tools::HistoryRecording<'_>,
+        receipts: &Path,
     ) -> Result<history::SnapshotApplyWithHistory, history::SnapshotApplyWithHistoryError> {
-        history::record_publication(self.publish_changes(Some(workspace), proceed), recording)
+        let mut sequence = 0;
+        let result = publish_managed(
+            &self.current_root,
+            workspace,
+            &self.differences(),
+            proceed,
+            |edit| {
+                history::save_receipt(receipts, sequence, edit)?;
+                sequence += 1;
+                Ok(())
+            },
+        );
+        history::record_publication(result, recording)
     }
 
-    fn publish_changes(
-        &self,
-        workspace: Option<&Workspace>,
-        proceed: impl FnMut() -> bool,
-    ) -> Result<Publication, SnapshotApplyError> {
-        let pending: Vec<_> = self
-            .edits
+    pub(crate) fn deletions(&self) -> impl Iterator<Item = &SnapshotPath> {
+        self.edits
+            .iter()
+            .filter(|edit| edit.after.is_none())
+            .map(|edit| &edit.path)
+    }
+
+    fn differences(&self) -> Vec<SnapshotDifference<'_>> {
+        self.edits
             .iter()
             .map(|edit| SnapshotDifference {
                 path: &edit.path,
-                transition: SnapshotTransition::Modify {
-                    before: &edit.before,
-                    after: &edit.after,
+                transition: match (edit.before.as_deref(), edit.after.as_deref()) {
+                    (Some(before), Some(after)) => SnapshotTransition::Modify { before, after },
+                    (None, Some(after)) => SnapshotTransition::Create { after },
+                    (Some(before), None) => SnapshotTransition::Delete { before },
+                    (None, None) => unreachable!("empty transition"),
                 },
             })
-            .collect();
-        if let Some(workspace) = workspace {
-            publish_in(&self.current_root, workspace, &pending, proceed)
-        } else {
-            publish(&self.current_root, &pending)
-        }
+            .collect()
     }
 }
 
@@ -490,9 +606,15 @@ pub fn apply(
         .into_result()
 }
 
+enum PublishedEdit {
+    Modified(ConfirmedEdit),
+    Created(SnapshotPath, Vec<u8>),
+    Deleted(SnapshotPath, Vec<u8>),
+}
+
 struct Publication {
     paths: Vec<SnapshotPath>,
-    edits: Vec<ConfirmedEdit>,
+    edits: Vec<PublishedEdit>,
     stopped: Option<(SnapshotPath, SnapshotPublicationError)>,
 }
 
@@ -645,9 +767,76 @@ fn publish_in(
         .collect();
     Ok(Publication {
         paths,
-        edits,
+        edits: edits.into_iter().map(PublishedEdit::Modified).collect(),
         stopped,
     })
+}
+
+fn publish_managed(
+    root: &WorkspaceRoot,
+    workspace: &Workspace,
+    pending: &[SnapshotDifference<'_>],
+    mut proceed: impl FnMut() -> bool,
+    mut receipt: impl FnMut(SnapshotDifference<'_>) -> io::Result<()>,
+) -> Result<Publication, SnapshotApplyError> {
+    if workspace.root() != root.as_path() {
+        return Err(SnapshotApplyError::CurrentRootChanged);
+    }
+    workspace
+        .check_snapshot_target_aliases(pending)
+        .map_err(SnapshotApplyError::from_preflight)?;
+    let mut publication = Publication {
+        paths: Vec::new(),
+        edits: Vec::new(),
+        stopped: None,
+    };
+    for &change in pending {
+        let path = change.path;
+        let result = if !proceed() {
+            Err(SnapshotPublicationError::Cancelled)
+        } else {
+            match change.transition {
+                SnapshotTransition::Modify { .. } => workspace
+                    .publish_snapshot_modify(change, MAX_SNAPSHOT_BYTES)
+                    .map(PublishedEdit::Modified),
+                SnapshotTransition::Create { after } => std::str::from_utf8(after)
+                    .map_err(|error| {
+                        SnapshotPublicationError::InvalidText(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            error,
+                        ))
+                    })
+                    .and_then(|text| {
+                        workspace
+                            .publish_snapshot_create(path, text)
+                            .map_err(Into::into)
+                    })
+                    .map(|()| PublishedEdit::Created(path.clone(), after.to_vec())),
+                SnapshotTransition::Delete { before } => workspace
+                    .publish_snapshot_delete(path, before, MAX_SNAPSHOT_BYTES)
+                    .map(|()| PublishedEdit::Deleted(path.clone(), before.to_vec()))
+                    .map_err(Into::into),
+            }
+        };
+        match result {
+            Ok(edit) => {
+                publication.paths.push(path.clone());
+                publication.edits.push(edit);
+                if let Err(error) = receipt(change) {
+                    publication.stopped = Some((
+                        path.clone(),
+                        agentor_tools::MutationError::from(error).into(),
+                    ));
+                    break;
+                }
+            }
+            Err(error) => {
+                publication.stopped = Some((path.clone(), error));
+                break;
+            }
+        }
+    }
+    Ok(publication)
 }
 
 fn capture(
