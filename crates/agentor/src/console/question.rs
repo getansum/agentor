@@ -36,35 +36,53 @@ fn read_answer(
         options: &labels,
         multiple: question.multiple,
     };
-    let mut renderer = TerminalRenderer::new(&mut *output);
-    if input.status().is_some() {
-        renderer.render(TerminalEvent::Result(&format!(
-            "── ? Question #{} ──",
-            question.id.0
-        )))?;
-    }
-    let tui = input.status().is_some();
-    renderer.question_body(if tui {
-        TerminalQuestion {
-            options: &[],
-            ..display
-        }
+    let status = input.status();
+    let prompt = if let Some(status) = &status {
+        output.flush()?;
+        status.begin_question(display)?;
+        "  Answer › ".to_owned()
     } else {
-        display
-    })?;
-    let prompt = if input.status().is_some() {
-        let hint = match (labels.is_empty(), question.multiple) {
-            (true, _) => "Type a reply",
-            (false, true) => "↑↓ select · Enter confirm · numbers (1,2) or text",
-            _ => "↑↓ select · Enter confirm · number or text",
-        };
-        renderer.render(TerminalEvent::Result(&format!(
-            "{hint} · Empty Enter to skip"
-        )))?;
-        format!("Answer #{} > ", question.id.0)
-    } else {
+        TerminalRenderer::new(&mut *output).question_body(display)?;
         display.prompt()
     };
+    let result = prompt_answer(question, input, output, interruptible, deferred, &prompt);
+    if let Some(status) = status {
+        let label = result
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .map(|(_, answer)| answer_label(question, answer));
+        status.end_question(label.as_deref())?;
+    }
+    result
+}
+
+fn answer_label(question: &Question, answer: &QuestionAnswer) -> String {
+    match answer {
+        QuestionAnswer::Text(text) => text.clone(),
+        QuestionAnswer::Skipped => "Skipped".into(),
+        QuestionAnswer::Selected(ids) => ids
+            .iter()
+            .map(|id| {
+                question
+                    .options
+                    .iter()
+                    .find(|o| &o.id == id)
+                    .map_or(id.as_str(), |o| o.label.as_str())
+            })
+            .collect::<Vec<_>>()
+            .join(" · "),
+    }
+}
+
+fn prompt_answer(
+    question: &Question,
+    input: &mut impl PromptInput,
+    output: &mut impl Write,
+    interruptible: bool,
+    deferred: Option<&agentor_runtime::PendingInput>,
+    prompt: &str,
+) -> io::Result<Option<(String, QuestionAnswer)>> {
     loop {
         if let Some(queue) = deferred {
             let queue = queue.clone();
@@ -73,10 +91,10 @@ fn read_answer(
                 queue.question().is_some_and(|q| q.id == id)
             }));
         }
-        if tui {
+        if input.status().is_some() {
             input.answer_choices(question.options.iter().map(|o| o.label.clone()).collect());
         }
-        let line = match super::read_prompt(input, output, &prompt, false)? {
+        let line = match super::read_prompt(input, output, prompt, false)? {
             PromptLine::Submitted(line) => line,
             PromptLine::Interrupted if interruptible => return Ok(None),
             PromptLine::Interrupted => continue,
@@ -195,7 +213,9 @@ pub(super) fn open(
         }
     };
     let (route, label, q) = pending.swap_remove(index);
-    renderer.render(TerminalEvent::Result(&label))?;
+    if input.status().is_none() || label != "This conversation" {
+        renderer.render(TerminalEvent::Result(&label))?;
+    }
     let (text, answer) = if skip {
         (String::new(), QuestionAnswer::Skipped)
     } else {
@@ -238,6 +258,7 @@ pub(super) fn open(
     };
     match result {
         Err(error) => renderer.render(TerminalEvent::Error(&error)),
+        Ok(()) if input.status().is_some() && !skip => Ok(()),
         Ok(()) => renderer.render(TerminalEvent::Result(if skipped {
             "Question skipped."
         } else {
@@ -245,4 +266,33 @@ pub(super) fn open(
         })),
     }?;
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agentor_protocol::{QuestionId, QuestionOption};
+
+    #[test]
+    fn transcript_uses_labels_in_answer_order_and_preserves_free_text() {
+        let question = Question {
+            id: QuestionId(4),
+            text: "What next?".into(),
+            multiple: true,
+            options: vec![
+                QuestionOption {
+                    id: "check".into(),
+                    label: "Проверить".into(),
+                },
+                QuestionOption {
+                    id: "save".into(),
+                    label: "Сохранить".into(),
+                },
+            ],
+        };
+        let answer = parse_answer(&question, "2,1").unwrap();
+        assert_eq!(answer_label(&question, &answer), "Сохранить · Проверить");
+        let answer = parse_answer(&question, "Свой ответ").unwrap();
+        assert_eq!(answer_label(&question, &answer), "Свой ответ");
+    }
 }

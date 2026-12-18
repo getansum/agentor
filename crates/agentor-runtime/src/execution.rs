@@ -132,6 +132,9 @@ where
 {
     fn before_model(&mut self, session: &mut Session) -> Result<(), SessionError> {
         let unread = self.dispatcher.unread().map_err(io::Error::other)?;
+        self.dispatcher
+            .observe_dependencies(unread)
+            .map_err(io::Error::other)?;
         session.set_unread_messages(unread);
         let (open, submitted) = self
             .dispatcher
@@ -197,6 +200,7 @@ where
 
     fn waits_for_cleanup(&self, call: &ToolCall) -> bool {
         matches!(call.name.as_str(), "exec" | "shell")
+            || agentor_tools::builtin::git::handles(&call.name)
     }
 
     fn can_batch(&self, call: &ToolCall) -> bool {
@@ -218,10 +222,12 @@ where
     async fn invoke_batch(&mut self, calls: &[ToolCall]) -> io::Result<Vec<ToolOutcome>> {
         let span = tracing::Span::current();
         let tasks = calls.iter().map(|call| {
+            let operation = self.dispatcher.supervisor.tool(call);
             let mut dispatcher = self.dispatcher.read_only_fork();
             let call = call.clone();
             let span = span.clone();
             tokio::task::spawn_blocking(move || {
+                let _operation = operation;
                 let span = tracing::info_span!(parent: &span, "tool", tool_call_id = call.id, tool = call.name);
                 span.in_scope(|| {
                     let started = std::time::Instant::now();
@@ -335,7 +341,10 @@ where
                 .err()
         });
         let (data, changed) = if let Some(error) = dependency_error {
-            (json!({"error": error}), None)
+            (
+                json!({"error": error, "code":"goal_dependencies", "recovery":{"hint":"Resolve completion dependencies before verifying again."}, "goal":session.goal().map(|g| g.snapshot())}),
+                None,
+            )
         } else {
             goal::tool::invoke(
                 session,
@@ -432,6 +441,17 @@ where
         let mut changes = None;
         let mut published = false;
         let mut updates = self.dispatcher.mcp_progress.subscribe();
+        let tracking = (!matches!(call.name.as_str(), "exec" | "shell"))
+            .then(|| self.dispatcher.supervisor.tool(call));
+        let events = matches!(call.name.as_str(), "process_wait" | "agent_wait")
+            .then(|| self.dispatcher.wait_events());
+        let wake = async {
+            match events {
+                Some(events) => events.next(self.input).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(wake);
         let result = {
             let operation = file_history::dispatch(
                 self.history.as_deref_mut(),
@@ -454,7 +474,11 @@ where
                 tokio::select! {
                     biased;
                     result=&mut operation=>break result,
-                    Ok(())=updates.changed(),if call.name.starts_with("mcp_")=>{(self.progress)(Progress::McpProgress(&updates.borrow_and_update()))?;}
+                    event=&mut wake=>break Ok(ToolOutput::Data(event)),
+                    Ok(())=updates.changed(),if call.name.starts_with("mcp_")=>{
+                        if let Some(op) = &tracking { op.activity(); }
+                        (self.progress)(Progress::McpProgress(&updates.borrow_and_update()))?;
+                    }
                 }
             }
         };
@@ -490,7 +514,8 @@ where
                         .and_then(|cause| cause.downcast_ref::<io::Error>())
                 });
                 tracing::warn!(event = "tool_failed", stage = "before_publication", io_kind = ?io_error.map(io::Error::kind), os_code = io_error.and_then(io::Error::raw_os_error));
-                json!({"error": error.to_string()})
+                agentor_tools::builtin::file_error(&call.name, error.as_ref())
+                    .unwrap_or_else(|| json!({"error": error.to_string()}))
             }
             Err(
                 ref error @ HistoryDispatchError::AfterPublication {

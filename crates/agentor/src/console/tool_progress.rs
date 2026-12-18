@@ -104,6 +104,9 @@ impl ToolProgress {
         state: &str,
     ) -> io::Result<()> {
         for tool in self.active.drain(..) {
+            if tool.name == "question" && state == "waiting for answer" {
+                continue;
+            }
             renderer.render(TerminalEvent::Result(&format!(
                 "• {} · {state}",
                 tool.label
@@ -146,7 +149,9 @@ impl ToolProgress {
                 status.activity(TerminalState::RunningTool, Some(detail))
             }
             (Update::McpProgress(detail), None) => renderer.render(TerminalEvent::Result(&detail)),
-            (Update::Steering(text), Some(status)) => status.restore_prompt(&text),
+            (Update::Steering(text), Some(status)) => {
+                super::pending_input::show_delivery(status, &text)
+            }
             (Update::Steering(text), None) => {
                 renderer.render(TerminalEvent::Result(&format!("You › {text}")))
             }

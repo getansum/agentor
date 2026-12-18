@@ -122,6 +122,9 @@ fn command_help(command: &str) -> Option<String> {
             "Run without opening the terminal client. The default output is text.\nExample: agentor run --format json \"Check the build\""
         }
         "run resume" => "Continue a saved turn after answering or skipping its question.",
+        "snapshot recover" => {
+            "Use the original history and version databases, workspace ID and destination. Record confirmed changes for Undo without replaying writes. Unknown outcomes require manual review and return a nonzero exit code."
+        }
         "workspace" => "Read or record trust for the current working tree.",
         "mcp" => {
             "Add or remove a project server by default. Use --global for all projects or --local for this machine's project settings. Use auth to sign in with OAuth."

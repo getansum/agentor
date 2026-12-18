@@ -1,6 +1,6 @@
 use std::{error::Error, io};
 
-use agentor_git::{CommitOid, GitError, Repository};
+use agentor_git::{CancellationToken, GitError, GitRead, Repository};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -58,22 +58,18 @@ pub fn handles(name: &str) -> bool {
 
 /// Read Git data from a repository opened by the host after authorizing Git use.
 pub async fn invoke<E>(
-    open_repository: impl FnOnce() -> Result<Repository, E> + Send + 'static,
+    open_repository: impl FnOnce(&CancellationToken) -> Result<Repository, E> + Send + 'static,
     name: &str,
     args: Value,
+    cancellation: &CancellationToken,
 ) -> Result<Value, Box<dyn Error>>
 where
     E: From<GitError> + Error + Send + 'static,
 {
-    enum Read {
-        Status,
-        Diff(bool),
-        Log(u32),
-        Show(CommitOid),
-        Worktrees,
-    }
     let read = match name {
-        "git_diff" => Read::Diff(super::decode::<Diff>(args)?.staged),
+        "git_diff" => GitRead::Diff {
+            staged: super::decode::<Diff>(args)?.staged,
+        },
         "git_log" => {
             let count = super::decode::<Log>(args)?.count;
             if !(1..=100).contains(&count) {
@@ -83,30 +79,64 @@ where
                 )
                 .into());
             }
-            Read::Log(count)
+            GitRead::Log { count }
         }
-        "git_show" => Read::Show(super::decode::<Show>(args)?.commit.parse()?),
+        "git_show" => GitRead::Show(super::decode::<Show>(args)?.commit.parse()?),
         "git_status" | "git_worktrees" => {
             let _: Empty = super::decode(args)?;
             if name == "git_status" {
-                Read::Status
+                GitRead::Status
             } else {
-                Read::Worktrees
+                GitRead::Worktrees
             }
         }
         _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown tool").into()),
     };
+    // Await the worker through cancellation so the host observes process cleanup.
+    // An unexpected drop of the tool future also signals the worker.
+    let stop = cancellation.child_token();
+    let _guard = stop.clone().drop_guard();
     let bytes = tokio::task::spawn_blocking(move || -> Result<_, E> {
-        let repository = open_repository()?;
-        let limit = 64 * 1024;
-        Ok(match read {
-            Read::Status => repository.status_text(limit)?,
-            Read::Diff(staged) => repository.diff_text(staged, limit)?,
-            Read::Log(count) => repository.log_text(count, limit)?,
-            Read::Show(commit) => repository.show_text(&commit, limit)?,
-            Read::Worktrees => repository.worktrees_text(limit)?,
-        })
+        let repository = open_repository(&stop)?;
+        Ok(repository.read_text(read, 64 * 1024, &stop)?)
     })
     .await??;
     Ok(json!({"text":String::from_utf8_lossy(&bytes)}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn git_cancellation_waits_for_discovery_cleanup() -> Result<(), Box<dyn Error>> {
+        let token = CancellationToken::new();
+        let (started, ready) = oneshot::channel();
+        let (cleaned, mut cleanup) = oneshot::channel();
+        let worker = invoke(
+            move |stop| {
+                let _ = started.send(());
+                let cancelled = tokio::runtime::Handle::current().block_on(async {
+                    tokio::time::timeout(Duration::from_secs(5), stop.cancelled()).await
+                });
+                let _ = cleaned.send(cancelled.is_ok());
+                Err(GitError::NoWorkTree {
+                    directory: "fixture".into(),
+                })
+            },
+            "git_status",
+            json!({}),
+            &token,
+        );
+        let (result, _) = tokio::join!(worker, async {
+            if ready.await.is_ok() {
+                token.cancel();
+            }
+        });
+        assert!(result.is_err());
+        assert!(cleanup.try_recv()?);
+        Ok(())
+    }
 }

@@ -11,11 +11,11 @@ pub(super) fn definitions() -> [Value; 2] {
     let strings = json!({"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"},"minItems":1}]});
     let context = json!({"type":"integer","minimum":0});
     [
-        json!({"name":Tool::Glob.name(), "description":"Find project files by path pattern.", "parameters":{
+        json!({"name":Tool::Glob.name(), "description":"Find files: *.rs or Cargo.toml at any depth; ./*.rs only in directory. Paths relative to directory.", "parameters":{
             "type":"object", "required":["pattern"], "additionalProperties":false,
             "properties":{"pattern":{"type":"string"}, "directory":{"type":"string"}}
         }}),
-        json!({"name":Tool::Grep.name(), "description":"Ripgrep: OR patterns, directory-relative globs (**/*.rs), default content. Count matching lines per file. Resume at next_offset.", "parameters":{
+        json!({"name":Tool::Grep.name(), "description":"Ripgrep: OR patterns, include/exclude *.rs at any depth, ./*.rs only in directory, default content. Count matching lines per file. Resume at next_offset.", "parameters":{
             "type":"object", "required":["pattern"], "additionalProperties":false,
             "properties":{"pattern":strings, "literal":{"type":"boolean"}, "include":strings,"exclude":strings,
                 "mode":{"type":"string","enum":["content","files","count","files_without_match"]},

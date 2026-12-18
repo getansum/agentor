@@ -31,7 +31,7 @@ use serde_json::{Map, Value, json};
 use crate::Workspace;
 
 pub use catalog::{Access, Catalog, Tool};
-pub use files::{FileMutation, Versions};
+pub use files::{FileMutation, Versions, file_error};
 pub use question::{ParseAnswerError, QuestionRequest, parse_answer};
 
 /// Edit syntax advertised to the model and conflict handling for checked edits.

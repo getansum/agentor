@@ -31,6 +31,7 @@ pub struct Team {
     goal: String,
     coordinator: AgentInstanceId,
     state: Mutex<State>,
+    changed: tokio::sync::watch::Sender<()>,
     save: Option<Box<SaveTeam>>,
     current_goal: Option<Box<ReadGoal>>,
 }
@@ -84,6 +85,7 @@ impl Team {
                 notes: BTreeMap::new(),
             }),
             save: None,
+            changed: Default::default(),
             current_goal: None,
         }
     }
@@ -108,6 +110,7 @@ impl Team {
             goal: snapshot.goal,
             coordinator: snapshot.coordinator,
             state: Mutex::new(snapshot.state),
+            changed: Default::default(),
             save: Some(Box::new(save)),
             current_goal: None,
         }
@@ -140,15 +143,24 @@ impl Team {
         change: impl FnOnce(&mut State) -> Result<T, TeamError>,
     ) -> Result<T, TeamError> {
         let mut state = self.state()?;
-        if let Some(save) = &self.save {
+        let result = if let Some(save) = &self.save {
             let mut next = self.capture(&state);
             let result = change(&mut next.state)?;
             save(&next)?;
             *state = next.state;
-            Ok(result)
+            result
         } else {
-            change(&mut state)
-        }
+            change(&mut state)?
+        };
+        drop(state);
+        self.changed.send_replace(());
+        Ok(result)
+    }
+
+    /// Coalesced notification after a successful mutation. Subscribe before
+    /// reading the board/inbox; always recheck the member's own state on wake.
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<()> {
+        self.changed.subscribe()
     }
 
     pub fn id(&self) -> &TeamId {

@@ -10,7 +10,8 @@ use agentor_core::{
     CommandRule, ConfirmationReason, DenialReason, PermissionAction, PermissionDecision,
     PermissionPolicy,
 };
-use agentor_process::{ExecRequest, OutputMirror, exec_with_output};
+use agentor_process::{ExecRequest, OutputMirror};
+pub(crate) mod watchdog;
 use thiserror::Error;
 
 use crate::{
@@ -23,6 +24,51 @@ pub use crate::journal::{ExternalActionError, ExternalActionKind};
 pub use agentor_process::{CancellationToken, ExecOutcome, ExecTermination, LocalExecError};
 
 const OUTPUT_LIMIT: usize = 64 * 1024;
+
+/// Model-visible state shared by status queries and turn notifications. Never
+/// include commands or output in the automatic projection.
+pub(crate) fn process_summary(
+    id: usize,
+    snapshot: &agentor_tasks::TaskSnapshot<serde_json::Value, serde_json::Value>,
+) -> serde_json::Value {
+    use agentor_tasks::{TaskOutcome, TaskStatus};
+    use serde_json::json;
+
+    let elapsed = snapshot
+        .finished_at
+        .unwrap_or_else(std::time::SystemTime::now)
+        .duration_since(snapshot.started_at.unwrap_or(snapshot.queued_at))
+        .unwrap_or_default();
+    let status = match snapshot.status {
+        TaskStatus::Queued => "queued",
+        TaskStatus::Running => "running",
+        TaskStatus::Cancelling => "cancelling",
+        TaskStatus::Completed => "completed",
+        TaskStatus::Failed => "failed",
+        TaskStatus::Cancelled => "cancelled",
+        TaskStatus::Interrupted => "interrupted",
+    };
+    let mut summary = json!({"id":id,"status":status,"elapsed_ms":elapsed.as_millis()});
+    if let Some(TaskOutcome::Completed(data) | TaskOutcome::Failed(data)) =
+        snapshot.outcome.as_deref()
+    {
+        for key in [
+            "status",
+            "success",
+            "exit_code",
+            "elapsed_ms",
+            "timeout_reason",
+        ] {
+            if let Some(value) = data.get(key) {
+                summary[key] = value.clone();
+            }
+        }
+        if let Some(attempt) = data["diagnostics"]["attempt_id"].as_u64() {
+            summary["attempt_id"] = json!(attempt);
+        }
+    }
+    summary
+}
 
 #[path = "process/diagnostics.rs"]
 mod diagnostics;
@@ -58,14 +104,21 @@ pub struct UnsupportedShell;
 /// An executable and its ordered arguments, including the platform-specific
 /// options when constructed from an explicit shell and script.
 pub struct LocalCommand {
+    pub(crate) output: watchdog::Output,
     program: PathBuf,
     args: Vec<OsString>,
     kind: ExternalActionKind,
 }
 
 impl LocalCommand {
+    pub(crate) fn monitor(&mut self, test: bool) -> watchdog::Output {
+        self.output = watchdog::Output::new(test);
+        self.output.clone()
+    }
+
     pub fn direct(program: PathBuf, args: Vec<OsString>) -> Self {
         Self {
+            output: watchdog::Output::new(false),
             program,
             args,
             kind: ExternalActionKind::Exec,
@@ -89,6 +142,7 @@ impl LocalCommand {
         let mut args: Vec<_> = flags.iter().map(OsString::from).collect();
         args.push(script);
         Ok(Self {
+            output: watchdog::Output::new(false),
             program,
             args,
             kind: ExternalActionKind::Shell,
@@ -146,18 +200,20 @@ impl LocalCommand {
             PermissionDecision::Allow | PermissionDecision::RequireConfirmation(_) => {}
         }
 
-        Ok(exec_with_output(
-            ExecRequest {
-                program: self.program,
-                args: self.args,
-                current_dir: Some(root.to_owned()),
-                timeout: None,
-                output_limit: OUTPUT_LIMIT,
-            },
-            cancellation,
-            mirrors,
-        )
-        .await?)
+        Ok(self
+            .output
+            .run(
+                ExecRequest {
+                    program: self.program,
+                    args: self.args,
+                    current_dir: Some(root.to_owned()),
+                    timeout: None,
+                    output_limit: OUTPUT_LIMIT,
+                },
+                cancellation,
+                mirrors,
+            )
+            .await?)
     }
 }
 
@@ -204,6 +260,7 @@ pub(crate) async fn run_authorized_retained(
         return (command.run(cancellation, None).await, None);
     };
     let attempt_id = attempt.id();
+    let monitor = command.output();
     // Anonymous temporary files spool pipes without growing RAM, exposing a
     // project path, or leaving named files behind after interrupted execution.
     let (outcome, diagnostics) = match (tempfile::tempfile(), tempfile::tempfile()) {
@@ -268,7 +325,7 @@ pub(crate) async fn run_authorized_retained(
         ExternalActionStatus::from_exec,
     );
     let outcome = attempt
-        .finish(status)
+        .finish_command(status, monitor.reason())
         .map_err(|error| PermissionError::from(ProcessError::from(error)))
         .and(outcome);
     (outcome, Some(diagnostics))

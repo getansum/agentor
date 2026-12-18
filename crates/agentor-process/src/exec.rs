@@ -7,6 +7,75 @@ use tokio_util::sync::CancellationToken;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod local;
 
+/// Run a trusted, preconfigured command synchronously with null stdin and the same
+/// process-tree cleanup as [`exec`]. The caller controls executable lookup and environment.
+/// Returns `None` on stdout overflow (stopping the tree), retains only the stderr prefix,
+/// and reports cancellation as `Interrupted`. Incomplete stdout is never accepted.
+pub fn bounded_output(
+    command: std::process::Command,
+    stdout_limit: usize,
+    stderr_limit: usize,
+    cancellation: &CancellationToken,
+) -> io::Result<Option<std::process::Output>> {
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (command, stdout_limit, stderr_limit, cancellation);
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    {
+        // A synchronous caller may already be inside a Tokio runtime. Drive the
+        // pipes independently, including when the caller's blocking pool is full.
+        let stop = cancellation.child_token();
+        let result = std::thread::Builder::new()
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                let result = runtime.block_on(local::supervise(
+                    command.into(),
+                    stop,
+                    None,
+                    stdout_limit,
+                    stderr_limit,
+                    true,
+                    None,
+                ));
+                runtime.shutdown_background();
+                result.map_err(|error| match error {
+                    LocalExecError::Spawn(source)
+                    | LocalExecError::Stdout(source)
+                    | LocalExecError::Stderr(source)
+                    | LocalExecError::Terminate(source)
+                    | LocalExecError::Wait(source) => source,
+                    LocalExecError::CleanupTimeout => io::ErrorKind::TimedOut.into(),
+                    other => io::Error::other(other),
+                })
+            })?
+            .join()
+            .map_err(|_| io::Error::other("process supervisor panicked"))??;
+        if result.stdout.truncated {
+            return Ok(None);
+        }
+        if result.termination == ExecTermination::Cancelled {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        if !result.stdout.reached_eof || !result.stderr.reached_eof {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "process pipes remained open",
+            ));
+        }
+        Ok(Some(std::process::Output {
+            status: result
+                .status
+                .ok_or_else(|| io::Error::other("missing process status"))?,
+            stdout: result.stdout.bytes,
+            stderr: result.stderr.bytes,
+        }))
+    }
+}
+
 /// Параметры одного прямого запуска.
 #[derive(Debug, Clone)]
 pub struct ExecRequest {

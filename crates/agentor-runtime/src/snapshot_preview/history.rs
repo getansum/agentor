@@ -1,13 +1,20 @@
 use std::path::Path;
 
-use agentor_storage::{
-    ChangeSetId, FileChange, FileHistoryError, FileRevision, FileVersionError, HistoryPath,
-};
+use agentor_storage::{ChangeSetId, FileHistoryError, FileVersionError};
 use agentor_workspace::SnapshotPath;
 use thiserror::Error;
 
-use super::{Publication, SnapshotApplyError, SnapshotTransferMode, TransferSnapshots};
+use super::{
+    PreparedSnapshotTransfer, SnapshotApplyError, SnapshotTransferMode, TransferSnapshots, receipts,
+};
 use crate::{application::HistoryOptions, tools::HistoryRecording};
+
+#[derive(Debug)]
+pub struct RecoveredPublication {
+    pub change_set: ChangeSetId,
+    pub confirmed: Vec<SnapshotPath>,
+    pub unknown_paths: Vec<SnapshotPath>,
+}
 
 #[derive(Debug)]
 pub struct SnapshotApplyWithHistory {
@@ -150,13 +157,10 @@ pub enum SnapshotHistoryError {
 /// Applies the same authorized transfer as [`super::apply`] and records one
 /// change set for only the confirmed modifications, in publication order.
 /// The caller supplies a fresh change set ID and the workspace ID for `current`.
-/// No confirmation means neither store is written.
+/// All versions and receipt metadata are staged before the first destination write.
 ///
-/// File publication, version storage, and journal append are separate. The
-/// journal is appended atomically after all its versions have been saved.
-/// Failure can leave files and unreferenced version blobs in place. Reapplying
-/// uses fresh snapshots and will not retroactively journal already applied
-/// changes. Serialize calls if journal order must match publication order.
+/// On interruption use [`crate::file_history::FileHistory::recover_snapshot_publications`]
+/// with the original stores. Recovery never retries a destination write.
 pub fn apply_with_history(
     base: &Path,
     proposed: &Path,
@@ -180,60 +184,39 @@ pub(super) fn publish(
     mode: SnapshotTransferMode,
     recording: HistoryRecording<'_>,
 ) -> Result<SnapshotApplyWithHistory, SnapshotApplyWithHistoryError> {
-    record_publication(snapshots.publish(mode), recording)
-}
-
-pub(super) fn record_publication(
-    publication: Result<Publication, SnapshotApplyError>,
-    recording: HistoryRecording<'_>,
-) -> Result<SnapshotApplyWithHistory, SnapshotApplyWithHistoryError> {
-    let mut publication = publication.map_err(|source| SnapshotApplyWithHistoryError::Apply {
+    let prepare = || -> Result<_, SnapshotApplyError> {
+        let pending = snapshots.pending(mode)?;
+        super::prepare_modifications(snapshots.current_root.clone(), &pending.differences())
+    };
+    let plan = prepare().map_err(|source| SnapshotApplyWithHistoryError::Apply {
         source,
         recorded_change_set: None,
     })?;
-    let change_set = recording.change_set;
-    let history_result = record(recording, std::mem::take(&mut publication.edits));
-    let publication = publication.into_result();
-    let recorded_change_set = match history_result {
-        Ok(recorded) => recorded,
-        Err(source) => {
-            return Err(SnapshotApplyWithHistoryError::History {
-                change_set: change_set.clone(),
-                publication,
-                source: Box::new(source),
-            });
-        }
-    };
-    match (publication, recorded_change_set) {
-        (Ok(confirmed), recorded_change_set) => Ok(SnapshotApplyWithHistory {
-            confirmed,
-            recorded_change_set,
-        }),
-        (Err(source), recorded_change_set) => Err(SnapshotApplyWithHistoryError::Apply {
-            source,
-            recorded_change_set,
-        }),
-    }
+    publish_prepared(plan, recording)
 }
 
-fn record(
+pub(super) fn publish_prepared(
+    plan: PreparedSnapshotTransfer,
     recording: HistoryRecording<'_>,
-    edits: Vec<agentor_tools::ConfirmedEdit>,
-) -> Result<Option<ChangeSetId>, SnapshotHistoryError> {
-    let receipts = edits
-        .into_iter()
-        .map(|edit| {
-            let (path, before, after) = edit.into_parts();
-            Receipt {
-                path,
-                before: Some(before.into_bytes()),
-                after: Some(after.into_bytes()),
-            }
-        })
-        .collect();
-    record_receipts(recording, receipts)
+) -> Result<SnapshotApplyWithHistory, SnapshotApplyWithHistoryError> {
+    use SnapshotApplyWithHistoryError as Error;
+    if plan.edits.is_empty() {
+        return Ok(SnapshotApplyWithHistory {
+            confirmed: Vec::new(),
+            recorded_change_set: None,
+        });
+    }
+    let workspace =
+        agentor_tools::Workspace::new(&plan.current_root).map_err(|error| Error::Apply {
+            source: SnapshotApplyError::OpenCurrent(error),
+            recorded_change_set: None,
+        })?;
+    let (directory, _lock) =
+        receipts::reserve(&plan.current_root, &recording).map_err(Error::Setup)?;
+    plan.publish_with_workspace_history(&workspace, || true, recording, &directory)
 }
 
+#[cfg(test)]
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Receipt {
     path: std::path::PathBuf,
@@ -271,58 +254,10 @@ fn save_receipt(
     Ok(())
 }
 
-fn record_receipts(
-    recording: HistoryRecording<'_>,
-    receipts: Vec<Receipt>,
-) -> Result<Option<ChangeSetId>, SnapshotHistoryError> {
-    if receipts.is_empty() {
-        return Ok(None);
-    }
-    let mut changes = Vec::with_capacity(receipts.len());
-    for Receipt {
-        path,
-        before,
-        after,
-    } in receipts
-    {
-        // Use the editor's relative path, with the same slash separators as tool history.
-        let parts = path
-            .iter()
-            .map(|part| part.to_str())
-            .collect::<Option<Vec<_>>>()
-            .ok_or(SnapshotHistoryError::NonUtf8Path)?;
-        let path = HistoryPath::new(parts.join("/")).map_err(SnapshotHistoryError::Path)?;
-        let mut revision = |bytes: &[u8]| -> Result<_, FileVersionError> {
-            Ok(FileRevision {
-                path: path.clone(),
-                version: recording.versions.put(bytes)?,
-            })
-        };
-        changes.push(match (before, after) {
-            (Some(before), Some(after)) => FileChange::Modified {
-                before: revision(&before)?,
-                after: revision(&after)?,
-            },
-            (None, Some(after)) => FileChange::Created {
-                after: revision(&after)?,
-            },
-            (Some(before), None) => FileChange::Deleted {
-                before: revision(&before)?,
-            },
-            (None, None) => unreachable!("empty edit"),
-        });
-    }
-    recording
-        .history
-        .record(recording.change_set, recording.workspace, &changes)
-        .map_err(SnapshotHistoryError::Journal)?;
-    Ok(Some(recording.change_set.clone()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agentor_storage::{FileHistoryStore, FileVersionStore, HistoryWorkspaceId};
+    use agentor_storage::{FileChange, FileHistoryStore, FileVersionStore, HistoryWorkspaceId};
     use agentor_workspace::{SnapshotDifference, SnapshotTransition};
 
     #[test]

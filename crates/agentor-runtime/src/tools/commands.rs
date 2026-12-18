@@ -29,7 +29,11 @@ pub(super) fn available(policy: PermissionPolicy) -> bool {
     )
 }
 
+const BACKGROUND_HINT: &str = "Background completions appear in turn context. Continue independent work; do not poll. When blocked, use process_wait with id and optionally also:[other pending ids]. On review_progress, inspect process_output and decide whether to wait, diagnose or stop.";
+
 pub(super) struct Processes {
+    pub(super) supervisor: crate::supervisor::Supervisor,
+    output: BTreeMap<usize, crate::process::watchdog::Output>,
     pub(super) tasks: ProcessRegistry,
     pub(super) registered: Option<Box<dyn Fn(ProcessTask, String) + Send + Sync>>,
     terminals: BTreeMap<usize, Arc<Terminal>>,
@@ -40,6 +44,8 @@ impl Default for Processes {
     fn default() -> Self {
         Self {
             registered: None,
+            supervisor: Default::default(),
+            output: BTreeMap::new(),
             tasks: Arc::new(TaskRegistry::new([(
                 TaskKind::Process,
                 const { std::num::NonZeroU16::new(4).unwrap() },
@@ -83,43 +89,54 @@ impl Processes {
                 )
             })
         };
+        let status_only = matches!(request, Process::Status(_));
         let task = lookup(id)?;
         if matches!(request, Process::Stop(_)) {
             return Ok(json!({"requested":task.cancel()}));
         }
-        let snapshot = task.snapshot();
-        if matches!(request, Process::Status(_)) {
-            return Ok(json!({"status":format!("{:?}",snapshot.status)}));
-        }
-        let waiting = matches!(request, Process::Wait(..));
-        let (id, result) = if let Process::Wait(_, also) = request {
+        let task = if let Process::Wait(_, also) = request {
             use futures_util::{StreamExt, stream::FuturesUnordered};
             let mut pending = FuturesUnordered::new();
             for dependency in std::iter::once(id).chain(also) {
                 let handle = lookup(dependency)?;
-                pending.push(async move { (dependency, Some(handle.wait().await)) });
+                pending.push(async move {
+                    handle.wait().await;
+                    handle
+                });
             }
             pending
                 .next()
                 .await
                 .ok_or_else(|| io::Error::other("missing dependency"))?
         } else {
-            (id, snapshot.outcome)
+            task
         };
-        let mut output = match result.as_deref() {
-            Some(TaskOutcome::Completed(outcome) | TaskOutcome::Failed(outcome)) => outcome.clone(),
-            Some(TaskOutcome::Cancelled) => json!({"status":"cancelled"}),
-            Some(TaskOutcome::Interrupted) => json!({"status":"interrupted"}),
-            None => {
-                let mut value = json!({"status":format!("{:?}",snapshot.status)});
-                if let Some(terminal) = self.terminals.get(&id) {
-                    value["terminal"] = terminal_output(terminal)?;
-                }
-                value
+        let id = task.id().0;
+        let snapshot = task.snapshot();
+        let mut output = crate::process::process_summary(id, &snapshot);
+        if snapshot.outcome.is_none() {
+            output["next"] = json!(BACKGROUND_HINT);
+            if let Some(live) = self.output.get(&id) {
+                output["progress"] = live.summary(!status_only);
             }
-        };
-        if waiting {
-            output["id"] = json!(id);
+        }
+        if status_only {
+            return Ok(output);
+        }
+        match snapshot.outcome.as_deref() {
+            Some(TaskOutcome::Completed(data) | TaskOutcome::Failed(data)) => {
+                if let Some(fields) = data.as_object() {
+                    for (key, value) in fields {
+                        output[key.as_str()] = value.clone();
+                    }
+                }
+            }
+            None => {
+                if let Some(terminal) = self.terminals.get(&id) {
+                    output["terminal"] = terminal_output(terminal)?;
+                }
+            }
+            _ => {}
         }
         Ok(output)
     }
@@ -159,7 +176,7 @@ impl Processes {
     ) -> Result<Value, Box<dyn Error>> {
         let name = call.name.as_str();
         let parsed = Command::parse(name, Value::Object(call.arguments.clone()))?;
-        let (command, background, pty, check, worker, invocation) = match &parsed {
+        let (mut command, background, pty, check, worker, invocation) = match &parsed {
             Command::Exec(args) => (
                 LocalCommand::direct(
                     args.program.clone(),
@@ -214,6 +231,8 @@ impl Processes {
         } else {
             CommandExecution::Foreground
         };
+        let test = crate::process::watchdog::is_test(&parsed);
+        let output = command.monitor(test);
         let kind = command.action_kind();
         let scope = self.external_actions.clone();
         let tool_call_id = call.id.clone();
@@ -241,6 +260,13 @@ impl Processes {
                 .transpose()
         };
         if background || pty {
+            self.output.retain(|id, _| {
+                self.tasks
+                    .get(TaskId(*id))
+                    .is_some_and(|t| t.snapshot().outcome.is_none())
+            });
+            let monitor = output.clone();
+            let supervisor = self.supervisor.clone();
             let label = process_label(call);
             let mut info = TaskInfo {
                 initiator: name.to_owned(),
@@ -256,26 +282,39 @@ impl Processes {
                 let terminal = match command.open_terminal().await {
                     Ok(terminal) => Arc::new(terminal),
                     Err(error) => {
-                        finish(attempt, ExternalActionStatus::Failed)?;
+                        finish(attempt, ExternalActionStatus::Failed, None)?;
                         return Err(error);
                     }
                 };
                 let running = Arc::clone(&terminal);
                 let (monitoring, started) = tokio::sync::oneshot::channel();
-                let task = self.tasks.spawn(info, |token| async move {
+                let task = self.tasks.spawn(info, move |token| async move {
                     // Publish the ID only after the task reaches Running. A
                     // queued cancellation would skip the terminal cleanup.
                     let _ = monitoring.send(());
-                    let outcome = running.run(token).await;
+                    let op = supervisor.start("terminal",None,attempt.as_ref().map(ExternalActionAttempt::id));
+                    op.attach(monitor.clone());
+                    let stop = token.child_token();
+                    let run = running.run_observed(stop.clone(), |bytes| monitor.observe(0, bytes));
+                    tokio::pin!(run);
+                    let outcome = tokio::select! {
+                        biased;
+                        result = &mut run => result,
+                        () = token.cancelled() => run.await,
+                        _ = monitor.deadline(), if test => {
+                            stop.cancel();
+                            run.await.map(|(reason,code)| (if reason == ExecTermination::Cancelled {ExecTermination::TimedOut} else {reason},code))
+                        }
+                    };
                     let status = outcome.as_ref().map_or(ExternalActionStatus::Failed, |&(termination, code)| {
                         ExternalActionStatus::from_termination(termination, code.map(i64::from), code == Some(0))
                     });
-                    if let Err(error) = finish(attempt, status) {
+                    if let Err(error) = finish(attempt, status, monitor.reason()) {
                         return failed(error);
                     }
                     match outcome {
                         Ok((termination, code)) => match terminal_output(&running) {
-                            Ok(output) => finished(json!({"status":termination_name(termination),"exit_code":code,"success":termination == ExecTermination::Exited && code == Some(0),"terminal":output})),
+                            Ok(output) => finished(monitor.annotate(json!({"status":termination_name(termination),"exit_code":code,"success":termination == ExecTermination::Exited && code == Some(0),"terminal":output}))),
                             Err(error) => failed(error),
                         },
                         Err(error) => failed(error),
@@ -293,16 +332,28 @@ impl Processes {
                         .is_some_and(|task| task.snapshot().outcome.is_none())
                 });
                 self.terminals.insert(task.id().0, terminal);
-                return Ok(json!({"status":"started","id":task.id().0,"pty":true}));
+                output.bind(task.id().0);
+                self.output.insert(task.id().0, output);
+                return Ok(
+                    json!({"status":"running","id":task.id().0,"pty":true,"next":BACKGROUND_HINT}),
+                );
             }
-            let task = self.tasks.spawn(info, |token| async move {
+            let task = self.tasks.spawn(info, move |token| async move {
                 let attempt = match begin() {
                     Ok(attempt) => attempt,
                     Err(error) => return failed(error),
                 };
+                let op = supervisor.start(
+                    if test { "test" } else { "process" },
+                    None,
+                    attempt.as_ref().map(ExternalActionAttempt::id),
+                );
+                op.attach(monitor.clone());
                 let (outcome, diagnostics) = run_authorized_retained(command, token, attempt).await;
                 match outcome {
-                    Ok(outcome) => finished(with_diagnostics(outcome_data(&outcome), diagnostics)),
+                    Ok(outcome) => finished(
+                        monitor.annotate(with_diagnostics(outcome_data(&outcome), diagnostics)),
+                    ),
                     Err(error) => TaskOutcome::Failed(with_diagnostics(
                         json!({"status":"failed","success":false,"error":error.to_string()}),
                         diagnostics,
@@ -312,9 +363,9 @@ impl Processes {
             if let Some(register) = &self.registered {
                 register(task.clone(), label);
             }
-            return Ok(
-                json!({"status":"queued","id":task.id().0,"next":"Continue independent work. When blocked use process_wait with id and optionally also:[other pending ids]."}),
-            );
+            output.bind(task.id().0);
+            self.output.insert(task.id().0, output);
+            return Ok(json!({"status":"queued","id":task.id().0,"next":BACKGROUND_HINT}));
         }
         let attempt = begin()?;
         let check_id = if named {
@@ -322,8 +373,14 @@ impl Processes {
         } else {
             None
         };
+        let op = self.supervisor.start(
+            if test { "test" } else { name },
+            None,
+            attempt.as_ref().map(ExternalActionAttempt::id),
+        );
+        op.attach(output.clone());
         let (outcome, diagnostics) = run_authorized_retained(command, cancellation, attempt).await;
-        let mut result = with_diagnostics(outcome_data(&outcome?), diagnostics);
+        let mut result = output.annotate(with_diagnostics(outcome_data(&outcome?), diagnostics));
         if let Some(id) = check_id {
             result["check_id"] = json!(id);
         }
@@ -397,9 +454,10 @@ fn finished(data: Value) -> TaskOutcome<Value, Value> {
 fn finish(
     attempt: Option<ExternalActionAttempt>,
     status: ExternalActionStatus,
+    reason: Option<&str>,
 ) -> Result<(), crate::journal::ExternalActionError> {
     if let Some(attempt) = attempt {
-        attempt.finish(status)?;
+        attempt.finish_command(status, reason)?;
     }
     Ok(())
 }
@@ -452,4 +510,44 @@ fn termination_name(termination: ExecTermination) -> &'static str {
 fn terminal_output(terminal: &Terminal) -> Result<Value, agentor_process::TerminalError> {
     let output = terminal.output()?;
     Ok(json!({"text":String::from_utf8_lossy(&output.bytes),"truncated":output.truncated}))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn process_background_status_output_and_wait_agree() {
+    let processes = Processes::default();
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let task = processes.tasks.spawn(
+        TaskInfo {
+            initiator: "exec".into(),
+            owner: TaskOwner::Session("model".into()),
+            parent: None,
+            workspace: Default::default(),
+            kind: TaskKind::Process,
+        },
+        |_| async move {
+            receive.await.unwrap();
+            finished(json!({"status":"exited","exit_code":1,"success":false,"stderr":"details"}))
+        },
+    );
+    let id = task.id().0;
+    for query in [Process::Status(id), Process::Output(id)] {
+        let live = processes.query(query).await.unwrap();
+        assert!(matches!(
+            live["status"].as_str(),
+            Some("running" | "queued")
+        ));
+        assert!(live["elapsed_ms"].is_u64());
+        assert!(live["next"].as_str().unwrap().contains("do not poll"));
+    }
+    send.send(()).unwrap();
+    let waited = processes.query(Process::Wait(id, vec![])).await.unwrap();
+    let status = processes.query(Process::Status(id)).await.unwrap();
+    assert_eq!(status["status"], "exited");
+    assert_eq!(status["exit_code"], 1);
+    assert_eq!(status["success"], false);
+    assert!(status.get("stderr").is_none());
+    assert_eq!(waited["id"], id);
+    assert_eq!(waited["stderr"], "details");
+    assert_eq!(waited, processes.query(Process::Output(id)).await.unwrap());
 }

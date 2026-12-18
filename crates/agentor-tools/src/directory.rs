@@ -30,8 +30,12 @@ impl Workspace {
         let limits = OutputLimits::default();
         let mut entries = BTreeMap::new();
         let mut overflow = false;
-        for entry in fs::read_dir(path)? {
+        let relative = self.relative(&path)?;
+        for entry in fs::read_dir(&path)? {
             let entry = entry?;
+            if crate::is_private_state(&relative.join(entry.file_name())) {
+                continue;
+            }
             let name = entry.file_name().into_string().map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 directory entry name")
             })?;

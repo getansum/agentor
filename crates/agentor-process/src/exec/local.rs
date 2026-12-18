@@ -39,6 +39,32 @@ pub(super) async fn run(
         return Err(LocalExecError::InvalidWorkingDirectory);
     }
 
+    let mut command = Command::new(request.program);
+    command.args(request.args);
+    if let Some(dir) = request.current_dir {
+        command.current_dir(dir);
+    }
+    supervise(
+        command,
+        cancellation,
+        request.timeout,
+        request.output_limit,
+        request.output_limit,
+        false,
+        mirrors,
+    )
+    .await
+}
+
+pub(super) async fn supervise(
+    mut command: Command,
+    cancellation: CancellationToken,
+    time_limit: Option<Duration>,
+    stdout_limit: usize,
+    stderr_limit: usize,
+    stop_on_overflow: bool,
+    mirrors: Option<(&mut OutputMirror<'_>, &mut OutputMirror<'_>)>,
+) -> Result<ExecOutcome, LocalExecError> {
     let mut outcome = ExecOutcome {
         termination: ExecTermination::Exited,
         status: None,
@@ -50,7 +76,7 @@ pub(super) async fn run(
         outcome.termination = ExecTermination::Cancelled;
         return Ok(outcome);
     }
-    if request.timeout == Some(Duration::ZERO) {
+    if time_limit == Some(Duration::ZERO) {
         outcome.termination = ExecTermination::TimedOut;
         return Ok(outcome);
     }
@@ -58,17 +84,13 @@ pub(super) async fn run(
     tokio::runtime::Handle::try_current().map_err(|_| LocalExecError::MissingRuntime)?;
     let started = Instant::now();
     let deadline = async move {
-        match request.timeout {
+        match time_limit {
             Some(duration) => sleep(duration).await,
             None => std::future::pending().await,
         }
     };
     tokio::pin!(deadline);
-    let mut command = Command::new(request.program);
-    command.args(request.args).stdin(Stdio::null());
-    if let Some(dir) = request.current_dir {
-        command.current_dir(dir);
-    }
+    command.stdin(Stdio::null());
     let (mut child, stdout, stderr) = tokio::select! {
         biased;
         () = cancellation.cancelled() => {
@@ -92,8 +114,9 @@ pub(super) async fn run(
                     capture(
                         stdout,
                         &mut outcome.stdout,
-                        request.output_limit,
+                        stdout_limit,
                         stdout_mirror,
+                        stop_on_overflow.then_some(&cancellation),
                     )
                     .await
                     .map_err(LocalExecError::Stdout)
@@ -102,8 +125,9 @@ pub(super) async fn run(
                     capture(
                         stderr,
                         &mut outcome.stderr,
-                        request.output_limit,
+                        stderr_limit,
                         stderr_mirror,
+                        None,
                     )
                     .await
                     .map_err(LocalExecError::Stderr)
@@ -163,6 +187,7 @@ async fn capture(
     output: &mut CapturedOutput,
     limit: usize,
     mut mirror: Option<&mut OutputMirror<'_>>,
+    stop_on_overflow: Option<&CancellationToken>,
 ) -> io::Result<()> {
     let mut buffer = [0; 8192];
     loop {
@@ -174,6 +199,12 @@ async fn capture(
         let retained = count.min(limit - output.bytes.len());
         output.bytes.extend_from_slice(&buffer[..retained]);
         output.truncated |= retained < count;
+        if output.truncated
+            && let Some(stop) = stop_on_overflow
+        {
+            stop.cancel();
+            return Ok(());
+        }
         if let Some(mirror) = &mut mirror
             && mirror.error.is_none()
             && let Err(error) = mirror.writer.write_all(&buffer[..count]).await

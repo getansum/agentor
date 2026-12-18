@@ -529,6 +529,7 @@ impl SessionHandle {
             TaskOwner::Runtime,
         );
         let registry = dispatcher.process_registry();
+        dispatcher.supervisor = view.supervisor.clone();
         let process_key = tasks.bind_processes(registry.clone());
         let process_view = view.clone();
         dispatcher.on_process(move |handle, label| {
@@ -539,8 +540,10 @@ impl SessionHandle {
             process_view.monitor_task((key, handle), None);
         });
         let coordinator = dispatcher.delegation().map(|_| runtime.downgrade());
+        let supervisor = view.supervisor.clone();
         session.prepend_turn_context_source(move |_| {
             let mut notes = task_updates::process_context(&registry);
+            notes.extend(supervisor.context());
             if let Some(runtime) = coordinator.as_ref().and_then(WeakRuntime::upgrade)
                 && let Ok(agents) = Arc::new(runtime).coordination().list()
             {
@@ -556,13 +559,21 @@ impl SessionHandle {
             }
             notes
         });
-        let task_journal = checkpoints
-            .external_actions(&session, None, None)
-            .map(ExternalActions::without_goal);
+        dispatcher.resume_memory();
+        let scope = checkpoints.external_actions(&session, None, None);
+        if !dispatcher.is_local_only()
+            && let Some(scope) = &scope
+        {
+            runtime
+                .coordination()
+                .reconcile_workers(scope, dispatcher.policy());
+        }
+        let task_journal = scope.map(ExternalActions::without_goal);
         let span = tracing::info_span!("runtime_session", workspace = %workspace.root().display(), session_id = tracing::field::Empty);
         let local_only = dispatcher.is_local_only();
         dispatcher.attach_permissions(runtime.permissions.clone());
         let provider: Arc<dyn ModelProvider> = Arc::new(usage::Metered {
+            supervisor: view.supervisor.clone(),
             inner: provider,
             totals: runtime.coordination.usage.clone(),
         });
@@ -608,6 +619,30 @@ impl SessionHandle {
 
     pub fn snapshot(&self) -> SessionSnapshot {
         self.inner.view.snapshot.borrow().clone()
+    }
+
+    /// Live tools, model calls and worker dependencies, even when a turn holds
+    /// the session writer. Quiet is advisory; it does not imply failure.
+    pub fn operations(&self) -> Vec<crate::OperationSnapshot> {
+        let mut operations = self.local_operations();
+        if !self.inner.local_only {
+            for worker in self.coordination().worker_sessions() {
+                operations.extend(worker.local_operations());
+            }
+        }
+        operations
+    }
+
+    fn local_operations(&self) -> Vec<crate::OperationSnapshot> {
+        self.inner.view.supervisor.snapshot(self.agent_name())
+    }
+
+    pub(crate) fn agent_name(&self) -> Option<String> {
+        self.inner.view.snapshot.borrow().agent_id.clone()
+    }
+
+    pub(crate) fn supervisor(&self) -> crate::supervisor::Supervisor {
+        self.inner.view.supervisor.clone()
     }
 
     /// Lightweight projection for clients watching multiple conversations.
@@ -1432,8 +1467,17 @@ impl LiveSession {
         }
         let mut invoked_tool = false;
         let mut progress = progress;
+        // A worker can spend hours alternating short tools and short requests.
+        // Keep its review clock across those transitions, scoped to this turn.
+        let worker = self.dispatcher.is_local_only().then(|| {
+            view.supervisor
+                .start("worker_turn", None, attempt.as_ref().map(|a| a.id()))
+        });
         let mut result = self
             .execute(command, view, token, actions, handoff, |event| {
+                if let Some(worker) = &worker {
+                    worker.activity();
+                }
                 invoked_tool |= matches!(event, Progress::ToolStarted { .. });
                 progress(event)
             })
@@ -1690,6 +1734,7 @@ impl LiveSession {
 
 #[derive(Clone)]
 struct View {
+    supervisor: crate::supervisor::Supervisor,
     input: crate::PendingInput,
     command_id: Option<CommandId>,
     snapshot: watch::Sender<SessionSnapshot>,
@@ -1704,6 +1749,7 @@ impl View {
         let (snapshot, _) = watch::channel(snapshot);
         let (events, _) = broadcast::channel(128);
         Self {
+            supervisor: Default::default(),
             snapshot,
             events,
             context: watch::channel(None).0,

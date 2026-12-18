@@ -12,4 +12,4 @@ pub use contract::{
     MemorySource, MemoryUpdateOutcome, Provenance, ScopeId,
 };
 pub use recall::recall_terms;
-pub use sqlite::{ConsolidationPreview, MemoryStore};
+pub use sqlite::{CaptureAdmission, CaptureBatch, ConsolidationPreview, MemoryStore};

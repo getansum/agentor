@@ -113,6 +113,38 @@ fn session() -> Session {
     session
 }
 
+#[test]
+fn follow_up_delegation_does_not_inherit_a_closed_goal() -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let journal = Journal::open(
+        directory.path().join("sessions.db"),
+        "owner",
+        WorkspaceRoot::new(directory.path())?,
+    )?;
+    let mut session = session();
+    let active = journal.action_scope(&session, None, None);
+    active
+        .begin_agent("original", None)?
+        .finish(ExternalActionStatus::Completed)?;
+    let mut goal = Goal::from_snapshot(session.goal().unwrap().snapshot())?;
+    goal.complete(goal.revision())?;
+    session.set_goal(goal);
+    let mut follow_up = journal.action_scope(&session, None, None);
+    let turn = follow_up.begin_turn(false)?;
+    follow_up
+        .begin_agent("reviewer", None)?
+        .finish(ExternalActionStatus::Completed)?;
+    let review = follow_up.latest_agent("reviewer")?.unwrap();
+    assert_eq!(review.parent_id, Some(turn.id()));
+    assert_eq!(review.goal, None);
+    assert_eq!(
+        follow_up.latest_agent("original")?.unwrap().goal,
+        Some((GoalId(17), GoalRevision(1)))
+    );
+    turn.finish(ExternalActionStatus::Completed)?;
+    Ok(())
+}
+
 fn policy() -> PermissionPolicy {
     PermissionPolicy::new(
         PermissionMode::Bypass,

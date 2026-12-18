@@ -23,7 +23,8 @@ use crate::{
 mod changes;
 mod integration;
 mod plain_checkout;
-pub(crate) use integration::{CheckInvocation, ProjectCheck, has_check_contract, project_check};
+mod recovery;
+pub(crate) use integration::{CheckInvocation, ProjectCheck, project_check};
 use plain_checkout::PlainCheckout;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -31,7 +32,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 pub(super) struct CodingWork {
     team: Arc<Team>,
     // Held until the managed session is closed, including pending user input.
-    _checkout_lease: CheckoutLease,
+    checkout_lease: Arc<CheckoutLease>,
     item: WorkItemId,
     root: WorkspaceRoot,
     checkout: PathBuf,
@@ -119,7 +120,7 @@ impl CodingWork {
         save_record(&record_path(&root, dispatch, id, "baseline")?, &saved)?;
         Ok(Self {
             team,
-            _checkout_lease: lease,
+            checkout_lease: Arc::new(lease),
             item,
             root,
             checkout,
@@ -194,7 +195,7 @@ impl CodingWork {
         Ok((
             Self {
                 team: team.clone(),
-                _checkout_lease: lease,
+                checkout_lease: Arc::new(lease),
                 item: saved.item,
                 root,
                 checkout,
@@ -278,6 +279,7 @@ fn prepare_git_checkout(
 impl CodingWork {
     pub(super) fn freeze_result(&self, id: &AgentInstanceId) -> FreezeResult {
         FreezeResult {
+            _lease: self.checkout_lease.clone(),
             team: self.team.clone(),
             root: self.root.clone(),
             dispatch: self.dispatch.clone(),
@@ -335,9 +337,12 @@ pub(crate) fn worker_diff(
 ) -> Result<Value> {
     authorize(policy)?;
     let root = WorkspaceRoot::new(workspace.root())?;
-    SavedWork::load(&root, scope, id)?
-        .snapshot
-        .review_page(workspace, path, offset)
+    let review = recovery::Review::read(&root, scope, id)?;
+    let mut page = review.work.snapshot.review_page(workspace, path, offset)?;
+    page["attempt"] = json!(review.work.attempt);
+    page["source"] = json!(review.source);
+    page["partial"] = json!(review.partial());
+    Ok(page)
 }
 
 impl Coordination {
@@ -471,8 +476,20 @@ impl Coordination {
         scope: &ExternalActions,
         policy: PermissionPolicy,
     ) -> Option<Value> {
+        authorize(policy).ok()?;
+        self.reconcile_workers(scope, policy);
         let root = WorkspaceRoot::new(workspace.root()).ok()?;
-        let work = SavedWork::load(&root, scope, id).ok()?;
+        let review = match recovery::Review::read(&root, scope, id) {
+            Ok(review) => review,
+            Err(error) => {
+                let owned: OwnedCheckout =
+                    load_record(&record_path(&root, scope, id, "checkout").ok()?).ok()?;
+                return Some(
+                    json!({"checkout":owned.checkout, "ready":false, "review":"unavailable", "reason":error.to_string()}),
+                );
+            }
+        };
+        let work = &review.work;
         let actions = scope.actions().ok()?;
         let action = actions.iter().rev().find(|action| {
             action.executor.as_deref() == Some(&id.0)
@@ -486,10 +503,29 @@ impl Coordination {
             .and_then(|a| a.publication.as_ref())
             .map(|p| p.change_set.as_str());
         let mut details = work.details(change_set);
+        details["source"] = json!(review.source);
+        details["partial"] = json!(review.partial());
+        details["execution"] = json!(review.execution);
+        details["ready"] = json!(false);
+        details["review"] = json!("unassigned");
         if let Ok(team) = self.team().shared_team()
             && let Ok(item) = team.work_item(&work.item)
         {
             let accepted = item.status == crate::team::WorkStatus::Completed(id.clone());
+            let submitted = item.status == crate::team::WorkStatus::Submitted(id.clone());
+            let assigned = item.status == crate::team::WorkStatus::Assigned(id.clone());
+            details["ready"] = json!(submitted && !review.partial() && action.is_none());
+            details["review"] = json!(if accepted {
+                "accepted"
+            } else if submitted && !review.partial() {
+                "submitted"
+            } else if assigned && review.partial() {
+                "partial"
+            } else if assigned || submitted {
+                "reconciliation_required"
+            } else {
+                "returned"
+            });
             details["accepted"] = json!(accepted);
             details["manual_integration"] =
                 json!(accepted && item.artifacts.iter().any(|s| s.starts_with("manual:")));
@@ -547,6 +583,7 @@ impl Coordination {
         authorize(policy)?;
         let root = WorkspaceRoot::new(workspace.root())?;
         let work = SavedWork::load(&root, scope, id)?;
+        let _publication = IsolatedWorkItemRun::lock_unpublished(&root, scope, &work.item)?;
         work.ensure_submitted(self.team().shared_team()?.as_ref(), id)?;
         work.check_scope(additional)?;
         if work.snapshot.paths().next().is_none() {
@@ -633,15 +670,26 @@ impl Coordination {
             return Err("coordinator goal changed".into());
         }
         let actions = scope.actions()?;
-        let publication = actions.iter().rev().find(|action| {
-            action.executor.as_deref() == Some(&id.0)
-                && action.goal == scope.goal_reference()
-                && action
-                    .publication
-                    .as_ref()
-                    .is_some_and(|p| p.work_item == work.item.0)
-                && action.status == crate::journal::ExternalActionStatus::Completed
+        let mut publications = actions.iter().filter(|action| {
+            action
+                .publication
+                .as_ref()
+                .is_some_and(|p| p.work_item == work.item.0)
         });
+        let publication = publications.next();
+        if publications.next().is_some()
+            || publication.is_some_and(|action| {
+                action.executor.as_deref() != Some(&id.0)
+                    || action.goal != work.goal
+                    || action.id <= work.attempt
+                    || action.status != crate::journal::ExternalActionStatus::Completed
+            })
+        {
+            return Err(
+                "ambiguous or incomplete publication; reconcile history without replaying it"
+                    .into(),
+            );
+        }
         let after = publication.map_or(work.attempt, |p| p.id);
         let change_set = publication
             .and_then(|p| p.publication.as_ref())
@@ -706,6 +754,8 @@ impl Coordination {
         let mut details = work.details(change_set);
         details["check_ids"] = json!(check_ids);
         details["accepted"] = json!(true);
+        details["ready"] = json!(false);
+        details["review"] = json!("accepted");
         details["manual_integration"] = json!(change_set.is_none());
         Ok(details)
     }
@@ -714,6 +764,8 @@ impl Coordination {
 const MAX_SAVED_BYTES: u64 = crate::snapshot_preview::MANAGED_RECORD_BYTES as u64;
 
 pub(super) struct FreezeResult {
+    // The runtime may close while the observer is still persisting the result.
+    _lease: Arc<CheckoutLease>,
     team: Arc<Team>,
     root: WorkspaceRoot,
     dispatch: ExternalActions,
@@ -754,8 +806,13 @@ impl FreezeResult {
         Ok(())
     }
 
-    pub(super) fn save(&self, attempt: i64) -> Result<()> {
-        let path = record_path(&self.root, &self.dispatch, &self.id, "result")?;
+    pub(super) fn save(&self, attempt: i64, ready: bool) -> Result<()> {
+        let kind = if ready {
+            "result".to_owned()
+        } else {
+            format!("checkpoint-{attempt}")
+        };
+        let path = record_path(&self.root, &self.dispatch, &self.id, &kind)?;
         let saved: SavedBaseline = load_record(&record_path(
             &self.root,
             &self.dispatch,
@@ -768,18 +825,15 @@ impl FreezeResult {
             &self.id,
             "checkout",
         )?)?;
-        if owned.checkout != self.checkout {
-            return Err("worker checkout changed".into());
+        if owned.checkout != self.checkout
+            || saved.item != self.item
+            || saved.goal != self.dispatch.goal_reference()
+        {
+            return Err("worker checkout or assignment changed".into());
         }
         let mut snapshot = changes::freeze(&self.root, &owned, &self.baseline)?;
         snapshot.save_versions(&mut crate::project_data::open_versions(&self.root)?)?;
-        let selected =
-            std::collections::BTreeSet::from_iter(saved.selected.iter().map(String::as_str));
-        let additional = snapshot
-            .paths()
-            .filter(|path| !selected.contains(path))
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
+        let additional = saved.additional(&snapshot);
         tracing::info!(
             event = "worker_change_scope",
             changed = snapshot.paths().count(),
@@ -803,6 +857,9 @@ fn save_record(path: &Path, data: &impl serde::Serialize) -> Result<()> {
     let parent = path.parent().ok_or("missing project data directory")?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     serde_json::to_writer(&mut temp, data)?;
+    if temp.as_file().metadata()?.len() > MAX_SAVED_BYTES {
+        return Err("worker record exceeds recovery size limit".into());
+    }
     temp.flush()?;
     temp.as_file().sync_all()?;
     temp.persist_noclobber(path)?;
@@ -846,13 +903,21 @@ impl SavedWork {
         if result.version != 1 || result.goal != scope.goal_reference() {
             return Err("saved coding result belongs to a different goal or format".into());
         }
-        if !scope.actions()?.iter().any(|action| {
-            action.id == result.attempt
-                && action.executor.as_deref() == Some(&id.0)
-                && action.goal == result.goal
-                && action.kind == crate::journal::ExternalActionKind::AgentTurn
-                && action.status == crate::journal::ExternalActionStatus::Completed
-        }) {
+        let owned: OwnedCheckout = load_record(&record_path(root, scope, id, "checkout")?)?;
+        let baseline: SavedBaseline = load_record(&record_path(root, scope, id, "baseline")?)?;
+        if owned.checkout != result.checkout
+            || baseline.item != result.item
+            || baseline.goal != result.goal
+            || baseline.session != scope.worker_journal(&id.0)?.0.as_str()
+        {
+            return Err("saved result does not match the worker checkout and assignment".into());
+        }
+        if scope.latest_agent(&id.0)?.is_none_or(|action| {
+            action.id != result.attempt
+                || action.goal != result.goal
+                || action.status != crate::journal::ExternalActionStatus::Completed
+        }) || !scope.unresolved_workers(&id.0, result.goal)?.is_empty()
+        {
             return Err("coding completion was not committed to the journal".into());
         }
         result
@@ -862,7 +927,13 @@ impl SavedWork {
     }
 
     fn details(&self, change_set: Option<&str>) -> Value {
-        json!({"item":self.item.0,"checkout":self.checkout,"ready":true,"published":change_set.is_some(),"change_set":change_set,"changed_paths":self.snapshot.paths().collect::<Vec<_>>(),"additional_paths":self.additional})
+        json!({
+            "item": self.item.0, "attempt": self.attempt, "checkout": self.checkout,
+            "ready": change_set.is_none(), "review": "submitted", "accepted": false,
+            "partial": false, "published": change_set.is_some(), "change_set": change_set,
+            "changed_paths": self.snapshot.paths().collect::<Vec<_>>(),
+            "additional_paths": self.additional,
+        })
     }
 }
 

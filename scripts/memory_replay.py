@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import threading
 
-from windows_team_replay import Handler
+from windows_team_replay import Handler, debug_binary
 
 
 class Provider(http.server.ThreadingHTTPServer):
@@ -28,8 +28,7 @@ class Provider(http.server.ThreadingHTTPServer):
 
 
 def run(home, server):
-    exe = Path(__file__).resolve().parents[1] / 'target/debug' / (
-        'agentor.exe' if os.name == 'nt' else 'agentor')
+    exe = debug_binary()
     root = home / 'workspace'
     root.mkdir()
     config = home / 'config.toml'

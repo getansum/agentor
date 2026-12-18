@@ -224,6 +224,17 @@ pub(super) fn show(
         std::iter::once((None, session)).chain(others.iter().map(|(n, s)| (Some(n), s)))
     {
         let prefix = number.map_or_else(String::new, |n| format!("session #{n} · "));
+        for op in owner.operations() {
+            empty = false;
+            let actor = op.owner.as_deref().unwrap_or("session").escape_debug();
+            let attempt = op
+                .attempt
+                .map_or_else(String::new, |id| format!(" · journal #{id}"));
+            renderer.render(TerminalEvent::Result(&format!(
+                "{prefix}{actor} · operation #{} · {} · {:?} · {}s (last activity {}s ago){attempt}",
+                op.id, op.name.escape_debug(), op.state, op.elapsed.as_secs(), op.since_activity.as_secs()
+            )))?;
+        }
         for attempt in owner.unresolved_attempts_at_open() {
             empty = false;
             renderer.render(TerminalEvent::Result(&format!(

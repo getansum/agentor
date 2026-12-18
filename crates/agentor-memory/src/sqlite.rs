@@ -14,13 +14,15 @@ use crate::{
 };
 
 mod automatic;
+mod capture;
 mod consolidation;
 
+pub use capture::{CaptureAdmission, CaptureBatch};
 pub use consolidation::ConsolidationPreview;
 
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"AGMM");
 const LEGACY_SCHEMA_VERSION: i32 = 1;
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
 
 /// Синхронное хранилище с одним SQLite-соединением.
 ///
@@ -53,7 +55,7 @@ impl MemoryStore {
             Duration::ZERO,
         )?;
         match schema_identity(&connection)? {
-            (APPLICATION_ID, LEGACY_SCHEMA_VERSION | SCHEMA_VERSION) => Ok(Self { connection }),
+            (APPLICATION_ID, LEGACY_SCHEMA_VERSION..=SCHEMA_VERSION) => Ok(Self { connection }),
             (APPLICATION_ID, found) => Err(MemoryError::UnsupportedSchemaVersion { found }),
             _ => Err(MemoryError::NotMemoryDatabase),
         }
@@ -72,6 +74,15 @@ impl MemoryStore {
     /// Inserts a model observation without allowing it to recreate an operator-deleted ID.
     /// Explicit operator inserts use `insert` and may deliberately reuse that ID.
     pub fn insert_observation(&self, entry: &MemoryEntry) -> Result<bool, MemoryError> {
+        self.insert_with_evidence(entry, None)
+    }
+
+    /// Bind a file digest to the same revision as the code observation.
+    pub fn insert_with_evidence(
+        &self,
+        entry: &MemoryEntry,
+        digest: Option<&[u8; 32]>,
+    ) -> Result<bool, MemoryError> {
         let tx = begin_write(&self.connection)?;
         if automatic::protected_topic(&tx, &entry.scope, &entry.id)?
             && get_entry(&tx, &entry.scope, &entry.id)?.is_none()
@@ -80,6 +91,7 @@ impl MemoryStore {
         }
         insert_entry(&tx, entry)?;
         automatic::protect_topic(&tx, &entry.scope, &entry.id)?;
+        set_digest(&tx, &entry.scope, &entry.id, digest)?;
         tx.commit()?;
         Ok(true)
     }
@@ -198,6 +210,17 @@ impl MemoryStore {
         text: &str,
         provenance: &Provenance,
     ) -> Result<MemoryUpdateOutcome, MemoryError> {
+        self.update_with_evidence(expected, text, provenance, None)
+    }
+
+    /// As `update_if_unchanged`, also replacing any prior evidence atomically.
+    pub fn update_with_evidence(
+        &mut self,
+        expected: &MemoryEntry,
+        text: &str,
+        provenance: &Provenance,
+        digest: Option<&[u8; 32]>,
+    ) -> Result<MemoryUpdateOutcome, MemoryError> {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -212,12 +235,27 @@ impl MemoryStore {
                     provenance,
                 )?;
                 automatic::protect_topic(&transaction, &expected.scope, &expected.id)?;
+                set_digest(&transaction, &expected.scope, &expected.id, digest)?;
                 MemoryUpdateOutcome::Updated
             }
             Some(_) => MemoryUpdateOutcome::Conflict,
         };
         transaction.commit()?;
         Ok(outcome)
+    }
+
+    /// Missing, legacy and concurrently replaced observations are unverified.
+    pub fn source_digest(&self, entry: &MemoryEntry) -> Result<Option<[u8; 32]>, MemoryError> {
+        if schema_identity(&self.connection)?.1 < SCHEMA_VERSION {
+            return Ok(None);
+        }
+        let (kind, namespace, subject) = scope_key(&entry.scope);
+        Ok(self.connection.query_row(
+            "SELECT source_digest FROM entries WHERE scope_kind=?1 AND scope_namespace=?2 AND scope_subject=?3
+             AND id=?4 AND text=?5 AND source='code' AND source_reference IS ?6 AND recorded_at_unix_ms=?7",
+            params![kind,namespace,subject,entry.id.as_str(),entry.text,entry.provenance.reference,entry.provenance.recorded_at_unix_ms],
+            |row| row.get(0),
+        ).optional()?.flatten())
     }
 
     /// Удаляет запись в указанной области. Повторное удаление возвращает `false`.
@@ -249,6 +287,20 @@ impl MemoryStore {
         transaction.commit()?;
         Ok(outcome)
     }
+}
+
+fn set_digest(
+    tx: &Connection,
+    scope: &MemoryScope,
+    id: &MemoryId,
+    digest: Option<&[u8; 32]>,
+) -> rusqlite::Result<()> {
+    if let Some(digest) = digest {
+        let (kind, namespace, subject) = scope_key(scope);
+        tx.execute("UPDATE entries SET source_digest=?5 WHERE scope_kind=?1 AND scope_namespace=?2 AND scope_subject=?3 AND id=?4 AND source='code'",
+            params![kind,namespace,subject,id.as_str(),digest])?;
+    }
+    Ok(())
 }
 
 fn begin_write(connection: &Connection) -> rusqlite::Result<rusqlite::Transaction<'_>> {
@@ -311,7 +363,7 @@ fn update_entry(
         .execute(
             "UPDATE entries SET
                  text = ?5, search_text = ?6, source = ?7,
-                 source_reference = ?8, recorded_at_unix_ms = ?9
+                 source_reference = ?8, recorded_at_unix_ms = ?9, source_digest = NULL
              WHERE scope_kind = ?1 AND scope_namespace = ?2 AND scope_subject = ?3 AND id = ?4",
             params![
                 kind,
@@ -365,7 +417,8 @@ fn schema_identity(connection: &Connection) -> rusqlite::Result<(i32, i32)> {
 fn initialize_schema(connection: &mut Connection) -> Result<(), MemoryError> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     match schema_identity(&transaction)? {
-        (APPLICATION_ID, SCHEMA_VERSION) => {}
+        (APPLICATION_ID, SCHEMA_VERSION) => return Ok(()),
+        (APPLICATION_ID, 2) => {}
         (APPLICATION_ID, LEGACY_SCHEMA_VERSION) => automatic::initialize(&transaction)?,
         (APPLICATION_ID, found) => return Err(MemoryError::UnsupportedSchemaVersion { found }),
         (0, 0) => {
@@ -397,6 +450,8 @@ fn initialize_schema(connection: &mut Connection) -> Result<(), MemoryError> {
         }
         _ => return Err(MemoryError::NotMemoryDatabase),
     }
+    capture::initialize(&transaction)?;
+    transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     transaction.commit()?;
     Ok(())
 }

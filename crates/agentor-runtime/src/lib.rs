@@ -53,6 +53,8 @@ mod provider_setup;
 mod runtime;
 pub mod saved_sessions;
 pub mod snapshot_preview;
+mod supervisor;
+pub use supervisor::{OperationSnapshot, OperationState};
 pub mod task_control;
 pub mod tasks;
 pub mod team;

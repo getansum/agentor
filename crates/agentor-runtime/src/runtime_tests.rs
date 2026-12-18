@@ -11,6 +11,197 @@ use super::*;
 
 struct Script(Mutex<VecDeque<ModelResponse>>);
 
+#[cfg(any(windows, unix))]
+#[tokio::test(start_paused = true)]
+async fn supervisor_gives_the_model_a_live_decision_before_the_command_deadline()
+-> Result<(), Box<dyn std::error::Error>> {
+    use serde_json::{Value, json};
+    struct Reviewer(Mutex<usize>);
+    impl ModelProvider for Reviewer {
+        fn stream(&self, request: ModelRequest, _: CancellationToken) -> ModelStream {
+            let mut step = self.0.lock().unwrap();
+            let result = |id: &str| -> Value {
+                request
+                    .messages
+                    .iter()
+                    .find_map(|m| match m {
+                        Message::Tool(t) if t.tool_call_id == id => {
+                            serde_json::from_str(&t.content).ok()
+                        }
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            let response = match *step {
+                0 => model_tool(
+                    "start",
+                    "shell",
+                    json!({"script": if cfg!(windows) { "Start-Sleep 30" } else { "sleep 30" }, "background":true}),
+                ),
+                1 => model_tool(
+                    "blocked",
+                    "process_wait",
+                    json!({"id":result("start")["id"]}),
+                ),
+                2 => {
+                    let event = result("blocked");
+                    assert_eq!(event["notice"]["event"], "review_progress");
+                    assert_eq!(event["cancelled"], false);
+                    model_tool(
+                        "inspect",
+                        "process_output",
+                        json!({"id":event["notice"]["output"]["process_id"]}),
+                    )
+                }
+                3 => {
+                    let report = result("inspect");
+                    assert!(request.tools.iter().any(|tool| tool.name == "process_stop"));
+                    assert_eq!(report["status"], "running");
+                    assert!(report["progress"]["unchanged_s"].as_u64().unwrap() >= 120);
+                    model_tool("stop", "process_stop", json!({"id":report["id"]}))
+                }
+                4 => {
+                    assert_eq!(result("stop")["requested"], true);
+                    reply()
+                }
+                _ => panic!("unexpected retry"),
+            };
+            *step += 1;
+            Box::pin(futures_util::stream::iter([Ok(ModelEvent::Completed(
+                response,
+            ))]))
+        }
+    }
+    let dir = tempfile::tempdir()?;
+    let root = WorkspaceRoot::new(dir.path())?;
+    let provider = Arc::new(Reviewer(Mutex::new(0)));
+    let session = open_with_provider(&root, provider.clone(), None);
+    session.set_permission_mode(agentor_core::PermissionMode::Bypass)?;
+    session.send_message("diagnose".into())?.wait().await?;
+    tokio::time::resume();
+    let key = session.task_key(TaskType::Process, 0)?.unwrap();
+    tokio::time::timeout(Duration::from_secs(8), session.wait_process(key)).await??;
+    assert_eq!(*provider.0.lock().unwrap(), 5);
+    assert!(session.operations().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn supervisor_yields_on_team_mail_and_steering_without_consuming_or_stopping_work()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::team::{AgentInstanceId, DirectMessage};
+    use agentor_tasks::{TaskInfo, TaskKind, TaskOutcome};
+    use serde_json::json;
+    let dir = tempfile::tempdir()?;
+    let root = WorkspaceRoot::new(dir.path())?;
+    let session = open(
+        &root,
+        &dir.path().join("sessions.db"),
+        [
+            model_tool("wait1", "process_wait", json!({"id":0})),
+            model_tool("wait2", "process_wait", json!({"id":0})),
+            reply(),
+        ]
+        .into(),
+    );
+    session.set_permission_mode(agentor_core::PermissionMode::Bypass)?;
+    session.create_team("team", None, None, None)?;
+    let team = session.coordination().team();
+    let worker = AgentInstanceId("w".into());
+    team.add_member(worker.clone())?;
+    let registry = session
+        .inner
+        .state
+        .try_lock()?
+        .as_ref()
+        .unwrap()
+        .dispatcher
+        .process_registry();
+    let (finish, finished) = tokio::sync::oneshot::channel();
+    let process = registry.spawn(
+        TaskInfo {
+            initiator: "fixture".into(),
+            owner: TaskOwner::Runtime,
+            parent: None,
+            workspace: dir.path().into(),
+            kind: TaskKind::Process,
+        },
+        |_| async move {
+            finished.await.unwrap();
+            TaskOutcome::Completed(json!({"exit_code":0}))
+        },
+    );
+    let mut events = session.subscribe();
+    let turn = session.send_message("start".into())?;
+    for expected in ["wait1", "wait2"] {
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(5), events.recv()).await??;
+            if let SessionEventKind::ToolStarted(tool) = event.kind {
+                assert_eq!(tool.id, expected);
+                break;
+            }
+        }
+        assert!(
+            session
+                .operations()
+                .iter()
+                .any(|op| matches!(op.state, crate::OperationState::Waiting(_)))
+        );
+        if expected == "wait1" {
+            session
+                .pending_input()
+                .push(crate::InputKind::Next, "later".into())?;
+            session.pending_input().pause(true);
+            session
+                .pending_input()
+                .push(crate::InputKind::Steer, "inspect".into())?;
+            team.send(DirectMessage {
+                from: worker.clone(),
+                to: team.shared_team()?.coordinator().clone(),
+                body: "ready".into(),
+            })?;
+        } else {
+            session.pending_input().pause(false);
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(5), turn.wait()).await??;
+    let snapshot = session.snapshot();
+    assert_eq!(
+        snapshot
+            .messages
+            .iter()
+            .filter(|m| matches!(m, DialogueMessage::User(v) if v=="inspect"))
+            .count(),
+        1
+    );
+    assert_eq!(session.pending_input().snapshot().1[0].text, "later");
+    assert_eq!(
+        team.shared_team()?
+            .unread(team.shared_team()?.coordinator())?,
+        1
+    );
+    assert!(process.snapshot().outcome.is_none());
+    finish.send(()).unwrap();
+    assert!(matches!(
+        process.wait().await.as_ref(),
+        TaskOutcome::Completed(_)
+    ));
+    let state = session.inner.state.try_lock()?;
+    let history = state.as_ref().unwrap().session.history()?;
+    let reasons: Vec<_> = history
+        .iter()
+        .filter_map(|m| match m {
+            Message::Tool(t) => Some(
+                serde_json::from_str::<serde_json::Value>(&t.content).unwrap()["notice"]["event"]
+                    .clone(),
+            ),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reasons, [json!("team_mail"), json!("guidance")]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn rejected_follow_up_keeps_identity_and_admitted_follow_up_confirms_it()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -106,7 +297,8 @@ async fn background_shell_is_observable_by_owner_and_model()
     );
     session.send_message("check".into())?.wait().await?;
     let requests = provider.0.lock().unwrap();
-    assert!(serde_json::to_string(&requests[2].messages)?.contains("#0 Failed exit=7"));
+    assert!(requests[2].messages.iter().any(|m| matches!(m,
+        Message::Assistant(AssistantMessage { content: Some(content), .. }) if content.starts_with("Background processes:") && content.contains("\"exit_code\":7") && content.contains("\"success\":false"))));
     Ok(())
 }
 

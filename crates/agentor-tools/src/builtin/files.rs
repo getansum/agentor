@@ -9,7 +9,7 @@ use std::{
 
 use crate::{
     DirectoryEntryKind, EditFile, MutationError, PlannedEdit, ReadOptions, ReadResult, Replacement,
-    StreamEdit, Workspace, WriteMode, mutation::EditFileVersion,
+    StreamEdit, Workspace, mutation::EditFileVersion,
 };
 use agentor_config::{EditConflictStrategy, EditFormat};
 use serde::Deserialize;
@@ -73,7 +73,7 @@ pub(super) fn mutation_definitions(format: EditFormat) -> [Value; 3] {
     };
     [
         json!({
-            "name":Tool::Write.name(), "description":"Create a UTF-8 file, or replace it with a snapshot_id from a complete read for edit. Without snapshot_id an existing target is rejected.", "parameters":{
+            "name":Tool::Write.name(), "description":"Create a UTF-8 file and missing parent directories, or replace a file with a snapshot_id from a complete read with for_edit:true. Without snapshot_id an existing target is rejected.", "parameters":{
                 "type":"object", "required":["path","text"], "additionalProperties":false,
                 "properties":{"path":{"type":"string"}, "text":{"type":"string"}, "snapshot_id":{"type":"string","pattern":"^[0-9a-f]{32}$"}}
             }
@@ -640,11 +640,87 @@ pub(super) fn mkdir(workspace: &Workspace, args: Value) -> Result<Value, Box<dyn
     Ok(json!({"status":"created","path":args.path}))
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("snapshot unavailable for this path; use read with for_edit: true and retry")]
+struct SnapshotUnavailable;
+
 fn snapshot_unavailable() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidInput,
-        "snapshot unavailable for this path; use read with for_edit: true and retry",
-    )
+    io::Error::new(io::ErrorKind::InvalidInput, SnapshotUnavailable)
+}
+
+/// Preserve the original diagnostic while providing stable recovery codes for file tools.
+pub fn file_error(name: &str, error: &(dyn Error + 'static)) -> Option<Value> {
+    let tool = Tool::from_name(name)?;
+    if !matches!(
+        tool,
+        Tool::Write
+            | Tool::Edit
+            | Tool::ApplyPatch
+            | Tool::Move
+            | Tool::Delete
+            | Tool::Mkdir
+            | Tool::Read
+            | Tool::ReadBatch
+    ) {
+        return None;
+    }
+    use MutationError::*;
+    let reread = "Use read with for_edit:true and retry with the fresh snapshot_id.";
+    let (code, hint) = match error.downcast_ref::<MutationError>() {
+        Some(StaleRead) => ("stale_read", reread),
+        Some(IncompleteRead) => (
+            "incomplete_read",
+            "Read every page with the same snapshot_id or use edit.",
+        ),
+        Some(AlreadyExists) if matches!(tool, Tool::Write) => (
+            "already_exists",
+            "Choose a new path or use read with for_edit:true on the entire file and pass its snapshot_id to write.",
+        ),
+        Some(AlreadyExists) => ("already_exists", "Choose an unused path."),
+        Some(BeforeWriteDenied { .. }) => (
+            "before_write_denied",
+            "Respect the hook restriction; do not retry this path.",
+        ),
+        Some(
+            EmptyMatch { .. }
+            | MatchNotFound { .. }
+            | AmbiguousMatch { .. }
+            | OverlappingMatch { .. },
+        ) => (
+            "invalid_replacement",
+            "Use unique non-overlapping fragments from the returned page.",
+        ),
+        other => {
+            let io = match other {
+                Some(Io(e)) => e,
+                _ => error.downcast_ref::<io::Error>()?,
+            };
+            match io.kind() {
+                _ if io.get_ref().is_some_and(|e| e.is::<SnapshotUnavailable>()) => {
+                    ("snapshot_unavailable", reread)
+                }
+                io::ErrorKind::NotFound => (
+                    "not_found",
+                    "Verify the path and list its parent with read.",
+                ),
+                io::ErrorKind::NotADirectory => (
+                    "not_a_directory",
+                    "Choose a path with directory parents only.",
+                ),
+                io::ErrorKind::PermissionDenied => (
+                    "permission_denied",
+                    "Choose an authorized path inside the workspace.",
+                ),
+                io::ErrorKind::InvalidInput => (
+                    "invalid_input",
+                    "Check the tool arguments and workspace path.",
+                ),
+                io::ErrorKind::InvalidData => ("invalid_data", "Use UTF-8 text without NUL bytes."),
+                _ => ("io_error", "Check the path and filesystem before retrying."),
+            }
+        }
+    };
+    Some(json!({"error":error.to_string(), "code":code, "hint":hint}))
 }
 
 impl Snapshots {
@@ -891,7 +967,7 @@ impl Snapshots {
             streamed_versions(result?)
         } else {
             let (path, after) = workspace
-                .write_confirmed(&args.path, args.text, WriteMode::Create)?
+                .create_with_parents(Path::new(&args.path), args.text)?
                 .into_parts();
             (path, Versions::Created(after))
         };
@@ -900,5 +976,45 @@ impl Snapshots {
             versions,
             requested_path: args.path,
         })
+    }
+}
+
+#[cfg(test)]
+mod write_checks {
+    use super::*;
+
+    #[test]
+    fn write_creates_parents_but_never_overwrites_or_recreates_a_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(root.path()).unwrap();
+        let mut state = Snapshots::default();
+        let path = "a/b/c";
+        state
+            .write(&workspace, json!({"path":path,"text":"first"}))
+            .unwrap();
+        for (args, code) in [
+            (json!({"path":path,"text":"second"}), "already_exists"),
+            (
+                json!({"path":"absent/file","text":"x","snapshot_id":"0".repeat(32)}),
+                "snapshot_unavailable",
+            ),
+            (
+                json!({"path":"denied/.agentor/local/file","text":"x"}),
+                "permission_denied",
+            ),
+            (
+                json!({"path":"a/b/c/sub/file","text":"x"}),
+                "not_a_directory",
+            ),
+        ] {
+            let error = state.write(&workspace, args).err().unwrap();
+            let data = file_error("write", error.as_ref()).unwrap();
+            assert_eq!(data["code"], code);
+            assert!(data["error"].is_string());
+            assert!(data["hint"].is_string());
+        }
+        assert_eq!(std::fs::read(root.path().join(path)).unwrap(), b"first");
+        assert!(!root.path().join("absent").exists());
+        assert!(!root.path().join("denied").exists());
     }
 }

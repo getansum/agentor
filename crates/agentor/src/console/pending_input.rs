@@ -1,7 +1,32 @@
 //! Presentation and commands for the active conversation's editable input.
-use agentor_runtime::{InputKind, PendingInput};
+use agentor_runtime::{InputKind, PendingInput, PendingMessage};
 use agentor_tui::{PromptInput, PromptLine, TerminalEvent, TerminalRenderer};
 use std::io::{self, Write};
+
+pub(super) fn display_text(text: &str) -> std::borrow::Cow<'_, str> {
+    use agentor_protocol::QuestionAnswer;
+    let Some(reply) = PendingMessage::deferred_answer(text) else {
+        return text.into();
+    };
+    let value = match reply.answer {
+        QuestionAnswer::Selected(ids) => ids.join(", "),
+        QuestionAnswer::Text(value) => value,
+        QuestionAnswer::Skipped => "Skipped".into(),
+    };
+    format!("Answer #{} · {value}", reply.question_id.0).into()
+}
+
+pub(super) fn show_delivery(status: &agentor_tui::TerminalStatus, text: &str) -> io::Result<()> {
+    if let Some(reply) = PendingMessage::deferred_answer(text) {
+        status.tool_result(
+            &format!("Answer #{} delivered", reply.question_id.0),
+            "",
+            Some(true),
+        )
+    } else {
+        status.restore_prompt(text)
+    }
+}
 
 pub(super) fn enqueue(
     queue: &PendingInput,
@@ -25,17 +50,6 @@ pub(super) fn display(
     let mut rows = Vec::new();
     if let Some(q) = queue.question() {
         rows.push(format!("  ? /question · {}", q.text));
-        if !q.options.is_empty() {
-            rows.push(format!(
-                "    {}",
-                q.options
-                    .iter()
-                    .enumerate()
-                    .map(|(i, o)| format!("{}. {}", i + 1, o.label))
-                    .collect::<Vec<_>>()
-                    .join(" · ")
-            ));
-        }
     }
     if paused {
         rows.push("  Paused · /queue resume".into());
@@ -46,7 +60,7 @@ pub(super) fn display(
         } else {
             "○ Next"
         };
-        let text: String = item.text.chars().take(160).collect();
+        let text: String = display_text(&item.text).chars().take(160).collect();
         rows.push(format!(
             "  {label} #{}  {}",
             item.id,
@@ -79,7 +93,7 @@ pub(super) fn manage(
             let (paused, messages) = queue.snapshot();
             let mut options: Vec<_> = messages
                 .iter()
-                .map(|m| format!("{:?} · {}", m.kind, m.text))
+                .map(|m| format!("{:?} · {}", m.kind, display_text(&m.text)))
                 .collect();
             options.extend([
                 "Add next task".into(),
@@ -119,13 +133,15 @@ pub(super) fn manage(
             for item in messages {
                 renderer.render(TerminalEvent::Result(&format!(
                     "#{} {:?} · {}",
-                    item.id, item.kind, item.text
+                    item.id,
+                    item.kind,
+                    display_text(&item.text)
                 )))?;
             }
             for item in queue.unconfirmed() {
                 renderer.render(TerminalEvent::Result(&format!(
                     "#{} {:?} · delivery unconfirmed: {}\nInspect history; not resent automatically. /queue forget {} dismisses this notice.",
-                    item.id, item.kind, item.text, item.id
+                    item.id, item.kind, display_text(&item.text), item.id
                 )))?;
             }
         }

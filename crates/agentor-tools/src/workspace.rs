@@ -111,6 +111,16 @@ impl Workspace {
 
     /// Разрешает только родительский каталог: конечный элемент может ещё не существовать.
     pub(crate) fn mutation_path(&self, path: &Path) -> io::Result<PathBuf> {
+        let (parent, name) = self.mutation_parts(path)?;
+        let parent = self.resolve(&parent)?;
+        if !fs::metadata(&parent)?.is_dir() {
+            return Err(io::Error::new(io::ErrorKind::NotADirectory, "file parent"));
+        }
+        Ok(parent.join(name))
+    }
+
+    /// Validate the entire name before creating any missing parent.
+    pub(crate) fn mutation_parts(&self, path: &Path) -> io::Result<(PathBuf, PathBuf)> {
         let last = path
             .as_os_str()
             .as_encoded_bytes()
@@ -135,11 +145,7 @@ impl Workspace {
         }) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected an ordinary Windows path"));
         }
-        let parent = self.resolve(parent)?;
-        if !fs::metadata(&parent)?.is_dir() {
-            return Err(io::Error::new(io::ErrorKind::NotADirectory, "file parent"));
-        }
-        Ok(parent.join(name))
+        Ok((parent.to_owned(), name.into()))
     }
 
     fn absolute(&self, path: &Path) -> io::Result<PathBuf> {

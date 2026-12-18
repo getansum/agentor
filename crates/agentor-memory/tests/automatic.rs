@@ -7,6 +7,88 @@ use tempfile::tempdir;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+#[test]
+fn capture_restarts_at_atomic_boundary_and_honors_intervening_deletion() -> TestResult {
+    use agentor_memory::CaptureAdmission::{AlreadySeen, Queued};
+    let directory = tempdir()?;
+    let db = directory.path().join("memory.sqlite");
+    let scope = MemoryScope::Worktree {
+        project: ScopeId::new("p")?,
+        worktree: ScopeId::new("a")?,
+    };
+    let other = MemoryScope::Worktree {
+        project: ScopeId::new("p")?,
+        worktree: ScopeId::new("b")?,
+    };
+    let mut entries = Vec::new();
+    for i in 0..23 {
+        let mut entry = decision(&format!("choice {i}"), &format!("turn 1 line {i}"), 100)?;
+        entry.scope = scope.clone();
+        entry.id = MemoryId::new(format!("topic-{i}"))?;
+        entries.push(entry);
+    }
+    let store = MemoryStore::open(&db)?;
+    assert_eq!(store.enqueue_capture(&scope, "one", &entries)?, Queued);
+    let first = store.resume_capture(&scope, || false)?.unwrap();
+    assert_eq!(first.cursor, 16);
+    let calls = std::cell::Cell::new(0);
+    assert!(
+        store
+            .resume_capture(&scope, || {
+                calls.set(calls.get() + 1);
+                calls.get() > 3
+            })?
+            .is_none()
+    );
+    drop(store);
+    let store = MemoryStore::open(&db)?;
+    assert!(store.get(&scope, &entries[16].id)?.is_none());
+    assert!(store.resume_capture(&other, || false)?.is_none());
+    assert_eq!(store.enqueue_capture(&scope, "one", &entries)?, AlreadySeen);
+    store.insert(&entries[17])?;
+    store.delete(&scope, &entries[17].id)?;
+    let last = store.resume_capture(&scope, || false)?.unwrap();
+    assert_eq!(last.cursor, 23);
+    assert_eq!(last.outcomes.len(), 7);
+    assert_eq!(last.outcomes[1].1, Protected);
+    assert_eq!(store.get(&scope, &entries[17].id)?, None);
+    assert_eq!(
+        store.get(&scope, &entries[22].id)?.as_ref(),
+        Some(&entries[22])
+    );
+    assert_eq!(store.enqueue_capture(&scope, "one", &entries)?, AlreadySeen);
+    assert!(store.resume_capture(&scope, || false)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn disabling_discards_payload_and_reenable_does_not_replay() -> TestResult {
+    use agentor_memory::CaptureAdmission;
+    let directory = tempdir()?;
+    let db = directory.path().join("memory.sqlite");
+    let store = MemoryStore::open(&db)?;
+    let entries = [decision("pending", "turn 1", 12)?];
+    let scope = &entries[0].scope;
+    store.enqueue_capture(scope, "one", &entries)?;
+    store.set_automatic_enabled(scope, false)?;
+    assert_eq!(
+        store.enqueue_capture(scope, "two", &entries)?,
+        CaptureAdmission::Disabled
+    );
+    drop(store);
+    let store = MemoryStore::open(&db)?;
+    store.set_automatic_enabled(scope, true)?;
+    for turn in ["one", "two"] {
+        assert_eq!(
+            store.enqueue_capture(scope, turn, &entries)?,
+            CaptureAdmission::AlreadySeen
+        );
+    }
+    assert!(store.resume_capture(scope, || false)?.is_none());
+    assert!(store.get(scope, &entries[0].id)?.is_none());
+    Ok(())
+}
+
 fn decision(text: &str, reference: &str, time: i64) -> Result<MemoryEntry, MemoryError> {
     Ok(MemoryEntry {
         scope: MemoryScope::Project(ScopeId::new("project")?),

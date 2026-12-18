@@ -22,10 +22,6 @@ use crate::{
 
 const CONFIG: &str = ".agentor/checks.json";
 
-pub(crate) fn has_check_contract(root: &WorkspaceRoot) -> Result<bool> {
-    Ok(open_input(root, &SnapshotPath::new(CONFIG)?)?.is_some())
-}
-
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ProjectCheck {
     pub name: String,
@@ -45,8 +41,12 @@ struct Profile {
     args: Vec<String>,
     shell: Option<PathBuf>,
     script: Option<String>,
+    #[serde(default)]
     criteria: BTreeSet<usize>,
+    #[serde(default)]
     inputs: Vec<String>,
+    #[serde(default)]
+    scripts: BTreeSet<String>,
 }
 
 pub(crate) enum CheckInvocation<'a> {
@@ -64,12 +64,13 @@ pub(crate) fn project_check(
     command: &crate::process::LocalCommand,
 ) -> Result<ProjectCheck> {
     let root = WorkspaceRoot::new(root)?;
-    let path = SnapshotPath::new(CONFIG)?;
-    let mut file = open_input(&root, &path)?
-        .ok_or("missing project check definitions at .agentor/checks.json")?;
-    let config_version = file_version(&mut file)?;
-    io::Seek::rewind(&mut file)?;
-    let profiles: BTreeMap<String, Profile> = serde_json::from_reader(file)?;
+    let config = SnapshotPath::new(CONFIG)?;
+    let read_config = || -> Result<String> {
+        let file = open_input(&root, &config)?.ok_or("missing .agentor/checks.json")?;
+        Ok(io::read_to_string(file)?)
+    };
+    let definitions = read_config()?;
+    let profiles: BTreeMap<String, Profile> = serde_json::from_str(&definitions)?;
     let profile = profiles
         .get(name)
         .ok_or_else(|| format!("unknown project check {name:?} in {CONFIG}"))?;
@@ -77,21 +78,18 @@ pub(crate) fn project_check(
         CheckInvocation::Exec(program, args) => {
             profile.script.is_none()
                 && profile.shell.is_none()
-                && profile.program.as_deref() == Some(program)
+                && profile.program.as_deref().map(Path::as_os_str) == Some(program.as_os_str())
                 && profile.args == args
         }
         CheckInvocation::Shell(shell, script) => {
             profile.program.is_none()
                 && profile.args.is_empty()
-                && profile.shell.as_deref() == shell
+                && profile.shell.as_deref().map(Path::as_os_str) == shell.map(Path::as_os_str)
                 && profile.script.as_deref() == Some(script)
         }
     };
-    if !matches || profile.criteria.is_empty() {
-        return Err(format!(
-            "project check {name:?} does not match this invocation or has no criteria"
-        )
-        .into());
+    if !matches || name.trim().is_empty() {
+        return Err(format!("project check {name:?} does not match this invocation").into());
     }
     let goal = scope.owner_goal(&root)?;
     if goal.as_ref().map(|goal| (goal.id, goal.revision)) != scope.goal_reference()
@@ -111,6 +109,7 @@ pub(crate) fn project_check(
         .into());
     }
     let mut inputs = profile.inputs.clone();
+    inputs.extend(profile.scripts.iter().cloned());
     inputs.push(CONFIG.into());
     let worker_attempt = if let Some(worker) = worker {
         if scope
@@ -145,12 +144,8 @@ pub(crate) fn project_check(
     inputs.sort_unstable();
     inputs.dedup();
     let input_version = inputs_version(&root, &inputs)?;
-    if open_input(&root, &path)?
-        .map(|mut file| file_version(&mut file))
-        .transpose()?
-        != Some(config_version)
-    {
-        return Err(format!("{CONFIG} changed while preparing the check").into());
+    if read_config()? != definitions {
+        return Err("check definition changed while preparing command; retry".into());
     }
     let mut digest = blake3::Hasher::new();
     hash_field(
@@ -213,9 +208,6 @@ pub(super) fn acceptance_checks(
         {
             latest.insert(check.name.as_str(), action);
         }
-    }
-    if latest.is_empty() {
-        return Err("run a named project integration check after integration (exec/shell with check and check_worker)".into());
     }
     let mut checks = Vec::new();
     for action in latest.into_values() {

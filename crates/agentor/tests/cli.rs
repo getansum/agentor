@@ -2,24 +2,22 @@ use std::{
     io::{self, BufRead, BufReader, Read, Write},
     net::TcpListener,
     path::Path,
-    process::{Child, Command, Output, Stdio},
-    thread,
-    time::{Duration, Instant},
+    process::{Command, Output, Stdio},
+    time::Duration,
 };
 
 use serde_json::{Value, json};
+mod support;
+use support::{FixtureChild as Child, FixtureCommand, accept_request, wait_without_model_request};
 
 #[test]
 fn headless_run_resumes_the_named_session_across_processes() -> io::Result<()> {
     let directory = tempfile::tempdir()?;
     let listener = session_model_fixture(directory.path())?;
     let run = |prompt: &str| -> io::Result<Value> {
-        let mut child = headless_session_command(directory.path(), prompt)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
+        let mut child = headless_session_command(directory.path(), prompt).spawn_fixture()?;
         let (_, request) = serve_model_fixture(&listener, &mut child)?;
-        let output = child.wait_with_output()?;
+        let output = wait_without_model_request(&listener, child)?;
         assert!(
             output.status.success(),
             "{}",
@@ -63,7 +61,7 @@ fn bare_interactive_loads_global_config_and_explicit_config_bypasses_discovery()
             .stderr(Stdio::piped());
         command
     };
-    let output = wait_without_model_request(&listener, interactive().spawn()?)?;
+    let output = wait_without_model_request(&listener, interactive().spawn_fixture()?)?;
     assert!(output.status.success(), "{output:?}");
 
     let project = directory.path().join(".agentor");
@@ -72,12 +70,14 @@ fn bare_interactive_loads_global_config_and_explicit_config_bypasses_discovery()
     }
     assert!(!home.join(".config/agentor/sessions").exists());
     std::fs::write(project.join("config.local.toml"), "[invalid TOML")?;
-    let output = wait_without_model_request(&listener, interactive().spawn()?)?;
+    let output = wait_without_model_request(&listener, interactive().spawn_fixture()?)?;
     assert!(!output.status.success(), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stderr).contains("config.local.toml"));
     let output = wait_without_model_request(
         &listener,
-        interactive().args(["--config", "config.toml"]).spawn()?,
+        interactive()
+            .args(["--config", "config.toml"])
+            .spawn_fixture()?,
     )?;
     assert!(output.status.success(), "{output:?}");
     Ok(())
@@ -98,12 +98,7 @@ fn interactive_model_delegates_read_only_without_manually_creating_a_team() -> i
     let launch = |args: &[&str], input: &str| -> io::Result<Child> {
         let mut command = session_fixture_command(root);
         set_fixture_home(&mut command, &home);
-        let mut child = command
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
+        let mut child = command.args(args).stdin(Stdio::piped()).spawn_fixture()?;
         let mut stdin = child
             .stdin
             .take()
@@ -117,18 +112,6 @@ fn interactive_model_delegates_read_only_without_manually_creating_a_team() -> i
             .into_iter()
             .flatten()
             .any(|t| t["function"]["name"] == name)
-    };
-    let result = |request: &Value, id: &str| -> io::Result<Value> {
-        let message = request["messages"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|message| message["tool_call_id"] == id)
-            .ok_or_else(|| io::Error::other(format!("missing result for {id}")))?;
-        let content = message["content"]
-            .as_str()
-            .ok_or_else(|| io::Error::other("missing tool content"))?;
-        Ok(serde_json::from_str(content)?)
     };
     let reply = |text: &str| {
         let chunk = json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":25}}});
@@ -186,18 +169,19 @@ fn interactive_model_delegates_read_only_without_manually_creating_a_team() -> i
             } else {
                 assert_eq!(
                     result(request, "start")?,
-                    json!({"id":"research","status":"started"})
+                    json!({"id":"research","status":"started","work":null})
                 );
                 Ok(wait.clone())
             }
         })?;
     }
-    let (_, final_request) =
-        serve_model_fixture_response(&listener, &mut child, &reply("The worker found copper"))?;
-    assert_eq!(
-        result(&final_request, "wait")?["reply"],
-        "The fact is copper"
-    );
+    let report = collect_worker(
+        &listener,
+        &mut child,
+        "research",
+        &reply("The worker found copper"),
+    )?;
+    assert_eq!(report["reply"], "The fact is copper");
     let output = wait_without_model_request(&listener, child)?;
     assert!(output.status.success(), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stdout).contains("The worker found copper"));
@@ -214,6 +198,19 @@ fn interactive_model_delegates_read_only_without_manually_creating_a_team() -> i
     assert!(sessions.status.success(), "{sessions:?}");
     let ids: Vec<String> = serde_json::from_slice(&sessions.stdout)?;
     assert_eq!(ids.len(), 1);
+    let quality = session_fixture_command(root)
+        .args([
+            "session",
+            "quality",
+            "--session-db",
+            database,
+            "--session",
+            &ids[0],
+        ])
+        .output()?;
+    assert!(quality.status.success(), "{quality:?}");
+    let report: Value = serde_json::from_slice(&quality.stdout)?;
+    assert!(report["calls"].as_u64().unwrap() > 0);
     let actions = session_fixture_command(root)
         .args([
             "session",
@@ -280,16 +277,55 @@ fn managed_agent_question_resumes_after_process_restart() -> io::Result<()> {
     let root = directory.path();
     let listener = session_model_fixture(root)?;
     let home = fixture_home(root)?;
-    let launch = |args: &[&str], input: &str| -> io::Result<Child> {
+    worker_question(root, &home, &listener)
+}
+
+fn collect_worker(
+    listener: &TcpListener,
+    child: &mut Child,
+    worker: &str,
+    reply: &str,
+) -> io::Result<Value> {
+    let mut id = "wait".to_owned();
+    for index in 1..=6 {
+        let mut report = None;
+        serve_model_fixture_with(listener, child, |request| {
+            let value = result(request, &id)?;
+            if value["status"] == "wait_yielded" {
+                assert_eq!(value["cancelled"], false);
+                id = format!("wait-{index}");
+                return Ok(fixture_tool_call("agent_wait", &id, json!({"id":worker})));
+            }
+            report = Some(value);
+            Ok(reply.to_owned())
+        })?;
+        if let Some(report) = report {
+            return Ok(report);
+        }
+    }
+    Err(io::Error::other(
+        "worker wait kept yielding without a report",
+    ))
+}
+
+fn worker_question(root: &Path, home: &Path, listener: &TcpListener) -> io::Result<()> {
+    let configured = || {
         let mut command = session_fixture_command(root);
-        set_fixture_home(&mut command, &home);
-        let mut child = command
+        set_fixture_home(&mut command, home);
+        command
+    };
+    let launch = |args: &[&str], input: &str| -> io::Result<Child> {
+        let mut child = configured()
             .args(args)
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        writeln!(child.stdin.take().expect("piped stdin"), "{input}")?;
+            .spawn_fixture()?;
+        writeln!(
+            child
+                .stdin
+                .take()
+                .ok_or_else(|| io::Error::other("missing stdin"))?,
+            "{input}"
+        )?;
         Ok(child)
     };
     let mut child = launch(&["--delegate"], "Coordinate the review")?;
@@ -298,56 +334,72 @@ fn managed_agent_question_resumes_after_process_restart() -> io::Result<()> {
         "start",
         json!({"id":"reader", "prompt":"Review the change"}),
     );
-    serve_model_fixture_response(&listener, &mut child, &start)?;
+    serve_model_fixture_response(listener, &mut child, &start)?;
     let question = fixture_tool_call(
         "question",
         "scope",
         json!({"question":"Which module?", "options":[{"id":"core", "label":"Core"}]}),
     );
     let wait = fixture_tool_call("agent_wait", "wait", json!({"id":"reader"}));
+    let is_worker = |request: &Value| {
+        request["messages"].as_array().is_some_and(|messages| {
+            messages.iter().any(|m| {
+                m["role"] == "user"
+                    && m["content"]
+                        .as_str()
+                        .is_some_and(|text| text.ends_with("Review the change"))
+            })
+        })
+    };
     for _ in 0..2 {
-        serve_model_fixture_with(&listener, &mut child, |request| {
-            Ok(
-                if request["messages"][1]["content"] == "Review the change" {
-                    question.clone()
-                } else {
-                    wait.clone()
-                },
-            )
+        serve_model_fixture_with(listener, &mut child, |request| {
+            Ok(if is_worker(request) {
+                question.clone()
+            } else {
+                let started = result(request, "start")?;
+                assert_eq!(started["status"], "started", "{started}");
+                wait.clone()
+            })
         })?;
     }
-    let (_, request) = serve_model_fixture(&listener, &mut child)?;
-    assert!(request.to_string().contains("Which module?"));
-    let output = wait_without_model_request(&listener, child)?;
+    let report = collect_worker(listener, &mut child, "reader", FIXTURE_RESPONSE)?;
+    assert!(report.to_string().contains("Which module?"), "{report}");
+    let output = wait_without_model_request(listener, child)?;
     assert!(output.status.success(), "{output:?}");
 
-    let child = launch(&[], "/agent open reader\n/agent status reader\n/exit")?;
-    let output = wait_without_model_request(&listener, child)?;
+    let child = launch(
+        &[],
+        "/queue list\n/agent open reader\n/agent status reader\n/exit",
+    )?;
+    let output = wait_without_model_request(listener, child)?;
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("Queue: 0"),
+        "{output:?}"
+    );
     assert!(output.status.success(), "{output:?}");
     assert!(
         String::from_utf8_lossy(&output.stdout).contains("Which module?"),
         "{output:?}"
     );
 
-    let mut command = session_fixture_command(root);
-    set_fixture_home(&mut command, &home);
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let mut stdin = child.stdin.take().expect("piped stdin");
+    let mut child = configured().stdin(Stdio::piped()).spawn_fixture()?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("missing stdin"))?;
     writeln!(stdin, "/agent open reader\n/agent answer reader 1 1")?;
-    let (_, request) = serve_model_fixture(&listener, &mut child)?;
-    assert_eq!(request["messages"][1]["content"], "Review the change");
-    let messages = request["messages"].as_array().expect("messages");
+    let (_, request) = serve_model_fixture(listener, &mut child)?;
+    let messages = request["messages"]
+        .as_array()
+        .ok_or_else(|| io::Error::other("missing messages"))?;
+    assert!(is_worker(&request));
     let answer = messages
         .iter()
         .find(|message| message["tool_call_id"] == "scope")
-        .expect("answer tool result");
+        .ok_or_else(|| io::Error::other("missing answer tool result"))?;
     assert!(answer.to_string().contains("core"), "{answer:?}");
     drop(stdin);
-    let output = wait_without_model_request(&listener, child)?;
+    let output = wait_without_model_request(listener, child)?;
     assert!(output.status.success(), "{output:?}");
     Ok(())
 }
@@ -361,11 +413,7 @@ fn cli_pauses_unchanged_goal_without_starting_another_request() -> io::Result<()
     std::fs::write(root.join("result.txt"), "unchanged evidence\n")?;
     let mut command = session_fixture_command(root);
     set_fixture_home(&mut command, &home);
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let mut child = command.stdin(Stdio::piped()).spawn_fixture()?;
     writeln!(
         child.stdin.take().expect("piped input"),
         "Inspect result.txt and verify the result"
@@ -381,7 +429,7 @@ fn cli_pauses_unchanged_goal_without_starting_another_request() -> io::Result<()
     )?;
     // One new page followed by the existing stall streak. Call IDs are
     // intentionally distinct, but the workspace information is unchanged.
-    for index in 0..=8 {
+    for index in 0..=STALL_REPEATS {
         serve_model_fixture_response(
             &listener,
             &mut child,
@@ -409,7 +457,7 @@ fn cli_pauses_unchanged_goal_without_starting_another_request() -> io::Result<()
 fn project_session_commands_keep_concurrent_new_sessions_separate() -> io::Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
-    let _listener = session_model_fixture(root)?;
+    let listener = session_model_fixture(root)?;
     let home = fixture_home(root)?;
     let command = |args: &[&str]| {
         let mut command = session_fixture_command(root);
@@ -430,9 +478,10 @@ fn project_session_commands_keep_concurrent_new_sessions_separate() -> io::Resul
     assert!(!missing.status.success(), "{missing:?}");
     assert!(String::from_utf8_lossy(&missing.stderr).contains("Run 'agentor new'"));
 
-    let first = command(&["new", "--name", "First window"]).spawn()?;
-    let second = command(&["new", "--name", "Second window"]).spawn()?;
-    for output in [first.wait_with_output()?, second.wait_with_output()?] {
+    let first = command(&["new", "--name", "First window"]).spawn_fixture()?;
+    let second = command(&["new", "--name", "Second window"]).spawn_fixture()?;
+    for child in [first, second] {
+        let output = wait_without_model_request(&listener, child)?;
         assert!(output.status.success(), "{output:?}");
     }
     let catalog = || -> io::Result<Vec<Value>> {
@@ -479,15 +528,10 @@ fn interactive_automatically_resumes_only_the_current_workspace_session() -> io:
     let run = |workspace: &Path, args: &[&str], prompt: &str| -> io::Result<Value> {
         let mut command = session_fixture_command(workspace);
         set_fixture_home(&mut command, &home);
-        let mut child = command
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
+        let mut child = command.args(args).stdin(Stdio::piped()).spawn_fixture()?;
         writeln!(child.stdin.take().expect("piped stdin"), "{prompt}\n/exit")?;
         let (_, request) = serve_model_fixture(&listener, &mut child)?;
-        let output = child.wait_with_output()?;
+        let output = wait_without_model_request(&listener, child)?;
         assert!(output.status.success(), "{output:?}");
         Ok(request)
     };
@@ -580,7 +624,7 @@ fn saved_question_resumes_across_processes(headless: bool) -> io::Result<()> {
     assert!(!inspect()?.status.success());
     assert!(!status("named")?.status.success());
     if headless {
-        let output = wait_without_model_request(&listener, resume_headless().spawn()?)?;
+        let output = wait_without_model_request(&listener, resume_headless().spawn_fixture()?)?;
         assert_eq!(output.status.code(), Some(1), "{output:?}");
     }
     assert!(!directory.path().join("sessions.sqlite3").exists());
@@ -592,10 +636,7 @@ fn saved_question_resumes_across_processes(headless: bool) -> io::Result<()> {
     let arguments = json!({"question": question, "options": options, "multiple": true});
     let response = fixture_tool_call("question", "call_choice", arguments);
 
-    let mut child = auto_run("Check the paths")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let mut child = auto_run("Check the paths").spawn_fixture()?;
     let (headers, _) = serve_model_fixture_response(&listener, &mut child, &response)?;
     assert!(headers.iter().any(|header| header.eq_ignore_ascii_case("authorization: Bearer auto-fixture-key\r\n")));
     let output = wait_without_model_request(&listener, child)?;
@@ -613,10 +654,8 @@ fn saved_question_resumes_across_processes(headless: bool) -> io::Result<()> {
             "question":{"id":1, "text":question, "options":options, "multiple":true}})
     );
 
-    let child = headless_session_command(directory.path(), "Do a different task")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let child =
+        headless_session_command(directory.path(), "Do a different task").spawn_fixture()?;
     let output = wait_without_model_request(&listener, child)?;
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let result: Value = serde_json::from_slice(&output.stdout)?;
@@ -624,7 +663,7 @@ fn saved_question_resumes_across_processes(headless: bool) -> io::Result<()> {
     assert_eq!(result["status"], "failed");
     assert_eq!(result["error"], "session");
     if headless {
-        let output = wait_without_model_request(&listener, resume_headless().spawn()?)?;
+        let output = wait_without_model_request(&listener, resume_headless().spawn_fixture()?)?;
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         let result: Value = serde_json::from_slice(&output.stdout)?;
         assert_eq!(result["error"], "session");
@@ -650,7 +689,7 @@ fn saved_question_resumes_across_processes(headless: bool) -> io::Result<()> {
             .stderr(Stdio::piped());
         command
     };
-    let child = resume().stdin(Stdio::null()).spawn()?;
+    let child = resume().stdin(Stdio::null()).spawn_fixture()?;
     let output = wait_without_model_request(&listener, child)?;
     assert!(output.status.success(), "{output:?}");
     let terminal = String::from_utf8_lossy(&output.stdout);
@@ -689,7 +728,7 @@ fn saved_question_resumes_across_processes(headless: bool) -> io::Result<()> {
         resume()
     }
     .stdin(Stdio::null())
-    .spawn()?;
+    .spawn_fixture()?;
     let (headers, request) = serve_model_fixture(&listener, &mut child)?;
     assert_eq!(headers.iter().any(|header| header.eq_ignore_ascii_case("authorization: Bearer auto-fixture-key\r\n")), headless);
     let output = wait_without_model_request(&listener, child)?;
@@ -705,7 +744,7 @@ fn saved_question_resumes_across_processes(headless: bool) -> io::Result<()> {
         let result: Value = serde_json::from_str(final_record)?;
         assert_eq!(result["status"], "completed");
         assert_eq!(result["session_id"], "named");
-        let repeat = wait_without_model_request(&listener, resume_headless().spawn()?)?;
+        let repeat = wait_without_model_request(&listener, resume_headless().spawn_fixture()?)?;
         assert_eq!(repeat.status.code(), Some(1), "{repeat:?}");
     }
     let messages = request["messages"]
@@ -790,31 +829,6 @@ fn headless_session_command(directory: &Path, prompt: &str) -> Command {
         .args(FIXTURE_SESSION_ARGS)
         .arg(prompt);
     command
-}
-
-fn wait_without_model_request(listener: &TcpListener, mut child: Child) -> io::Result<Output> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let exited = child.try_wait()?.is_some();
-        match listener.accept() {
-            Ok(_) => {
-                let _ = child.kill();
-                child.wait()?;
-                return Err(io::Error::other("unexpected request to the model fixture"));
-            }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-            Err(error) => return Err(error),
-        }
-        if exited {
-            return child.wait_with_output();
-        }
-        if Instant::now() >= deadline {
-            child.kill()?;
-            child.wait()?;
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "CLI did not exit"));
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
 }
 
 #[test]
@@ -960,7 +974,7 @@ api_key_env = "AGENTOR_FIXTURE_DEFAULT_KEY"
 
 [providers.standard.models.primary]
 id = "default-fixture"
-context_window = 12288
+context_window = 32768
 max_output_tokens = 64
 
 [providers.alternate]
@@ -1040,13 +1054,9 @@ fn selects_an_agent_profile_interactively_and_in_workflow_steps() {
         assert!(output.stdout.is_empty());
         assert!(String::from_utf8_lossy(&output.stderr).contains(diagnostic));
     }
-    let mut child = snapshot_step(true, "last")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = snapshot_step(true, "last").spawn_fixture().unwrap();
     let (headers, request) = serve_model_fixture(&listener, &mut child).unwrap();
-    let output = child.wait_with_output().unwrap();
+    let output = wait_without_model_request(&listener, child).unwrap();
     assert!(
         output.status.success(),
         "{}",
@@ -1095,12 +1105,10 @@ fn selects_an_agent_profile_interactively_and_in_workflow_steps() {
             "config.toml",
             "root",
         ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .spawn_fixture()
         .unwrap();
     let (headers, request) = serve_model_fixture(&listener, &mut child).unwrap();
-    let output = child.wait_with_output().unwrap();
+    let output = wait_without_model_request(&listener, child).unwrap();
     assert!(
         output.status.success(),
         "{}",
@@ -1176,16 +1184,14 @@ fn selects_an_agent_profile_interactively_and_in_workflow_steps() {
             64,
             "Configured system",
             &["old", "new"][..],
-            12288,
+            32768,
         ),
     ] {
         let mut child = command()
             .args(["--config", "config.toml"])
             .args(options)
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+            .spawn_fixture()
             .unwrap();
         child
             .stdin
@@ -1194,7 +1200,7 @@ fn selects_an_agent_profile_interactively_and_in_workflow_steps() {
             .write_all(b"Hello\n/context\n/exit\n")
             .unwrap();
         let (headers, request) = serve_model_fixture(&listener, &mut child).unwrap();
-        let output = child.wait_with_output().unwrap();
+        let output = wait_without_model_request(&listener, child).unwrap();
         assert!(
             output.status.success(),
             "{}",
@@ -1237,8 +1243,7 @@ fn provider_only_startup_selects_and_restores_nested_id_from_cache() -> io::Resu
         ),
     )?;
     let home = fixture_home(root)?;
-    let server = thread::spawn(move || -> io::Result<()> {
-        let (mut stream, _) = listener.accept()?;
+    let serve_catalog = |mut stream: std::net::TcpStream| -> io::Result<()> {
         let mut lines = BufReader::new(&mut stream).lines();
         assert_eq!(
             lines.next().transpose()?.as_deref(),
@@ -1255,17 +1260,18 @@ fn provider_only_startup_selects_and_restores_nested_id_from_cache() -> io::Resu
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
-    });
+    };
     for (script, source) in [("2\n/model info", "provider"), ("/model info", "cache")] {
         let mut command = session_fixture_command(root);
         set_fixture_home(&mut command, &home);
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
+        let mut child = command.stdin(Stdio::piped()).spawn_fixture()?;
         writeln!(child.stdin.take().unwrap(), "{script}\n/exit")?;
-        let output = child.wait_with_output()?;
+        if source == "provider" {
+            serve_catalog(
+                accept_request(&listener, &mut child)?.expect("model discovery request"),
+            )?;
+        }
+        let output = wait_without_model_request(&listener, child)?;
         assert!(output.status.success(), "{output:?}");
         let text = String::from_utf8_lossy(&output.stdout);
         assert!(
@@ -1273,7 +1279,7 @@ fn provider_only_startup_selects_and_restores_nested_id_from_cache() -> io::Resu
             "{text}"
         );
     }
-    server.join().unwrap()?;
+    drop(listener);
     let mut command = session_fixture_command(root);
     set_fixture_home(&mut command, &home);
     let output = command.args(["run", "hello"]).output()?;
@@ -1294,14 +1300,19 @@ fn interactive_choices_follow_the_session_across_processes() -> io::Result<()> {
         let mut child = profile_fixture_command(directory.path())
             .args(["--config", "config.toml"])
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
+            .spawn_fixture()?;
         writeln!(child.stdin.take().unwrap(), "{script}\n/exit")?;
-        let (_, request) = serve_model_fixture(&listener, &mut child)?;
-        let output = child.wait_with_output()?;
+        // Exercise both compaction requests independently of tool catalog size.
+        for (index, _) in script.matches("/compact-generate ").enumerate() {
+            let (_, summary) = serve_model_fixture(&listener, &mut child)?;
+            assert!(summary["tools"].as_array().is_none_or(Vec::is_empty));
+            let history = summary["messages"][1]["content"].as_str().unwrap();
+            assert!(history.contains(["First", "Back"][index]), "{history}");
+        }
+        let (_, ordinary) = serve_model_fixture(&listener, &mut child)?;
+        let output = wait_without_model_request(&listener, child)?;
         assert!(output.status.success(), "{output:?}");
-        Ok(request)
+        Ok(ordinary)
     };
     let first = run(
         "/session rename Original\n/mode read-write\n/profile Reviewer\n/model standard/primary\nFirst",
@@ -1338,10 +1349,14 @@ fn interactive_choices_follow_the_session_across_processes() -> io::Result<()> {
             )
             .replace("agents.Reviewer", "agents.Renamed"),
     )?;
-    let recovered = run("/model missing/alias\nAfter config change")?;
+    let recovered =
+        run("/model missing/alias\n/compact-generate 1\n/compact-generate 2\nAfter config change")?;
     assert_eq!(recovered["model"], "replacement-fixture");
     assert_eq!(recovered["messages"][0]["content"], "Configured system");
-    assert_eq!(recovered["messages"][1]["content"], "First");
+    assert_eq!(
+        recovered["messages"].as_array().unwrap().last().unwrap()["content"],
+        "After config change"
+    );
     Ok(())
 }
 
@@ -1359,9 +1374,7 @@ fn interactive_recalls_only_current_project_memory_after_restart() -> io::Result
         let mut child = profile_fixture_command(root)
             .args(["--config", "config.toml"])
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
+            .spawn_fixture()?;
         child.stdin.take().unwrap().write_all(input.as_bytes())?;
         Ok(child)
     };
@@ -1400,7 +1413,11 @@ fn interactive_recalls_only_current_project_memory_after_restart() -> io::Result
     let prompt = "Which release channel should we use?";
     let mut child = launch(&format!("/new Release\n{prompt}\n/exit\n"))?;
     let (_, request) = serve_model_fixture(&listener, &mut child)?;
-    assert!(child.wait_with_output()?.status.success());
+    assert!(
+        wait_without_model_request(&listener, child)?
+            .status
+            .success()
+    );
     let messages = request["messages"].as_array().unwrap();
     assert_eq!(
         messages.last().unwrap(),
@@ -1424,7 +1441,7 @@ fn interactive_recalls_only_current_project_memory_after_restart() -> io::Result
     )?;
     let mut child = launch(&format!("/memory-delete release\nyes\n{prompt}\n/exit\n"))?;
     let (_, request) = serve_model_fixture(&listener, &mut child)?;
-    let output = child.wait_with_output()?;
+    let output = wait_without_model_request(&listener, child)?;
     assert!(output.status.success(), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stdout).contains("Memory deleted."));
     let messages = request["messages"].as_array().unwrap();
@@ -1490,16 +1507,12 @@ instructions = "model.md""#,
                 .args(FIXTURE_SESSION_ARGS)
                 .arg("Hello");
         }
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
+        let mut child = command.stdin(Stdio::piped()).spawn_fixture()?;
         if !headless {
             child.stdin.take().unwrap().write_all(b"Hello\n/exit\n")?;
         }
         let (_, request) = serve_model_fixture(&listener, &mut child)?;
-        let output = child.wait_with_output()?;
+        let output = wait_without_model_request(&listener, child)?;
         assert!(output.status.success(), "{output:?}");
         let system = request["messages"][0]["content"]
             .as_str()
@@ -1533,11 +1546,15 @@ fn headless_run_and_resume_select_only_an_explicit_agent_profile() -> io::Result
             command
         };
 
-        let unknown_run = headless(&["run"], Some("reviewer")).arg("Review").spawn()?;
+        let unknown_run = headless(&["run"], Some("reviewer"))
+            .arg("Review")
+            .spawn_fixture()?;
         assert_unknown_headless_profile(wait_without_model_request(&listener, unknown_run)?)?;
         assert!(!directory.path().join("sessions.sqlite3").exists());
 
-        let mut child = headless(&["run"], Some("Reviewer")).arg("Review").spawn()?;
+        let mut child = headless(&["run"], Some("Reviewer"))
+            .arg("Review")
+            .spawn_fixture()?;
         let write = fixture_tool_call(
             "write",
             "call_write",
@@ -1567,7 +1584,7 @@ fn headless_run_and_resume_select_only_an_explicit_agent_profile() -> io::Result
 
         let question =
             fixture_tool_call("question", "call_question", json!({"question":"Continue?"}));
-        let mut child = headless(&["run"], None).arg("Inspect").spawn()?;
+        let mut child = headless(&["run"], None).arg("Inspect").spawn_fixture()?;
         let (headers, request) = serve_model_fixture_response(&listener, &mut child, &question)?;
         let output = wait_without_model_request(&listener, child)?;
         assert!(headers[0].starts_with("POST /default/chat/completions "));
@@ -1596,10 +1613,10 @@ fn headless_run_and_resume_select_only_an_explicit_agent_profile() -> io::Result
             .output()?;
         assert!(answered.status.success(), "{answered:?}");
 
-        let unknown_resume = headless(&["run", "resume"], Some("reviewer")).spawn()?;
+        let unknown_resume = headless(&["run", "resume"], Some("reviewer")).spawn_fixture()?;
         assert_unknown_headless_profile(wait_without_model_request(&listener, unknown_resume)?)?;
 
-        let mut child = headless(&["run", "resume"], Some("Reviewer")).spawn()?;
+        let mut child = headless(&["run", "resume"], Some("Reviewer")).spawn_fixture()?;
         let (headers, request) = serve_model_fixture(&listener, &mut child)?;
         let output = wait_without_model_request(&listener, child)?;
         assert_completed_headless_output(format, output)?;
@@ -1692,6 +1709,22 @@ fn assert_read_only_tools(request: &Value) -> io::Result<()> {
     Ok(())
 }
 
+// The pause and recovery replays must exercise the same safe boundary.
+const STALL_REPEATS: usize = 8;
+
+fn result(request: &Value, id: &str) -> io::Result<Value> {
+    let message = request["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|message| message["tool_call_id"] == id)
+        .ok_or_else(|| io::Error::other(format!("missing result for {id}")))?;
+    let content = message["content"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("missing tool content"))?;
+    Ok(serde_json::from_str(content)?)
+}
+
 fn fixture_tool_call(name: &str, id: &str, arguments: Value) -> String {
     let chunk = json!({"choices":[{"index":0, "delta":{"tool_calls":[{
         "index":0, "id":id, "type":"function",
@@ -1700,15 +1733,16 @@ fn fixture_tool_call(name: &str, id: &str, arguments: Value) -> String {
     format!("data: {chunk}\n\ndata: [DONE]\n\n")
 }
 
+const FIXTURE_RESPONSE: &str = concat!(
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Fixture response\"},\"finish_reason\":\"stop\"}]}\n\n",
+    "data: [DONE]\n\n",
+);
+
 fn serve_model_fixture(
     listener: &TcpListener,
     child: &mut Child,
 ) -> io::Result<(Vec<String>, Value)> {
-    let response = concat!(
-        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Fixture response\"},\"finish_reason\":\"stop\"}]}\n\n",
-        "data: [DONE]\n\n",
-    );
-    serve_model_fixture_response(listener, child, response)
+    serve_model_fixture_response(listener, child, FIXTURE_RESPONSE)
 }
 
 fn serve_model_fixture_response(
@@ -1724,35 +1758,11 @@ fn serve_model_fixture_with(
     child: &mut Child,
     respond: impl FnOnce(&Value) -> io::Result<String>,
 ) -> io::Result<(Vec<String>, Value)> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let stream = loop {
-        match listener.accept() {
-            Ok((stream, _)) => break stream,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                if let Some(status) = child.try_wait()? {
-                    let mut output = String::new();
-                    if let Some(stdout) = child.stdout.as_mut() {
-                        std::io::Read::read_to_string(stdout, &mut output)?;
-                    }
-                    if let Some(stderr) = child.stderr.as_mut() {
-                        std::io::Read::read_to_string(stderr, &mut output)?;
-                    }
-                    return Err(io::Error::other(format!(
-                        "CLI exited with {status} before requesting the model: {output}"
-                    )));
-                }
-                if Instant::now() >= deadline {
-                    child.kill()?;
-                    child.wait()?;
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "no request reached the fixture endpoint",
-                    ));
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(error) => return Err(error),
-        }
+    let Some(stream) = accept_request(listener, child)? else {
+        return Err(io::Error::other(format!(
+            "CLI exited before requesting the model: {:?}",
+            child.output()?
+        )));
     };
     respond_to_fixture(stream, respond)
 }
@@ -1805,8 +1815,8 @@ fn respond_to_fixture(
     target_os = "macos",
     all(target_os = "linux", target_env = "gnu")
 ))]
-#[tokio::test]
-async fn native_console_switches_live_dialogues() -> Result<(), Box<dyn std::error::Error>> {
+mod native {
+    use super::*;
     use agentor_process::{CancellationToken, ExecTermination, Terminal};
 
     async fn visible(terminal: &Terminal, marker: &str) -> io::Result<()> {
@@ -1846,26 +1856,242 @@ async fn native_console_switches_live_dialogues() -> Result<(), Box<dyn std::err
         .map(|(_, request)| request)
     }
 
-    let directory = tempfile::tempdir()?;
-    let root = directory.path();
-    let listener = session_model_fixture(root)?;
-    let config = root.join("config.toml");
-    std::fs::write(
-        &config,
-        std::fs::read_to_string(&config)?.replace(
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    async fn drive(terminal: &Terminal, test: impl Future<Output = TestResult>) -> TestResult {
+        let cancel = CancellationToken::new();
+        let driver = async {
+            let result = tokio::time::timeout(Duration::from_secs(25), test).await;
+            if !matches!(result, Ok(Ok(()))) {
+                cancel.cancel();
+            }
+            result?
+        };
+        let (status, test) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(32), terminal.run(cancel.clone())),
+            driver
+        );
+        if let Err(error) = test {
+            let bytes = terminal.output()?.bytes;
+            return Err(io::Error::other(format!(
+                "{error}: {:?}",
+                String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(3000)..])
+            ))
+            .into());
+        }
+        assert_eq!(status??, (ExecTermination::Exited, Some(0)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn worker_question_and_steering_at_pause_verify_then_resume_queue_after_restart()
+    -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let listener = session_model_fixture(root)?;
+        let home = fixture_home(root)?;
+        let config = home.join(".config/agentor/config.toml");
+        // The PTY inherits the host home, while the worker uses the fixture
+        // home. Never migrate a fixture key to one home's credential store.
+        let settings = std::fs::read_to_string(root.join("config.toml"))?.replace(
             "api_key_env = \"AGENTOR_HEADLESS_FIXTURE_KEY\"",
-            "api_key = 'pty-fixture'",
-        ),
-    )?;
-    let terminal = Terminal::spawn(
-        Path::new(env!("CARGO_BIN_EXE_agentor")),
-        &["--config".into(), "config.toml".into()],
-        root,
-    )
-    .await?;
-    let cancel = CancellationToken::new();
-    let driver = async {
-        let test = async {
+            "auth = 'none'",
+        );
+        std::fs::write(
+            &config,
+            format!(
+                "{settings}\ncontext_window=128000\n[providers.fixture.models.small]\nid='fixture-small'\ncontext_window=32000\nmax_output_tokens=2000\n"
+            ),
+        )?;
+        std::fs::write(root.join("result.txt"), "unchanged evidence\n")?;
+        std::fs::write(root.join("final.txt"), "confirmed copper\n")?;
+        worker_question(root, &home, &listener)?;
+        let terminal = Terminal::spawn(
+            Path::new(env!("CARGO_BIN_EXE_agentor")),
+            &[
+                "--config".into(),
+                config.to_string_lossy().into_owned(),
+                "--mode".into(),
+                "bypass".into(),
+            ],
+            root,
+        )
+        .await?;
+        let steer = "Use final.txt instead";
+        let exchange = |stream, name: &'static str, id: String, arguments| async move {
+            let reply = fixture_tool_call(name, &id, arguments);
+            tokio::task::spawn_blocking(move || {
+                respond_to_fixture(stream, |_| Ok(reply)).map(|(_, request)| request)
+            })
+            .await?
+        };
+        drive(&terminal, async {
+            visible(&terminal, "Ready").await?;
+            enter(&terminal, "Inspect result.txt and verify the result").await?;
+            exchange(
+                accept(&listener).await?,
+                "session_goal",
+                "goal-start".into(),
+                json!({"action":"start","outcome":"Verify the result"}),
+            )
+            .await?;
+            let mut goal = Value::Null;
+            for index in 0..=STALL_REPEATS {
+                let stream = accept(&listener).await?;
+                if index == STALL_REPEATS {
+                    // Hold back the last repeated result until the live CLI has queued the correction.
+                    enter(&terminal, steer).await?;
+                    visible(&terminal, "Pending #").await?;
+                }
+                let request = exchange(
+                    stream,
+                    "read",
+                    format!("read-{index}"),
+                    json!({"path":"result.txt"}),
+                )
+                .await?;
+                if index == 0 {
+                    goal = result(&request, "goal-start")?["goal"].clone();
+                } else {
+                    assert_eq!(
+                        result(&request, &format!("read-{}", index - 1))?["lines"][0]["text"],
+                        "unchanged evidence"
+                    );
+                }
+            }
+            let stream = accept(&listener).await?;
+            enter(&terminal, "/next Summarize the review").await?;
+            visible(&terminal, "Next #").await?;
+            enter(&terminal, "/queue pause").await?;
+            visible(&terminal, "Paused · /queue resume").await?;
+            let request =
+                exchange(stream, "read", "final".into(), json!({"path":"final.txt"})).await?;
+            let users: Vec<_> = request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|m| m["role"] == "user")
+                .map(|m| &m["content"])
+                .collect();
+            assert_eq!(users.last().unwrap().as_str(), Some(steer));
+            assert_eq!(
+                users
+                    .iter()
+                    .filter(|text| text.as_str() == Some(steer))
+                    .count(),
+                1
+            );
+            let script = if cfg!(windows) {
+                "if ((Get-Content final.txt) -cne 'confirmed copper') { exit 1 }"
+            } else {
+                "grep -Fx 'confirmed copper' final.txt"
+            };
+            let request = exchange(accept(&listener).await?, "shell", "check".into(),
+                json!({"script":script})).await?;
+            assert_eq!(
+                result(&request, "final")?["lines"][0]["text"],
+                "confirmed copper"
+            );
+            let request = exchange(accept(&listener).await?, "session_goal", "checks".into(), json!({"action":"checks"})).await?;
+            let check = result(&request,"check")?;
+            assert_eq!(check["exit_code"], 0, "{check}");
+            let stream = accept(&listener).await?;
+            let verification_goal = goal.clone();
+            tokio::task::spawn_blocking(move || respond_to_fixture(stream, |request| {
+                let checks = result(request,"checks")?;
+                Ok(fixture_tool_call("session_goal", "verify", json!({
+                    "action":"verify", "id":verification_goal["id"], "revision":verification_goal["revision"], "passed":true,
+                    "evidence":"confirmed copper", "coverage":["confirmed copper"],
+                    "check_ids":[checks["checks"][0]["id"]]
+                })))
+            })).await??;
+            let request = exchange(
+                accept(&listener).await?,
+                "session_goal",
+                "complete".into(),
+                json!({"action":"complete","id":goal["id"],"revision":goal["revision"]}),
+            )
+            .await?;
+            let verification = result(&request, "verify")?;
+            assert_eq!(
+                verification["goal"]["verification"]["passed"], true,
+                "{verification}"
+            );
+            let stream = accept(&listener).await?;
+            let request =
+                tokio::task::spawn_blocking(move || answer(stream, "Copper verified")).await??;
+            assert!(result(&request, "complete")?.get("error").is_none());
+            visible(&terminal, "Copper verified").await?;
+            enter(&terminal, "/exit").await?;
+            Ok(())
+        })
+        .await?;
+
+        let mut command = session_fixture_command(root);
+        set_fixture_home(&mut command, &home);
+        let mut child = command.stdin(Stdio::piped()).spawn_fixture()?;
+        writeln!(
+            child.stdin.take().unwrap(),
+            "/goal\n/queue list\n/compact-generate 2\n/exit"
+        )?;
+        let summary = "Verified copper using final.txt after correction.";
+        let request = answer(
+            accept_request(&listener, &mut child)?.expect("compaction"),
+            summary,
+        )?;
+        assert!(request["tools"].as_array().is_none_or(Vec::is_empty));
+        assert!(request["messages"].to_string().contains(steer));
+        assert!(request["messages"].to_string().contains("Which module?"));
+        let output = wait_without_model_request(&listener, child)?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        for marker in [
+            "Completed",
+            "Queue: 1 · paused",
+            "Next · Summarize the review",
+            "Summary applied",
+        ] {
+            assert!(text.contains(marker), "missing {marker}: {output:?}");
+        }
+        let mut child = command.stdin(Stdio::piped()).spawn_fixture()?;
+        writeln!(
+            child.stdin.take().unwrap(),
+            "/model fixture/small\n/queue resume\n/queue list\n/exit"
+        )?;
+        let (_, request) = serve_model_fixture(&listener, &mut child)?;
+        assert_eq!(request["model"], "fixture-small");
+        assert!(request["messages"].to_string().contains(summary));
+        assert_eq!(
+            request["messages"].as_array().unwrap().last().unwrap()["content"],
+            "Summarize the review"
+        );
+        let output = wait_without_model_request(&listener, child)?;
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("Queue: 0"),
+            "{output:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn native_console_switches_live_dialogues() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let listener = session_model_fixture(root)?;
+        let config = root.join("config.toml");
+        std::fs::write(
+            &config,
+            std::fs::read_to_string(&config)?.replace(
+                "api_key_env = \"AGENTOR_HEADLESS_FIXTURE_KEY\"",
+                "api_key = 'pty-fixture'",
+            ),
+        )?;
+        let terminal = Terminal::spawn(
+            Path::new(env!("CARGO_BIN_EXE_agentor")),
+            &["--config".into(), "config.toml".into()],
+            root,
+        )
+        .await?;
+        drive(&terminal, async {
             visible(&terminal, "Ready").await?;
             enter(&terminal, "First dialogue prompt").await?;
             let first = accept(&listener).await?;
@@ -1914,30 +2140,10 @@ async fn native_console_switches_live_dialogues() -> Result<(), Box<dyn std::err
             enter(&terminal, "/resume 2").await?;
             visible(&terminal, "Second dialogue result").await?;
             enter(&terminal, "/exit").await?;
-            Ok::<_, Box<dyn std::error::Error>>(())
-        };
-        let result = tokio::time::timeout(Duration::from_secs(12), test).await;
-        if !matches!(result, Ok(Ok(()))) {
-            cancel.cancel();
-        }
-        result?
-    };
-    let (status, test) = tokio::join!(
-        tokio::time::timeout(Duration::from_secs(18), terminal.run(cancel.clone())),
-        driver
-    );
-    if let Err(error) = test {
-        return Err(io::Error::other(format!(
-            "{error}: {:?}",
-            String::from_utf8_lossy(&terminal.output()?.bytes)
-                .chars()
-                .take(2200)
-                .collect::<String>()
-        ))
-        .into());
+            Ok(())
+        })
+        .await
     }
-    assert_eq!(status??, (ExecTermination::Exited, Some(0)));
-    Ok(())
 }
 
 #[test]
@@ -2006,9 +2212,7 @@ fn diagnostic_log_correlates_an_edit_failure_without_recording_payloads() -> io:
         .env("AGENTOR_LOG_DIR", &log_dir)
         .args(["--mode", "read-write"])
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .spawn_fixture()?;
     child
         .stdin
         .take()
@@ -2040,7 +2244,7 @@ fn diagnostic_log_correlates_an_edit_failure_without_recording_payloads() -> io:
         ))
     })?;
     let (_, request) = serve_model_fixture(&listener, &mut child)?;
-    let output = child.wait_with_output()?;
+    let output = wait_without_model_request(&listener, child)?;
     assert!(output.status.success(), "{output:?}");
     assert!(
         request["messages"].as_array().unwrap().last().unwrap()["content"]

@@ -26,9 +26,7 @@ use crate::{
 };
 
 mod coding;
-pub(crate) use coding::{
-    CheckInvocation, ProjectCheck, has_check_contract, project_check, worker_diff,
-};
+pub(crate) use coding::{CheckInvocation, ProjectCheck, project_check, worker_diff};
 
 #[derive(Default)]
 pub(crate) struct CoordinationState {
@@ -111,21 +109,17 @@ impl TrackedTurn {
                         ..
                     })
                 );
-                if ready && let Some(freeze) = &freeze {
-                    let attempt_id=attempt.as_ref().ok_or_else(||Arc::new(RuntimeError::Persistence("missing coding attempt".into())))?.id();
-                    if let Err(error)=freeze.save(attempt_id) {
-                        // No publication took place. Leave the checkout available
-                        // for inspection and the assignment eligible for rework.
-                        if let Some(attempt)=attempt {
-                            attempt.finish(ExternalActionStatus::Failed).map_err(|e|Arc::new(RuntimeError::Persistence(e.to_string())))?;
-                        }
-                        if let Some(notice) = &notice {
-                            notice.send(attempt_id, "failed", "could not freeze worker changes", "inspect the checkout before team_rework");
-                        }
-                        tracing::warn!(event="worker_snapshot_failed",attempt_id);
-                        return Err(Arc::new(RuntimeError::Persistence(format!("cannot freeze worker result: {error}; inspect the checkout and use team_rework"))));
-                    }
-                }
+                // Execution and handoff are separate outcomes. Never turn a saved
+                // question or a cancellation into a failure to write a checkpoint.
+                let snapshot_error = if let Some(freeze) = &freeze {
+                    let id = attempt_id.ok_or_else(|| Arc::new(RuntimeError::Persistence("missing coding attempt".into())))?;
+                    freeze.save(id, ready).err().map(|error| {
+                        tracing::warn!(event="worker_snapshot_failed", attempt_id=id, %error);
+                        error.to_string()
+                    })
+                } else {
+                    None
+                };
                 if let Some(mut attempt) = attempt {
                     use crate::CommandResult;
                     let status = match &result {
@@ -162,19 +156,22 @@ impl TrackedTurn {
                         })?;
                     }
                 }
-                if ready && let Some(freeze) = freeze {
-                    freeze
-                        .submit()
-                        .map_err(|error| Arc::new(RuntimeError::Persistence(error.to_string())))?;
+                if ready && let Some(freeze) = freeze
+                    && let Some(error) = snapshot_error.or_else(|| freeze.submit().err().map(|e| e.to_string()))
+                {
+                    if let (Some(notice), Some(id)) = (&notice, attempt_id) {
+                        notice.send(id, "handoff_failed", "worker stopped without a confirmed submission", "inspect agent_status and agent_diff before team_rework");
+                    }
+                    return Err(Arc::new(RuntimeError::Persistence(format!("worker handoff failed: {error}; inspect agent_status and agent_diff"))));
                 }
                 if let (Some(notice), Some(attempt_id)) = (&notice, attempt_id) {
                     use crate::CommandResult;
                     let (status, reason, next) = match &result {
                         Ok(CommandResult::WaitingForAnswer(_)) => ("needs_input", "worker saved a question", "answer the worker's saved question"),
                         Ok(CommandResult::Completed { .. }) if ready => ("completed", "worker finished", "collect with agent_wait and review the result"),
-                        Err(RuntimeError::Cancelled) => ("cancelled", "worker command cancelled", "review the saved checkpoint or team_board"),
+                        Err(RuntimeError::Cancelled) => ("cancelled", "worker command cancelled", "review partial changes with agent_status and agent_diff before team_rework"),
                         Err(RuntimeError::Persistence(_)) => ("outcome_unknown", "worker could not confirm durable state", "inspect saved state; do not repeat the operation"),
-                        _ => ("failed", "worker did not finish successfully", "review team_board before team_rework"),
+                        _ => ("failed", "worker did not finish successfully", "inspect agent_status before team_rework"),
                     };
                     notice.send(attempt_id, status, reason, next);
                 }
@@ -758,22 +755,35 @@ impl Coordination {
             }
             let turn = agent
                 .turn
-                .take()
+                .clone()
                 .ok_or_else(|| CoordinationError::NoTurn(id.clone()))?;
             agent.handle.cancel_command(turn.id);
             turn
         };
-        match turn.done.await {
+        // Keep the receipt visible while cancellation is in flight, including
+        // if this waiter is dropped. Rework must not race the final checkpoint.
+        let outcome = turn.done.await;
+        let mut agents = self.agents()?;
+        let agent = lookup(&mut agents, id)?;
+        if agent
+            .turn
+            .as_ref()
+            .is_some_and(|current| current.id == turn.id)
+        {
+            agent.turn = None;
+        }
+        match outcome {
             Err(error) if matches!(error.as_ref(), RuntimeError::Cancelled) => {
-                let mut agents = self.agents()?;
-                if let Some(work) = lookup(&mut agents, id)?.coding.as_mut() {
+                if let Some(work) = agent.coding.as_mut() {
                     work.cancel();
                 }
                 Ok(())
             }
             Err(error) => Err(error.into()),
             Ok(ready) => {
-                self.observe_coding(id, ready)?;
+                if let Some(work) = agent.coding.as_mut() {
+                    work.observe(ready);
+                }
                 Err(CoordinationError::AlreadyFinished(id.clone()))
             }
         }

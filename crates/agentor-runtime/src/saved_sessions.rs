@@ -1,4 +1,5 @@
 //! Inspect and answer persisted sessions without constructing a provider or opening a live turn.
+pub use crate::journal::quality::ToolQuality;
 pub use crate::journal::{
     AnswerQuestionError, ExternalAction, ExternalActionExecution, ExternalActionKind,
     ExternalActionStatus, SessionReadError, SessionStatus, WorkItemPublication,
@@ -26,6 +27,11 @@ impl SavedSessions {
 
     pub fn list(&self) -> Result<Vec<SessionId>, SessionReadError> {
         Journal::list(&self.database, &self.root)
+    }
+
+    /// Aggregate retained tool messages without returning arguments, outputs or user content.
+    pub fn tool_quality(&self, id: &SessionId) -> Result<Option<ToolQuality>, SessionReadError> {
+        Journal::tool_quality(&self.database, id, &self.root)
     }
 
     pub fn status(&self, id: &SessionId) -> Result<SessionStatus, SessionReadError> {

@@ -18,6 +18,23 @@ pub(crate) fn workspace(files: &[(&str, &[u8])]) -> (TempDir, Workspace) {
 }
 
 #[test]
+fn private_state_is_not_advertised_by_directory_reads() {
+    let (_directory, workspace) =
+        workspace(&[(".agentor/local/db", b""), (".agentor/checks.json", b"{}")]);
+    let page = workspace
+        .read_directory(Path::new(".agentor"), None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries[0].0, "checks.json");
+    assert!(
+        workspace
+            .read_directory(Path::new(".agentor/local"), None)
+            .is_err()
+    );
+}
+
+#[test]
 fn read_returns_inclusive_range_and_next_line() {
     let (_directory, workspace) = workspace(&[("notes", b"first\r\n\r\nthird\nfourth")]);
     let options = ReadOptions {
@@ -211,7 +228,12 @@ fn glob_honors_nested_gitignore_and_search_scope_without_git() {
         ["src/a.txt", "src/keep.log", "src/sub/z.txt"].map(PathBuf::from)
     );
     assert!(!result.truncated);
-    let result = workspace.glob("*.txt", options).unwrap();
+    let result = workspace.glob("*.txt", options.clone()).unwrap();
+    assert_eq!(
+        result.items,
+        ["src/a.txt", "src/sub/z.txt"].map(PathBuf::from)
+    );
+    let result = workspace.glob("./*.txt", options).unwrap();
     assert_eq!(result.items, [PathBuf::from("src/a.txt")]);
     let result = workspace
         .glob(
@@ -227,6 +249,31 @@ fn glob_honors_nested_gitignore_and_search_scope_without_git() {
         .unwrap();
     assert!(result.items.is_empty());
     assert!(result.truncated);
+}
+
+#[test]
+fn grep_basename_filters_are_recursive_but_paths_are_scoped() {
+    let (_directory, workspace) = workspace(&[
+        ("src/a.rs", b"needle"),
+        ("src/sub/b.rs", b"needle"),
+        ("src/sub/a.rs", b"needle"),
+    ]);
+    let result = workspace
+        .grep(
+            "needle",
+            GrepOptions {
+                include: vec!["*.rs".into()],
+                exclude: vec!["a.rs".into()],
+                ..GrepOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(result.items.len(), 1);
+    assert_eq!(result.items[0].path, Path::new("src/sub/b.rs"));
+    let result = workspace
+        .glob("src/*.rs", SearchOptions::default())
+        .unwrap();
+    assert_eq!(result.items, [PathBuf::from("src/a.rs")]);
 }
 
 #[test]

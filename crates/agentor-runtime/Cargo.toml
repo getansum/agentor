@@ -42,5 +42,8 @@ tokio = { version = "1", features = ["fs", "macros", "net", "rt-multi-thread", "
 tempfile = "3"
 toml_edit = "0.25"
 
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
 [lints]
 workspace = true

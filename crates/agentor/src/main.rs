@@ -275,6 +275,13 @@ async fn run(
             println!("{}", serde_json::to_string(&ids)?);
             Ok(ExitCode::SUCCESS)
         }
+        Command::SessionQuality(options) => {
+            let id = SessionId::new(&options.id)?;
+            let report =
+                SavedSessions::new(&env::current_dir()?, options.database)?.tool_quality(&id)?;
+            println!("{}", serde_json::to_string(&report)?);
+            Ok(ExitCode::SUCCESS)
+        }
         Command::SessionStatus(options) => {
             let id = SessionId::new(&options.id)?;
             let status = SavedSessions::new(&env::current_dir()?, options.database)?.status(&id)?;
@@ -365,6 +372,10 @@ async fn run(
                 |path| eprintln!("Already applied {:?}", path.as_str()),
             )?;
             println!("Applied changes: {count}");
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::SnapshotRecover { history, current } => {
+            snapshot_preview::recover(&current, history)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Snapshot {
@@ -624,8 +635,16 @@ fn apply_snapshot(
     mode: snapshot_preview::SnapshotTransferMode,
     history: Option<cli::HistoryOptions>,
 ) -> Result<(), Box<dyn Error>> {
+    let with_history = history.is_some();
     let result = snapshot_preview::apply_configured(base, proposed, current, paths, mode, history)
-        .inspect_err(report_partial_snapshot)?;
+        .inspect_err(|error| {
+            report_partial_snapshot(error);
+            let needs_recovery = error.unknown_path().is_some()
+                || matches!(error, snapshot_preview::SnapshotApplyWithHistoryError::History { .. });
+            if with_history && needs_recovery {
+                eprintln!("Run 'agentor snapshot recover --confirm' with the same history options and CURRENT directory. Do not replay the transfer.");
+            }
+        })?;
     if let Some(id) = result.recorded_change_set {
         println!("Recorded change set: {}", id.as_str());
     }

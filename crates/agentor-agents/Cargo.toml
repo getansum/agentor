@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["sync"] }
 
 [lints]
 workspace = true

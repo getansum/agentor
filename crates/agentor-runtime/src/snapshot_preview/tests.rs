@@ -12,6 +12,237 @@ use crate::tools::HistoryRecording;
 use SnapshotTransferMode::{AutoMerge, Strict};
 use history::{SnapshotApplyWithHistory, SnapshotApplyWithHistoryError, SnapshotHistoryError};
 
+fn reopened(
+    directory: &Path,
+) -> Result<crate::file_history::FileHistory, Box<dyn std::error::Error>> {
+    crate::file_history::FileHistory::open(
+        directory.join("history.sqlite3"),
+        directory.join("versions.sqlite3"),
+        HistoryWorkspaceId::new("current workspace")?,
+    )
+}
+
+#[test]
+fn restart_between_write_and_ack_recovers_only_confirmed_undo()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::file_history::{HistoryMutation, Reversal};
+    use agentor_core::{DeletionPolicy, PermissionMode, PermissionPolicy, WorkspaceTrust};
+    const CHILD: &str = "AGENTOR_TEST_SNAPSHOT_ABORT_ROOT";
+    let id = ChangeSetId::new("interrupted")?;
+    let paths = paths_for(&["a", "b", "c"]);
+    let large = "ю\"\\\n".repeat(250_000);
+    if let Some(parent) = std::env::var_os(CHILD) {
+        let parent = PathBuf::from(parent);
+        let root = WorkspaceRoot::new(parent.join("current"))?;
+        let workspace = Workspace::new(&root)?;
+        let mut history = reopened(&parent)?;
+        let mut recording = history.recording(&id);
+        let (directory, _lock) = receipts::reserve(&root, &recording)?;
+        let pending = paths
+            .iter()
+            .map(|path| SnapshotDifference {
+                path,
+                transition: SnapshotTransition::Create {
+                    after: large.as_bytes(),
+                },
+            })
+            .collect::<Vec<_>>();
+        let receipts = receipts::Receipts::prepare(&root, &directory, &pending, &mut recording)?;
+        receipts.start(0)?;
+        publish_managed_edit(&workspace, pending[0])?;
+        receipts.confirm(0)?;
+        receipts.start(1)?;
+        publish_managed_edit(&workspace, pending[1])?;
+        // No destructors, no final history append, no acknowledgement for b.
+        std::process::exit(73);
+    }
+    let trees = Trees::new()?;
+    let parent = trees._directory.path();
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "snapshot_preview::tests::restart_between_write_and_ack_recovers_only_confirmed_undo",
+        ])
+        .env(CHILD, parent)
+        .status()?;
+    assert_eq!(status.code(), Some(73));
+    let root = WorkspaceRoot::new(&trees.current)?;
+    let workspace = Workspace::new(&root)?;
+    let policy = PermissionPolicy::new(
+        PermissionMode::ReadWrite,
+        DeletionPolicy::Allow,
+        WorkspaceTrust::Trusted,
+    );
+    fs::write(trees.current.join("a"), "manual")?;
+    for _ in 0..2 {
+        let mut history = reopened(parent)?;
+        let results = history.recover_snapshot_publications(&root)?;
+        let [result] = results.as_slice() else {
+            return Err("missing recovery".into());
+        };
+        assert_eq!(result.change_set, id);
+        assert_eq!(result.confirmed, paths_for(&["a"]));
+        assert_eq!(result.unknown_paths, paths_for(&["b"]));
+        assert!(
+            history
+                .reverse(Reversal::Undo, &workspace, policy, id.clone(), &paths[0])
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(trees.current.join("a"))?, "manual");
+    }
+    fs::write(trees.current.join("a"), &large)?;
+    let HistoryMutation::Applied(undo) =
+        reopened(parent)?.reverse(Reversal::Undo, &workspace, policy, id, &paths[0])?
+    else {
+        return Err("expected undo".into());
+    };
+    assert!(!trees.current.join("a").exists());
+    reopened(parent)?.reverse(Reversal::Redo, &workspace, policy, undo, &paths[0])?;
+    assert_eq!(fs::read_to_string(trees.current.join("a"))?, large);
+    assert_eq!(fs::read_to_string(trees.current.join("b"))?, large);
+    assert!(!trees.current.join("c").exists());
+    Ok(())
+}
+
+#[test]
+fn failed_ack_reports_unknown_without_journaling_that_path()
+-> Result<(), Box<dyn std::error::Error>> {
+    let trees = Trees::new()?;
+    for path in ["a", "b", "c"] {
+        trees.modified_file(path)?;
+    }
+    let snapshots = trees.capture(&["a", "b", "c"])?;
+    let plan = prepare_transfer(&snapshots.base, &snapshots.proposed, &trees.current, Strict)?;
+    let workspace = Workspace::new(&trees.current)?;
+    let mut journal = Journal::open(&trees)?;
+    let id = ChangeSetId::new("ack failure")?;
+    let directory = workspace.root().join("receipts");
+    fs::create_dir(&directory)?;
+    let obstruction = directory.join("1.confirmed");
+    let error = plan
+        .publish_with_workspace_history(
+            &workspace,
+            || {
+                if directory.join("0.confirmed").exists() {
+                    fs::create_dir(&obstruction).unwrap();
+                }
+                true
+            },
+            journal.recording(&id),
+            &directory,
+        )
+        .unwrap_err();
+    assert_eq!(error.confirmed(), paths_for(&["a"]));
+    assert_eq!(error.unknown_path(), Some(&SnapshotPath::new("b")?));
+    assert_eq!(error.recorded_change_set(), Some(&id));
+    fs::remove_dir(obstruction)?;
+    drop(journal);
+    let mut journal = Journal::open(&trees)?;
+    let recovered = recover_receipts(
+        &snapshots.current_root,
+        &directory,
+        journal.recording(&id),
+        true,
+    )?;
+    assert_eq!(recovered.unknown_paths, paths_for(&["b"]));
+    assert_eq!(fs::read(trees.current.join("b"))?, b"proposed contents\n");
+    assert_eq!(fs::read(trees.current.join("c"))?, b"original contents\r\n");
+    Ok(())
+}
+
+#[test]
+fn corrupt_version_blocks_recovery_and_undo_without_touching_live_text()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::file_history::{Reversal, ReversalError, VersionReadError};
+    use agentor_core::{DeletionPolicy, PermissionMode, PermissionPolicy, WorkspaceTrust};
+    let trees = Trees::new()?;
+    trees.modified_file("a")?;
+    let parent = trees._directory.path();
+    let root = WorkspaceRoot::new(&trees.current)?;
+    let workspace = Workspace::new(&root)?;
+    let id = ChangeSetId::new("corrupt")?;
+    Journal::open(&trees)?.apply(&trees, &["a"], &id)?;
+    // Corrupt the stored payload in place, preserving the referenced ID and size.
+    let database = parent.join("versions.sqlite3");
+    let mut bytes = fs::read(&database)?;
+    let text = b"proposed contents\n";
+    let position = bytes
+        .windows(text.len())
+        .position(|chunk| chunk == text)
+        .ok_or("version missing from database")?;
+    bytes[position] ^= 1;
+    fs::write(database, bytes)?;
+    let mut history = reopened(parent)?;
+    let error = history.recover_snapshot_publications(&root).unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<agentor_storage::FileVersionError>(),
+        Some(agentor_storage::FileVersionError::ContentMismatch { .. })
+    ));
+    let policy = PermissionPolicy::new(
+        PermissionMode::ReadWrite,
+        DeletionPolicy::Allow,
+        WorkspaceTrust::Trusted,
+    );
+    assert!(matches!(
+        history.reverse(
+            Reversal::Undo,
+            &workspace,
+            policy,
+            id,
+            &SnapshotPath::new("a")?
+        ),
+        Err(ReversalError::Version(VersionReadError::Load {
+            source: agentor_storage::FileVersionError::ContentMismatch { .. },
+            ..
+        }))
+    ));
+    assert_eq!(fs::read(trees.current.join("a"))?, text);
+    Ok(())
+}
+
+#[test]
+fn standalone_sqlite_write_failures_before_and_after_publication()
+-> Result<(), Box<dyn std::error::Error>> {
+    let trees = Trees::new()?;
+    trees.modified_file("a")?;
+    let parent = trees._directory.path();
+    let mut journal = Journal::open(&trees)?;
+    // A directory in place of the SQLite rollback journal prevents committing
+    // changes without relying on platform-specific disk quotas or permissions.
+    let versions = parent.join("versions.sqlite3-journal");
+    fs::create_dir(&versions)?;
+    assert!(matches!(
+        journal.apply(&trees, &["a"], &ChangeSetId::new("before")?),
+        Err(SnapshotApplyWithHistoryError::Setup(_))
+    ));
+    assert_eq!(fs::read(trees.current.join("a"))?, b"original contents\r\n");
+    fs::remove_dir(versions)?;
+    let history = parent.join("history.sqlite3-journal");
+    let id = ChangeSetId::new("after")?;
+    let snapshots = trees.capture(&["a"])?;
+    let plan = prepare_transfer(&snapshots.base, &snapshots.proposed, &trees.current, Strict)?;
+    let workspace = Workspace::new(&trees.current)?;
+    let (directory, lock) = receipts::reserve(&snapshots.current_root, &journal.recording(&id))?;
+    fs::create_dir(&history)?;
+    let error = plan
+        .publish_with_workspace_history(&workspace, || true, journal.recording(&id), &directory)
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        SnapshotApplyWithHistoryError::History { .. }
+    ));
+    assert_eq!(error.confirmed(), paths_for(&["a"]));
+    drop(lock);
+    drop(journal);
+    fs::remove_dir(history)?;
+    fs::write(trees.current.join("a"), "manual")?;
+    let results = reopened(parent)?.recover_snapshot_publications(&snapshots.current_root)?;
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].confirmed, paths_for(&["a"]));
+    assert_eq!(fs::read(trees.current.join("a"))?, b"manual");
+    Ok(())
+}
+
 #[test]
 fn managed_publication_roundtrips_large_escaped_versions() -> Result<(), Box<dyn std::error::Error>>
 {
@@ -76,6 +307,45 @@ fn managed_publication_roundtrips_large_escaped_versions() -> Result<(), Box<dyn
         journal.versions.load(&rev.version)?.as_deref(),
         Some(large.as_bytes())
     );
+    drop(journal);
+    use crate::file_history::{HistoryMutation, Reversal};
+    use agentor_core::{DeletionPolicy, PermissionMode, PermissionPolicy, WorkspaceTrust};
+    let policy = PermissionPolicy::new(
+        PermissionMode::ReadWrite,
+        DeletionPolicy::Allow,
+        WorkspaceTrust::Trusted,
+    );
+    let mut undo_ids = Vec::new();
+    for path in &paths {
+        let HistoryMutation::Applied(undo) = reopened(trees._directory.path())?.reverse(
+            Reversal::Undo,
+            &workspace,
+            policy,
+            id.clone(),
+            path,
+        )?
+        else {
+            return Err("expected undo".into());
+        };
+        undo_ids.push(undo);
+    }
+    assert!(!trees.current.join("a-create").exists());
+    assert_eq!(fs::read_to_string(trees.current.join("b-modify"))?, small);
+    assert_eq!(fs::read_to_string(trees.current.join("c-delete"))?, medium);
+    assert_eq!(index(&["ls-files", "--stage", "-z"])?, before_index);
+    for (path, undo) in paths.iter().zip(undo_ids) {
+        reopened(trees._directory.path())?.reverse(
+            Reversal::Redo,
+            &workspace,
+            policy,
+            undo,
+            path,
+        )?;
+    }
+    assert_eq!(fs::read_to_string(trees.current.join("a-create"))?, medium);
+    assert_eq!(fs::read_to_string(trees.current.join("b-modify"))?, large);
+    assert!(!trees.current.join("c-delete").exists());
+    assert_eq!(index(&["ls-files", "--stage", "-z"])?, before_index);
     Ok(())
 }
 
@@ -1000,10 +1270,11 @@ fn records_a_partial_publication_but_not_a_failure_before_confirmation()
     assert_eq!(fs::read(trees.current.join("b"))?, b"changed after capture");
     assert_eq!(fs::read(trees.current.join("z"))?, b"original contents\r\n");
 
+    let fresh = ChangeSetId::new("fresh attempt")?;
     assert!(matches!(
-        history::publish(&snapshots, Strict, journal.recording(&id)),
+        history::publish(&snapshots, Strict, journal.recording(&fresh)),
         Err(SnapshotApplyWithHistoryError::Apply {
-            source: SnapshotApplyError::Publication { confirmed, path, .. },
+            source: SnapshotApplyError::Publication { confirmed, path, outcome_unknown: false, .. },
             recorded_change_set: None,
         }) if confirmed.is_empty() && path.as_str() == "a"
     ));
@@ -1026,9 +1297,22 @@ fn journal_failure_preserves_complete_and_partial_publication_results()
     journal.apply(&trees, &["seed"], &id)?;
     let existing = journal.history.change_set(&journal.workspace, &id)?;
 
+    assert!(matches!(
+        journal.apply(&trees, &["a"], &id),
+        Err(SnapshotApplyWithHistoryError::Setup(_))
+    ));
+    assert_eq!(fs::read(trees.current.join("a"))?, b"original contents\r\n");
+    // Bypass the standalone reservation to inject an append failure after
+    // preflight, as if another connection had claimed the ID in the meantime.
+    let workspace = Workspace::new(&trees.current)?;
     let snapshots = trees.capture(&["a", "b", "z"])?;
+    let plan = prepare_transfer(&snapshots.base, &snapshots.proposed, &trees.current, Strict)?;
+    let first = workspace.root().join("first");
+    fs::create_dir(&first)?;
     fs::write(trees.current.join("b"), b"changed after capture")?;
-    let error = history::publish(&snapshots, Strict, journal.recording(&id)).unwrap_err();
+    let error = plan
+        .publish_with_workspace_history(&workspace, || true, journal.recording(&id), &first)
+        .unwrap_err();
     assert_eq!(error.confirmed(), paths_for(&["a"]));
     assert!(error.recorded_change_set().is_none());
     assert!(error.publication_stop().is_some());
@@ -1047,8 +1331,12 @@ fn journal_failure_preserves_complete_and_partial_publication_results()
     assert_eq!(fs::read(trees.current.join("b"))?, b"changed after capture");
     assert_eq!(fs::read(trees.current.join("z"))?, b"original contents\r\n");
 
+    let second = workspace.root().join("second");
+    fs::create_dir(&second)?;
+    let snapshots = trees.capture(&["z"])?;
+    let plan = prepare_transfer(&snapshots.base, &snapshots.proposed, &trees.current, Strict)?;
     assert!(matches!(
-        journal.apply(&trees, &["z"], &id),
+        plan.publish_with_workspace_history(&workspace, || true, journal.recording(&id), &second),
         Err(SnapshotApplyWithHistoryError::History {
             change_set,
             publication: Ok(confirmed),

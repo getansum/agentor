@@ -6,7 +6,7 @@ use std::io;
 use std::path::Path;
 
 use agentor_tools::{
-    ConfirmedEdit, SnapshotAutoMergeEdit, SnapshotAutoMergeError, SnapshotPlanPublicationError,
+    SnapshotAutoMergeEdit, SnapshotAutoMergeError, SnapshotPlanPublicationError,
     SnapshotPublicationError, SnapshotPublicationPreflightError, Workspace,
     preflight_auto_merge_transfer, preflight_snapshot_publication,
 };
@@ -22,7 +22,7 @@ pub(crate) const MANAGED_RECORD_BYTES: usize = 9 * 1024 * 1024;
 
 pub mod history;
 mod receipts;
-pub(crate) use receipts::{Recovery, recover as recover_receipts};
+pub(crate) use receipts::{Recovery, recover as recover_receipts, recover_standalone};
 mod review;
 
 /// How pending changes are calculated before preview or strict publication.
@@ -197,7 +197,7 @@ pub enum SnapshotApplyError {
         #[source]
         reason: SnapshotPublicationError,
     },
-    #[error("snapshot publication stopped at {path:?}: {reason}")]
+    #[error("snapshot publication stopped at {path:?}: {reason}{warning}", warning = if *.outcome_unknown { "; outcome unknown, inspect the file before proceeding" } else { "" })]
     Publication {
         /// Whether the stopped path was started but not confirmed.
         outcome_unknown: bool,
@@ -241,7 +241,7 @@ impl SnapshotBaseline {
         paths: &[SnapshotPath],
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let root = WorkspaceRoot::new(checkout)?;
-        let initial = SnapshotPlan::capture(&root, paths.iter().cloned(), MANAGED_RECORD_BYTES)?;
+        let initial = SnapshotPlan::capture(&root, paths.iter().cloned(), usize::MAX)?;
         Ok(Self { root, initial })
     }
 
@@ -321,8 +321,14 @@ fn prepare_transfer(
     let paths = initial.entries().iter().map(|entry| entry.path.clone());
     let (current_root, current) = capture(SnapshotTree::Current, current, paths)?;
     let pending = PendingTransfer::calculate(initial, proposed, &current, mode)?;
-    let pending = pending.differences();
-    preflight_snapshot_publication(&pending, MAX_SNAPSHOT_BYTES)
+    prepare_modifications(current_root, &pending.differences())
+}
+
+fn prepare_modifications(
+    current_root: WorkspaceRoot,
+    pending: &[SnapshotDifference<'_>],
+) -> Result<PreparedSnapshotTransfer, SnapshotApplyError> {
+    preflight_snapshot_publication(pending, MAX_SNAPSHOT_BYTES)
         .map_err(SnapshotPlanPublicationError::from)
         .map_err(SnapshotApplyError::from_preflight)?;
     let edits = pending
@@ -361,23 +367,25 @@ struct FrozenEntry {
     after_id: Option<String>,
 }
 
-/// Size of one before-only entry in the managed baseline, including a separator.
+/// Budget both the retained bytes and the serialized reference. JSON escaping
+/// applies to paths, not the text stored separately in the version database.
 pub(crate) fn saved_entry_size(
     entry: &agentor_workspace::SnapshotEntry,
 ) -> Result<usize, serde_json::Error> {
-    let before = match &entry.change {
-        agentor_workspace::SnapshotChange::Contents(bytes) => Some(bytes.clone()),
-        agentor_workspace::SnapshotChange::Delete => None,
+    let (size, before_id) = match &entry.change {
+        agentor_workspace::SnapshotChange::Contents(bytes) => (bytes.len(), Some("0".repeat(64))),
+        agentor_workspace::SnapshotChange::Delete => (0, None),
     };
     Ok(serde_json::to_vec(&FrozenEntry {
         path: entry.path.as_str().into(),
-        before,
+        before: None,
         after: None,
-        before_id: None,
+        before_id,
         after_id: None,
     })?
     .len()
-        + 1)
+        + 1
+        + size)
 }
 
 // Persist UTF-8 once rather than encoding each byte as a decimal JSON number.
@@ -725,7 +733,7 @@ impl PreparedSnapshotTransfer {
         self,
         recording: crate::tools::HistoryRecording<'_>,
     ) -> Result<history::SnapshotApplyWithHistory, history::SnapshotApplyWithHistoryError> {
-        history::record_publication(publish(&self.current_root, &self.differences()), recording)
+        history::publish_prepared(self, recording)
     }
 
     pub(crate) fn publish_with_workspace_history(
@@ -757,12 +765,23 @@ impl PreparedSnapshotTransfer {
                     .start(index)
                     .map_err(agentor_tools::MutationError::from)?;
                 outcome_unknown = true;
-                publish_managed_edit(workspace, edit)?;
-                confirmed.push(edit.path.clone());
-                outcome_unknown = false;
+                if let Err(reason) = publish_managed_edit(workspace, edit) {
+                    if matches!(
+                        reason,
+                        SnapshotPublicationError::Mutation(agentor_tools::MutationError::StaleRead)
+                    ) {
+                        receipts
+                            .rejected(index)
+                            .map_err(agentor_tools::MutationError::from)?;
+                        outcome_unknown = false;
+                    }
+                    return Err(reason);
+                }
                 receipts
                     .confirm(index)
                     .map_err(agentor_tools::MutationError::from)?;
+                confirmed.push(edit.path.clone());
+                outcome_unknown = false;
                 Ok(())
             })();
             if let Err(reason) = result {
@@ -771,7 +790,13 @@ impl PreparedSnapshotTransfer {
             }
         }
         let change_set = recording.change_set.clone();
-        let recorded = receipts.record(recording, confirmed.len());
+        let recorded = if outcome_unknown && !receipts.still_started(confirmed.len()) {
+            Err(history::SnapshotHistoryError::Recovery("publication marker durability unknown; reconcile receipts before recording history".into()))
+        } else {
+            receipts
+                .record(recording, confirmed.len())
+                .map_err(history::SnapshotHistoryError::Journal)
+        };
         let publication = if let Some((path, reason)) = stop {
             Err(SnapshotApplyError::Publication {
                 confirmed,
@@ -786,7 +811,7 @@ impl PreparedSnapshotTransfer {
             (Err(source), publication) => Err(Error::History {
                 change_set,
                 publication,
-                source: Box::new(history::SnapshotHistoryError::Recovery(source)),
+                source: Box::new(source),
             }),
             (Ok(recorded_change_set), Err(source)) => Err(Error::Apply {
                 source,
@@ -848,7 +873,6 @@ pub fn apply(
 
 struct Publication {
     paths: Vec<SnapshotPath>,
-    edits: Vec<ConfirmedEdit>,
     stopped: Option<(SnapshotPath, SnapshotPublicationError)>,
 }
 
@@ -976,7 +1000,6 @@ fn publish_in(
     if pending.is_empty() {
         return Ok(Publication {
             paths: Vec::new(),
-            edits: Vec::new(),
             stopped: None,
         });
     }
@@ -1000,11 +1023,7 @@ fn publish_in(
         .take(edits.len())
         .map(|change| change.path.clone())
         .collect();
-    Ok(Publication {
-        paths,
-        edits,
-        stopped,
-    })
+    Ok(Publication { paths, stopped })
 }
 
 /// Managed startup is restricted to a newly created, verified worktree. Unlike
@@ -1041,7 +1060,10 @@ fn publish_managed_edit(
     let path = change.path;
     match change.transition {
         SnapshotTransition::Modify { before, after } => workspace
-            .publish_snapshot_modify(change, before.len().max(after.len()))
+            .publish_snapshot_modify(
+                change,
+                MAX_SNAPSHOT_BYTES.max(before.len()).max(after.len()),
+            )
             .map(drop),
         SnapshotTransition::Create { after } => std::str::from_utf8(after)
             .map_err(|error| {

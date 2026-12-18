@@ -5,6 +5,7 @@ use agentor_model::{
 };
 
 pub(super) struct Metered {
+    pub supervisor: crate::supervisor::Supervisor,
     pub inner: Arc<dyn ModelProvider>,
     pub totals: Arc<Mutex<TokenUsage>>,
 }
@@ -12,9 +13,11 @@ pub(super) struct Metered {
 impl ModelProvider for Metered {
     fn stream(&self, request: ModelRequest, cancellation: CancellationToken) -> ModelStream {
         let totals = self.totals.clone();
+        let operation = self.supervisor.start("model", None, None);
         self.inner
             .stream(request, cancellation)
             .inspect(move |event| {
+                operation.activity();
                 if let Ok(ModelEvent::Completed(response)) = event
                     && let Some(usage) = response.usage
                 {

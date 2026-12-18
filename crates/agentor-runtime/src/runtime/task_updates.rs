@@ -8,33 +8,64 @@ use crate::tasks::{TaskProjection, TaskState};
 
 /// Only send bounded status metadata; output stays available via process_output.
 pub(super) fn process_context(registry: &crate::tasks::ProcessRegistry) -> Vec<String> {
-    use agentor_tasks::TaskOutcome;
-    let mut rows = Vec::new();
+    let mut tasks: Vec<_> = registry
+        .list()
+        .into_iter()
+        .map(|handle| (handle.id().0, handle.snapshot()))
+        .collect();
+    // Registration order would hide a long-running command finishing after
+    // several short ones. Keep recent completions first, then live processes.
+    tasks.sort_by_key(|(_, snapshot)| std::cmp::Reverse(snapshot.finished_at));
     let mut finished = 0;
-    for handle in registry.list().into_iter().rev() {
-        let snapshot = handle.snapshot();
+    let mut rows = Vec::new();
+    for (id, snapshot) in tasks {
         if snapshot.outcome.is_some() {
             finished += 1;
             if finished > 6 {
                 continue;
             }
         }
-        let code = match snapshot.outcome.as_deref() {
-            Some(TaskOutcome::Completed(data) | TaskOutcome::Failed(data)) => {
-                data["exit_code"].as_i64()
-            }
-            _ => None,
-        };
-        let suffix = code.map_or_else(String::new, |n| format!(" exit={n}"));
-        rows.push(format!("#{} {:?}{suffix}", handle.id().0, snapshot.status));
+        rows.push(crate::process::process_summary(id, &snapshot).to_string());
     }
-    if rows.is_empty() {
-        return Vec::new();
+    rows.chunks(6).map(|chunk| format!(
+        "Background processes: recent completions and active tasks (do not poll; process_wait when blocked, process_output for details): [{}]",
+        chunk.join(", ")
+    )).collect()
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn process_background_recent_finishes_include_late_first_task_without_output() {
+    use agentor_tasks::{TaskInfo, TaskKind, TaskOutcome, TaskOwner, TaskRegistry};
+    use serde_json::json;
+    let tasks: crate::tasks::ProcessRegistry = std::sync::Arc::new(TaskRegistry::new([]));
+    let info = || TaskInfo {
+        initiator: "private script".into(),
+        owner: TaskOwner::Session("model".into()),
+        parent: None,
+        workspace: Default::default(),
+        kind: TaskKind::Process,
+    };
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let first = tasks.spawn(info(), |_| async move {
+        receive.await.unwrap();
+        TaskOutcome::Failed(json!({"status":"exited","exit_code":7,"success":false,"stderr":"private data","diagnostics":{"attempt_id":42}}))
+    });
+    for _ in 0..6 {
+        tasks
+            .spawn(info(), |_| async {
+                TaskOutcome::Completed(json!({"exit_code":0}))
+            })
+            .wait()
+            .await;
     }
-    vec![format!(
-        "Current background processes and recent exits (no polling; process_wait when blocked, process_output for details): {}",
-        rows.join(", ")
-    )]
+    send.send(()).unwrap();
+    first.wait().await;
+    let notes = process_context(&tasks);
+    assert_eq!(notes.len(), 1);
+    assert!(notes[0].contains("\"exit_code\":7"));
+    assert!(notes[0].contains("\"attempt_id\":42"));
+    assert!(!notes[0].contains("private"));
 }
 
 impl View {

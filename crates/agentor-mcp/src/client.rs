@@ -21,6 +21,7 @@ use thiserror::Error;
 
 use crate::{McpConfig, config::Server};
 
+mod diagnostic;
 mod handler;
 mod management;
 mod sse;
@@ -52,6 +53,8 @@ pub enum McpError {
     Disabled,
     #[error("invalid MCP management command")]
     InvalidCommand,
+    #[error("invalid or stale MCP tool catalog cursor")]
+    InvalidCursor,
     #[error("configured MCP bearer token is missing or invalid")]
     Token,
 }
@@ -132,7 +135,7 @@ impl McpClient {
         {
             Some(encoded) => {
                 serde_json::from_str::<(Option<String>, usize, Option<String>)>(encoded)
-                    .map_err(|_| McpError::Operation)?
+                    .map_err(|_| McpError::InvalidCursor)?
             }
             None => (cursor, 0, None),
         };
@@ -327,7 +330,7 @@ fn tool_page(
     let bytes = serde_json::to_vec(&tools).map_err(|_| McpError::Operation)?;
     let digest = blake3::hash(&bytes).to_hex();
     if offset > tools.len() || expected.is_some_and(|value| value != digest.as_str()) {
-        return Err(McpError::Operation);
+        return Err(McpError::InvalidCursor);
     }
     let continuation =
         |index: usize| format!("agentor-page:{}", json!([cursor, index, digest.as_str()]));

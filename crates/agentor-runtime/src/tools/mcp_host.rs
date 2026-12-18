@@ -146,7 +146,7 @@ pub(super) async fn search(
                     }
                 }
             }
-            Err(e) => data["mcp_errors"][&id] = json!(e.to_string()),
+            Err(e) => data["mcp_errors"][&id] = e.diagnostic("mcp_tools"),
         }
     }
     if !found.is_empty() {

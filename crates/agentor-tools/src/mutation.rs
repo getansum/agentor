@@ -89,6 +89,7 @@ pub enum WriteMode<'a> {
 #[derive(Debug)]
 pub enum MutationError {
     StaleRead,
+    IncompleteRead,
     AlreadyExists,
     /// Публикация запрещена декларативным `BeforeWrite`; причины из реестра не возвращаются.
     BeforeWriteDenied {
@@ -117,6 +118,9 @@ impl fmt::Display for MutationError {
             Self::StaleRead => {
                 formatter.write_str("stale_read: path or contents changed; read the file again")
             }
+            Self::IncompleteRead => formatter.write_str(
+                "write replacement requires a complete read; continue read with for_edit:true and the same snapshot_id, or use edit",
+            ),
             Self::AlreadyExists => formatter.write_str("target already exists"),
             Self::BeforeWriteDenied { path } => {
                 write!(
@@ -339,14 +343,76 @@ impl Workspace {
         Ok(())
     }
 
+    /// Only the model's create operation may implicitly create directories.
+    /// Validate the final target and all missing prefixes before the first mkdir.
+    #[cfg(feature = "builtin")]
+    pub(crate) fn create_with_parents(
+        &self,
+        path: &Path,
+        text: String,
+    ) -> Result<ConfirmedWrite, MutationError> {
+        text_line(text.as_bytes())?;
+        let (parent, name) = self.mutation_parts(path)?;
+        if path.as_os_str().as_encoded_bytes().contains(&0)
+            || path
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid write path").into());
+        }
+        let mut missing = Vec::new();
+        let mut ancestor = parent.as_path();
+        loop {
+            match fs::symlink_metadata(ancestor) {
+                Ok(_) => break,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    let Some(component) = ancestor.file_name() else {
+                        return Err(e.into());
+                    };
+                    missing.push(component);
+                    ancestor = ancestor.parent().ok_or(e)?;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let base = self.resolve(ancestor)?;
+        if !fs::metadata(&base)?.is_dir() {
+            return Err(io::Error::new(io::ErrorKind::NotADirectory, "file parent").into());
+        }
+        let existing = self.relative(&base)?;
+        let mut target = existing.to_owned();
+        target.extend(missing.iter().rev());
+        target.push(name);
+        self.relative(&self.root().join(&target))?;
+        match check_target(self.root(), &target) {
+            Ok(()) => return Err(MutationError::AlreadyExists),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+        self.check_before_write(&target)?;
+        if !missing.is_empty() {
+            let mut prefix = existing.to_owned();
+            for component in missing.into_iter().rev() {
+                prefix.push(component);
+                self.check_before_write(&prefix)?;
+            }
+            self.ensure_directory(&prefix)?;
+        }
+        self.write_confirmed(target, text, WriteMode::Create)
+    }
+
     /// Create missing components of an authorized directory, checking links,
     /// private paths and write hooks at each step. Never overwrite an entry.
     pub fn ensure_snapshot_directory(
         &self,
         path: &agentor_workspace::SnapshotPath,
     ) -> Result<(), MutationError> {
+        self.ensure_directory(path.as_path())
+    }
+
+    fn ensure_directory(&self, path: &Path) -> Result<(), MutationError> {
         let mut prefix = PathBuf::new();
-        for name in path.as_path() {
+        for name in path {
             prefix.push(name);
             self.relative(&self.root().join(&prefix))?;
             match check_target(self.root(), &prefix) {

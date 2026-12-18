@@ -216,11 +216,7 @@ impl Workspace {
     ) -> Result<PlannedEdit, MutationError> {
         let entire = 0..base.bytes.metadata()?.len();
         if shown != entire {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "write replacement requires a complete read",
-            )
-            .into());
+            return Err(MutationError::IncompleteRead);
         }
         self.stage_stream_edit(path, base, vec![(entire, text, 0)])
     }

@@ -392,6 +392,10 @@ impl AgentMailbox {
         self.team.unread(&self.instance_id)
     }
 
+    pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<()> {
+        self.team.subscribe()
+    }
+
     pub(crate) fn settle_mail(&self, session: &agentor_core::Session) -> Result<(), TeamError> {
         let receipts = session
             .tool_results()

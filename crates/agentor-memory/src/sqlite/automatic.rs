@@ -1,8 +1,6 @@
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::{
-    MemoryStore, SCHEMA_VERSION, begin_write, get_entry, insert_entry, scope_key, update_entry,
-};
+use super::{MemoryStore, begin_write, get_entry, insert_entry, scope_key, update_entry};
 use crate::{AutomaticOutcome, MemoryEntry, MemoryError, MemoryId, MemoryScope, MemorySource};
 
 impl MemoryStore {
@@ -55,16 +53,22 @@ impl MemoryStore {
                 params![kind, namespace, subject],
             )?;
         } else {
-            self.connection.execute(
+            let tx = begin_write(&self.connection)?;
+            tx.execute(
                 "INSERT INTO automatic_disabled VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
                 params![kind, namespace, subject],
             )?;
+            super::capture::discard_pending(&tx, scope)?;
+            tx.commit()?;
         }
         Ok(())
     }
 }
 
-fn apply(connection: &Connection, entry: &MemoryEntry) -> Result<AutomaticOutcome, MemoryError> {
+pub(super) fn apply(
+    connection: &Connection,
+    entry: &MemoryEntry,
+) -> Result<AutomaticOutcome, MemoryError> {
     use AutomaticOutcome::{Disabled, Duplicate, Inserted, Protected, Stale, Unchanged, Updated};
 
     if !automatic_enabled(connection, &entry.scope)? {
@@ -219,7 +223,10 @@ pub(super) fn protected_topic(
     )?)
 }
 
-fn automatic_enabled(connection: &Connection, scope: &MemoryScope) -> Result<bool, MemoryError> {
+pub(super) fn automatic_enabled(
+    connection: &Connection,
+    scope: &MemoryScope,
+) -> Result<bool, MemoryError> {
     let (kind, namespace, subject) = scope_key(scope);
     Ok(connection.query_row(
         "SELECT NOT EXISTS (SELECT 1 FROM automatic_disabled
@@ -278,6 +285,5 @@ pub(super) fn initialize(connection: &Connection) -> Result<(), MemoryError> {
              PRIMARY KEY (scope_kind, scope_namespace, scope_subject)
          ) STRICT;",
     )?;
-    connection.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
 }

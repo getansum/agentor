@@ -15,6 +15,7 @@ use serde_json::Value;
 use crate::tools::parse_answer;
 
 mod external_actions;
+pub(crate) mod quality;
 pub use external_actions::{
     ExternalAction, ExternalActionError, ExternalActionExecution, ExternalActionKind,
     ExternalActionStatus, WorkItemPublication,
@@ -288,6 +289,23 @@ impl Journal {
             id: SessionId::new(id)?,
             root,
         })
+    }
+
+    pub(crate) fn tool_quality(
+        path: &Path,
+        id: &SessionId,
+        root: &WorkspaceRoot,
+    ) -> Result<Option<quality::ToolQuality>, SessionReadError> {
+        let Some(payload) = SessionStore::load_existing(path, id)? else {
+            return Ok(None);
+        };
+        let (session, checkpoint) = Self::restore_for_inspection(&payload, binding(path, root))?;
+        let history = match checkpoint {
+            Some(question) => session.history_at_question(&question.tool_call_id),
+            None => session.history_for_save(),
+        }
+        .map_err(|_| SessionReadError::InvalidSnapshot)?;
+        Ok(Some(quality::summarize(history)))
     }
 
     /// Reads the saved state of a session without creating the database or a row.

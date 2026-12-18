@@ -19,8 +19,8 @@ use crate::{
 };
 
 mod work_item;
-pub(crate) use work_item::recover_publication;
 pub use work_item::{IsolatedWorkItemRun, WorkItemRunError, WorkItemSelection, run_work_item};
+pub(crate) use work_item::{publication_lock, recover_publication};
 
 pub struct IsolatedOptions<'a> {
     /// The source repository root. The caller supplies its current trust decision

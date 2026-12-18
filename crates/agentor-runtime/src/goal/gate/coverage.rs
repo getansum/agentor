@@ -77,7 +77,10 @@ impl Coverage {
             }
             "exec" | "shell" | "process_output" | "process_wait" => {
                 for stream in ["stdout", "stderr", "terminal"] {
-                    if let Some(text) = value[stream]["text"].as_str() {
+                    if let Some(text) = value[stream]["text"]
+                        .as_str()
+                        .or_else(|| value["progress"][format!("{stream}_tail")].as_str())
+                    {
                         for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
                             add(stream, 0, line);
                         }

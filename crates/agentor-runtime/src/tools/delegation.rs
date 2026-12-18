@@ -145,38 +145,18 @@ pub(super) async fn invoke(
             Ok(json!({"status":"added", "requirement":requirement}))
         }
         Request::Cancel(id) => {
-            delegation
-                .coordination()?
-                .cancel(&AgentInstanceId(id))
-                .await?;
-            Ok(json!({"status":"cancelled"}))
+            let owner = delegation.coordination()?;
+            let id = AgentInstanceId(id);
+            owner.cancel(&id).await?;
+            let work =
+                journal.and_then(|(scope, _)| owner.saved_worker(&id, workspace, scope, policy));
+            Ok(json!({"status":"cancelled", "work":work}))
         }
         Request::Status(id) => {
             let id = AgentInstanceId(id);
-            let live = delegation.coordination()?.status(&id).await;
-            let output = match live {
-                Ok(status) => Some(status_output(&id.0, status.snapshot)),
-                Err(error)
-                    if journal.is_some()
-                        && matches!(
-                            error,
-                            crate::coordination::CoordinationError::Agent(
-                                crate::agents::AgentError::UnknownAgent(_)
-                            )
-                        ) =>
-                {
-                    None
-                }
-                Err(error) => return Err(error.into()),
-            };
-            let mut result = result_output(&id.0, output, journal)?;
             let owner = delegation.coordination()?;
-            result["work"] = json!(
-                journal
-                    .and_then(|(scope, _)| owner.saved_worker(&id, workspace, scope, policy))
-                    .or_else(|| owner.worker_work(&id))
-            );
-            Ok(result)
+            let status = owner.status(&id).await;
+            worker_output(&owner, &id, status, journal, workspace, policy)
         }
         Request::Wait(ids) => {
             use futures_util::{StreamExt, stream::FuturesUnordered};
@@ -186,25 +166,43 @@ pub(super) async fn invoke(
                 .map(AgentInstanceId)
                 .map(|id| {
                     let owner = &coordination;
-                    async move { owner.wait(&id).await }
+                    async move { (owner.wait(&id).await, id) }
                 })
                 .collect::<FuturesUnordered<_>>();
-            let status = tokio::select! {
+            let (status, id) = tokio::select! {
                 _ = cancellation.cancelled() => return Err("agent wait cancelled".into()),
-                result = waiting.next() => result.ok_or("empty agent list")??,
+                result = waiting.next() => result.ok_or("empty agent list")?,
             };
-            let id = status.member.instance_id.0;
-            let mut result =
-                result_output(&id, Some(status_output(&id, status.snapshot)), journal)?;
-            let id = AgentInstanceId(id);
-            result["work"] = json!(
-                journal
-                    .and_then(|(scope, _)| coordination.saved_worker(&id, workspace, scope, policy))
-                    .or_else(|| coordination.worker_work(&id))
-            );
-            Ok(result)
+            worker_output(&coordination, &id, status, journal, workspace, policy)
         }
     }
+}
+
+fn worker_output(
+    coordination: &crate::coordination::Coordination,
+    id: &AgentInstanceId,
+    status: Result<crate::coordination::AgentStatus, crate::coordination::CoordinationError>,
+    journal: Option<(&crate::journal::ExternalActions, &str)>,
+    workspace: &agentor_tools::Workspace,
+    policy: PermissionPolicy,
+) -> Result<Value, Box<dyn Error>> {
+    let live = match status {
+        Ok(status) => Some(status_output(&id.0, status.snapshot)),
+        Err(crate::coordination::CoordinationError::Worker(error)) if journal.is_some() => {
+            Some(json!({"id":id.0, "phase":"stopped", "worker_error":error.to_string()}))
+        }
+        Err(crate::coordination::CoordinationError::Agent(
+            crate::agents::AgentError::UnknownAgent(_),
+        )) if journal.is_some() => None,
+        Err(error) => return Err(error.into()),
+    };
+    let mut result = result_output(&id.0, live, journal)?;
+    result["work"] = json!(
+        journal
+            .and_then(|(scope, _)| coordination.saved_worker(id, workspace, scope, policy))
+            .or_else(|| coordination.worker_work(id))
+    );
+    Ok(result)
 }
 
 /// Derive receipts from the actual tool transcript, not a parallel delivery

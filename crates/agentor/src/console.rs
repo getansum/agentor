@@ -271,7 +271,7 @@ async fn run_loop(
             _ if live.is_some() && local.is_none() => None,
             (Some(message), _) => {
                 if let Some(status) = &status {
-                    status.restore_prompt(&message.text)?;
+                    status.restore_prompt(&pending_input::display_text(&message.text))?;
                 }
                 Some(SessionCommand::Send(message.text))
             }

@@ -121,6 +121,8 @@ pub struct ExternalAction {
     pub(crate) project_check: Option<crate::coordination::ProjectCheck>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) check_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_reason: Option<String>,
 }
 
 /// Identity of an attempted worktree publication and its proposed Undo group.
@@ -445,7 +447,12 @@ impl ExternalActions {
             session_id: session_id.clone(),
             executor: executor.map(str::to_owned),
             command_id: command_id.map(|id| id.0),
-            goal: session.goal().map(|goal| (goal.id(), goal.revision())),
+            // A closed goal remains visible in the dialogue, but a new turn
+            // (including a queued follow-up) must not dispatch work under it.
+            goal: session
+                .goal()
+                .filter(|goal| goal.status() == agentor_core::GoalStatus::Active)
+                .map(|goal| (goal.id(), goal.revision())),
             parent_id: None,
             workflow_step: None,
             publication: None,
@@ -600,6 +607,8 @@ struct RecordedOutcome {
     opened_question_id: Option<agentor_protocol::QuestionId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     check_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timeout_reason: Option<String>,
 }
 
 pub(crate) struct ExternalActionAttempt(
@@ -646,6 +655,25 @@ impl ExternalActionAttempt {
         reply: Option<String>,
         opened_question_id: Option<agentor_protocol::QuestionId>,
     ) -> Result<(), ExternalActionError> {
+        self.record(status, reply, opened_question_id, None)
+    }
+
+    pub(crate) fn finish_command(
+        self,
+        status: ExternalActionStatus,
+        reason: Option<&str>,
+    ) -> Result<(), ExternalActionError> {
+        let reason = reason.filter(|_| matches!(status, ExternalActionStatus::TimedOut));
+        self.record(status, None, None, reason.map(str::to_owned))
+    }
+
+    fn record(
+        self,
+        status: ExternalActionStatus,
+        reply: Option<String>,
+        opened_question_id: Option<agentor_protocol::QuestionId>,
+        timeout_reason: Option<String>,
+    ) -> Result<(), ExternalActionError> {
         let check_error = self.1.and_then(|(root, check)| {
             check
                 .validate_inputs(&root)
@@ -653,6 +681,7 @@ impl ExternalActionAttempt {
                 .map(|error| error.to_string())
         });
         let outcome = serde_json::to_vec(&RecordedOutcome {
+            timeout_reason,
             status,
             reply,
             check_error,
@@ -790,6 +819,7 @@ impl Journal {
                         reply: None,
                         opened_question_id: None,
                         check_error: None,
+                        timeout_reason: None,
                     }),
                     |outcome| {
                         serde_json::from_slice(outcome)
@@ -799,6 +829,7 @@ impl Journal {
                 Ok(ExternalAction {
                     project_check: intent.project_check,
                     check_error: outcome.check_error,
+                    timeout_reason: outcome.timeout_reason,
                     id: record.id,
                     kind: intent.kind,
                     execution: intent.execution,

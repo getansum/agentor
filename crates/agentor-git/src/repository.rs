@@ -1,10 +1,10 @@
 use std::fmt;
 use std::fs;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
-use std::thread;
 
+use agentor_process::CancellationToken;
 use thiserror::Error;
 
 use crate::oid::CommitOid;
@@ -105,89 +105,136 @@ pub struct Repository {
     git_dir: PathBuf,
 }
 
+/// A single bounded Git text query.
+pub enum GitRead {
+    Status,
+    Diff { staged: bool },
+    Log { count: u32 },
+    Show(CommitOid),
+    Worktrees,
+}
+
 impl Repository {
     /// Returns bounded porcelain output for a trusted caller.
     pub fn status_text(&self, max_bytes: usize) -> Result<Vec<u8>, GitError> {
-        self.read_bounded(
-            self.command().args([
-                "-c",
-                "core.fsmonitor=false",
-                "status",
-                "--porcelain=v2",
-                "--branch",
-                "--untracked-files=all",
-            ]),
-            GitOperation::Status,
-            max_bytes,
-        )
+        self.read_text(GitRead::Status, max_bytes, &CancellationToken::new())
     }
 
     pub fn diff_text(&self, staged: bool, max_bytes: usize) -> Result<Vec<u8>, GitError> {
-        let mut command = self.command();
-        command.args([
-            "-c",
-            "core.fsmonitor=false",
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-        ]);
-        if staged {
-            command.arg("--cached");
-        }
-        self.read_bounded(command.arg("--"), GitOperation::Diff, max_bytes)
-    }
-
-    pub fn log_text(&self, count: u32, max_bytes: usize) -> Result<Vec<u8>, GitError> {
-        self.read_bounded(
-            self.object_command().args([
-                "log",
-                "--format=%H %aI %s",
-                "--no-color",
-                "--max-count",
-                &count.to_string(),
-                "HEAD",
-                "--",
-            ]),
-            GitOperation::Log,
+        self.read_text(
+            GitRead::Diff { staged },
             max_bytes,
+            &CancellationToken::new(),
         )
     }
 
+    pub fn log_text(&self, count: u32, max_bytes: usize) -> Result<Vec<u8>, GitError> {
+        self.read_text(GitRead::Log { count }, max_bytes, &CancellationToken::new())
+    }
+
     pub fn show_text(&self, commit: &CommitOid, max_bytes: usize) -> Result<Vec<u8>, GitError> {
-        self.read_bounded(
-            self.object_command().args([
-                "show",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-color",
-                "--format=fuller",
-                commit.as_str(),
-                "--",
-            ]),
-            GitOperation::Show,
+        self.read_text(
+            GitRead::Show(commit.clone()),
             max_bytes,
+            &CancellationToken::new(),
         )
     }
 
     pub fn worktrees_text(&self, max_bytes: usize) -> Result<Vec<u8>, GitError> {
-        self.read_bounded(
-            self.command().args(["worktree", "list", "--porcelain"]),
-            GitOperation::ListWorktrees,
-            max_bytes,
-        )
+        self.read_text(GitRead::Worktrees, max_bytes, &CancellationToken::new())
+    }
+
+    /// Stops Git and its process group/job on overflow or cancellation. Cancellation
+    /// is reported as `GitError::Run` with `io::ErrorKind::Interrupted`.
+    pub fn read_text(
+        &self,
+        query: GitRead,
+        max_bytes: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<u8>, GitError> {
+        let mut command = self.command();
+        let operation = match query {
+            GitRead::Status => {
+                command.args([
+                    "-c",
+                    "core.fsmonitor=false",
+                    "status",
+                    "--porcelain=v2",
+                    "--branch",
+                    "--untracked-files=all",
+                ]);
+                GitOperation::Status
+            }
+            GitRead::Diff { staged } => {
+                command.args([
+                    "-c",
+                    "core.fsmonitor=false",
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-color",
+                ]);
+                if staged {
+                    command.arg("--cached");
+                }
+                command.arg("--");
+                GitOperation::Diff
+            }
+            GitRead::Log { count } => {
+                command.args([
+                    "--no-replace-objects",
+                    "log",
+                    "--format=%H %aI %s",
+                    "--no-color",
+                    "--max-count",
+                    &count.to_string(),
+                    "HEAD",
+                    "--",
+                ]);
+                GitOperation::Log
+            }
+            GitRead::Show(commit) => {
+                command.args([
+                    "--no-replace-objects",
+                    "show",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-color",
+                    "--format=fuller",
+                    commit.as_str(),
+                    "--",
+                ]);
+                GitOperation::Show
+            }
+            GitRead::Worktrees => {
+                command.args(["worktree", "list", "--porcelain"]);
+                GitOperation::ListWorktrees
+            }
+        };
+        let output = run_bounded(&mut command, operation, &self.root, max_bytes, cancellation)?;
+        checked_stdout(output, operation, &self.root)
     }
     /// Ищет рабочее дерево из существующего каталога, в том числе из его
     /// подкаталога или связанного worktree. Возвращает `Ok(None)` только вне
     /// репозитория; bare-репозиторий и каталог метаданных дают `NoWorkTree`.
     pub fn discover(directory: impl AsRef<Path>) -> Result<Option<Self>, GitError> {
+        Self::discover_with_cancellation(directory, &CancellationToken::new())
+    }
+
+    /// Like [`Self::discover`], with cancellation covering both Git invocations.
+    pub fn discover_with_cancellation(
+        directory: impl AsRef<Path>,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<Self>, GitError> {
         let directory = directory.as_ref();
         let operation = GitOperation::Discover;
         let mut git = command(directory);
-        let output = run(
+        let output = run_bounded(
             git.args(["rev-parse", "--show-toplevel"]),
             operation,
             directory,
+            128 * 1024,
+            cancellation,
         )?;
         if !output.status.success() {
             if output.stderr.starts_with(b"fatal: not a git repository (") {
@@ -205,10 +252,12 @@ impl Repository {
         }
         let root = discovery_path(&output.stdout, directory)?;
 
-        let output = run(
+        let output = run_bounded(
             command(&root).args(["rev-parse", "--absolute-git-dir"]),
             operation,
             &root,
+            128 * 1024,
+            cancellation,
         )?;
         if !output.status.success() {
             return Err(failed(output, operation, &root));
@@ -464,31 +513,14 @@ impl Repository {
         operation: GitOperation,
         limit: usize,
     ) -> Result<Vec<u8>, GitError> {
-        let started = std::time::Instant::now();
-        tracing::info!(event = "git_started", ?operation, directory = %self.root.display(), limit_bytes = limit);
-        let output = bounded_output(command, limit)
-            .inspect_err(
-                |error| tracing::warn!(event = "git_failed", ?operation, kind = ?error.kind()),
-            )
-            .map_err(|source| GitError::Run {
-                operation,
-                directory: self.root.clone(),
-                source,
-            })?
-            .ok_or_else(|| {
-                tracing::warn!(
-                    event = "git_failed",
-                    ?operation,
-                    reason = "stdout_limit",
-                    limit_bytes = limit
-                );
-                self.invalid_output(operation, "stdout exceeded its byte limit")
-            })?;
-        tracing::info!(event = "git_finished", ?operation, status = ?output.status, elapsed_ms = started.elapsed().as_millis() as u64, stdout_bytes = output.stdout.len(), stderr_bytes = output.stderr.len());
-        if !output.status.success() {
-            return Err(failed(output, operation, &self.root));
-        }
-        Ok(output.stdout)
+        let output = run_bounded(
+            command,
+            operation,
+            &self.root,
+            limit,
+            &CancellationToken::new(),
+        )?;
+        checked_stdout(output, operation, &self.root)
     }
 
     pub(crate) fn invalid_output(&self, operation: GitOperation, reason: &'static str) -> GitError {
@@ -592,73 +624,60 @@ fn run(
     operation: GitOperation,
     directory: &Path,
 ) -> Result<Output, GitError> {
-    let started = std::time::Instant::now();
-    tracing::info!(event = "git_started", ?operation, directory = %directory.display());
-    let result = command.output();
-    let elapsed_ms = started.elapsed().as_millis() as u64;
-    match &result {
-        Ok(output) => {
-            tracing::info!(event = "git_finished", ?operation, status = ?output.status, elapsed_ms, stdout_bytes = output.stdout.len(), stderr_bytes = output.stderr.len())
-        }
-        Err(error) => {
-            tracing::warn!(event = "git_failed", ?operation, kind = ?error.kind(), elapsed_ms)
-        }
-    }
-    result.map_err(|source| GitError::Run {
+    // Structured listings must be complete: never parse a prefix as a clean tree.
+    run_bounded(
+        command,
         operation,
-        directory: directory.into(),
-        source,
-    })
+        directory,
+        64 * 1024 * 1024,
+        &CancellationToken::new(),
+    )
 }
 
-fn bounded_output(command: &mut Command, limit: usize) -> io::Result<Option<Output>> {
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let (Some(mut stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
-        unreachable!("both Git output streams are piped");
-    };
-    thread::scope(|scope| {
-        // Drain stderr concurrently so it cannot block a command writing stdout.
-        let stderr_reader = thread::Builder::new().spawn_scoped(scope, move || {
-            let mut diagnostics = Vec::new();
-            (&mut stderr).take(8192).read_to_end(&mut diagnostics)?;
-            io::copy(&mut stderr, &mut io::sink())?;
-            Ok::<_, io::Error>(diagnostics)
-        });
-        let stderr_reader = match stderr_reader {
-            Ok(reader) => reader,
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(error);
+fn run_bounded(
+    command: &mut Command,
+    operation: GitOperation,
+    directory: &Path,
+    limit: usize,
+    cancellation: &CancellationToken,
+) -> Result<Output, GitError> {
+    let started = std::time::Instant::now();
+    tracing::info!(event = "git_started", ?operation, directory = %directory.display(), limit_bytes = limit);
+    // Command's builder methods return &mut Self; hand the single-use builder to the supervisor.
+    let command = std::mem::replace(command, Command::new("git"));
+    let output = agentor_process::bounded_output(command, limit, 8192, cancellation)
+        .inspect_err(|error| tracing::warn!(event = "git_failed", ?operation, kind = ?error.kind()))
+        .map_err(|source| GitError::Run {
+            operation,
+            directory: directory.into(),
+            source,
+        })?
+        .ok_or_else(|| {
+            tracing::warn!(
+                event = "git_failed",
+                ?operation,
+                reason = "stdout_limit",
+                limit_bytes = limit
+            );
+            GitError::InvalidOutput {
+                operation,
+                directory: directory.into(),
+                reason: "stdout exceeded its byte limit",
             }
-        };
+        })?;
+    tracing::info!(event = "git_finished", ?operation, status = ?output.status, elapsed_ms = started.elapsed().as_millis() as u64, stdout_bytes = output.stdout.len(), stderr_bytes = output.stderr.len());
+    Ok(output)
+}
 
-        let mut bytes = Vec::new();
-        let within_limit = (&mut stdout)
-            .take(limit as u64)
-            .read_to_end(&mut bytes)
-            .and_then(|_| match stdout.read_exact(&mut [0]) {
-                Ok(()) => Ok(false),
-                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(true),
-                Err(error) => Err(error),
-            });
-        if !matches!(within_limit, Ok(true)) {
-            let _ = child.kill();
-        }
-        let status = child.wait();
-        let stderr = stderr_reader
-            .join()
-            .map_err(|_| io::Error::other("Git stderr reader panicked"))??;
-        let status = status?;
-        Ok(within_limit?.then_some(Output {
-            status,
-            stdout: bytes,
-            stderr,
-        }))
-    })
+fn checked_stdout(
+    output: Output,
+    operation: GitOperation,
+    directory: &Path,
+) -> Result<Vec<u8>, GitError> {
+    if !output.status.success() {
+        return Err(failed(output, operation, directory));
+    }
+    Ok(output.stdout)
 }
 
 fn failed(output: Output, operation: GitOperation, directory: &Path) -> GitError {

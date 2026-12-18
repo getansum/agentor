@@ -44,7 +44,9 @@ pub(super) fn show(
             continue;
         }
         match (status, message) {
-            (Some(screen), DialogueMessage::User(_)) => screen.restore_prompt(text)?,
+            (Some(screen), DialogueMessage::User(_)) => {
+                screen.restore_prompt(&super::pending_input::display_text(text))?
+            }
             (Some(screen), DialogueMessage::Agent(_)) => screen.restore_response(text)?,
             (None, _) => {
                 let label = match message {

@@ -12,6 +12,7 @@ use super::{allows, builtin_available, commands, git, mcp, mcp_available, symbol
 pub(super) struct Extensions {
     pub(super) local_only: bool,
     pub(super) mailbox: bool,
+    pub(super) coding_worker: bool,
     pub(super) memory: bool,
     pub(super) mcp: bool,
     pub(super) lsp: bool,
@@ -20,6 +21,15 @@ pub(super) struct Extensions {
     pub(super) project_journal: bool,
     pub(super) embeddings: bool,
     pub(super) history: bool,
+}
+
+impl Extensions {
+    pub(super) fn source_reports(self, policy: PermissionPolicy) -> bool {
+        self.local_only
+            && self.mailbox
+            && !self.coding_worker
+            && policy.mode() == agentor_core::PermissionMode::ReadOnly
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -39,9 +49,18 @@ pub fn definitions() -> serde_json::Result<Vec<ToolDefinition>> {
 }
 
 /// Build the model's catalog with the same policy passed to the runner.
+#[cfg(any(test, feature = "test-support"))]
 pub fn definitions_for(
     policy: PermissionPolicy,
     format: EditFormat,
+) -> serde_json::Result<Vec<ToolDefinition>> {
+    catalog_for(policy, format, false)
+}
+
+fn catalog_for(
+    policy: PermissionPolicy,
+    format: EditFormat,
+    source_reports: bool,
 ) -> serde_json::Result<Vec<ToolDefinition>> {
     let mut definitions = Vec::new();
     if allows(policy, PermissionAction::ReadProject) {
@@ -82,7 +101,7 @@ pub fn definitions_for(
         definitions.extend(git::definitions());
     }
     let mut definitions: Vec<_> = serde_json::from_value(Value::Array(definitions))?;
-    definitions.push(crate::goal::tool::definition());
+    definitions.push(crate::goal::tool::definition(source_reports));
     if allows(policy, PermissionAction::ReadProject) {
         definitions.push(crate::process::diagnostic_tool()?);
     }
@@ -94,7 +113,7 @@ pub(super) fn session_definitions(
     format: EditFormat,
     extensions: Extensions,
 ) -> serde_json::Result<Vec<ToolDefinition>> {
-    let mut definitions = definitions_for(policy, format)?;
+    let mut definitions = catalog_for(policy, format, extensions.source_reports(policy))?;
     definitions.retain(|definition| {
         Tool::from_name(&definition.name)
             .is_none_or(|tool| builtin_available(tool, extensions.local_only))

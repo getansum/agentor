@@ -140,6 +140,10 @@ pub enum MemoryDeleteOutcome {
 /// Ошибка контракта или локальной базы памяти.
 #[derive(Debug, Error)]
 pub enum MemoryError {
+    #[error(
+        "capture requires a stable turn identifier and candidates from one scope with source references"
+    )]
+    InvalidCapture,
     #[error("memory storage requires a persistent database path")]
     InvalidPath,
     #[error("memory ID must be nonempty and must not contain NUL")]

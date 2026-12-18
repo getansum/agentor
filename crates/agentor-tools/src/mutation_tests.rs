@@ -115,6 +115,14 @@ fn write_creates_without_replacing_any_existing_entry() {
 fn before_write_denies_create_and_edit_at_the_publication_target() {
     let (directory, workspace) = workspace(&[("protected/file", b"original")]);
     let workspace = workspace.with_write_hooks(protect_directory());
+    #[cfg(feature = "builtin")]
+    {
+        assert!(matches!(
+            workspace.create_with_parents(Path::new("protected/missing/file"), "text".into()),
+            Err(MutationError::BeforeWriteDenied { .. })
+        ));
+        assert!(!directory.path().join("protected/missing").exists());
+    }
     let snapshot = workspace.read_for_edit("protected/file").unwrap();
 
     let denied_create = workspace
@@ -216,6 +224,14 @@ fn before_write_uses_the_canonical_parent_through_a_directory_link() {
         workspace.write("alias/new", "created", WriteMode::Create),
         Err(MutationError::BeforeWriteDenied { path }) if path == Path::new("protected/new")
     ));
+    #[cfg(feature = "builtin")]
+    {
+        assert!(matches!(
+            workspace.create_with_parents(Path::new("alias/new/file"), "text".into()),
+            Err(MutationError::BeforeWriteDenied { .. })
+        ));
+        assert!(!target.join("new").exists());
+    }
     let snapshot = workspace.read_for_edit("alias/file").unwrap();
     assert!(matches!(
         workspace.write("alias/file", "changed", WriteMode::Replace(&snapshot)),

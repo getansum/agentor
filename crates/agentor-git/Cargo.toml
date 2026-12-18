@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+agentor-process = { path = "../agentor-process" }
 tracing.workspace = true
 thiserror = "2"
 

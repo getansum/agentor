@@ -88,6 +88,9 @@ def worker(role, barrier):
 
 def wait_for(role):
     result = yield 'agent_wait', dict(id=role)
+    while result.get('status') == 'wait_yielded':
+        assert not result['cancelled'] and result['notice']['event'] in ('team_mail', 'board_changed'), result
+        result = yield 'agent_wait', dict(id=role)
     assert not result['stale'] and result['attempt']['id'] and result['reply'], result
     if role in FACTORS:
         assert result['work']['ready'], result
@@ -154,21 +157,7 @@ def coordinator(root):
         assert notices[role]['item'] == f'implement-{role}', received
         assert notices[role]['attempt'] > 0, received
 
-    script = '''$ErrorActionPreference = 'Stop'
-. ./Double.ps1
-. ./Triple.ps1
-if ((Double 4) -ne 8 -or (Triple 4) -ne 12 -or (Triple (Double 4)) -ne 24) { exit 1 }
-'''
-    if os.name == 'nt':
-        tool, command = 'shell', dict(script=script)
-    else:
-        tool, command = 'exec', dict(program=os.environ.get('AGENTOR_TEST_PWSH', '/usr/local/bin/pwsh'),
-                                     args=['-NoProfile', '-NonInteractive', '-Command', script])
-    contract = root / '.agentor' / 'checks.json'
-    contract.parent.mkdir(exist_ok=True)
-    contract.write_text(json.dumps({'factors': dict(**command, criteria=[0],
-                                                   inputs=[f'{role}.ps1' for role in FACTORS])}), encoding='utf-8')
-
+    tool, command = check_command()
     for role in FACTORS:
         check = yield tool, dict(**command, check='factors', check_worker=role)
         assert check['exit_code'] == 0, check
@@ -182,11 +171,32 @@ if ((Double 4) -ne 8 -or (Triple 4) -ne 12 -or (Triple (Double 4)) -ne 24) { exi
     # Acceptance advances the goal's check boundary. Verify the accepted state.
     final_check = yield tool, dict(**command, check='factors')
     assert final_check['exit_code'] == 0, final_check
-    checks = yield 'session_goal', dict(action='checks')
+    checks = yield 'session_goal', dict(action='checks', check_name='factors')
     check_id = checks['checks'][0]['id']
     evidence = 'Review passed; Double 4 = 8, Triple 4 = 12, Triple (Double 4) = 24.'
     yield from finish_goal(ref, evidence, check_ids=[check_id])
     return DONE
+
+
+def check_command():
+    script = '''$ErrorActionPreference = 'Stop'
+. ./Double.ps1
+. ./Triple.ps1
+if ((Double 4) -ne 8 -or (Triple 4) -ne 12 -or (Triple (Double 4)) -ne 24) { exit 1 }
+'''
+    if os.name == 'nt':
+        tool, command = 'shell', dict(script=script)
+    else:
+        tool, command = 'exec', dict(program=os.environ.get('AGENTOR_TEST_PWSH', '/usr/local/bin/pwsh'),
+                                     args=['-NoProfile', '-NonInteractive', '-Command', script])
+    return tool, command
+
+
+def write_checks(root):
+    _, command = check_command()
+    contract = json.dumps({'factors': dict(**command, criteria=[0],
+                                           inputs=[f'{role}.ps1' for role in FACTORS])})
+    (root / '.agentor/checks.json').write_text(contract, encoding='utf-8')
 
 
 class Provider(http.server.ThreadingHTTPServer):
@@ -196,6 +206,7 @@ class Provider(http.server.ThreadingHTTPServer):
         self.sessions = {role: worker(role, self.barrier) for role in PROMPTS if role != 'lead'}
         self.sessions['lead'] = coordinator(root)
         self.calls = {}
+        self.tools = {}
         self.errors = []
 
     def respond(self, request):
@@ -223,6 +234,7 @@ class Provider(http.server.ThreadingHTTPServer):
         assert name in tools, (role, name, tools)
         self.calls[role] = step + 1
         call_id = f'{role}_{step + 1}'
+        self.tools[call_id] = name
         print(call_id, name, args.get('action', ''), flush=True)
         function = dict(name=name, arguments=json.dumps(args))
         return {'tool_calls': [dict(index=0, id=call_id, type='function', function=function)]}, 'tool_calls'
@@ -250,9 +262,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def run(home):
-    exe = Path(__file__).resolve().parents[1] / 'target/debug' / (
+def debug_binary():
+    target = Path(os.environ.get('CARGO_TARGET_DIR', Path(__file__).resolve().parents[1] / 'target'))
+    return target.resolve() / 'debug' / (
         'agentor.exe' if os.name == 'nt' else 'agentor')
+
+
+def run(home):
+    exe = debug_binary()
     root = home / 'workspace'
     root.mkdir()
     (root / 'spec.txt').write_text(SPEC)
@@ -294,6 +311,7 @@ max_output_tokens=2000
                 assert result.returncode == 0, (result.stdout[-1500:], result.stderr)
                 return result.stdout
 
+            write_checks(root)
             tmp = launch([TASK, '/compact 1 Both validated operations have been accepted.'])
             assert DONE.encode() in tmp and b'Summary applied' in tmp, (server.errors, tmp[-1500:])
             assert not server.sessions, server.sessions.keys()
@@ -329,7 +347,8 @@ max_output_tokens=2000
             server.respond = respond
             changed = launch([old_decision, new_decision, '/compact 1 Both validated operations have been accepted.'])
             assert changed.count(b'Policy acknowledged.') == 2 and b'Summary applied' in changed, changed[-2000:]
-            reopened = launch(['/goal', '/tool-output lead_30', '/model fixture/small',
+            check_call = next(call_id for call_id, name in server.tools.items() if name in ('shell', 'exec'))
+            reopened = launch(['/goal', f'/tool-output {check_call}', '/model fixture/small',
                                'Report the validated composition without running checks again.'])
             assert b'Bytes 0' in reopened, reopened[-2000:]
             assert b'Completed' in reopened and TASK.encode() in reopened, reopened[-2000:]

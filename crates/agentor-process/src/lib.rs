@@ -10,8 +10,8 @@ mod terminal;
 mod terminal;
 
 pub use exec::{
-    CapturedOutput, ExecOutcome, ExecRequest, ExecTermination, LocalExecError, OutputMirror, exec,
-    exec_with_output,
+    CapturedOutput, ExecOutcome, ExecRequest, ExecTermination, LocalExecError, OutputMirror,
+    bounded_output, exec, exec_with_output,
 };
 pub use terminal::{Terminal, TerminalError, TerminalOutput};
 pub use tokio_util::sync::CancellationToken;

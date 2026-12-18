@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use agentor_core::WorkspaceTrust;
-use agentor_git::{GitError, Repository, RepositoryStatus};
+use agentor_git::{CancellationToken, GitError, Repository, RepositoryStatus};
 pub use agentor_git::{RenameKind, StatusEntry, Worktree, WorktreeFlag, WorktreeHead};
 use agentor_workspace::SnapshotPath;
 use thiserror::Error;
@@ -125,12 +125,23 @@ pub fn checked_repository(
     trust: WorkspaceTrust,
     trust_error: GitSummaryError,
 ) -> Result<Repository, GitSummaryError> {
+    checked_repository_with_cancellation(directory, trust, trust_error, &CancellationToken::new())
+}
+
+pub(crate) fn checked_repository_with_cancellation(
+    directory: &Path,
+    trust: WorkspaceTrust,
+    trust_error: GitSummaryError,
+    cancellation: &CancellationToken,
+) -> Result<Repository, GitSummaryError> {
     if trust != WorkspaceTrust::Trusted {
         return Err(trust_error);
     }
     let repository =
-        Repository::discover(directory)?.ok_or_else(|| GitSummaryError::NoRepository {
-            directory: directory.to_owned(),
+        Repository::discover_with_cancellation(directory, cancellation)?.ok_or_else(|| {
+            GitSummaryError::NoRepository {
+                directory: directory.to_owned(),
+            }
         })?;
     let canonical = |path: &Path| {
         path.canonicalize()

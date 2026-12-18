@@ -42,7 +42,7 @@ fn recall(root: &Path, local: Option<&LocalMemory>, query: &str) -> Vec<String> 
         Ok(matches) => (matches, "scanned"),
         Err(status) => (Vec::new(), status),
     };
-    let local = local.map_or_else(Vec::new, |local| local.turn_context(query));
+    let local = local.map_or_else(Vec::new, |local| local.turn_context(root, query));
     let local_candidates = local.len();
     let markdown_candidates = shared.len();
     let local = local
@@ -139,6 +139,7 @@ impl Candidate {
         let id = data["id"].as_str()?;
         let source = match data["source"].as_str()? {
             "user" => 3,
+            "code" if data["needs_verification"] == true => 0,
             "code" => 2,
             "hypothesis" => 1,
             _ => return None,
@@ -347,79 +348,74 @@ fn read_note(
         body,
         evidence,
     } = parse_note(&content)?;
-    let candidate = Candidate::new(
-        json!({
-            "id": id, "type": kind, "text": body, "scope": "project", "storage": "markdown",
-            "source": source, "reference": reference,
-            "source_path": evidence.map(|(path, _)| path),
-        }),
-        SHARED_GUIDANCE,
-        true,
-        terms,
-    )?;
-    if let Some((path, digest)) = evidence
-        && !matches_evidence(workspace, path, digest, evidence_bytes)
-    {
-        tracing::debug!(
-            event = "memory_stale",
-            reason = "source_missing_or_changed",
-            storage = "markdown"
-        );
-        return None;
+    let mut data = json!({
+        "id": id, "type": kind, "text": body, "scope": "project", "storage": "markdown",
+        "source": source, "reference": reference,
+        "source_path": evidence.map(|(path, _)| path),
+    });
+    let candidate = Candidate::new(data.clone(), SHARED_GUIDANCE, true, terms)?;
+    if source == "code" {
+        let verified = match evidence {
+            Some((path, digest)) => {
+                blake3::Hash::from_bytes(source_digest(workspace, path, evidence_bytes)?)
+                    .to_hex()
+                    .as_str()
+                    == digest
+            }
+            None => false,
+        };
+        data["needs_verification"] = json!(!verified);
+        return Candidate::new(data, SHARED_GUIDANCE, true, terms);
     }
     Some(candidate)
 }
 
-fn matches_evidence(workspace: &Dir, path: &str, digest: &str, remaining: &mut u64) -> bool {
+pub(crate) fn local_digest(root: &Path, path: &str, remaining: &mut u64) -> Option<[u8; 32]> {
+    if root.canonicalize().ok()?.as_path() != root {
+        return None;
+    }
+    let workspace = Dir::open_ambient_dir(root, ambient_authority()).ok()?;
+    source_digest(&workspace, path, remaining)
+}
+
+fn source_digest(workspace: &Dir, path: &str, remaining: &mut u64) -> Option<[u8; 32]> {
     use std::path::Component;
     const MAX_SOURCE_BYTES: u64 = 1024 * 1024;
-    let Ok(path) = SnapshotPath::new(path) else {
-        return false;
-    };
+    let path = SnapshotPath::new(path).ok()?;
     let mut parts = path.as_path().components().peekable();
     let mut parent = None;
     while let Some(Component::Normal(part)) = parts.next() {
         let directory = parent.as_ref().unwrap_or(workspace);
-        let Some(part) = part.to_str() else {
-            return false;
-        };
+        let part = part.to_str()?;
         // Only visible source paths are eligible; do not probe .git, .agentor/local,
         // dotenv files or other hidden metadata through a crafted digest.
         if part.starts_with('.') {
-            return false;
+            return None;
         }
         if parts.peek().is_none() {
             let mut options = OpenOptions::new();
             options.read(true).follow(FollowSymlinks::No).nonblock(true);
-            let Ok(file) = directory.open_with(part, &options) else {
-                return false;
-            };
-            let Ok(metadata) = file.metadata() else {
-                return false;
-            };
+            let file = directory.open_with(part, &options).ok()?;
+            let metadata = file.metadata().ok()?;
             if !metadata.is_file()
                 || is_reparse_point(&metadata)
                 || metadata.len() > MAX_SOURCE_BYTES
             {
-                return false;
+                return None;
             }
             let budget = (MAX_SOURCE_BYTES + 1).min(*remaining);
             if metadata.len() >= budget {
-                return false;
+                return None;
             }
             let mut bytes = Vec::new();
             let read = file.take(budget).read_to_end(&mut bytes);
             *remaining -= bytes.len() as u64;
-            return read.is_ok()
-                && (bytes.len() as u64) < budget
-                && blake3::hash(&bytes).to_hex().as_str() == digest;
+            read.ok()?;
+            return ((bytes.len() as u64) < budget).then(|| *blake3::hash(&bytes).as_bytes());
         }
-        parent = open_dir(directory, part);
-        if parent.is_none() {
-            return false;
-        }
+        parent = Some(open_dir(directory, part)?);
     }
-    false
+    None
 }
 
 struct Note<'a> {
@@ -513,7 +509,41 @@ mod tests {
     }
 
     #[test]
-    fn changed_or_private_evidence_excludes_shared_observation() -> io::Result<()> {
+    fn local_evidence_survives_restart_and_user_correction_supersedes_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let db = root.join("notes.db");
+        let path = root.join("scheduler.rs");
+        fs::write(&path, "one")?;
+        let scope = MemoryScope::Project(ScopeId::new("p")?);
+        let id = MemoryId::new("rotation")?;
+        let local = LocalMemory::open(&db, scope.clone())?;
+        local.save_observation(
+            &root,
+            id.clone(),
+            "Rotation algorithm".into(),
+            ObservationSource::Code,
+            Some("scheduler.rs".into()),
+            None,
+        )?;
+        drop(local);
+        let mut local = LocalMemory::open(&db, scope)?;
+        let note = |local: &LocalMemory| recall(&root, Some(local), "rotation").remove(0);
+        assert!(note(&local).contains("\"needs_verification\":false"));
+        fs::write(&path, "two")?;
+        assert!(note(&local).contains("\"needs_verification\":true"));
+        fs::remove_file(path)?;
+        assert!(note(&local).contains("\"needs_verification\":true"));
+        let preview = local.preview(&id)?.unwrap();
+        local.edit(&preview, "Rotation decision")?;
+        assert!(!note(&local).contains("needs_verification"));
+        assert!(note(&local).contains("Rotation decision"));
+        Ok(())
+    }
+
+    #[test]
+    fn changed_evidence_requires_verification_and_private_paths_stay_excluded() -> io::Result<()> {
         let directory = tempfile::tempdir()?;
         let root = directory.path().canonicalize()?;
         let memory = root.join(MEMORY_PATH);
@@ -529,7 +559,7 @@ mod tests {
         assert_eq!(recall(&root, None, "rotation policy").len(), 1);
         assert_eq!(recall(&root, None, "scheduler.rs").len(), 1);
         fs::write(root.join("scheduler.rs"), b"changed")?;
-        assert!(recall(&root, None, "rotation policy").is_empty());
+        assert!(recall(&root, None, "rotation policy")[0].contains("\"needs_verification\":true"));
         fs::write(root.join(".env"), b"original")?;
         fs::write(memory.join("policy.md"), note(".env"))?;
         assert!(recall(&root, None, "rotation policy").is_empty());
@@ -548,6 +578,7 @@ mod tests {
             MemoryScope::Project(ScopeId::new("project")?),
         )?;
         local.save_observation(
+            &root,
             MemoryId::new("release-duplicate")?,
             "Use emerald for release.\r\nCheck CI.".into(),
             ObservationSource::Hypothesis,

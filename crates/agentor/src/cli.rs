@@ -23,6 +23,7 @@ pub(crate) const USAGE: &str =
        agentor session list --session-db PATH
        agentor session question --session-db PATH --session ID
        agentor session status --session-db PATH --session ID
+       agentor session quality --session-db PATH --session ID
        agentor session actions --session-db PATH --session ID
        agentor session answer --session-db PATH --session ID --question ID -- ANSWER
         agentor workspace trust-status --trust-db PATH
@@ -70,7 +71,8 @@ pub(crate) const USAGE: &str =
          agentor git startup-check TRUST -- COMMIT_OID ABSOLUTE_CHECKOUT PATH [PATH ...]
          agentor git startup-apply --trust-workspace --confirm -- COMMIT_OID ABSOLUTE_CHECKOUT PATH [PATH ...]
          agentor git startup-apply --trust-db PATH --confirm -- COMMIT_OID ABSOLUTE_CHECKOUT PATH [PATH ...]
-         agentor snapshot apply --confirm [--auto-merge] [--history-db PATH --versions-db PATH --workspace-id ID] BASE PROPOSED CURRENT PATH [PATH ...]";
+         agentor snapshot apply --confirm [--auto-merge] [--history-db PATH --versions-db PATH --workspace-id ID] BASE PROPOSED CURRENT PATH [PATH ...]
+         agentor snapshot recover --confirm --history-db PATH --versions-db PATH --workspace-id ID CURRENT";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
@@ -137,6 +139,10 @@ pub(crate) enum Command {
         database: PathBuf,
         decision: WorkspaceTrustDecision,
     },
+    SnapshotRecover {
+        history: HistoryOptions,
+        current: PathBuf,
+    },
     Snapshot {
         action: SnapshotAction,
         mode: SnapshotTransferMode,
@@ -196,6 +202,7 @@ pub(crate) enum Command {
     },
     SessionQuestion(JournalOptions),
     SessionStatus(JournalOptions),
+    SessionQuality(JournalOptions),
     SessionActions(JournalOptions),
     SessionAnswer {
         journal: JournalOptions,
@@ -290,7 +297,10 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> io::Result<Comm
         },
         [session, action, flags @ ..]
             if session == "session"
-                && matches!(action.to_str(), Some("question" | "status" | "actions")) =>
+                && matches!(
+                    action.to_str(),
+                    Some("question" | "status" | "actions" | "quality")
+                ) =>
         {
             if flags == ["--help"] {
                 return Ok(Command::Help);
@@ -300,6 +310,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> io::Result<Comm
                     Ok(match action.to_str() {
                         Some("status") => Command::SessionStatus(options),
                         Some("actions") => Command::SessionActions(options),
+                        Some("quality") => Command::SessionQuality(options),
                         _ => Command::SessionQuestion(options),
                     })
                 }
@@ -537,6 +548,20 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> io::Result<Comm
                 SnapshotAction::Check
             };
             snapshot_command(action, SnapshotTransferMode::Strict, rest)
+        }
+        [snapshot, recover, confirm, rest @ ..]
+            if snapshot == "snapshot" && recover == "recover" && confirm == "--confirm" =>
+        {
+            let (Some(history), [current]) = history_options(rest)? else {
+                return Err(invalid());
+            };
+            if current.is_empty() {
+                return Err(invalid());
+            }
+            Ok(Command::SnapshotRecover {
+                history,
+                current: current.into(),
+            })
         }
         [snapshot, apply, confirmation, rest @ ..]
             if snapshot == "snapshot" && apply == "apply" && confirmation == "--confirm" =>

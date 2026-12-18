@@ -9,7 +9,7 @@ import tempfile
 import threading
 
 sys.dont_write_bytecode = True
-from windows_team_replay import Provider
+from windows_team_replay import Provider, debug_binary
 
 
 class RepeatingProvider(Provider):
@@ -41,8 +41,7 @@ def run(home):
     root = home / 'project'
     root.mkdir()
     (root / 'coding.rs').write_text(''.join(f'// line {i}\n' for i in range(1, 640)))
-    exe = Path(__file__).resolve().parents[1] / 'target/debug' / (
-        'agentor.exe' if os.name == 'nt' else 'agentor')
+    exe = debug_binary()
     env = dict(os.environ, HOME=str(home), USERPROFILE=str(home), NO_PROXY='127.0.0.1', AGENTOR_LOG='debug')
     env.pop('AGENTOR_LOG_DIR', None)
     with RepeatingProvider(root) as server:

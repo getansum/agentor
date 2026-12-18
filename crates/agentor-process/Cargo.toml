@@ -7,7 +7,7 @@ publish.workspace = true
 [dependencies]
 tracing.workspace = true
 thiserror = "2"
-tokio = { version = "1", features = ["time"] }
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "time"] }
 tokio-util = { version = "0.7", default-features = false }
 
 [target.'cfg(not(all(target_os = "linux", target_env = "musl")))'.dependencies]

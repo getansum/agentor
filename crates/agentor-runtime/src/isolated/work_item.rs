@@ -345,6 +345,7 @@ impl IsolatedWorkItemRun {
         match &result {
             Ok(_) => attempt.finish_turn(ExternalActionStatus::Completed),
             Err(SnapshotApplyWithHistoryError::History { .. }) => (),
+            Err(error) if error.unknown_path().is_some() => (),
             Err(_) => attempt.finish_turn(ExternalActionStatus::Failed),
         }
         Ok(result?)
@@ -418,7 +419,7 @@ fn local_path(root: &WorkspaceRoot) -> PathBuf {
     root.as_path().join(".agentor/local")
 }
 
-struct PublicationLock(File);
+pub(crate) struct PublicationLock(File);
 
 impl Drop for PublicationLock {
     fn drop(&mut self) {
@@ -430,7 +431,7 @@ impl Drop for PublicationLock {
     }
 }
 
-fn publication_lock(local: &Path) -> Result<PublicationLock, WorkItemRunError> {
+pub(crate) fn publication_lock(local: &Path) -> Result<PublicationLock, WorkItemRunError> {
     if local.canonicalize()? != local {
         return Err(io::Error::other("project data directory changed").into());
     }

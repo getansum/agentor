@@ -2,12 +2,12 @@ use std::{
     fs,
     io::{self, BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
-    process::{Child, Command, Output, Stdio},
-    thread,
-    time::{Duration, Instant},
+    process::{Command, Output},
 };
 
 use serde_json::{Value, json};
+mod support;
+use support::{FixtureChild as Child, FixtureCommand, accept_request, wait_without_model_request};
 
 const SOURCE: &str = "runs/source state.json";
 const NEXT: &str = "next state.json";
@@ -41,7 +41,6 @@ const MODEL_FAILURE: (&str, &str, &str) = (
     "application/json",
     r#"{"error":{"message":"Fixture rejected request"}}"#,
 );
-const TIMEOUT: Duration = Duration::from_secs(5);
 
 #[test]
 fn runs_remaining_workflow_steps_and_saves_mixed_outcomes() -> io::Result<()> {
@@ -68,9 +67,7 @@ fn runs_remaining_workflow_steps_and_saves_mixed_outcomes() -> io::Result<()> {
             "--save-next",
             NEXT,
         ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .spawn_fixture()?;
     let requests = (|| {
         let first = accept_request(&listener, &mut child)?
             .ok_or_else(|| io::Error::other("first step did not run"))?;
@@ -82,11 +79,8 @@ fn runs_remaining_workflow_steps_and_saves_mixed_outcomes() -> io::Result<()> {
             serve_model(second, MODEL_FAILURE)?,
         ])
     })();
-    if requests.is_err() {
-        let _ = child.kill();
-    }
-    let output = child.wait_with_output()?;
     let requests = requests?;
+    let output = wait_without_model_request(&listener, child)?;
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert_eq!(output.stdout, b"Succeeded: 2\nFailed: 1\nBlocked: 1\n");
     let mut prompts = requests
@@ -139,9 +133,7 @@ fn resumes_from_a_completed_batch_after_process_is_killed() -> io::Result<()> {
                 "--session",
                 "workflow-owner",
             ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+            .spawn_fixture()
     };
     let accept = |child: &mut Child| {
         accept_request(&listener, child)?
@@ -156,18 +148,14 @@ fn resumes_from_a_completed_batch_after_process_is_killed() -> io::Result<()> {
         let _in_flight = accept(&mut original)?;
         fs::read(workspace.path().join(CHECKPOINT))
     })();
-    let _ = original.kill();
-    original.wait_with_output()?;
+    drop(original);
     let checkpoint = checkpoint?;
     assert!(!workspace.path().join(NEXT).exists());
 
     let mut resumed = start(CHECKPOINT, "resumed.json")?;
     let request = accept(&mut resumed).and_then(|stream| serve_model(stream, MODEL_SUCCESS));
-    if request.is_err() {
-        let _ = resumed.kill();
-    }
-    let output = resumed.wait_with_output()?;
     let request = request?;
+    let output = wait_without_model_request(&listener, resumed)?;
     assert_success(&output, b"Succeeded: 4\nFailed: 0\nBlocked: 0\n");
     let prompt: Value = serde_json::from_str(model_prompt(Some(&request)))?;
     assert_eq!(prompt["prompt"], "Finalize");
@@ -235,20 +223,9 @@ fn graph_inspection_is_opt_in_and_checkpoints_only_final_text() -> io::Result<()
                 NEXT,
             ])
             .args(extra)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+            .spawn_fixture()
     };
-    let mut disabled = start(&[])?;
-    let request = accept_request(&listener, &mut disabled);
-    if !matches!(request, Ok(None)) {
-        let _ = disabled.kill();
-    }
-    let output = disabled.wait_with_output()?;
-    assert!(
-        request?.is_none(),
-        "missing opt-in must fail before generation"
-    );
+    let output = wait_without_model_request(&listener, start(&[])?)?;
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("read_only_tools"));
     assert!(!workspace.path().join(NEXT).exists());
@@ -266,8 +243,7 @@ fn graph_inspection_is_opt_in_and_checkpoints_only_final_text() -> io::Result<()
         )?;
         accept(&mut interrupted)
     })();
-    let _ = interrupted.kill();
-    interrupted.wait_with_output()?;
+    drop(interrupted);
     drop(pending?);
     assert!(
         !workspace
@@ -289,11 +265,8 @@ fn graph_inspection_is_opt_in_and_checkpoints_only_final_text() -> io::Result<()
             checkpoint,
         ))
     })();
-    if requests.is_err() {
-        let _ = child.kill();
-    }
-    let output = child.wait_with_output()?;
     let (first, second, third, checkpoint) = requests?;
+    let output = wait_without_model_request(&listener, child)?;
     assert_success(&output, b"Succeeded: 3\nFailed: 0\nBlocked: 0\n");
     let names: Vec<_> = first["tools"]
         .as_array()
@@ -350,9 +323,7 @@ fn graph_inspection_rejects_unadvertised_calls() -> io::Result<()> {
             NEXT,
             "--read-only-tools",
         ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .spawn_fixture()?;
     let request = (|| {
         let stream = accept_request(&listener, &mut child)?
             .ok_or_else(|| io::Error::other("expected model request"))?;
@@ -363,11 +334,8 @@ fn graph_inspection_rejects_unadvertised_calls() -> io::Result<()> {
         )?;
         accept_request(&listener, &mut child)
     })();
-    if !matches!(request, Ok(None)) {
-        let _ = child.kill();
-    }
-    let output = child.wait_with_output()?;
     assert!(request?.is_none());
+    let output = wait_without_model_request(&listener, child)?;
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert_eq!(output.stdout, b"Succeeded: 1\nFailed: 1\nBlocked: 1\n");
     assert!(!workspace.path().join("unexpected.txt").exists());
@@ -616,19 +584,14 @@ fn run_step(
             "--save-next",
             next,
         ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .spawn_fixture()?;
     let request = accept_request(&listener, &mut child).and_then(|stream| {
         stream
             .map(|stream| serve_model(stream, response))
             .transpose()
     });
-    drop(listener);
-    if request.is_err() {
-        let _ = child.kill();
-    }
-    Ok((child.wait_with_output()?, request?))
+    let request = request?;
+    Ok((wait_without_model_request(&listener, child)?, request))
 }
 
 fn write_config(workspace: &tempfile::TempDir, address: std::net::SocketAddr) -> io::Result<()> {
@@ -655,35 +618,10 @@ instructions = "Review the document."
     )
 }
 
-fn accept_request(listener: &TcpListener, child: &mut Child) -> io::Result<Option<TcpStream>> {
-    let deadline = Instant::now() + TIMEOUT;
-    loop {
-        match listener.accept() {
-            Ok((stream, _)) => return Ok(Some(stream)),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                if child.try_wait()?.is_some() {
-                    return Ok(None);
-                }
-                if Instant::now() >= deadline {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "the CLI neither exited nor requested model output",
-                    ));
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(error) => return Err(error),
-        }
-    }
-}
-
 fn serve_model(
     mut stream: TcpStream,
     (status, content_type, response): (&str, &str, &str),
 ) -> io::Result<Value> {
-    stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(TIMEOUT))?;
-    stream.set_write_timeout(Some(TIMEOUT))?;
     let mut reader = BufReader::new(&mut stream);
     let mut line = String::new();
     reader.read_line(&mut line)?;

@@ -6,11 +6,16 @@ use serde_json::{Value, json};
 
 use crate::memory::{LocalMemory, MemoryPreview, SaveObservationOutcome};
 
-pub(super) fn invoke(memory: &LocalMemory, request: Request) -> Result<Value, Box<dyn Error>> {
+pub(super) fn invoke(
+    memory: &LocalMemory,
+    request: Request,
+    root: &std::path::Path,
+) -> Result<Value, Box<dyn Error>> {
     match request {
-        Request::Search(query) => search(memory, &query),
+        Request::Search(query) => search(memory, &query, root),
         Request::Add(args) => {
             let outcome = memory.save_observation(
+                root,
                 MemoryId::new(args.id)?,
                 args.text,
                 args.source,
@@ -28,15 +33,20 @@ pub(super) fn invoke(memory: &LocalMemory, request: Request) -> Result<Value, Bo
     }
 }
 
-fn search(memory: &LocalMemory, query: &str) -> Result<Value, Box<dyn Error>> {
+fn search(
+    memory: &LocalMemory,
+    query: &str,
+    root: &std::path::Path,
+) -> Result<Value, Box<dyn Error>> {
     let limit = const { NonZeroU32::new(20).unwrap() };
     let entries = memory.search(query, limit)?;
     let mut remaining = 16 * 1024;
+    let mut budget = 4 * 1024 * 1024;
     let mut output = Vec::new();
     let mut truncated = entries.len() == limit.get() as usize;
     for entry in entries {
         let preview = MemoryPreview::new(entry);
-        let mut item = preview.context_data();
+        let mut item = memory.context_data(root, &preview, &mut budget);
         item["revision"] = json!(preview.revision());
         let length = item.to_string().len();
         if length > remaining {

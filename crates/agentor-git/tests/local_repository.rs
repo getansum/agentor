@@ -3,9 +3,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use agentor_git::{
-    AddWorktreeError, Change, CheckWorktreeError, CommitEntryKind, CommitFile, CommitOid, Conflict,
-    GitError, GitOperation, ReadCommitFileError, RenameKind, Repository, RepositoryPath,
-    StatusEntry, Worktree, WorktreeFlag, WorktreeHead,
+    AddWorktreeError, CancellationToken, Change, CheckWorktreeError, CommitEntryKind, CommitFile,
+    CommitOid, Conflict, GitError, GitOperation, GitRead, ReadCommitFileError, RenameKind,
+    Repository, RepositoryPath, StatusEntry, Worktree, WorktreeFlag, WorktreeHead,
 };
 use tempfile::{TempDir, tempdir};
 
@@ -90,6 +90,54 @@ fn commit_oid(repo: &Repository, revision: &str) -> CommitOid {
 
 fn repository_path(path: &str) -> RepositoryPath {
     RepositoryPath::new(path).unwrap_or_else(|error| panic!("invalid fixture path: {error}"))
+}
+
+#[test]
+fn oversized_diff_stops_git_including_the_windows_launcher()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_temp, repo) = add_worktree_fixture("--object-format=sha1");
+    // Exceed the pipe capacity many times, even after the first overflowing byte.
+    fs::write(
+        repo.root().join("content.txt"),
+        "line of text\n".repeat(200_000),
+    )?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let token = CancellationToken::new();
+    let worker_token = token.clone();
+    let worker = std::thread::spawn(move || {
+        let result = repo.read_text(GitRead::Diff { staged: false }, 65536, &worker_token);
+        let _ = tx.send(result);
+    });
+    let result = rx.recv_timeout(std::time::Duration::from_secs(10))?;
+    worker.join().map_err(|_| "Git worker panicked")?;
+    assert!(matches!(
+        result,
+        Err(GitError::InvalidOutput {
+            operation: GitOperation::Diff,
+            reason: "stdout exceeded its byte limit",
+            ..
+        })
+    ));
+    assert!(!token.is_cancelled());
+    Ok(())
+}
+
+#[test]
+fn git_text_accepts_exact_limit_and_honors_cancellation() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (_temp, repo) = add_worktree_fixture("--object-format=sha1");
+    let status = repo.status_text(4096)?;
+    assert_eq!(repo.status_text(status.len())?, status);
+    assert!(repo.diff_text(false, 0)?.is_empty());
+    let token = CancellationToken::new();
+    token.cancel();
+    assert!(matches!(repo.read_text(GitRead::Status, 4096, &token),
+        Err(GitError::Run { source, .. }) if source.kind() == std::io::ErrorKind::Interrupted));
+    assert!(
+        matches!(Repository::discover_with_cancellation(repo.root(), &token),
+        Err(GitError::Run { source, .. }) if source.kind() == std::io::ErrorKind::Interrupted)
+    );
+    Ok(())
 }
 
 #[test]

@@ -60,6 +60,16 @@ pub struct FileHistory {
 }
 
 impl FileHistory {
+    /// Reconcile standalone snapshot receipts against the original history and
+    /// version databases. Only acknowledged writes enter Undo history. This
+    /// never applies a file change, even when a started write remains unknown.
+    pub fn recover_snapshot_publications(
+        &mut self,
+        root: &crate::WorkspaceRoot,
+    ) -> Result<Vec<crate::snapshot_preview::history::RecoveredPublication>, Box<dyn Error>> {
+        crate::snapshot_preview::recover_standalone(root, &self.workspace.clone(), self)
+    }
+
     pub fn open(
         journal_database: impl AsRef<Path>,
         version_database: impl AsRef<Path>,

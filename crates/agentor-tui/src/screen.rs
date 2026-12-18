@@ -17,6 +17,7 @@ use crate::completion::Menu;
 use crate::markdown;
 pub(crate) mod draft;
 pub(crate) mod goal;
+mod question;
 mod suggestions;
 use goal::GoalLine;
 
@@ -322,6 +323,10 @@ impl TerminalStatus {
         let mut screen = self.screen()?;
         let (prompt, value, _) = screen.editor.take().unwrap_or_default();
         screen.menu = None;
+        if screen.question.is_some() {
+            // The question owns the transcript until the answer has been validated.
+            return Ok(());
+        }
         if submitted {
             if prompt == "> " && !value.trim().is_empty() {
                 let (columns, _) = terminal::size()?;
@@ -473,6 +478,7 @@ struct Screen {
     markdown: MarkdownPreview,
     editor: Option<(String, String, usize)>,
     menu: Option<Menu>,
+    question: Option<question::Choices>,
     frame: Frame,
     closed: bool,
 }
@@ -543,7 +549,11 @@ impl Screen {
                 queue!(output, Print(line.trim_end_matches('\r')), Print("\r\n"))?;
             }
         }
-        let goal = self.goal.as_ref().filter(|g| height >= 3 && !g.finished());
+        let answering = self.question.is_some();
+        let goal = self
+            .goal
+            .as_ref()
+            .filter(|g| !answering && height >= 3 && !g.finished());
         let footer_height = 1 + u16::from(goal.is_some());
         let draft = self
             .editor
@@ -556,9 +566,13 @@ impl Screen {
         let prompt_rows = draft.as_ref().map_or(0, |(rows, _, _)| rows.len() as u16);
         // Leave one transcript row on screen when a long preview fills the terminal.
         let body_rows = usize::from(height.saturating_sub(1 + footer_height + prompt_rows));
-        let suggestions = self.menu.as_ref().map_or_else(Vec::new, |menu| {
-            menu.rows(width, body_rows.min(usize::from(height) / 2))
-        });
+        let suggestions = self
+            .menu
+            .as_ref()
+            .filter(|_| !answering)
+            .map_or_else(Vec::new, |menu| {
+                menu.rows(width, body_rows.min(usize::from(height) / 2))
+            });
         let body_rows = body_rows.saturating_sub(suggestions.len());
         let spinner = self.spinner();
         let goal_rows = goal.map_or_else(Vec::new, |goal| {
@@ -570,6 +584,15 @@ impl Screen {
             goal.rows(width, available, spinner)
         });
         let body_rows = body_rows.saturating_sub(goal_rows.len().saturating_sub(1));
+        let choices = self.question.as_ref().map_or_else(Vec::new, |question| {
+            question.rows(
+                width,
+                body_rows,
+                self.menu.as_ref().and_then(|m| m.selected),
+                self.editor.as_ref().map_or("", |(_, value, _)| value),
+            )
+        });
+        let body_rows = body_rows.saturating_sub(choices.len());
         let hint = self.editor.as_ref().and_then(|(prompt, _, _)| match () {
             _ if self.menu.is_some() && prompt == "> " => {
                 Some("  ↑↓ select · Tab complete · Enter accept · Esc close")
@@ -590,41 +613,44 @@ impl Screen {
             .iter()
             .map(String::as_str)
             .chain(hint)
-            .take(body_rows.saturating_sub(1));
+            .take(if answering {
+                0
+            } else {
+                body_rows.saturating_sub(1)
+            });
         let body_rows = body_rows.saturating_sub(pending.clone().count());
         let activity = self
             .activity
             .iter()
             .chain(&self.background)
-            .take(body_rows.min(4));
+            .take(if answering { 0 } else { body_rows.min(4) });
         let response_rows = body_rows.saturating_sub(activity.clone().count());
         let footer = self.footer(width, spinner.filter(|_| self.state.is_busy()));
-        self.markdown.update(width);
-        let (overflow, preview) = self.markdown.split(response_rows);
+        // A paused streaming response belongs above the question, never between
+        // its text and choices. Keep its offsets intact until editing finishes.
+        let (overflow, preview) = if answering {
+            (&[][..], &[][..])
+        } else {
+            self.markdown.update(width);
+            self.markdown.split(response_rows)
+        };
         let count = committed.len() + overflow.len();
         let committed = committed.iter().chain(overflow);
         let mut rows = preview.to_vec();
         let response = wrap_tail(
             &self.partial,
             width,
-            response_rows.saturating_sub(preview.len()),
+            if answering {
+                0
+            } else {
+                response_rows.saturating_sub(preview.len())
+            },
         );
         rows.extend(response.iter().map(|line| fit(line, width)));
         rows.extend(activity.map(|line| activity_row(line, width, spinner)));
         rows.extend(pending.map(|line| {
             if Some(line) == hint {
-                return fit(line, width)
-                    .split_inclusive(' ')
-                    .map(|word| {
-                        accent(
-                            word,
-                            match word.trim() {
-                                "↑↓" | "↑" | "Enter" | "Tab" | "Esc" | "/" => Color::Cyan,
-                                _ => Color::DarkGrey,
-                            },
-                        )
-                    })
-                    .collect();
+                return key_hint(line, width);
             }
             accent(
                 &fit(line, width),
@@ -636,6 +662,7 @@ impl Screen {
             )
         }));
         rows.extend(goal_rows);
+        rows.extend(choices);
         let mut cursor_row = rows.len() as u16;
         let cursor_column = if let Some((mut draft, row, column)) = draft {
             if let Some(menu) = &self.menu
@@ -712,15 +739,20 @@ impl Screen {
     }
 
     fn footer(&self, width: usize, spinner: Option<char>) -> String {
+        let phase = if self.question.is_some() {
+            TerminalState::WaitingForAnswer
+        } else {
+            self.state
+        };
         let state = match spinner {
-            Some(spinner) => format!("{spinner} {}", self.state.label()),
-            None => self.state.label().to_owned(),
+            Some(spinner) if phase.is_busy() => format!("{spinner} {}", phase.label()),
+            _ => phase.label().to_owned(),
         };
         let plain = self.footer_text(width, &state);
         if !colors_enabled() {
             return plain;
         }
-        let color = if self.state.needs_input() {
+        let color = if phase.needs_input() {
             Color::Yellow
         } else if self.state.is_busy() {
             Color::Cyan
@@ -865,6 +897,19 @@ fn move_row(output: &mut impl Write, from: u16, to: u16) -> io::Result<()> {
         queue!(output, MoveDown(to - from))?;
     }
     Ok(())
+}
+
+fn key_hint(line: &str, width: usize) -> String {
+    fit(line, width)
+        .split_inclusive(' ')
+        .map(|word| {
+            let color = match word.trim() {
+                "↑↓" | "↑" | "Enter" | "Tab" | "Esc" | "/" => Color::Cyan,
+                _ => Color::DarkGrey,
+            };
+            accent(word, color)
+        })
+        .collect()
 }
 
 fn fit(text: &str, width: usize) -> String {

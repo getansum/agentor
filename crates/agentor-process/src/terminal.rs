@@ -84,6 +84,16 @@ impl Terminal {
         &self,
         cancellation: CancellationToken,
     ) -> Result<(ExecTermination, Option<u32>), TerminalError> {
+        self.run_observed(cancellation, |_| {}).await
+    }
+
+    /// Notify a nonblocking observer as bytes arrive, independently of the
+    /// retained tail. The callback must not block the terminal reader.
+    pub async fn run_observed(
+        &self,
+        cancellation: CancellationToken,
+        mut observe: impl FnMut(&[u8]) + Send,
+    ) -> Result<(ExecTermination, Option<u32>), TerminalError> {
         let (reason, mut exit) = {
             let leader = self.session.wait();
             tokio::pin!(leader);
@@ -91,7 +101,7 @@ impl Terminal {
                 biased;
                 () = cancellation.cancelled() => (ExecTermination::Cancelled, None),
                 status = &mut leader => (ExecTermination::Exited, status.map(|status| status.exit_code())),
-                () = self.drain() => {
+                () = self.drain(&mut observe) => {
                     tokio::select! {
                         () = cancellation.cancelled() => (ExecTermination::Cancelled, None),
                         status = &mut leader => (ExecTermination::Exited, status.map(|status| status.exit_code())),
@@ -119,13 +129,14 @@ impl Terminal {
         Ok((reason, exit))
     }
 
-    async fn drain(&self) {
+    async fn drain(&self, observe: &mut (impl FnMut(&[u8]) + Send)) {
         let mut buffer = [0; 4096];
         while let Ok(size) = self.session.read(&mut buffer).await {
             if size == 0 {
                 break;
             }
             self.append(&buffer[..size]);
+            observe(&buffer[..size]);
             tokio::task::yield_now().await;
         }
     }

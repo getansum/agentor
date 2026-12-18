@@ -6,6 +6,7 @@ members = [
     "crates/agentor-config",
     "crates/agentor-context",
     "crates/agentor-core",
+    "crates/agentor-desktop",
     "crates/agentor-git",
     "crates/agentor-hooks",
     "crates/agentor-index",

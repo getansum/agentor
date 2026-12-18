@@ -1,19 +1,27 @@
-# Project checks as integration evidence
+# Project checks
 
-Define named checks in `.agentor/checks.json` in the coordinator workspace. A profile specifies the exact `exec` (`program`, `args`) or `shell` (`script`, optional `shell`) invocation, the acceptance positions it exercises (`criteria`, where 0 is the outcome and 1 onward are fixed constraints), and the workspace-relative input files it depends on (`inputs`). Agree the choice of checks and their scope with the operator or use definitions already maintained by the project. A process permission approval authorizes execution; it is not a confirmation that a criterion passed.
+The coordinator chooses the tests and reviews integrated changes. Run ordinary `exec` or `shell` commands without `check` or `check_worker`. No separate check approval is needed. Command permissions and workspace trust still apply.
+
+## Optional profiles
+
+`.agentor/checks.json` names commands in the coordinator workspace. It does not run them or grant permissions. For example:
 
 ```json
 {
+  "lint": {"script": "cargo lint"},
   "api-tests": {
     "script": "cargo test --locked -p api --test contracts",
     "criteria": [0, 2],
-    "inputs": ["Cargo.toml", "Cargo.lock", "api/Cargo.toml", "api/tests/contracts.rs", "api/src/lib.rs"]
+    "scripts": ["api/tests/contracts.rs"],
+    "inputs": ["Cargo.toml", "Cargo.lock", "api/Cargo.toml", "api/src/lib.rs"]
   }
 }
 ```
 
-Run the exact command through `exec` or `shell`, supplying `check: "api-tests"`. For worker acceptance also supply `check_worker` with the submitted worker ID and run after publication or manual integration. `agent_accept` checks the latest attempt of each named check run for that worker submission; an ordinary successful command does not replace a failed or stale check. Manual integration still requires the separate integration review. Named attempts are foreground operations; exit status is recorded separately from input-verification errors.
+Run the exact foreground command through `exec` (`program`, `args`) or `shell` (`script`, optional `shell`) with `check: "api-tests"`. `criteria` optionally identifies the outcome (0) and original constraints (1 onward). `inputs` and `scripts` are workspace-relative file paths. Changes to a profile or declared files invalidate old evidence; rerun the command. Files remain editable. Checks do not cover undeclared dependencies, external services or transient changes reverted between observations.
 
-`session_goal checks` accepts `before_check_id` from `next_before_check_id`, exact `check_ids`, and optional `check_name` and `check_criterion` filters. To group evidence, record up to 16 IDs per fixed criterion with `session_goal progress`; at `verify` the runtime combines verified groups and explicitly supplied IDs, validates them, and saves the combined references for the stop boundary.
+`check_worker` optionally links a named check to a publication. The latest results explicitly linked to that submission must still pass and match its files. Without such links, `agent_accept` records review without fabricating check IDs. Manual integration and revised publications still require review.
 
-The evidence covers the declared files, the check configuration and (for worker acceptance) the submission's changed files. Missing paths are versioned as absent. Workspace file contents are hashed before launch, after exit and before evidence is used. This detects persistent changes, not a transient change reverted between observations. Undeclared dependencies, external services, environment variables, toolchains and paths outside the workspace are not covered. Match the declaration to the test's actual inputs; no exit status or check ID alone proves semantic coverage. Existing journal entries without named-check metadata remain readable but are not worker integration checks.
+## Journal
+
+`session_goal checks` lists recorded results. Filter by `check_name`, `check_criterion` or `check_ids` and page with `before_check_id`. For a passing `verify` without explicit IDs, the runtime attaches the latest command in this goal revision and combines it with IDs from verified criteria. It validates exit status and freshness; it does not skip a failed command in search of a passing one. The model explains what the evidence establishes.

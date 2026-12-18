@@ -1,6 +1,6 @@
 //! Editable input owned by a conversation. The worker claims guidance at a
 //! model boundary; the driver claims follow-ups only after successful completion.
-use agentor_protocol::{Question, QuestionId};
+use agentor_protocol::{AnswerQuestion, Question, QuestionId};
 use agentor_storage::{SessionId, SessionStore};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -20,6 +20,23 @@ pub struct PendingMessage {
     pub id: u64,
     pub kind: InputKind,
     pub text: String,
+}
+
+const ANSWER_PREFIX: &str = "Answer to deferred question #";
+
+impl PendingMessage {
+    /// Recognize the exact queued representation for display only. Messages are editable.
+    pub fn deferred_answer(text: &str) -> Option<AnswerQuestion> {
+        let (id, json) = text.strip_prefix(ANSWER_PREFIX)?.split_once(": ")?;
+        let answer = serde_json::from_str(json).ok()?;
+        let question_id = QuestionId(id.parse().ok()?);
+        (serde_json::to_string(&answer).ok()? == json && question_id.0.to_string() == id).then_some(
+            AnswerQuestion {
+                question_id,
+                answer,
+            },
+        )
+    }
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -140,7 +157,7 @@ impl PendingInput {
             id: entries.next,
             kind: InputKind::Steer,
             text: format!(
-                "Answer to deferred question #{}: {}",
+                "{ANSWER_PREFIX}{}: {}",
                 id.0,
                 serde_json::to_string(&answer)?
             ),
@@ -225,6 +242,29 @@ impl PendingInput {
 
     pub fn subscribe(&self) -> tokio::sync::watch::Receiver<()> {
         self.lock().changed.subscribe()
+    }
+
+    pub(crate) async fn wait_for_guidance(&self) {
+        loop {
+            let mut changes = self.subscribe();
+            loop {
+                {
+                    let state = self.lock();
+                    if !state.paused
+                        && state
+                            .entries
+                            .messages
+                            .iter()
+                            .any(|m| m.kind == InputKind::Steer)
+                    {
+                        return;
+                    }
+                }
+                if changes.changed().await.is_err() {
+                    break;
+                }
+            }
+        }
     }
 
     pub fn pause(&self, paused: bool) {
@@ -394,8 +434,8 @@ impl State {
 mod tests {
     use super::*;
 
-    #[test]
-    fn deferred_answer_and_withdraw_are_exclusive_across_restarts()
+    #[tokio::test]
+    async fn deferred_answer_and_withdraw_are_exclusive_across_restarts()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("sessions.db");
@@ -421,7 +461,11 @@ mod tests {
         let other = PendingInput::default();
         other.restore(&path, key.clone())?;
         assert_eq!(other.question().unwrap().id, id);
+        let wake = queue.wait_for_guidance();
+        tokio::pin!(wake);
+        assert!(futures_util::poll!(&mut wake).is_pending());
         queue.answer(id, "1")?;
+        assert!(futures_util::poll!(&mut wake).is_ready());
         assert!(other.withdraw(id).is_err());
         assert!(queue.withdraw(id).is_err());
         let next = queue.defer(&question)?;
@@ -434,6 +478,13 @@ mod tests {
         let replies = other.guidance()?;
         assert_eq!(replies.len(), 1);
         assert!(replies[0].text.contains("json"));
+        let reply = PendingMessage::deferred_answer(&replies[0].text).unwrap();
+        assert_eq!(reply.question_id, id);
+        assert_eq!(
+            reply.answer,
+            agentor_protocol::QuestionAnswer::Selected(vec!["json".into()])
+        );
+        assert!(PendingMessage::deferred_answer(&format!("{} edited", replies[0].text)).is_none());
         Ok(())
     }
 

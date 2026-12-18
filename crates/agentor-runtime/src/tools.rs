@@ -5,6 +5,7 @@ mod history;
 mod mcp_host;
 mod mcp_results;
 mod memory;
+mod wait;
 use mcp_results::McpResults;
 
 #[cfg(test)]
@@ -25,7 +26,7 @@ use agentor_tools::builtin::{self, Access, FileMutation, Outcome, State, Tool, g
 use serde_json::{Value, json};
 
 use crate::agents::AgentMailbox;
-use crate::git_summary::{GitSummaryError, checked_repository};
+use crate::git_summary::{GitSummaryError, checked_repository_with_cancellation};
 use crate::permissions::PermissionRequests;
 
 pub use agentor_tools::builtin::{Editing, ParseAnswerError, parse_answer};
@@ -40,6 +41,27 @@ pub use history::{HistoryDispatchError, HistoryRecording};
 pub enum ToolOutput {
     Data(Value),
     Question(builtin::QuestionRequest),
+}
+
+fn followup_tools(name: &str, data: &Value) -> &'static [&'static str] {
+    match name {
+        "exec" | "shell" if data["id"].is_u64() && data["pty"] == true => {
+            &["process_input", "process_output"]
+        }
+        "exec" | "shell" if data["id"].is_u64() => &["process_output", "process_wait"],
+        "process_output" if data["status"] == "running" => &["process_stop", "process_wait"],
+        "agent_status"
+            if data["operations"]
+                .as_array()
+                .is_some_and(|ops| !ops.is_empty()) =>
+        {
+            &["agent_diff", "agent_cancel", "agent_wait"]
+        }
+        "tool_search" | "mcp_call" | "mcp_read_resource" if data["mcp_result"].is_string() => {
+            &["mcp_result"]
+        }
+        _ => &[],
+    }
 }
 
 enum Dispatched {
@@ -69,6 +91,8 @@ pub fn read_only_policy() -> PermissionPolicy {
 
 /// Per-turn dispatcher. Snapshot IDs are valid only in this instance.
 pub struct Dispatcher {
+    observation: wait::Observation,
+    pub(crate) supervisor: crate::supervisor::Supervisor,
     local_only: bool,
     coding_project: Option<std::path::PathBuf>,
     workspace: Workspace,
@@ -268,6 +292,8 @@ impl Dispatcher {
     ) -> Self {
         Self {
             local_only: false,
+            observation: Default::default(),
+            supervisor: Default::default(),
             coding_project: None,
             workspace: workspace.clone(),
             symbols,
@@ -421,11 +447,20 @@ impl Dispatcher {
         Ok(())
     }
 
+    fn capture_memory(&self) -> Option<&crate::memory::LocalMemory> {
+        self.memory.as_ref().filter(|_| {
+            !self.local_only && self.policy.workspace_trust() != WorkspaceTrust::Untrusted
+        })
+    }
+
+    pub(crate) fn resume_memory(&self) {
+        if let Some(memory) = self.capture_memory() {
+            memory.resume_capture(&self.cancellation);
+        }
+    }
+
     pub(crate) fn remember_completed(&self, history: &[agentor_model::Message]) {
-        if !self.local_only
-            && self.policy.workspace_trust() != agentor_core::WorkspaceTrust::Untrusted
-            && let Some(memory) = &self.memory
-        {
+        if let Some(memory) = self.capture_memory() {
             let reference = self
                 .external_actions()
                 .and_then(|actions| actions.turn_reference());
@@ -435,7 +470,7 @@ impl Dispatcher {
                 Some(blake3::Hash::from_bytes(bytes).to_hex().to_string())
             });
             if let Some(reference) = reference {
-                memory.remember_completed(history, &reference);
+                memory.capture_completed(history, &reference, &self.cancellation);
             }
         }
     }
@@ -595,6 +630,7 @@ impl Dispatcher {
     fn extensions(&self) -> Extensions {
         Extensions {
             local_only: self.local_only,
+            coding_worker: self.coding_project.is_some(),
             mailbox: self.mailbox.is_some() || self.delegation.is_some(),
             memory: self.memory.is_some(),
             mcp: self.mcp.is_some(),
@@ -710,7 +746,16 @@ impl Dispatcher {
                     status["retry_safe"] = json!(false);
                 }
             }
-            Dispatched::Output(_) => (),
+            Dispatched::Output(ToolOutput::Data(data)) => {
+                // The session intersects these suggestions with its allowed deferred catalog.
+                let followups = followup_tools(&call.name, data);
+                if !followups.is_empty() {
+                    self.selected_tools
+                        .get_or_insert_default()
+                        .extend(followups.iter().map(|name| (*name).to_owned()));
+                }
+            }
+            Dispatched::Output(ToolOutput::Question(_)) => (),
         }
         Ok(result.into_output())
     }
@@ -785,7 +830,7 @@ impl Dispatcher {
             {
                 args.images = std::mem::take(&mut self.delegated_images);
             }
-            let data = Box::pin(delegation::invoke(
+            let mut data = Box::pin(delegation::invoke(
                 delegation,
                 &self.workspace,
                 &self.cancellation,
@@ -797,6 +842,16 @@ impl Dispatcher {
                     .map(|scope| (scope, call.id.as_str())),
             ))
             .await?;
+            if call.name == "agent_status"
+                && let Some(id) = data["id"].as_str()
+                && let Some(worker) = delegation
+                    .coordination()?
+                    .worker_sessions()
+                    .into_iter()
+                    .find(|s| s.agent_name().as_deref() == Some(id))
+            {
+                data["operations"] = worker.supervisor().progress();
+            }
             return Ok(Dispatched::Output(ToolOutput::Data(data)));
         }
         if matches!(
@@ -931,7 +986,13 @@ impl Dispatcher {
             let data = tokio::select! {
                     biased;
                     _=cancellation.cancelled()=>return Err(io::Error::new(io::ErrorKind::Interrupted,"MCP cancelled; a tool call may have taken effect").into()),
-                    result=&mut operation=>result?,
+                    result=&mut operation=>match result {
+                        Err(error) => match error.downcast::<agentor_mcp::McpError>() {
+                            Ok(error) => return Ok(Dispatched::Output(ToolOutput::Data(error.diagnostic(&call.name)))),
+                            Err(other) => return Err(other),
+                        },
+                        Ok(value) => value,
+                    },
                     _=serve=>return Err(io::Error::other("MCP host stopped").into()),
             };
             let data = self.mcp_results.retain(data)?;
@@ -942,7 +1003,7 @@ impl Dispatcher {
         {
             let request =
                 builtin::memory::Request::parse(&call.name, Value::Object(call.arguments.clone()))?;
-            let data = memory::invoke(memory, request)?;
+            let data = memory::invoke(memory, request, self.workspace.root())?;
             return Ok(Dispatched::Output(ToolOutput::Data(data)));
         }
         if let Some(permissions) = &self.permissions
@@ -958,6 +1019,7 @@ impl Dispatcher {
                 )
                 .into());
             }
+            self.processes.supervisor = self.supervisor.clone();
             let data = Box::pin(self.processes.invoke(
                 call,
                 self.workspace.root(),
@@ -1061,12 +1123,18 @@ impl Dispatcher {
                 authorize(self.policy, PermissionAction::ActivateExecutableSettings)?;
                 let root = self.workspace.root().to_path_buf();
                 git::invoke(
-                    move || {
+                    move |cancellation| {
                         let trust = WorkspaceTrust::Trusted;
-                        checked_repository(&root, trust, GitSummaryError::TrustRequired { trust })
+                        checked_repository_with_cancellation(
+                            &root,
+                            trust,
+                            GitSummaryError::TrustRequired { trust },
+                            cancellation,
+                        )
                     },
                     name,
                     args,
+                    &self.cancellation,
                 )
                 .await?
             }

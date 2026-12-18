@@ -166,6 +166,39 @@ mod tests {
     }
 
     #[test]
+    fn unknown_trust_target_does_not_prompt() -> Result<(), Box<dyn Error>> {
+        let dir = fixture()?;
+        let (mut manager, view) = InteractiveSessions::open(
+            BootstrapOptions {
+                directory: dir.path(),
+                home: Some(dir.path()),
+                config_path: Some(Path::new("config.toml")),
+                profile: None,
+                policy: read_only_policy(),
+            },
+            SessionServices::default(),
+            None,
+        )?;
+        let mut out = Vec::new();
+        let error = handle(
+            "checks",
+            &view.session,
+            &view.workspace,
+            None,
+            Some(&mut manager),
+            &mut Terminal(None),
+            &mut out,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Usage: /trust [status|session|workspace]"
+        );
+        assert!(out.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn workspace_grant_promotes_session_and_respects_concurrent_refusal()
     -> Result<(), Box<dyn Error>> {
         use agentor_runtime::application::{

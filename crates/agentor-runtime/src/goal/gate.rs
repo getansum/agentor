@@ -32,6 +32,14 @@ pub(crate) struct Gate {
 
 impl Gate {
     pub fn observe(&mut self, call: &ToolCall, value: &Value) {
+        if matches!(call.name.as_str(), "process_wait" | "agent_wait")
+            && value["status"] == "wait_yielded"
+        {
+            // Give actual runtime events a decision boundary even after a long
+            // wait. A clock tick is not evidence of assignment progress.
+            self.team_update = true;
+            return;
+        }
         let mut hash = DefaultHasher::new();
         self.last_observation = Some(match call.name.as_str() {
             "glob" | "read" | "read_batch" | "grep" | "symbols" => "source inspection",

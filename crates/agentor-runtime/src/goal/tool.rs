@@ -22,46 +22,63 @@ const MAX_CRITERIA: usize = 16;
 const EVIDENCE_CHARS: usize = 4096;
 const COVERAGE_CHARS: usize = 512;
 
-pub(crate) fn definition() -> ToolDefinition {
-    ToolDefinition {
+mod diagnostics;
+use diagnostics::validate_fresh_project_check;
+
+pub(crate) fn definition(source_reports: bool) -> ToolDefinition {
+    let evidence = if source_reports {
+        "Passing reports require sources instead of check_ids."
+    } else {
+        "verify automatically uses the latest journal command if check_ids are omitted. Use checks to inspect results."
+    };
+    let mut tool = ToolDefinition {
         name: NAME.into(),
-        description: Some("Track the original assignment: revise changes only the plan. Verify ordered criteria (outcome first) with check IDs or live source quotes before complete. Only the operator cancels.".into()),
+        description: Some(format!(
+            "get/checks: no required arguments; start: outcome. Other actions need id + revision. revise: outcome + constraints (plan only); progress: criterion_id + status, explain verified/failed/blocked in evidence; verify: passed + evidence, on success include coverage; blocked: evidence; continue/complete: no extras. Verify before complete. {evidence} Only the operator cancels."
+        )),
         parameters: Map::from_iter([
             ("type".into(), json!("object")),
             ("additionalProperties".into(), json!(false)),
             ("required".into(), json!(["action"])),
-            ("properties".into(), json!({
-                "action": {"enum": ["get", "checks", "start", "revise", "progress", "verify", "complete", "cancel", "continue", "blocked"]},
-                "criterion_id": {"type":"integer", "minimum":1},
-                "status": {"enum":["pending","in_progress","verified","failed","blocked"]},
-                "id": {"type": "integer", "minimum": 1},
-                "revision": {"type": "integer", "minimum": 1},
-                "outcome": {"type": "string", "minLength":1, "maxLength":OUTCOME_CHARS, "description": format!("Requested result in the user's language, up to {OUTCOME_CHARS} characters.")},
-                "check_ids": {"type":"array","maxItems":16,"uniqueItems":true,"items":{"type":"integer","minimum":1},"description":"Evidence IDs, or exact lookups with checks. Verify also uses IDs from verified criterion progress."},
-                "before_check_id": {"type":"integer","minimum":1},
-                "check_name": {"type":"string"},
-                "check_criterion": {"type":"integer","minimum":0,"description":"0 is the outcome."},
-                "sources": {"type":"array", "minItems":1, "maxItems":8, "uniqueItems":true, "items":{
-                    "type":"object", "additionalProperties":false, "required":["path","line","quote"],
-                    "properties":{
-                        "path":{"type":"string","maxLength":512},
-                        "line":{"type":"integer","minimum":1},
-                        "quote":{"type":"string","maxLength":512}
-                    }
-                }},
-                "passed": {"type": "boolean"},
-                "evidence": {"type": "string", "maxLength": EVIDENCE_CHARS, "description":format!("Progress: {COVERAGE_CHARS} characters; verify/blocked: {EVIDENCE_CHARS}.")},
-                "coverage": {"type": "array", "maxItems": MAX_CRITERIA + 1, "items": {"type": "string", "maxLength": COVERAGE_CHARS}},
-                "constraints": {"type": "array", "maxItems": MAX_CRITERIA, "description":format!("User requirements only; {CONSTRAINT_CHARS} characters total."),"items": {"type": "string", "minLength":1, "maxLength":CONSTRAINT_CHARS}}
-            })),
+            (
+                "properties".into(),
+                json!({
+                    "action": {"enum": ["get", "checks", "start", "revise", "progress", "verify", "complete", "continue", "blocked"]},
+                    "criterion_id": {"type":"integer", "minimum":1,"description":"One-based original constraint index."},
+                    "status": {"enum":["pending","in_progress","verified","failed","blocked"]},
+                    "id": {"type": "integer", "minimum": 1},
+                    "revision": {"type": "integer", "minimum": 1},
+                    "outcome": {"type": "string", "minLength":1, "maxLength":OUTCOME_CHARS, "description": format!("Requested result in the user's language, up to {OUTCOME_CHARS} characters.")},
+                    "check_ids": {"type":"array","maxItems":16,"uniqueItems":true,"items":{"type":"integer","minimum":1},"description":"Evidence IDs, or exact lookups with checks. Verify also uses IDs from verified criterion progress."},
+                    "before_check_id": {"type":"integer","minimum":1},
+                    "check_name": {"type":"string"},
+                    "check_criterion": {"type":"integer","minimum":0,"description":"0 is the outcome."},
+                    "sources": {"type":"array", "description":"Exact nonblank full lines including indentation; relative path and quote up to 512 bytes each.", "minItems":1, "maxItems":8, "uniqueItems":true, "items":{
+                        "type":"object", "additionalProperties":false, "required":["path","line","quote"],
+                        "properties":{
+                            "path":{"type":"string","maxLength":512},
+                            "line":{"type":"integer","minimum":1},
+                            "quote":{"type":"string","maxLength":512}
+                        }
+                    }},
+                    "passed": {"type": "boolean"},
+                    "evidence": {"type": "string", "maxLength": EVIDENCE_CHARS, "description":format!("Progress: {COVERAGE_CHARS} characters; verify/blocked: {EVIDENCE_CHARS}.")},
+                    "coverage": {"type": "array", "description":"One observation per original criterion in order, outcome first.", "maxItems": MAX_CRITERIA + 1, "items": {"type": "string", "maxLength": COVERAGE_CHARS}},
+                    "constraints": {"type": "array", "maxItems": MAX_CRITERIA, "description":format!("User requirements only; {CONSTRAINT_CHARS} characters total."),"items": {"type": "string", "minLength":1, "maxLength":CONSTRAINT_CHARS}}
+                }),
+            ),
         ]),
+    };
+    if !source_reports && let Some(props) = tool.parameters["properties"].as_object_mut() {
+        props.remove("sources");
     }
+    tool
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
-    Get,
+    Get {},
     Checks {
         before_check_id: Option<i64>,
         check_name: Option<String>,
@@ -132,52 +149,105 @@ pub(crate) fn invoke(
     persist: impl FnOnce(&GoalSnapshot) -> Result<(), String>,
 ) -> (Value, Option<GoalSnapshot>) {
     let before = session.goal().map(Goal::snapshot);
-    let request = serde_json::from_value::<Request>(Value::Object(call.arguments.clone()));
-    if let Ok(Request::Checks {
+    let failure = |code: &str, error: String, hint: &str| {
+        let mut data = json!({"goal":before,"error":error,"code":code,"recovery":{"hint":hint}});
+        if call.arguments.get("action").and_then(Value::as_str) == Some("verify")
+            && code != "goal_persist"
+        {
+            diagnostics::verify(
+                &mut data,
+                &call.arguments,
+                before.as_ref(),
+                journal,
+                report_workspace.is_some(),
+            );
+        }
+        (data, None)
+    };
+    let request = match serde_json::from_value::<Request>(Value::Object(call.arguments.clone())) {
+        Ok(request) => request,
+        Err(error) => {
+            return failure(
+                "invalid_arguments",
+                error.to_string(),
+                "Supply the required fields for this action.",
+            );
+        }
+    };
+    if report_workspace.is_none() && call.arguments.contains_key("sources") {
+        return failure(
+            "sources_unavailable",
+            "only read-only workers can verify with sources".into(),
+            "Remove sources; use checks for journal evidence.",
+        );
+    }
+    if let Request::Checks {
         before_check_id,
         check_name,
         check_criterion,
         check_ids,
-    }) = &request
+    } = &request
     {
-        return (
-            match checks(journal, before.as_ref()) {
-                Ok(checks) => {
-                    let (checks, next_before_check_id) = check_page(
-                        checks,
-                        *before_check_id,
-                        check_name.as_deref(),
-                        *check_criterion,
-                        check_ids,
-                    );
-                    json!({"goal": before, "checks": checks, "next_before_check_id": next_before_check_id})
-                }
-                Err(error) => json!({"error": error, "goal": before}),
-            },
-            None,
+        if let Err(error) = distinct_ids(check_ids) {
+            return failure(
+                "invalid_arguments",
+                error,
+                "Use at most 16 distinct positive check_ids.",
+            );
+        }
+        if before_check_id.is_some_and(|id| id <= 0) {
+            return failure(
+                "invalid_arguments",
+                "before_check_id must be positive".into(),
+                "Use next_before_check_id from checks.",
+            );
+        }
+        let result = checks(journal, before.as_ref()).and_then(|actions| {
+            let (page, next) = check_page(
+                &actions,
+                *before_check_id,
+                check_name.as_deref(),
+                *check_criterion,
+                check_ids,
+            );
+            let mut data = json!({"goal":before, "checks":page, "next_before_check_id":next});
+            diagnostics::eligibility(&mut data, journal, before.as_ref(), &actions, &page)?;
+            Ok(data)
+        });
+        return match result {
+            Ok(data) => (data, None),
+            Err(error) => failure(
+                "checks_unavailable",
+                error,
+                "Check for an active goal and operation journal.",
+            ),
+        };
+    }
+    let start = matches!(request, Request::Start { .. });
+    let mut goal = match apply(before.as_ref(), request, journal, report_workspace) {
+        Ok(Some(goal)) => goal,
+        Ok(None) => return (json!({"goal":before}), None),
+        Err(error) => {
+            return failure(
+                "goal_rejected",
+                error,
+                "Review the current goal, revision and evidence before retrying.",
+            );
+        }
+    };
+    if start && let Some(message) = session.current_user_request() {
+        goal.bind_assignment(message.to_owned());
+    }
+    let snapshot = goal.snapshot();
+    if let Err(error) = persist(&snapshot) {
+        return failure(
+            "goal_persist",
+            error,
+            "Resolve the storage failure first; no goal changes were published.",
         );
     }
-    let start = matches!(&request, Ok(Request::Start { .. }));
-    let result = request
-        .map_err(|error| error.to_string())
-        .and_then(|request| apply(before.as_ref(), request, journal, report_workspace))
-        .and_then(|next| {
-            let Some(mut goal) = next else {
-                return Ok(None);
-            };
-            if start && let Some(message) = session.current_user_request() {
-                goal.bind_assignment(message.to_owned());
-            }
-            let snapshot = goal.snapshot();
-            persist(&snapshot)?;
-            session.set_goal(goal);
-            Ok(Some(snapshot))
-        });
-    match result {
-        Ok(Some(goal)) => (json!({"goal": goal}), Some(goal)),
-        Ok(None) => (json!({"goal": before}), None),
-        Err(error) => (json!({"error": error, "goal": before}), None),
-    }
+    session.set_goal(goal);
+    (json!({"goal":snapshot}), Some(snapshot))
 }
 
 fn apply(
@@ -187,7 +257,7 @@ fn apply(
     report_workspace: Option<&Workspace>,
 ) -> Result<Option<Goal>, String> {
     match request {
-        Request::Get | Request::Checks { .. } => Ok(None),
+        Request::Get {} | Request::Checks { .. } => Ok(None),
         Request::Blocked {
             id,
             revision,
@@ -210,7 +280,10 @@ fn apply(
             constraints,
         } => {
             if previous.is_some_and(|goal| goal.status == GoalStatus::Active) {
-                return Err("an active goal already exists; revise or cancel it first".into());
+                return Err(
+                    "an active goal already exists; revise it or request operator cancellation"
+                        .into(),
+                );
             }
             new_goal(previous.map(|goal| goal.id), spec(outcome, constraints)?)
                 .map(Some)
@@ -343,6 +416,13 @@ fn apply(
                 sources,
             };
             if passed && verification.sources.is_empty() {
+                if verification.check_ids.is_empty()
+                    && journal.is_some()
+                    && report_workspace.is_none()
+                    && let Some(latest) = checks(journal, Some(snapshot))?.last()
+                {
+                    verification.check_ids.push(latest.id);
+                }
                 verification.check_ids.extend(
                     snapshot
                         .progress
@@ -368,26 +448,22 @@ fn apply(
             Ok(None) // Only the stop boundary may commit a model completion request.
         }
         Request::Cancel { id, revision } => {
-            let mut goal = current(previous, id)?;
-            if goal.has_assignment() && goal.revision() == revision {
-                return Err("only the operator can cancel a bound assignment".into());
-            }
-            goal.cancel(revision).map_err(|error| error.to_string())?;
-            Ok(Some(goal))
+            require_active(previous, id, revision)?;
+            Err("only the operator can cancel a goal".into())
         }
     }
 }
 
 const CHECK_PAGE_SIZE: usize = 32;
 
-fn check_page(
-    checks: Vec<ExternalAction>,
+fn check_page<'a>(
+    checks: &'a [ExternalAction],
     before: Option<i64>,
     name: Option<&str>,
     criterion: Option<usize>,
     ids: &[i64],
-) -> (Vec<ExternalAction>, Option<i64>) {
-    let mut filtered = checks.into_iter().rev().filter(|action| {
+) -> (Vec<&'a ExternalAction>, Option<i64>) {
+    let mut filtered = checks.iter().rev().filter(|action| {
         before.is_none_or(|before| action.id < before)
             && (ids.is_empty() || ids.contains(&action.id))
             && name.is_none_or(|name| {
@@ -523,10 +599,6 @@ fn validate_checks(
     }
     let actions = checks(journal, goal)?;
     let journal = journal.ok_or("this session has no operation journal")?;
-    let mut covered = std::collections::BTreeSet::new();
-    let project_mode = actions.iter().any(|action| action.project_check.is_some())
-        || crate::coordination::has_check_contract(journal.workspace_root())
-            .map_err(|error| error.to_string())?;
     let mut all_passed = true;
     for id in ids {
         let action = actions
@@ -542,29 +614,16 @@ fn validate_checks(
                 "check #{id} predates a later operation; verify the current result"
             ));
         }
-        if project_mode {
-            let check = action
-                .project_check
-                .as_ref()
-                .ok_or_else(|| format!("ordinary command #{id} is not a project check"))?;
-            if criterion.is_some_and(|id| !check.criteria.contains(&id)) {
+        if let Some(check) = &action.project_check {
+            if !check.criteria.is_empty()
+                && criterion.is_some_and(|id| !check.criteria.contains(&id))
+            {
                 return Err(format!(
                     "check #{id} does not cover the requested criterion"
                 ));
             }
             if passed {
-                if actions.iter().any(|later| {
-                    later.id > *id
-                        && later.project_check.as_ref().is_some_and(|c| {
-                            c.name == check.name && c.worker_attempt == check.worker_attempt
-                        })
-                }) {
-                    return Err(format!("check #{id} was superseded by a later attempt"));
-                }
-                action
-                    .validate_project_check(journal.workspace_root())
-                    .map_err(|error| error.to_string())?;
-                covered.extend(check.criteria.iter().copied());
+                validate_fresh_project_check(journal, &actions, action)?;
             }
         }
         match action.status {
@@ -577,25 +636,7 @@ fn validate_checks(
     if passed != all_passed {
         return Err("reported verification disagrees with the recorded check exits".into());
     }
-    if passed
-        && project_mode
-        && criterion.is_none()
-        && let Some(goal) = goal
-    {
-        let missing: Vec<_> = (0..=goal.acceptance().constraints.len())
-            .filter(|id| !covered.contains(id))
-            .collect();
-        if !missing.is_empty() {
-            return Err(format!(
-                "passing project checks are missing for criteria {missing:?} (0 is the outcome)"
-            ));
-        }
-    }
-    if passed
-        && !project_mode
-        && criterion.is_none()
-        && goal.is_some_and(|goal| goal.assignment.is_some())
-    {
+    if passed && criterion.is_none() && goal.is_some_and(|goal| goal.assignment.is_some()) {
         // We cannot tell a foreground check from a command that rewrites the
         // deliverable. Do not accept a set that omits a later command.
         if actions
@@ -618,7 +659,14 @@ fn require_active(
     let goal = previous
         .filter(|goal| goal.id == id)
         .ok_or("goal ID does not match the current goal")?;
-    if goal.revision != revision || goal.status != GoalStatus::Active {
+    if goal.revision != revision {
+        return Err(agentor_core::GoalError::StaleRevision {
+            expected: revision,
+            actual: goal.revision,
+        }
+        .to_string());
+    }
+    if goal.status != GoalStatus::Active {
         return Err("not the current active goal revision".into());
     }
     Ok(goal)
@@ -745,7 +793,15 @@ mod tests {
 
     #[test]
     fn goal_schema_and_validation_count_characters_not_utf8_bytes() {
-        let props = &definition().parameters["properties"];
+        let props = &definition(false).parameters["properties"];
+        assert!(props.get("sources").is_none());
+        assert!(
+            !props["action"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("cancel"))
+        );
+        assert!(definition(true).parameters["properties"]["sources"].is_object());
         let outcome = "Я".repeat(props["outcome"]["maxLength"].as_u64().unwrap() as usize);
         let constraints = vec!["Ж".repeat(128); 16];
         assert!(
@@ -852,7 +908,9 @@ mod tests {
         let (data, changed) = invoke(&mut session, &call, None, None, |_| {
             Err("journal conflict".into())
         });
-        assert_eq!(data, json!({"error": "journal conflict", "goal": null}));
+        assert_eq!(data["error"], "journal conflict");
+        assert_eq!(data["code"], "goal_persist");
+        assert!(data["goal"].is_null());
         assert!(changed.is_none());
         assert!(session.goal().is_none());
 

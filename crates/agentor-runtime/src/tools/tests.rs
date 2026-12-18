@@ -481,6 +481,19 @@ async fn cmd_terminal_starts_in_the_workspace() {
     );
 }
 
+#[test]
+fn related_tools_require_an_actual_handle() {
+    assert_eq!(
+        super::followup_tools("shell", &json!({"id":0})),
+        &["process_output", "process_wait"]
+    );
+    assert_eq!(
+        super::followup_tools("mcp_call", &json!({"mcp_result":"id"})),
+        &["mcp_result"]
+    );
+    assert!(super::followup_tools("exec", &json!({"exit_code":0})).is_empty());
+}
+
 #[tokio::test]
 async fn tool_list_pages_do_not_select_schemas() {
     let directory = tempfile::tempdir().unwrap();

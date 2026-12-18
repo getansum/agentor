@@ -265,6 +265,14 @@ impl Workspace {
 }
 
 fn file_matcher(pattern: &str) -> io::Result<GlobMatcher> {
+    // Bare globs match basenames at any depth. Preserve explicit anchoring (./*.rs).
+    let recursive;
+    let pattern = if !pattern.is_empty() && !pattern.contains(std::path::is_separator) {
+        recursive = format!("**/{pattern}");
+        &recursive
+    } else {
+        pattern.strip_prefix("./").unwrap_or(pattern)
+    };
     GlobBuilder::new(pattern)
         .literal_separator(true)
         .backslash_escape(false)

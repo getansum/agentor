@@ -19,7 +19,9 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use agentor_process::{CancellationToken, ExecRequest, ExecTermination, LocalExecError, exec};
+    use agentor_process::{
+        CancellationToken, ExecRequest, ExecTermination, LocalExecError, bounded_output, exec,
+    };
     use tokio::time::{sleep, timeout};
 
     type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -48,8 +50,14 @@ mod tests {
             process_tree("cancel-tree", ExecTermination::TimedOut).await?;
             process_tree("exit-tree", ExecTermination::Exited).await?;
             drop_running_tree().await?;
+            bounded_tree("exit-tree", false).await?;
+            bounded_tree("cancel-tree", true).await?;
+            bounded_tree("cancel-tree", false).await?;
             #[cfg(unix)]
-            escaped_pipe().await?;
+            {
+                escaped_pipe().await?;
+                bounded_tree("exit-with-escaped-pipe", false).await?;
+            }
             Ok::<(), Box<dyn std::error::Error>>(())
         })
         .await??;
@@ -191,6 +199,56 @@ mod tests {
         assert_eq!(outcome.stderr.bytes, b"descendant\n");
         assert!(outcome.stdout.reached_eof && outcome.stderr.reached_eof);
         assert!(!outcome.stdout.truncated && !outcome.stderr.truncated);
+        Ok(())
+    }
+
+    async fn bounded_tree(mode: &str, cancel: bool) -> Result {
+        let dir = tempfile::tempdir()?;
+        let ready = dir.path().join("descendant-ready");
+        let mut command = Command::new(env::current_exe()?);
+        command.arg(mode).arg(&ready);
+        let token = CancellationToken::new();
+        let worker_token = token.clone();
+        let overflow = mode == "cancel-tree" && !cancel;
+        let limit = if overflow { 3 } else { 11 };
+        let started = Instant::now();
+        let worker =
+            tokio::task::spawn_blocking(move || bounded_output(command, limit, 4, &worker_token));
+        if cancel {
+            while !ready.exists() {
+                sleep(Duration::from_millis(10)).await;
+            }
+            token.cancel();
+        }
+        let result = timeout(Duration::from_secs(5), worker).await??;
+        assert!(started.elapsed() < DESCENDANT_FALLBACK);
+        assert_eq!(token.is_cancelled(), cancel);
+        if cancel {
+            assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::Interrupted));
+        } else if overflow {
+            assert!(result?.is_none());
+        } else if mode == "exit-with-escaped-pipe" {
+            assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::TimedOut));
+            return Ok(());
+        } else {
+            let output = result?.ok_or("unexpected overflow")?;
+            assert!(output.status.success());
+            assert_eq!(output.stdout, b"descendant\n");
+            assert_eq!(output.stderr, b"desc");
+        }
+        // Closing the pipe alone must not be enough to pass: even a sleeping
+        // descendant should have been stopped before its natural exit.
+        let lock = fs::File::open(ready.with_extension("descendant"))?;
+        timeout(Duration::from_secs(2), async {
+            loop {
+                match lock.try_lock() {
+                    Ok(()) => return Ok::<_, io::Error>(()),
+                    Err(fs::TryLockError::WouldBlock) => sleep(Duration::from_millis(10)).await,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        })
+        .await??;
         Ok(())
     }
 

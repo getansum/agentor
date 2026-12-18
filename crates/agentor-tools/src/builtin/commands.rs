@@ -7,23 +7,23 @@ use super::decode;
 
 pub fn definitions() -> [Value; 8] {
     [
-        json!({"name":"exec","description":"Run an absolute executable in the workspace without a shell. Avoid prompts; use git --no-pager. May need approval.","parameters":{
+        json!({"name":"exec","description":"Run an absolute executable in the workspace without a shell. Not sandboxed. Never access private .agentor/local. Avoid prompts; use git --no-pager. May need approval.","parameters":{
             "type":"object","required":["program","args"],"additionalProperties":false,
             "properties":{"program":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"check":{"type":"string","description":"Named foreground check from .agentor/checks.json."},"check_worker":{"type":"string","description":"Submitted worker whose integration is checked."},"background":{"type":"boolean"},"pty":{"type":"boolean","description":"Defaults to false. Set true only when the command needs a terminal."}}
         }}),
-        json!({"name":"shell","description":format!("Workspace commands (default {}). Prefer read/glob/grep for inspection. Avoid prompts and pagers. Background independent work; process_wait only when blocked. May need approval.", default_shell_name()),"parameters":{
+        json!({"name":"shell","description":format!("Workspace commands (default {}). Not sandboxed. Never access private .agentor/local. Prefer read/glob/grep for inspection. Avoid prompts and pagers. Background independent work; process_wait only when blocked. May need approval.", default_shell_name()),"parameters":{
             "type":"object","required":["script"],"additionalProperties":false,
             "properties":{"shell":{"type":"string","description":"Optional absolute path to a supported shell executable."},"script":{"type":"string"},"check":{"type":"string","description":"Named foreground check from .agentor/checks.json."},"check_worker":{"type":"string","description":"Submitted worker whose integration is checked."},"background":{"type":"boolean"},"pty":{"type":"boolean","description":"Defaults to false. Set true only when the command needs a terminal."}}
         }}),
         process_definition(
             "process_status",
-            "Get the state of a background command started in this session.",
+            "Get background state, elapsed_ms and final exit metadata without output. Do not poll.",
         ),
         process_definition(
             "process_output",
-            "Read the current terminal tail or captured stdout and stderr of a finished command.",
+            "Inspect live output tails, repeated lines and inactivity, or a finished command's captured output.",
         ),
-        json!({"name":"process_wait","description":"When blocked, wait once for the first completed dependency. Pass additional pending process IDs in also; returns the winning result and its id. Do not poll.","parameters":{
+        json!({"name":"process_wait","description":"Wait for the first process result (id, also) or wait_yielded. On review_progress inspect process_output and decide whether to wait, diagnose or stop. Do not poll.","parameters":{
             "type":"object","required":["id"],"additionalProperties":false,"properties":{"id":{"type":"integer","minimum":0},"also":{"type":"array","maxItems":15,"items":{"type":"integer","minimum":0}}}
         }}),
         process_definition(
