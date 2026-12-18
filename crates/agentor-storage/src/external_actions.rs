@@ -19,7 +19,12 @@ pub struct ExternalActionRecord {
 pub struct PendingExternalAction {
     connection: Connection,
     id: i64,
+    catalogued_owner: bool,
 }
+
+#[path = "action_diagnostics.rs"]
+mod diagnostics;
+pub(super) use diagnostics::prune_diagnostics;
 
 impl PendingExternalAction {
     /// Journal-local identity, usable to link related attempts in payloads.
@@ -90,6 +95,11 @@ impl SessionStore {
                 return Ok(None);
             }
         }
+        let catalogued_owner = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM session_catalog WHERE id=?1)",
+            [session.as_str()],
+            |row| row.get(0),
+        )?;
         let id = transaction.query_row(
             "INSERT INTO external_actions (session_id, workspace, intent)
              VALUES (?1, ?2, ?3) RETURNING id",
@@ -97,7 +107,11 @@ impl SessionStore {
             |row| row.get(0),
         )?;
         transaction.commit()?;
-        Ok(Some(PendingExternalAction { connection, id }))
+        Ok(Some(PendingExternalAction {
+            connection,
+            id,
+            catalogued_owner,
+        }))
     }
 
     /// Reads attempts in commit order for the exact workspace and session.

@@ -30,6 +30,7 @@
 mod database;
 mod history;
 mod history_store;
+mod observation_index;
 mod session;
 mod sqlite;
 mod version_store;
@@ -40,6 +41,7 @@ pub use history::{
     HistoryCoverage, HistoryPath, HistoryWorkspaceId, RecentFileHistory, RecordedFileChange,
 };
 pub use history_store::FileHistoryStore;
+pub use observation_index::ObservationIndex;
 pub use session::{SessionId, SessionPayload, StorageError};
 pub use sqlite::{ExternalActionRecord, PendingExternalAction, SessionEntry, SessionStore};
 pub use version_store::{FileVersionError, FileVersionStore};

@@ -353,6 +353,59 @@ fn managed_agent_question_resumes_after_process_restart() -> io::Result<()> {
 }
 
 #[test]
+fn cli_pauses_unchanged_goal_without_starting_another_request() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let listener = session_model_fixture(root)?;
+    let home = fixture_home(root)?;
+    std::fs::write(root.join("result.txt"), "unchanged evidence\n")?;
+    let mut command = session_fixture_command(root);
+    set_fixture_home(&mut command, &home);
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    writeln!(
+        child.stdin.take().expect("piped input"),
+        "Inspect result.txt and verify the result"
+    )?;
+    serve_model_fixture_response(
+        &listener,
+        &mut child,
+        &fixture_tool_call(
+            "session_goal",
+            "goal-start",
+            json!({"action":"start","outcome":"Verify result.txt"}),
+        ),
+    )?;
+    // One new page followed by the existing stall streak. Call IDs are
+    // intentionally distinct, but the workspace information is unchanged.
+    for index in 0..=8 {
+        serve_model_fixture_response(
+            &listener,
+            &mut child,
+            &fixture_tool_call(
+                "read",
+                &format!("read-{index}"),
+                json!({"path":"result.txt"}),
+            ),
+        )?;
+    }
+    let output = wait_without_model_request(&listener, child)?;
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        text.contains("source inspection yielded no new findings"),
+        "{text}"
+    );
+    Ok(())
+}
+
+#[test]
 fn project_session_commands_keep_concurrent_new_sessions_separate() -> io::Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();

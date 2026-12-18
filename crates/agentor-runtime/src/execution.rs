@@ -125,15 +125,19 @@ where
     F: for<'event> FnMut(Progress<'event>) -> io::Result<()> + Send,
 {
     fn before_model(&mut self, session: &mut Session) -> Result<(), SessionError> {
-        session.set_unread_messages(self.dispatcher.unread().map_err(io::Error::other)?);
+        let unread = self.dispatcher.unread().map_err(io::Error::other)?;
+        session.set_unread_messages(unread);
         let (open, submitted) = self
             .dispatcher
             .pending_work(session)
             .map_err(io::Error::other)?;
         session.set_pending_work(open, submitted);
-        self.gate
-            .before_model(session)
-            .map_err(SessionError::IncompleteAssignment)?;
+        self.gate.observe_pending(unread, (open, submitted));
+        self.gate.observe_team(
+            self.dispatcher
+                .team_observation(session)
+                .map_err(io::Error::other)?,
+        );
         let guidance = self.input.guidance()?;
         for item in &guidance {
             session.steer(item.text.clone())?;
@@ -145,6 +149,13 @@ where
                 .save(session, None)
                 .map_err(|err| io::Error::other(err.to_string()))?;
         }
+        if !guidance.is_empty() {
+            self.input
+                .acknowledge(&guidance.iter().map(|item| item.id).collect::<Vec<_>>())?;
+        }
+        self.gate
+            .before_model_with_input(session, !guidance.is_empty())
+            .map_err(SessionError::IncompleteAssignment)?;
         for item in guidance {
             (self.progress)(Progress::Steering(&item.text))?;
         }
@@ -289,10 +300,15 @@ where
             return self.invoke(call).await;
         }
         let started = Instant::now();
-        let dependency_error = (call.arguments.get("action").and_then(Value::as_str)
-            == Some("verify")
-            && call.arguments.get("passed") == Some(&Value::Bool(true)))
-        .then(|| session.goal().filter(|g| g.has_assignment()))
+        let action = call.arguments.get("action").and_then(Value::as_str);
+        let dependency_error = (action == Some("complete")
+            || (action == Some("verify")
+                && call.arguments.get("passed") == Some(&Value::Bool(true))))
+        .then(|| {
+            session
+                .goal()
+                .filter(|g| action == Some("complete") || g.has_assignment())
+        })
         .flatten()
         .and_then(|g| {
             self.dispatcher
@@ -395,11 +411,15 @@ where
     ) -> io::Result<ToolOutcome> {
         tracing::info!(event = "tool_started");
         let mut changes = None;
+        let mut published = false;
         let data = match file_history::dispatch(
             self.history.as_deref_mut(),
             self.dispatcher,
             call,
             |files| {
+                published |= files.iter().any(|file| {
+                    !matches!(file.versions, agentor_tools::builtin::Versions::Unchanged)
+                });
                 if matches!(
                     call.name.as_str(),
                     "edit" | "write" | "apply_patch" | "apply_rename_symbol"
@@ -461,6 +481,9 @@ where
                 })
             }
         };
+        if published {
+            self.gate.observe_publication();
+        }
         self.gate.observe(call, &data);
         let ok = data.get("error").is_none()
             && data.get("history_error").is_none()
@@ -553,6 +576,185 @@ fn line_diff(before: &str, after: &str, deadline: Instant) -> Option<(usize, usi
         }
     }
     (Instant::now() < deadline).then_some(lines)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn steering_at_stall_boundary_reaches_provider_once() {
+    use agentor_core::{DeletionPolicy, PermissionMode, PermissionPolicy, WorkspaceTrust};
+    use agentor_model::{
+        AssistantMessage, FinishReason, ModelEvent, ModelRequest, ModelResponse, ModelStream,
+    };
+
+    #[derive(Default)]
+    struct Provider(std::sync::Mutex<Vec<ModelRequest>>);
+    impl ModelProvider for Provider {
+        fn stream(&self, request: ModelRequest, _: CancellationToken) -> ModelStream {
+            self.0.lock().unwrap().push(request);
+            Box::pin(futures_util::stream::iter([Ok(ModelEvent::Completed(
+                ModelResponse {
+                    message: AssistantMessage {
+                        content: Some("OK".into()),
+                        tool_calls: vec![],
+                    },
+                    finish_reason: FinishReason::Stop,
+                    usage: None,
+                },
+            ))]))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = agentor_tools::Workspace::new(dir.path()).unwrap();
+    let mut dispatcher = Dispatcher::new(
+        &workspace,
+        PermissionPolicy::new(
+            PermissionMode::ReadOnly,
+            DeletionPolicy::Deny,
+            WorkspaceTrust::Undecided,
+        ),
+    );
+    let mut session = Session::new("fixture".into(), String::new(), vec![]);
+    session.set_goal(agentor_core::Goal::new(
+        agentor_core::GoalId(1),
+        agentor_core::GoalSpec {
+            outcome: "review the source".into(),
+            constraints: vec![],
+        },
+    ));
+    session.start_turn("start".into()).unwrap();
+    let mut gate = goal::gate::Gate::default();
+    gate.engaged = true;
+    let input = crate::PendingInput::default();
+    let mut host = Host {
+        input: &input,
+        dispatcher: &mut dispatcher,
+        history: None,
+        progress: |_: Progress<'_>| Ok(()),
+        context: None,
+        goal_observer: None,
+        gate: &mut gate,
+        checkpoints: None,
+    };
+    let read = ToolCall {
+        id: "read".into(),
+        name: "read".into(),
+        arguments: serde_json::from_value(json!({"path":"first.rs"})).unwrap(),
+    };
+    let result = json!({"lines":[{"number":1,"text":"unchanged"}]});
+    for _ in 0..8 {
+        host.gate.observe(&read, &result);
+        host.before_model(&mut session).unwrap();
+    }
+    input
+        .push(crate::InputKind::Next, "next task".into())
+        .unwrap();
+    input
+        .push(crate::InputKind::Steer, "Use another file".into())
+        .unwrap();
+    host.gate.observe(&read, &result);
+    let provider = Provider::default();
+    let outcome = Turn::default()
+        .advance(
+            &mut session,
+            &provider,
+            &mut host,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Finished(FinishReason::Stop)));
+    let requests = provider.0.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0]
+            .messages
+            .iter()
+            .filter(|m| matches!(m, Message::Steering { content } if content == "Use another file"))
+            .count(),
+        1
+    );
+    assert!(
+        !serde_json::to_string(&requests[0])
+            .unwrap()
+            .contains("next task")
+    );
+    assert_eq!(input.snapshot().1[0].kind, crate::InputKind::Next);
+    assert!(input.unconfirmed().is_empty());
+
+    session.continue_after_stop().unwrap();
+    host.gate.observe(&read, &result);
+    assert!(matches!(
+        host.before_model(&mut session),
+        Err(SessionError::IncompleteAssignment(_))
+    ));
+}
+
+#[cfg(test)]
+#[test]
+fn failed_steering_checkpoint_reopens_as_unconfirmed_without_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("session.db");
+    let id = agentor_storage::SessionStore::open(&db)
+        .unwrap()
+        .register_session("test", None)
+        .unwrap()
+        .id;
+    let root = agentor_workspace::WorkspaceRoot::new(dir.path()).unwrap();
+    let workspace = agentor_tools::Workspace::new(dir.path()).unwrap();
+    let mut dispatcher = Dispatcher::new(&workspace, crate::tools::read_only_policy());
+    let input = crate::PendingInput::default();
+    input.restore(&db, id.clone()).unwrap();
+    let steering = input
+        .push(crate::InputKind::Steer, "recover me".into())
+        .unwrap();
+    let mut session = Session::new("original-model".into(), String::new(), vec![]);
+    let mut journal = Journal::open(db.clone(), id.as_str(), root.clone()).unwrap();
+    let (mut checkpoint, _) = Checkpoints::restore(Some(&mut journal), &mut session).unwrap();
+    session.start_turn("original".into()).unwrap();
+    checkpoint.save(&session, None).unwrap();
+    // A concurrent checkpoint writer changes the CAS target before steering.
+    let mut concurrent = Session::new("other".into(), String::new(), vec![]);
+    concurrent.start_turn("other writer".into()).unwrap();
+    Journal::open(db.clone(), id.as_str(), root.clone())
+        .unwrap()
+        .save(&concurrent)
+        .unwrap();
+    let mut host = Host {
+        input: &input,
+        dispatcher: &mut dispatcher,
+        history: None,
+        progress: |_: Progress<'_>| Ok(()),
+        context: None,
+        goal_observer: None,
+        gate: &mut goal::gate::Gate::default(),
+        checkpoints: Some(&mut checkpoint),
+    };
+    assert!(host.before_model(&mut session).is_err());
+    let restored = crate::PendingInput::default();
+    restored.restore(&db, id.clone()).unwrap();
+    assert!(restored.snapshot().0);
+    assert_eq!(restored.unconfirmed()[0].id, steering);
+    restored.pause(false);
+    assert!(restored.guidance().unwrap().is_empty());
+    let mut switched = Session::new("different-model".into(), String::new(), vec![]);
+    let mut journal = Journal::open(db, id.as_str(), root).unwrap();
+    Checkpoints::restore(Some(&mut journal), &mut switched).unwrap();
+    assert_eq!(switched.model(), "different-model");
+    assert!(
+        switched
+            .history()
+            .unwrap()
+            .iter()
+            .any(|m| matches!(m, Message::User { content } if content == "other writer"))
+    );
+    assert!(
+        !switched
+            .history()
+            .unwrap()
+            .iter()
+            .any(|m| matches!(m, Message::Steering { .. }))
+    );
 }
 
 #[cfg(test)]

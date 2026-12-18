@@ -18,6 +18,8 @@ use crate::{
 
 mod rename;
 mod streamed;
+#[cfg(feature = "builtin")]
+pub(crate) use streamed::EditFileVersion;
 pub use streamed::{EditFile, EditPage, EditViewLine, LineEdit, PlannedEdit, StreamEdit};
 
 // Координирует проверку и публикацию даже для независимо созданных Workspace.

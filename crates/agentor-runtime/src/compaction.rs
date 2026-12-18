@@ -43,7 +43,7 @@ pub fn install_summary(
     session.install_compaction(candidate, summary)
 }
 
-/// Generates one tool-free summary of the specified prefix and installs it on success.
+/// Generates a tool-free summary of the specified prefix and installs it on success.
 /// A rejected or cancelled request leaves the session unchanged.
 pub async fn generate_and_install(
     session: &mut Session,
@@ -52,7 +52,8 @@ pub async fn generate_and_install(
     cancellation: &CancellationToken,
 ) -> Result<(), GenerateCompactionError> {
     let candidate = session.prepare_compaction(count.get())?;
-    install_generated(session, candidate, provider, None, cancellation).await
+    let window = session.model_context_window();
+    install_generated(session, candidate, provider, window, cancellation).await
 }
 
 async fn install_generated(

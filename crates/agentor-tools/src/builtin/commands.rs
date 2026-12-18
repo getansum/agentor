@@ -9,11 +9,11 @@ pub fn definitions() -> [Value; 8] {
     [
         json!({"name":"exec","description":"Run a local executable from the workspace without a shell. Use non-interactive arguments unless interaction is needed; for Git, put --no-pager before the subcommand. Requires an absolute program path and may require user approval.","parameters":{
             "type":"object","required":["program","args"],"additionalProperties":false,
-            "properties":{"program":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"background":{"type":"boolean"},"pty":{"type":"boolean","description":"Defaults to false. Set true only when the command needs a terminal."}}
+            "properties":{"program":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"check":{"type":"string","description":"Named foreground check from .agentor/checks.json."},"check_worker":{"type":"string","description":"Submitted worker whose integration is checked."},"background":{"type":"boolean"},"pty":{"type":"boolean","description":"Defaults to false. Set true only when the command needs a terminal."}}
         }}),
         json!({"name":"shell","description":format!("Run builds, tests or other commands in the workspace. Prefer read/read_batch, glob, grep and symbols for project inspection. Omit shell to use {}. Use that shell's syntax. Avoid pagers, editors and input prompts (e.g. git --no-pager diff --cached --check). Use foreground for immediate dependencies. For independent work use background:true, continue other work and process_wait only when blocked. May require user approval.", default_shell_name()),"parameters":{
             "type":"object","required":["script"],"additionalProperties":false,
-            "properties":{"shell":{"type":"string","description":"Optional absolute path to a supported shell executable."},"script":{"type":"string"},"background":{"type":"boolean"},"pty":{"type":"boolean","description":"Defaults to false. Set true only when the command needs a terminal."}}
+            "properties":{"shell":{"type":"string","description":"Optional absolute path to a supported shell executable."},"script":{"type":"string"},"check":{"type":"string","description":"Named foreground check from .agentor/checks.json."},"check_worker":{"type":"string","description":"Submitted worker whose integration is checked."},"background":{"type":"boolean"},"pty":{"type":"boolean","description":"Defaults to false. Set true only when the command needs a terminal."}}
         }}),
         process_definition(
             "process_status",
@@ -52,6 +52,8 @@ fn process_definition(name: &str, description: &str) -> Value {
 pub struct Exec {
     pub program: PathBuf,
     pub args: Vec<String>,
+    pub check: Option<String>,
+    pub check_worker: Option<String>,
     #[serde(default)]
     pub background: bool,
     #[serde(default)]
@@ -63,6 +65,8 @@ pub struct Exec {
 pub struct Shell {
     pub shell: Option<PathBuf>,
     pub script: String,
+    pub check: Option<String>,
+    pub check_worker: Option<String>,
     #[serde(default)]
     pub background: bool,
     #[serde(default)]

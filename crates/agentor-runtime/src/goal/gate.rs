@@ -1,26 +1,28 @@
 //! Live policy for a turn attached to a durable assignment. No recovery replay.
-use std::{
-    collections::HashSet,
-    hash::{DefaultHasher, Hash, Hasher},
-};
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use agentor_core::Session;
 use agentor_model::ToolCall;
 use serde_json::Value;
 
 use super::{GoalSnapshot, GoalStatus, tool};
-use crate::journal::{ExternalActionKind as Kind, ExternalActionStatus as Status, ExternalActions};
+use crate::journal::ExternalActions;
 
 type Revision = (agentor_core::GoalId, agentor_core::GoalRevision);
 
 mod coverage;
+mod seen;
 
 #[derive(Default)]
 pub(crate) struct Gate {
     pub engaged: bool,
     pub candidate: Option<Revision>,
     pub blocker: Option<Revision>,
-    seen: HashSet<u64>,
+    seen: seen::Seen<4096>,
+    last_observation: Option<&'static str>,
+    unread: usize,
+    pending: (usize, usize),
+    team_update: bool,
     replanned: bool,
     novelty: bool,
     repeats: usize,
@@ -31,27 +33,46 @@ pub(crate) struct Gate {
 impl Gate {
     pub fn observe(&mut self, call: &ToolCall, value: &Value) {
         let mut hash = DefaultHasher::new();
-        call.name.hash(&mut hash);
-        if value.get("error").is_some()
+        self.last_observation = Some(match call.name.as_str() {
+            "glob" | "read" | "read_batch" | "grep" | "symbols" => "source inspection",
+            "process_output" | "process_wait" | "exec" | "shell" => "command diagnostics",
+            "agent_status" | "agent_wait" | "team_board" | "team_receive" => "team state",
+            _ => "tool results",
+        });
+        let failed = value.get("error").is_some()
             || value.get("history_error").is_some()
             || value["success"] == false
             || value["isError"] == true
-            || value["status"] == "publication_failed"
-        {
+            || value["status"] == "publication_failed";
+        let process = matches!(
+            call.name.as_str(),
+            "exec" | "shell" | "process_output" | "process_wait"
+        );
+        if failed && !process {
             return;
         }
+        if process {
+            self.coverage.observe(call, value, &mut self.novelty);
+        }
+        if call.name == "glob"
+            && let Some(paths) = value["paths"].as_array()
+        {
+            for path in paths.iter().filter_map(Value::as_str) {
+                let mut hash = DefaultHasher::new();
+                ("discovered_path", path.trim_start_matches("./")).hash(&mut hash);
+                self.record(hash.finish());
+            }
+            return;
+        }
+        call.name.hash(&mut hash);
         if matches!(
             call.name.as_str(),
             "process_status" | "process_output" | "process_wait" | "agent_status" | "agent_wait"
         ) {
             // Polling parameters, new handles and interim output are not progress.
             // Count distinct finished reports, not changes to polling parameters.
-            if value["reply"].is_string() {
-                value["attempt"]["id"].hash(&mut hash);
-            }
-            if value["exit_code"].is_number() {
-                value["id"].hash(&mut hash);
-            }
+            value["reply"].as_str().map(str::trim).hash(&mut hash);
+            value["exit_code"].hash(&mut hash);
             value["phase"].hash(&mut hash);
             value["status"].hash(&mut hash);
             value["state"].hash(&mut hash);
@@ -65,6 +86,18 @@ impl Gate {
                 value.hash(&mut hash);
                 self.record(hash.finish());
             }
+            return;
+        }
+        if process {
+            value["exit_code"].hash(&mut hash);
+            value["error"].hash(&mut hash);
+            self.record(hash.finish());
+            return;
+        }
+        if matches!(
+            call.name.as_str(),
+            "edit" | "write" | "apply_patch" | "move" | "delete" | "apply_rename_symbol"
+        ) {
             return;
         }
         if self.coverage.observe(call, value, &mut self.novelty) {
@@ -108,15 +141,45 @@ impl Gate {
         self.record(hash.finish());
     }
 
+    pub fn observe_pending(&mut self, unread: usize, pending: (usize, usize)) {
+        if unread > self.unread || pending.1 > self.pending.1 {
+            self.team_update = true;
+        }
+        if pending != self.pending {
+            let mut hash = DefaultHasher::new();
+            ("pending_work", pending).hash(&mut hash);
+            self.record(hash.finish());
+        }
+        self.unread = unread;
+        self.pending = pending;
+    }
+
+    pub fn observe_team(&mut self, state: impl Hash) {
+        let mut hash = DefaultHasher::new();
+        ("team_state", state).hash(&mut hash);
+        self.record(hash.finish());
+    }
+
+    pub fn observe_publication(&mut self) {
+        self.coverage.publication();
+    }
+
     fn record(&mut self, key: u64) {
-        // Do not evict old fingerprints: a cycle longer than an eviction window
-        // would otherwise look productive forever. Bound memory per turn.
-        if self.seen.len() < 4096 && self.seen.insert(key) {
+        if self.seen.insert(key) {
             self.novelty = true;
         }
     }
 
-    pub fn before_model(&mut self, session: &mut Session) -> Result<(), &'static str> {
+    #[cfg(test)]
+    fn before_model(&mut self, session: &mut Session) -> Result<(), &'static str> {
+        self.before_model_with_input(session, false)
+    }
+
+    pub fn before_model_with_input(
+        &mut self,
+        session: &mut Session,
+        new_input: bool,
+    ) -> Result<(), &'static str> {
         if !self.engaged
             || !session
                 .goal()
@@ -133,6 +196,15 @@ impl Gate {
             coverage::Step::Incidental => (),
             coverage::Step::Stalled => self.repeats += 1,
         }
+        let team_update = std::mem::take(&mut self.team_update);
+        if new_input || team_update {
+            return Ok(());
+        }
+        if self.seen.unavailable() || self.coverage.unavailable() {
+            return Err(
+                "the temporary observation index is unavailable; free local storage and explicitly continue the assignment",
+            );
+        }
         if self.repeats >= 8 || self.stops >= 4 {
             if self.coverage.repeating() {
                 tracing::warn!(
@@ -141,7 +213,18 @@ impl Gate {
                     reason = "repeated_source_coverage"
                 );
             }
-            return Err("no progress after a change-of-approach request");
+            return Err(match self.last_observation {
+                Some("source inspection") => {
+                    "source inspection yielded no new findings; resume with a concrete change, check or missing decision"
+                }
+                Some("command diagnostics") => {
+                    "command diagnostics did not change; resume with an independent check or address the recorded failure"
+                }
+                Some("team state") => {
+                    "team state did not change; resume when the pending result or decision is available"
+                }
+                _ => "no progress after a change-of-approach request",
+            });
         }
         if !self.replanned && self.repeats >= 4 && self.coverage.repeating() {
             self.replanned = true;
@@ -185,25 +268,14 @@ pub(crate) fn eligible(
     }
     if let Some(journal) = journal {
         let actions = journal
-            .actions()
+            .unresolved_for_goal(goal.id)
             .map_err(|_| "cannot inspect operation journal")?;
-        if actions.iter().any(|action| {
-            action.goal.is_some_and(|(id, _)| id == goal.id)
-                && (matches!(
-                    action.kind,
-                    Kind::Exec
-                        | Kind::Shell
-                        | Kind::AgentTurn
-                        | Kind::WorkItemPublication
-                        | Kind::WorkflowCheck
-                        | Kind::WorkflowRun
-                        | Kind::WorkflowStep
-                ) && matches!(
-                    action.status,
-                    Status::OutcomeUnknown | Status::EffectsUnconfirmed | Status::NeedsInput
-                ) || action.status == Status::EffectsUnconfirmed)
-        }) {
-            return Err("dependent operations have an outstanding or unconfirmed result".into());
+        if let Some(action) = actions.first() {
+            return Err(format!(
+                "dependent operation {}: {}",
+                action.id,
+                action.reconciliation_hint()
+            ));
         }
     }
     tool::validate_verification(journal, report_workspace, goal, verification)
@@ -244,6 +316,30 @@ mod tests {
             },
             &result,
         );
+    }
+
+    #[test]
+    fn distinct_glob_results_do_not_exhaust_observation_storage() {
+        let (mut gate, mut session) = fixture();
+        for i in 0..4200 {
+            observe(
+                &mut gate,
+                "glob",
+                json!({"pattern":"*.rs"}),
+                json!({"paths":[format!("{i}.rs")]}),
+            );
+            gate.before_model(&mut session)
+                .unwrap_or_else(|error| panic!("result {i}: {error}"));
+        }
+        for i in 0..8 {
+            observe(
+                &mut gate,
+                "glob",
+                json!({"pattern":"**/*.rs"}),
+                json!({"paths":[format!("{i}.rs")]}),
+            );
+            assert_eq!(gate.before_model(&mut session).is_err(), i == 7);
+        }
     }
 
     #[test]
@@ -330,13 +426,8 @@ mod tests {
     #[test]
     fn fresh_work_resets_the_partial_stop_streak() {
         let (mut gate, mut session) = fixture();
-        for i in 0..10 {
-            observe(
-                &mut gate,
-                "write",
-                json!({"path":format!("{i}.txt")}),
-                json!({"status":"created"}),
-            );
+        for _ in 0..10 {
+            gate.observe_publication();
             assert!(gate.before_model(&mut session).is_ok());
             gate.retry_stop(&mut session, "still working");
             assert!(gate.before_model(&mut session).is_ok());

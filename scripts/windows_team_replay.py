@@ -135,25 +135,43 @@ def coordinator(root):
         assert published['work']['change_set'], published
     replies['review'] = yield from research('review', replies)
 
-    # All messages fit one FIFO batch, but the coders may finish in either order.
-    received = yield 'team_receive', dict(batch=True)
-    assert received['remaining'] == 0 and len(received['messages']) == len(replies), received
-    assert {m['from']: m['body'] for m in received['messages']} == replies, received
+    # Drain FIFO pages; worker notices and reports share the same mailbox.
+    reports, notices = {}, {}
+    while True:
+        received = yield 'team_receive', dict(batch=True)
+        for message in received['messages']:
+            body = message['body']
+            notice = json.loads(body) if body.startswith('{') else None
+            if notice and notice.get('event') == 'worker_outcome':
+                if notice['status'] == 'completed':
+                    notices[message['from']] = notice
+            else:
+                reports[message['from']] = body
+        if not received['remaining']:
+            break
+    assert reports == replies, received
+    for role in FACTORS:
+        assert notices[role]['item'] == f'implement-{role}', received
+        assert notices[role]['attempt'] > 0, received
 
     script = '''$ErrorActionPreference = 'Stop'
 . ./Double.ps1
 . ./Triple.ps1
 if ((Double 4) -ne 8 -or (Triple 4) -ne 12 -or (Triple (Double 4)) -ne 24) { exit 1 }
 '''
-    def check_call():
-        if os.name == 'nt':
-            return 'shell', dict(script=script)
-        return 'exec', dict(program=os.environ.get('AGENTOR_TEST_PWSH', '/usr/local/bin/pwsh'),
-                            args=['-NoProfile', '-NonInteractive', '-Command', script])
+    if os.name == 'nt':
+        tool, command = 'shell', dict(script=script)
+    else:
+        tool, command = 'exec', dict(program=os.environ.get('AGENTOR_TEST_PWSH', '/usr/local/bin/pwsh'),
+                                     args=['-NoProfile', '-NonInteractive', '-Command', script])
+    contract = root / '.agentor' / 'checks.json'
+    contract.parent.mkdir(exist_ok=True)
+    contract.write_text(json.dumps({'factors': dict(**command, criteria=[0],
+                                                   inputs=[f'{role}.ps1' for role in FACTORS])}), encoding='utf-8')
 
-    check = yield check_call()
-    assert check['exit_code'] == 0, check
     for role in FACTORS:
+        check = yield tool, dict(**command, check='factors', check_worker=role)
+        assert check['exit_code'] == 0, check
         accepted = yield 'agent_accept', dict(id=role)
         assert accepted['published'], accepted
     board = yield 'team_board', {}
@@ -162,7 +180,7 @@ if ((Double 4) -ne 8 -or (Triple 4) -ne 12 -or (Triple (Double 4)) -ne 24) { exi
         'research': 'research', 'review': 'research', **dict.fromkeys(FACTORS, 'implementation')
     }, board
     # Acceptance advances the goal's check boundary. Verify the accepted state.
-    final_check = yield check_call()
+    final_check = yield tool, dict(**command, check='factors')
     assert final_check['exit_code'] == 0, final_check
     checks = yield 'session_goal', dict(action='checks')
     check_id = checks['checks'][0]['id']
@@ -185,12 +203,13 @@ class Provider(http.server.ThreadingHTTPServer):
         prompt, = [m['content'] for m in messages if m['role'] == 'user']
         # The worker prompt includes the coordinator goal before its assignment.
         role, = [key for key, text in PROMPTS.items() if prompt.endswith(text)]
-        refs = '\n'.join((m.get('content') or '') for m in messages if m['role'] == 'assistant')
-        assert 'Both factors are defined by spec.txt.' in refs, (role, 'shared memory missing')
+        step = self.calls.get(role, 0)
+        if step == 0:
+            refs = '\n'.join((m.get('content') or '') for m in messages if m['role'] == 'assistant')
+            assert 'Both factors are defined by spec.txt.' in refs, (role, 'shared memory missing')
         tools = {t['function']['name'] for t in request['tools']}
         if role in ('draft', 'research', 'review'):
             assert not tools.intersection({'write', 'edit', 'shell', 'exec', 'agent_start'}), tools
-        step = self.calls.get(role, 0)
         result = None
         if step:
             call_id = f'{role}_{step}'
@@ -276,7 +295,7 @@ max_output_tokens=2000
                 return result.stdout
 
             tmp = launch([TASK, '/compact 1 Both validated operations have been accepted.'])
-            assert DONE.encode() in tmp and b'Summary applied' in tmp, tmp[-1500:]
+            assert DONE.encode() in tmp and b'Summary applied' in tmp, (server.errors, tmp[-1500:])
             assert not server.sessions, server.sessions.keys()
 
             recovered = 'Verified composition retained after restart.'
@@ -338,7 +357,7 @@ max_output_tokens=2000
     events = [json.loads(line)['fields'] for path in (root / '.agentor/local/logs').glob('*.jsonl')
               for line in path.read_text(encoding='utf-8').splitlines()]
     assert sum(e.get('event') == 'worker_outcome' for e in events) == 5
-    assert sum(e.get('received', 0) for e in events if e.get('event') == 'team_operation') == 5
+    assert sum(e.get('received', 0) for e in events if e.get('event') == 'team_operation') == 10
     assert any(e.get('event') == 'tool_catalog' and e.get('automatic') for e in events)
     print('PASS:', DONE)
 

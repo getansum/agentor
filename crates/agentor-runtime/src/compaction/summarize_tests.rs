@@ -1,4 +1,4 @@
-use std::{sync::Mutex, task::Poll};
+use std::{collections::VecDeque, sync::Mutex, task::Poll};
 
 use agentor_core::Session;
 use agentor_model::{
@@ -11,14 +11,14 @@ use super::*;
 
 struct Fixture {
     requests: Mutex<Vec<ModelRequest>>,
-    response: Mutex<Option<ModelStream>>,
+    responses: Mutex<VecDeque<ModelStream>>,
 }
 
 impl Fixture {
     fn new(response: ModelStream) -> Self {
         Self {
             requests: Mutex::default(),
-            response: Mutex::new(Some(response)),
+            responses: Mutex::new(VecDeque::from([response])),
         }
     }
 
@@ -30,7 +30,7 @@ impl Fixture {
 impl ModelProvider for Fixture {
     fn stream(&self, request: ModelRequest, _: CancellationToken) -> ModelStream {
         self.requests.lock().unwrap().push(request);
-        self.response.lock().unwrap().take().unwrap()
+        self.responses.lock().unwrap().pop_front().unwrap()
     }
 }
 
@@ -79,6 +79,71 @@ fn candidate(history: Vec<Message>) -> CompactionCandidate {
     );
     session.restore_history(history).unwrap();
     session.prepare_compaction(1).unwrap()
+}
+
+#[tokio::test]
+async fn long_human_history_is_sent_in_budgeted_ordered_chunks() {
+    let original = format!("original goal {}", "я\\\"\n".repeat(18_000));
+    let mut messages = history(original.clone());
+    messages.insert(
+        3,
+        Message::Steering {
+            content: "correction: use sqlite".into(),
+        },
+    );
+    let provider = Fixture {
+        requests: Mutex::default(),
+        responses: Mutex::new(
+            (0..1_000)
+                .map(|i| {
+                    stream::iter([Ok(completed(
+                        FinishReason::Stop,
+                        Some(format!("checkpoint {i}")),
+                        vec![],
+                    ))])
+                    .boxed()
+                })
+                .collect(),
+        ),
+    };
+    let window = NonZeroU32::new(4096);
+    let summary = summarize(
+        &provider,
+        "selected",
+        &candidate(messages),
+        window,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let mut requests = provider.requests.lock().unwrap();
+    assert!(requests.len() > 2);
+    assert_eq!(summary, format!("checkpoint {}", requests.len() - 1));
+    let mut reconstructed = String::new();
+    let mut saw_correction = false;
+    for (i, request) in requests.iter_mut().enumerate() {
+        agentor_core::validate_request_budget(request, window).unwrap();
+        assert!(request.tools.is_empty());
+        let [Message::User { content }] = request.messages.as_slice() else {
+            panic!("expected data prompt")
+        };
+        let data: serde_json::Value = serde_json::from_str(content).unwrap();
+        if i > 0 {
+            assert_eq!(data["previous_summary"], format!("checkpoint {}", i - 1));
+        }
+        for record in data["new_turns"].as_array().unwrap() {
+            if let Some(fragment) = record["message_fragment"]["content"].as_str() {
+                assert_eq!(record["byte_offset"], reconstructed.len());
+                reconstructed.push_str(fragment);
+            }
+            if record["message"]["content"] == "correction: use sqlite" {
+                assert_eq!(reconstructed, original);
+                saw_correction = true;
+            }
+        }
+    }
+    assert_eq!(reconstructed, original);
+    assert!(saw_correction);
 }
 
 #[tokio::test]
@@ -261,23 +326,7 @@ async fn oversized_tool_log_keeps_the_task_and_conclusion() {
 }
 
 #[tokio::test]
-async fn bounds_serialized_history_and_streamed_and_final_utf8_text() {
-    // JSON escaping doubles the small raw input and must count against the limit.
-    let oversized = candidate(history("\\".repeat(MAX_HISTORY_BYTES / 2)));
-    let provider = Fixture::events(vec![]);
-    assert_eq!(
-        summarize(
-            &provider,
-            "selected",
-            &oversized,
-            None,
-            CancellationToken::new()
-        )
-        .await,
-        Err(SummarizeError::HistoryTooLarge)
-    );
-    assert!(provider.requests.lock().unwrap().is_empty());
-
+async fn bounds_streamed_and_final_utf8_text() {
     let candidate = candidate(history("question".into()));
     let boundary = "я".repeat(MAX_SUMMARY_BYTES / 2);
     let provider = Fixture::events(vec![

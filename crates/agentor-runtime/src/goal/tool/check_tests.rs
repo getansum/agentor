@@ -1,0 +1,102 @@
+use super::*;
+use crate::journal::Journal;
+use agentor_protocol::CommandExecution;
+use agentor_workspace::WorkspaceRoot;
+use std::error::Error;
+
+#[test]
+fn declared_contract_requires_named_evidence_before_first_check() -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let root = WorkspaceRoot::new(dir.path().canonicalize()?)?;
+    std::fs::create_dir(root.as_path().join(".agentor"))?;
+    std::fs::write(
+        root.as_path().join(".agentor/checks.json"),
+        r#"{"test":{"script":"cargo test","criteria":[0],"inputs":[]}}"#,
+    )?;
+    let journal = Journal::open(dir.path().join("sessions.db"), "owner", root)?;
+    let mut session = Session::new(String::new(), String::new(), vec![]);
+    let goal = new_goal(
+        None,
+        GoalSpec {
+            outcome: "Run tests".into(),
+            constraints: vec![],
+        },
+    )?;
+    let snapshot = goal.snapshot();
+    session.set_goal(goal);
+    let scope = journal.action_scope(&session, None, None);
+    let run = |success: bool| -> Result<i64, Box<dyn Error>> {
+        let attempt = scope.begin(ExternalActionKind::Exec, CommandExecution::Foreground, None)?;
+        let id = attempt.id();
+        attempt.finish(ExternalActionStatus::Exited {
+            success,
+            exit_code: Some(i64::from(!success)),
+        })?;
+        Ok(id)
+    };
+    run(false)?;
+    let output_only = run(true)?;
+    let result = validate_checks(Some(&scope), Some(&snapshot), &[output_only], true, None);
+    assert!(result.is_err_and(|error| error.contains("is not a project check")));
+    Ok(())
+}
+
+#[test]
+fn older_checks_are_discoverable_and_verified_groups_survive_completion()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let root = WorkspaceRoot::new(dir.path().canonicalize()?)?;
+    let journal = Journal::open(dir.path().join("sessions.db"), "owner", root)?;
+    let mut session = Session::new(String::new(), String::new(), vec![]);
+    session.set_goal(new_goal(
+        None,
+        GoalSpec {
+            outcome: "Check the long goal".into(),
+            constraints: vec!["First".into(), "Second".into()],
+        },
+    )?);
+    let scope = journal.action_scope(&session, None, None);
+    let mut run = |args: Value| {
+        invoke(
+            &mut session,
+            &ToolCall {
+                id: "test".into(),
+                name: NAME.into(),
+                arguments: args.as_object().unwrap().clone(),
+            },
+            Some(&scope),
+            None,
+            |_| Ok(()),
+        )
+        .0
+    };
+    let mut ids = vec![];
+    for _ in 0..40 {
+        let attempt = scope.begin(ExternalActionKind::Exec, CommandExecution::Foreground, None)?;
+        ids.push(attempt.id());
+        attempt.finish(ExternalActionStatus::Exited {
+            exit_code: Some(0),
+            success: true,
+        })?;
+    }
+    let first_page = run(json!({"action":"checks"}));
+    assert_eq!(first_page["checks"].as_array().unwrap().len(), 32);
+    let second_page =
+        run(json!({"action":"checks", "before_check_id":first_page["next_before_check_id"]}));
+    assert_eq!(second_page["checks"].as_array().unwrap().len(), 8);
+    let exact = run(json!({"action":"checks", "check_ids":[ids[0]]}));
+    assert_eq!(exact["checks"][0]["id"], ids[0]);
+    for (criterion_id, group) in [(1, &ids[0..16]), (2, &ids[16..32])] {
+        let result = run(
+            json!({"action":"progress", "id":1,"revision":1,"criterion_id":criterion_id,"status":"verified","evidence":"passed","check_ids":group}),
+        );
+        assert!(result["error"].is_null(), "{result}");
+    }
+    let verified = run(
+        json!({"action":"verify", "id":1,"revision":1,"passed":true,"evidence":"Grouped evidence", "check_ids":&ids[32..]}),
+    );
+    assert_eq!(verified["goal"]["verification"]["check_ids"], json!(ids));
+    let completed = run(json!({"action":"complete", "id":1,"revision":1}));
+    assert!(completed["error"].is_null(), "{completed}");
+    Ok(())
+}

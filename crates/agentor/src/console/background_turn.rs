@@ -410,9 +410,7 @@ impl Turn {
                     })
                 ) {
                     match pending.take_next() {
-                        Ok(Some(item)) => match observed_owner
-                            .try_submit(SessionCommand::Send(item.text.clone()))
-                        {
+                        Ok(Some(item)) => match observed_owner.try_submit_pending(item.id) {
                             Ok(next) => {
                                 active.store(next.id().0, Ordering::Release);
                                 receipt = next;
@@ -420,13 +418,7 @@ impl Turn {
                                     .push(format!("{owner_label} · running queued #{}", item.id));
                                 continue;
                             }
-                            Err(error) => {
-                                pending.pause(true);
-                                if let Err(save) = pending.push(item.kind, item.text) {
-                                    notices.push(save.to_string());
-                                }
-                                notices.push(error.to_string());
-                            }
+                            Err(error) => notices.push(error.to_string()),
                         },
                         Err(error) => notices.push(error.to_string()),
                         Ok(None) => (),

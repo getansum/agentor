@@ -110,17 +110,51 @@ impl Dispatcher {
         {
             let current = session.goal().map(|goal| (goal.id().0, goal.revision().0));
             for item in mailbox.work_items()? {
-                if item.goal.map(|g| (g.id, g.revision)) != current {
+                if item.goal.map(|g| (g.id, g.revision)) != current
+                    && !(matches!(item.status, WorkStatus::Assigned(_))
+                        && item.goal.map(|g| g.id) == current.map(|(id, _)| id))
+                {
                     continue;
                 }
                 match item.status {
-                    WorkStatus::Open => counts.0 += 1,
+                    WorkStatus::Open | WorkStatus::Assigned(_) | WorkStatus::Failed(_) => {
+                        counts.0 += 1
+                    }
                     WorkStatus::Submitted(_) => counts.1 += 1,
                     _ => (),
                 }
             }
         }
         Ok(counts)
+    }
+
+    pub(crate) fn team_observation(&self, session: &Session) -> Result<String, String> {
+        let (Some(mailbox), Some(goal)) = (&self.mailbox, session.goal()) else {
+            return Ok(String::new());
+        };
+        if self.local_only {
+            return Ok(String::new());
+        }
+        let items: Vec<_> = mailbox
+            .work_items()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|item| item.goal.is_some_and(|g| g.id == goal.id().0))
+            .map(|item| (item.spec.id.0, item.status))
+            .collect();
+        let unresolved = self
+            .external_actions
+            .as_ref()
+            .map(|scope| scope.unresolved_for_goal(goal.id()))
+            .transpose()
+            .map_err(|e| e.to_string())?
+            .unwrap_or_default();
+        let workers = unresolved
+            .iter()
+            .filter(|action| action.kind == crate::journal::ExternalActionKind::AgentTurn)
+            .map(|action| (action.executor.as_deref(), format!("{:?}", action.status)))
+            .collect::<std::collections::BTreeSet<_>>();
+        Ok(json!([items, workers]).to_string())
     }
 
     pub(crate) fn settle_mail(&self, session: &Session) -> Result<(), crate::RuntimeError> {
@@ -171,6 +205,15 @@ impl Dispatcher {
                     "work item {} is not accepted; resolve or rework it",
                     item.spec.id.0
                 ));
+            }
+            let accepted = items.iter().filter(|item| {
+                item.goal.is_some_and(|reference| {
+                    reference.id == goal.id.0 && reference.revision == goal.revision.0
+                }) && matches!(item.status, agentor_agents::WorkStatus::Completed(_))
+                    && !item.check_ids.is_empty()
+            });
+            if let Some(scope) = self.external_actions() {
+                delegation::validate_accepted_checks(scope, goal, accepted)?;
             }
         }
         Ok(())
@@ -716,6 +759,24 @@ impl Dispatcher {
             .await?;
             return Ok(Dispatched::Output(ToolOutput::Data(data)));
         }
+        if call.name == crate::process::DIAGNOSTIC_TOOL {
+            if !allows(self.policy, PermissionAction::ReadProject) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "diagnostic output is unavailable in this permission mode",
+                )
+                .into());
+            }
+            let scope = self.external_actions.as_ref().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "retained diagnostics require a session journal",
+                )
+            })?;
+            let data =
+                crate::process::read_diagnostic(scope, Value::Object(call.arguments.clone()))?;
+            return Ok(Dispatched::Output(ToolOutput::Data(data)));
+        }
         if builtin::commands::Process::handles(&call.name) {
             if !commands::available(self.policy) {
                 return Err(io::Error::new(
@@ -815,8 +876,75 @@ impl Dispatcher {
             );
         }
         if let Some(mailbox) = &self.mailbox
-            && let Some(data) = mailbox.invoke_tool(call)?
+            && let Some(mut data) = mailbox.invoke_tool(call)?
         {
+            if call.name == "team_board"
+                && !self.local_only
+                && let Some(scope) = self.external_actions()
+                && let Some((goal, _)) = scope.goal_reference()
+            {
+                let unresolved = scope.unresolved_for_goal(goal)?;
+                let phases: std::collections::BTreeMap<_, _> = self
+                    .delegation
+                    .as_ref()
+                    .and_then(|d| d.coordination().ok())
+                    .and_then(|owner| owner.list().ok())
+                    .into_iter()
+                    .flatten()
+                    .map(|agent| (agent.member.instance_id.0, agent.phase))
+                    .collect();
+                let attempts = scope.actions()?;
+                if let Some(items) = data["items"].as_array_mut() {
+                    for item in items {
+                        let Some(worker) = item["assignee"].as_str() else {
+                            continue;
+                        };
+                        let phase = phases.get(worker);
+                        let attempt = attempts.iter().rev().find(|action| {
+                            action.kind == crate::journal::ExternalActionKind::AgentTurn
+                                && action.executor.as_deref() == Some(worker)
+                        });
+                        let state = match (phase, attempt.map(|a| a.status)) {
+                            (Some(agentor_protocol::SessionPhase::Running), _) => "running",
+                            (
+                                Some(
+                                    agentor_protocol::SessionPhase::WaitingForAnswer(_)
+                                    | agentor_protocol::SessionPhase::AnswerRecorded(_),
+                                ),
+                                _,
+                            ) => "needs_input",
+                            (
+                                _,
+                                Some(
+                                    crate::journal::ExternalActionStatus::Failed
+                                    | crate::journal::ExternalActionStatus::Cancelled,
+                                ),
+                            ) => "failed",
+                            (_, Some(crate::journal::ExternalActionStatus::NeedsInput)) => {
+                                "saved_question"
+                            }
+                            (_, Some(crate::journal::ExternalActionStatus::Completed)) => {
+                                "finished"
+                            }
+                            _ if item["status"] == "assigned" => "connection_unconfirmed",
+                            _ => continue,
+                        };
+                        item["worker_state"] = json!({"state":state,"attempt":attempt.map(|a| a.id),
+                        "next_action":match state {
+                            "running" => "use agent_wait",
+                            "needs_input" | "saved_question" => "inspect and answer the saved question",
+                            "finished" => "collect and review the worker result",
+                            _ => "reconcile the journal and checkout before team_rework",
+                        }});
+                    }
+                }
+                data["unresolved"] = json!(
+                    unresolved
+                        .iter()
+                        .map(|a| json!({"attempt":a, "next_action":a.reconciliation_hint()}))
+                        .collect::<Vec<_>>()
+                );
+            }
             return Ok(Dispatched::Output(ToolOutput::Data(data)));
         }
         let args = Value::Object(call.arguments.clone());
@@ -948,8 +1076,10 @@ pub(crate) fn result_effect(call: &ToolCall) -> ResultEffect {
         }
         name if git::handles(name) => Preserves,
         "file_history" | "symbols" | "project_map" | "semantic_search" | "memory_search"
-        | "agent_status" | "agent_wait" | "agent_diff" | "team_board" | "team_members"
-        | "process_status" | "process_output" | "process_wait" | "mcp_servers" => Preserves,
+        | "agent_status" | "agent_wait" | "agent_diff" | "agent_accept" | "team_board"
+        | "team_members" | "process_status" | "process_output" | "process_wait" | "mcp_servers" => {
+            Preserves
+        }
         _ => MayChange,
     }
 }

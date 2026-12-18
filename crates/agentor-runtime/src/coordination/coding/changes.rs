@@ -321,8 +321,11 @@ pub(super) fn freeze(
             if paths.is_empty() {
                 Vec::new()
             } else {
-                let proposed = SnapshotPlan::capture(&checkout, paths, MANAGED_RECORD_BYTES)?;
-                capture_commit(&repo, &commit, &proposed, MANAGED_RECORD_BYTES)?
+                let proposed = SnapshotPlan::new(paths.into_iter().map(|path| SnapshotEntry {
+                    path,
+                    change: SnapshotChange::Delete,
+                }))?;
+                capture_commit(&repo, &commit, &proposed, usize::MAX)?
                     .entries()
                     .to_vec()
             }

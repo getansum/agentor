@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use crate::{
     journal::{ExternalActionAttempt, ExternalActionStatus, ExternalActions},
     permissions::PermissionRequests,
-    process::{ExecOutcome, ExecTermination, LocalCommand, run_authorized},
+    process::{ExecOutcome, ExecTermination, LocalCommand, run_authorized_retained},
     tasks::{ProcessRegistry, ProcessTask},
 };
 
@@ -158,35 +158,48 @@ impl Processes {
         cancellation: CancellationToken,
     ) -> Result<Value, Box<dyn Error>> {
         let name = call.name.as_str();
-        let (command, background, pty) =
-            match Command::parse(name, Value::Object(call.arguments.clone()))? {
-                Command::Exec(args) => (
-                    LocalCommand::direct(
-                        args.program,
-                        args.args.into_iter().map(OsString::from).collect(),
-                    ),
-                    args.background,
-                    args.pty,
+        let parsed = Command::parse(name, Value::Object(call.arguments.clone()))?;
+        let (command, background, pty, check, worker, invocation) = match &parsed {
+            Command::Exec(args) => (
+                LocalCommand::direct(
+                    args.program.clone(),
+                    args.args.iter().map(OsString::from).collect(),
                 ),
-                Command::Shell(args) => (
-                    LocalCommand::shell_command(
-                        args.shell.map_or_else(default_shell, Ok)?,
-                        shell_script(args.script),
-                        args.pty,
+                args.background,
+                args.pty,
+                args.check.as_deref(),
+                args.check_worker.as_deref(),
+                crate::coordination::CheckInvocation::Exec(&args.program, &args.args),
+            ),
+            Command::Shell(args) => (
+                LocalCommand::shell_command(
+                    args.shell.clone().map_or_else(default_shell, Ok)?,
+                    shell_script(args.script.clone()),
+                    args.pty,
+                )
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "unsupported shell executable; omit shell to use {}",
+                            default_shell_name()
+                        ),
                     )
-                    .map_err(|_| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!(
-                                "unsupported shell executable; omit shell to use {}",
-                                default_shell_name()
-                            ),
-                        )
-                    })?,
-                    args.background,
-                    args.pty,
-                ),
-            };
+                })?,
+                args.background,
+                args.pty,
+                args.check.as_deref(),
+                args.check_worker.as_deref(),
+                crate::coordination::CheckInvocation::Shell(args.shell.as_deref(), &args.script),
+            ),
+        };
+        if (check.is_some() && (background || pty)) || (worker.is_some() && check.is_none()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "checks require foreground execution; check_worker requires check",
+            )
+            .into());
+        }
         if pty && cfg!(all(target_os = "linux", target_env = "musl")) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -204,22 +217,29 @@ impl Processes {
         let kind = command.action_kind();
         let scope = self.external_actions.clone();
         let tool_call_id = call.id.clone();
-        let check_root = root.to_owned();
-        let mailbox = mailbox.cloned();
-        let begin = move || {
-            scope
-                .map(|scope| {
-                    let versions = crate::coordination::integration_versions(
-                        &scope,
-                        &check_root,
-                        mailbox.as_ref(),
-                    );
-                    scope.begin_checked(kind, execution, Some(tool_call_id), versions)
-                })
-                .transpose()
-        };
+        let checked = check
+            .map(|name| {
+                let scope = scope
+                    .as_ref()
+                    .ok_or("project checks require a saved operation journal")?;
+                crate::coordination::project_check(
+                    scope, root, mailbox, name, worker, invocation, &command,
+                )
+            })
+            .transpose()?;
+        let named = checked.is_some();
         let prepared = permissions.prepare_command(root.to_owned(), policy, command, execution)?;
         let command = prepared.authorize(&cancellation).await?;
+        if let (Some(scope), Some(check)) = (&scope, &checked) {
+            // Approval can take arbitrarily long. Do not run a command against
+            // a different contract or inputs than those announced in its intent.
+            check.validate_inputs(scope.workspace_root())?;
+        }
+        let begin = move || {
+            scope
+                .map(|scope| scope.begin_checked(kind, execution, Some(tool_call_id), checked))
+                .transpose()
+        };
         if background || pty {
             let label = process_label(call);
             let mut info = TaskInfo {
@@ -280,9 +300,13 @@ impl Processes {
                     Ok(attempt) => attempt,
                     Err(error) => return failed(error),
                 };
-                match run_authorized(command, token, attempt).await {
-                    Ok(outcome) => finished(outcome_data(&outcome)),
-                    Err(error) => failed(error),
+                let (outcome, diagnostics) = run_authorized_retained(command, token, attempt).await;
+                match outcome {
+                    Ok(outcome) => finished(with_diagnostics(outcome_data(&outcome), diagnostics)),
+                    Err(error) => TaskOutcome::Failed(with_diagnostics(
+                        json!({"status":"failed","success":false,"error":error.to_string()}),
+                        diagnostics,
+                    )),
                 }
             });
             if let Some(register) = &self.registered {
@@ -292,10 +316,33 @@ impl Processes {
                 json!({"status":"queued","id":task.id().0,"next":"Continue independent work. When blocked use process_wait with id and optionally also:[other pending ids]."}),
             );
         }
-        Ok(outcome_data(
-            &run_authorized(command, cancellation, begin()?).await?,
-        ))
+        let attempt = begin()?;
+        let check_id = if named {
+            attempt.as_ref().map(ExternalActionAttempt::id)
+        } else {
+            None
+        };
+        let (outcome, diagnostics) = run_authorized_retained(command, cancellation, attempt).await;
+        let mut result = with_diagnostics(outcome_data(&outcome?), diagnostics);
+        if let Some(id) = check_id {
+            result["check_id"] = json!(id);
+        }
+        Ok(result)
     }
+}
+
+pub(super) fn with_diagnostics(
+    mut output: Value,
+    diagnostics: Option<crate::process::RetainedDiagnostics>,
+) -> Value {
+    if let Some(diagnostics) = diagnostics {
+        let stream = |result| match result {
+            Ok(bytes) => json!({"bytes": bytes}),
+            Err(error) => json!({"error": error}),
+        };
+        output["diagnostics"] = json!({"attempt_id": diagnostics.attempt_id, "stdout": stream(diagnostics.stdout), "stderr": stream(diagnostics.stderr)});
+    }
+    output
 }
 
 fn process_label(call: &ToolCall) -> String {

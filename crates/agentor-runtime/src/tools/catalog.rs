@@ -68,6 +68,9 @@ pub fn definitions_for(
     }
     let mut definitions: Vec<_> = serde_json::from_value(Value::Array(definitions))?;
     definitions.push(crate::goal::tool::definition());
+    if allows(policy, PermissionAction::ReadProject) {
+        definitions.push(crate::process::diagnostic_tool()?);
+    }
     Ok(definitions)
 }
 

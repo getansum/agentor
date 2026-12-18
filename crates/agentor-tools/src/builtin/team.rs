@@ -194,6 +194,7 @@ fn work_item(item: WorkItem) -> Value {
         "assignee": assignee,
         "goal": item.goal,
         "artifacts": item.artifacts,
+        "check_ids": item.check_ids,
     })
 }
 

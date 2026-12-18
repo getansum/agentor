@@ -11,6 +11,50 @@ use super::*;
 
 struct Script(Mutex<VecDeque<ModelResponse>>);
 
+#[tokio::test]
+async fn rejected_follow_up_keeps_identity_and_admitted_follow_up_confirms_it()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let root = WorkspaceRoot::new(dir.path())?;
+    let database = dir.path().join("session.db");
+    let session = open(&root, &database, [question(), reply(), reply()].into());
+    let waiting = session.send_message("ask".into())?.wait().await?;
+    let CommandResult::WaitingForAnswer(question) = waiting else {
+        panic!("expected pending question");
+    };
+    let queue = session.pending_input();
+    let id = queue.push(crate::InputKind::Next, "follow-up".into())?;
+    assert_eq!(queue.take_next()?.unwrap().id, id);
+    assert!(matches!(
+        session.try_submit_pending(id),
+        Err(RuntimeError::WaitingForAnswer)
+    ));
+    assert!(queue.snapshot().0);
+    assert_eq!(queue.snapshot().1[0].id, id);
+    assert!(queue.unconfirmed().is_empty());
+
+    session
+        .answer_question(AnswerQuestion {
+            question_id: question.id,
+            answer: QuestionAnswer::Text("yes".into()),
+        })?
+        .wait()
+        .await?;
+    queue.pause(false);
+    assert_eq!(queue.take_next()?.unwrap().id, id);
+    session.try_submit_pending(id)?.wait().await?;
+    assert!(queue.unconfirmed().is_empty());
+    let reopened = open(&root, &database, VecDeque::new());
+    assert!(
+        reopened
+            .snapshot()
+            .messages
+            .iter()
+            .any(|message| matches!(message, DialogueMessage::User(text) if text == "follow-up"))
+    );
+    Ok(())
+}
+
 #[cfg(any(windows, unix))]
 #[tokio::test]
 async fn background_shell_is_observable_by_owner_and_model()

@@ -56,6 +56,12 @@ pub enum StorageError {
     /// Перебор существующей базы превысил предел числа снимков.
     #[error("session database contains more than {limit} snapshots")]
     SessionScanLimitExceeded { limit: u32 },
+    #[error("could not read captured diagnostic: {0}")]
+    DiagnosticRead(#[source] std::io::Error),
+    #[error("diagnostic cursor is past the end of the stream")]
+    DiagnosticCursor,
+    #[error("retained diagnostic is incomplete or corrupt")]
+    DiagnosticCorrupt,
     /// Ошибка SQLite, включая ошибки доступа, повреждение и истечение ожидания блокировки.
     #[error("session database error: {0}")]
     Sqlite(#[from] rusqlite::Error),

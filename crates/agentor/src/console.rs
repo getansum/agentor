@@ -242,17 +242,20 @@ async fn run_loop(
         } else if let Some(text) = redirect.take() {
             Some(text)
         } else if matches!(phase, SessionPhase::Idle) && !turns.running(instance) {
-            pending.take_next()?.map(|message| message.text)
+            pending.take_next()?
         } else {
             None
         };
+        let handoff = next
+            .as_ref()
+            .map(|message: &agentor_runtime::PendingMessage| message.id);
         let command = match (next, phase) {
             _ if live.is_some() && local.is_none() => None,
             (Some(message), _) => {
                 if let Some(status) = &status {
-                    status.restore_prompt(&message)?;
+                    status.restore_prompt(&message.text)?;
                 }
-                Some(SessionCommand::Send(message))
+                Some(SessionCommand::Send(message.text))
             }
             (_, SessionPhase::WaitingForAnswer(question))
                 if !detached_question
@@ -397,7 +400,20 @@ async fn run_loop(
                         continue;
                     }
                     if let Some(active) = &mut live {
-                        active.interrupt((command == "/now").then(|| argument.trim().to_owned()));
+                        let replacement = if command == "/now" {
+                            match pending.redirect(argument.trim().to_owned()) {
+                                Ok(item) => Some(item),
+                                Err(error) => {
+                                    input.restore_draft(command_line.to_owned());
+                                    TerminalRenderer::new(&mut output)
+                                        .render(TerminalEvent::Error(&error.to_string()))?;
+                                    continue;
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        active.interrupt(replacement);
                     } else if command == "/now" {
                         if turns.running(instance)
                             || matches!(session.phase(), SessionPhase::WaitingForAnswer(_))
@@ -407,7 +423,14 @@ async fn run_loop(
                                 "Resolve the pending question or stop the background task first.",
                             ))?;
                         } else {
-                            redirect = Some(argument.trim().to_owned());
+                            match pending.redirect(argument.trim().to_owned()) {
+                                Ok(item) => redirect = Some(item),
+                                Err(error) => {
+                                    input.restore_draft(command_line.to_owned());
+                                    TerminalRenderer::new(&mut output)
+                                        .render(TerminalEvent::Error(&error.to_string()))?;
+                                }
+                            }
                         }
                     } else if !turns.cancel_current(instance) {
                         TerminalRenderer::new(&mut output)
@@ -723,7 +746,10 @@ async fn run_loop(
             }
         };
         let started = command
-            .map(|command| foreground_turn::Live::start(&session, command))
+            .map(|command| match handoff {
+                Some(id) => foreground_turn::Live::start_pending(&session, id),
+                None => foreground_turn::Live::start(&session, command),
+            })
             .transpose();
         let result = match started {
             Err(error) => foreground_turn::Outcome::Finished {

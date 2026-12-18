@@ -28,6 +28,11 @@ struct Entries {
     question: Option<Question>,
     next: u64,
     messages: Vec<PendingMessage>,
+    // Durable leases: a crash can make the outcome unknown, never pending again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    handoffs: Vec<PendingMessage>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    replacements: std::collections::BTreeMap<u64, Vec<u64>>,
 }
 
 struct Journal {
@@ -41,6 +46,8 @@ struct State {
     interactive: bool,
     changed: tokio::sync::watch::Sender<()>,
     entries: Entries,
+    // Only the process which claimed a follow-up may submit it, once.
+    claimable: std::collections::HashSet<u64>,
     paused: bool,
     journal: Option<Journal>,
 }
@@ -66,8 +73,9 @@ impl PendingInput {
         *self.lock() = State {
             interactive: false,
             changed: tokio::sync::watch::channel(()).0,
-            paused: !entries.messages.is_empty(),
+            paused: !entries.messages.is_empty() || !entries.handoffs.is_empty(),
             entries,
+            claimable: Default::default(),
             journal: Some(Journal { store, id, prior }),
         };
         Ok(())
@@ -145,6 +153,76 @@ impl PendingInput {
         (state.paused, state.entries.messages.clone())
     }
 
+    /// Delivery not confirmed; inspect history before deciding whether to resubmit.
+    pub fn unconfirmed(&self) -> Vec<PendingMessage> {
+        self.lock().entries.handoffs.clone()
+    }
+
+    pub fn forget_unconfirmed(&self, id: u64) -> io::Result<bool> {
+        let mut state = self.lock();
+        if !state.entries.handoffs.iter().any(|item| item.id == id) {
+            return Ok(false);
+        }
+        state.acknowledge(&[id])?;
+        Ok(true)
+    }
+
+    pub(crate) fn begin_submission(&self, id: u64) -> io::Result<String> {
+        let mut state = self.lock();
+        if state.claimable.remove(&id)
+            && let Some(item) = state.entries.handoffs.iter().find(|item| item.id == id)
+        {
+            return Ok(item.text.clone());
+        }
+        Err(io::Error::other(
+            "Input handoff is no longer available. Inspect /queue.",
+        ))
+    }
+
+    pub(crate) fn replacement_guidance(&self, id: u64) -> Vec<PendingMessage> {
+        let state = self.lock();
+        state
+            .entries
+            .replacements
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| {
+                state
+                    .entries
+                    .handoffs
+                    .iter()
+                    .find(|item| item.id == *id)
+                    .cloned()
+            })
+            .collect()
+    }
+
+    pub(crate) fn acknowledge(&self, ids: &[u64]) -> io::Result<()> {
+        self.lock().acknowledge(ids)
+    }
+
+    /// Release only upon a definite rejection, retaining the original ID and order.
+    pub fn release(&self, id: u64) -> io::Result<()> {
+        let mut state = self.lock();
+        let mut entries = state.entries.clone();
+        if entries.handoffs.iter().any(|item| item.id == id) {
+            let companions = entries.replacements.remove(&id).unwrap_or_default();
+            entries.messages.extend(
+                entries
+                    .handoffs
+                    .extract_if(.., |item| item.id == id || companions.contains(&item.id)),
+            );
+            entries.messages.sort_by_key(|item| item.id);
+            state.save(entries)?;
+        }
+        state.claimable.remove(&id);
+        // Do not attempt the same rejected input repeatedly.
+        state.paused = true;
+        state.changed.send_replace(());
+        Ok(())
+    }
+
     pub fn subscribe(&self) -> tokio::sync::watch::Receiver<()> {
         self.lock().changed.subscribe()
     }
@@ -192,29 +270,34 @@ impl PendingInput {
 
     /// Start the replacement turn with the oldest pending correction, leaving
     /// the urgent instruction last in that same request. Never unpause work.
-    pub fn redirect(&self, text: String) -> io::Result<String> {
+    pub fn redirect(&self, text: String) -> io::Result<PendingMessage> {
         let mut state = self.lock();
-        if state.paused {
-            return Ok(text);
-        }
-        let Some(index) = state
-            .entries
-            .messages
-            .iter()
-            .position(|item| item.kind == InputKind::Steer)
-        else {
-            return Ok(text);
-        };
         let mut entries = state.entries.clone();
-        let first = entries.messages.remove(index);
         entries.next += 1;
-        entries.messages.push(PendingMessage {
+        let urgent = PendingMessage {
             id: entries.next,
             kind: InputKind::Steer,
             text,
-        });
+        };
+        let mut batch: Vec<_> = if state.paused {
+            Vec::new()
+        } else {
+            entries
+                .messages
+                .extract_if(.., |item| item.kind == InputKind::Steer)
+                .collect()
+        };
+        batch.push(urgent);
+        let first = batch[0].clone();
+        if batch.len() > 1 {
+            entries
+                .replacements
+                .insert(first.id, batch[1..].iter().map(|item| item.id).collect());
+        }
+        entries.handoffs.extend(batch);
         state.save(entries)?;
-        Ok(first.text)
+        state.claimable.insert(first.id);
+        Ok(first)
     }
 
     /// Late guidance has priority over independent follow-ups. A paused
@@ -224,10 +307,19 @@ impl PendingInput {
         if state.paused {
             return Ok(None);
         }
-        if let Some(item) = state.take(|item| item.kind == InputKind::Steer)? {
-            return Ok(Some(item));
-        }
-        state.take(|_| true)
+        let index = state
+            .entries
+            .messages
+            .iter()
+            .position(|item| item.kind == InputKind::Steer)
+            .or_else(|| (!state.entries.messages.is_empty()).then_some(0));
+        let Some(index) = index else { return Ok(None) };
+        let mut entries = state.entries.clone();
+        let item = entries.messages.remove(index);
+        entries.handoffs.push(item.clone());
+        state.save(entries)?;
+        state.claimable.insert(item.id);
+        Ok(Some(item))
     }
 
     pub(crate) fn guidance(&self) -> io::Result<Vec<PendingMessage>> {
@@ -242,16 +334,29 @@ impl PendingInput {
             return Ok(vec![]);
         }
         let mut entries = state.entries.clone();
-        let guidance = entries
+        let guidance: Vec<_> = entries
             .messages
             .extract_if(.., |item| item.kind == InputKind::Steer)
             .collect();
+        entries.handoffs.extend(guidance.iter().cloned());
         state.save(entries)?;
         Ok(guidance)
     }
 }
 
 impl State {
+    fn acknowledge(&mut self, ids: &[u64]) -> io::Result<()> {
+        let mut entries = self.entries.clone();
+        entries.handoffs.retain(|item| !ids.contains(&item.id));
+        entries.replacements.retain(|id, companions| {
+            companions.retain(|item| !ids.contains(item));
+            !ids.contains(id) && !companions.is_empty()
+        });
+        self.save(entries)?;
+        self.claimable.retain(|id| !ids.contains(id));
+        Ok(())
+    }
+
     fn take(
         &mut self,
         predicate: impl Fn(&PendingMessage) -> bool,
@@ -357,17 +462,23 @@ mod tests {
         queue.push(InputKind::Next, "later".into())?;
         queue.push(InputKind::Steer, "first".into())?;
         queue.push(InputKind::Steer, "second".into())?;
-        assert_eq!(queue.redirect("now".into())?, "first");
+        let first = queue.redirect("now".into())?;
+        assert_eq!(first.text, "first");
+        assert!(
+            queue.guidance()?.is_empty(),
+            "the old turn cannot claim the replacement batch"
+        );
+        assert_eq!(queue.begin_submission(first.id)?, "first");
         assert_eq!(
             queue
-                .guidance()?
+                .replacement_guidance(first.id)
                 .into_iter()
                 .map(|item| item.text)
                 .collect::<Vec<_>>(),
             ["second", "now"]
         );
         queue.pause(true);
-        assert_eq!(queue.redirect("urgent".into())?, "urgent");
+        assert_eq!(queue.redirect("urgent".into())?.text, "urgent");
         assert!(queue.take_next()?.is_none());
         queue.pause(false);
         assert_eq!(queue.take_next()?.unwrap().text, "later");
@@ -397,9 +508,25 @@ mod tests {
         assert!(stale.take_next().is_err());
         let reopened = PendingInput::default();
         reopened.restore(&path, first)?;
+        assert_eq!(reopened.unconfirmed()[0].text, "more");
+        assert!(
+            reopened
+                .begin_submission(reopened.unconfirmed()[0].id)
+                .is_err()
+        );
         reopened.pause(false);
-        assert_eq!(reopened.take_next()?.unwrap().text, "later");
+        let item = reopened.take_next()?.unwrap();
+        assert_eq!(item.text, "later");
+        assert_eq!(reopened.begin_submission(item.id)?, "later");
+        assert!(reopened.begin_submission(item.id).is_err());
+        reopened.release(item.id)?;
+        assert!(reopened.snapshot().0);
+        assert_eq!(reopened.snapshot().1[0].id, item.id);
+        reopened.pause(false);
+        assert_eq!(reopened.take_next()?.unwrap().id, item.id);
+        reopened.acknowledge(&[item.id])?;
         assert!(reopened.take_next()?.is_none());
+        assert_eq!(reopened.unconfirmed().len(), 1);
         assert!(store.pending_input(&other)?.is_none());
         Ok(())
     }

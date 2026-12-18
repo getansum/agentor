@@ -14,7 +14,9 @@ use agentor_workspace::{
 };
 use thiserror::Error;
 
-use super::{FileHistory, HistoryMutation, MAX_EDIT_BYTES, VersionReadError, as_text};
+#[cfg(test)]
+use super::MAX_EDIT_BYTES;
+use super::{FileHistory, HistoryMutation, VersionReadError, as_text};
 
 /// Choose which recorded modification to reverse.
 #[derive(Clone, Copy)]
@@ -111,6 +113,9 @@ impl FileHistory {
             );
             return Err(ReversalError::PermissionDenied(name));
         }
+        if let Some(result) = self.reverse_presence(reversal, workspace, policy, &source, path)? {
+            return Ok(result);
+        }
         let plan = self
             .prepare_reversal(reversal, &source, path, workspace)
             .inspect_err(|_| {
@@ -176,6 +181,82 @@ impl FileHistory {
         Ok(HistoryMutation::Applied(operation))
     }
 
+    fn reverse_presence(
+        &mut self,
+        reversal: Reversal,
+        workspace: &Workspace,
+        policy: PermissionPolicy,
+        source: &ChangeSetId,
+        path: &SnapshotPath,
+    ) -> Result<Option<HistoryMutation>, ReversalError> {
+        let key = HistoryPath::new(path.as_str()).map_err(ReversalError::InvalidHistoryPath)?;
+        let entries = self
+            .journal
+            .change_set_for_path(&self.workspace, source, &key)
+            .map_err(ReversalError::Journal)?;
+        let [entry] = entries.as_slice() else {
+            return Ok(None);
+        };
+        let (revision, deleting) = match &entry.change {
+            FileChange::Created { after } => (after, true),
+            FileChange::Deleted { before } => (before, false),
+            _ => return Ok(None),
+        };
+        if matches!(reversal, Reversal::Redo)
+            && !matches!(
+                self.journal
+                    .change_set_origin(&self.workspace, source)
+                    .map_err(ReversalError::Journal)?,
+                Some(ChangeSetOrigin::Undo { .. })
+            )
+        {
+            return Err(ReversalError::RedoRequiresUndo);
+        }
+        if deleting && policy.evaluate(PermissionAction::DeleteProject) != PermissionDecision::Allow
+        {
+            return Err(ReversalError::PermissionDenied(
+                "Deleting a file during Undo/Redo",
+            ));
+        }
+        let root = WorkspaceRoot::new(workspace.root())?;
+        if root.as_path() != workspace.root() {
+            return Err(ReversalError::RootChanged);
+        }
+        let bytes = self.load_version("Saved", &revision.version, usize::MAX)?;
+        let text = as_text(&bytes).ok_or(ReversalError::NonTextVersion("saved"))?;
+        let operation = self
+            .next_change_set_id()
+            .map_err(ReversalError::OperationId)?;
+        let change = if deleting {
+            workspace
+                .publish_snapshot_delete(path, &bytes, bytes.len())
+                .map_err(ReversalError::Mutation)?;
+            FileChange::Deleted {
+                before: revision.clone(),
+            }
+        } else {
+            workspace
+                .publish_snapshot_create(path, text)
+                .map_err(ReversalError::Mutation)?;
+            FileChange::Created {
+                after: revision.clone(),
+            }
+        };
+        if let Err(source) = self.journal.record_with_origin(
+            &operation,
+            &self.workspace,
+            &[change],
+            &reversal.origin(source.clone()),
+        ) {
+            return Err(ReversalError::AfterPublication {
+                name: reversal.name(),
+                operation,
+                source,
+            });
+        }
+        Ok(Some(HistoryMutation::Applied(operation)))
+    }
+
     /// Resolve and reverse one modification in memory. The two bounded live reads must agree;
     /// they do not form an atomic observation. Publication uses the strict edit snapshot.
     fn prepare_reversal(
@@ -214,9 +295,9 @@ impl FileHistory {
             _ => return Err(ReversalError::UnsupportedChange(reversal.name())),
         };
 
-        let before_bytes = self.load_version("Before", &before.version, MAX_EDIT_BYTES)?;
+        let before_bytes = self.load_version("Before", &before.version, usize::MAX)?;
         let after_bytes = (before.version != after.version)
-            .then(|| self.load_version("After", &after.version, MAX_EDIT_BYTES))
+            .then(|| self.load_version("After", &after.version, usize::MAX))
             .transpose()?;
         let before = as_text(&before_bytes).ok_or(ReversalError::NonTextVersion("before"))?;
         let after = as_text(after_bytes.as_deref().unwrap_or(&before_bytes))
@@ -226,7 +307,7 @@ impl FileHistory {
         if root.as_path() != workspace.root() {
             return Err(ReversalError::RootChanged);
         }
-        let captured = SnapshotPlan::capture(&root, [path.clone()], MAX_EDIT_BYTES)?;
+        let captured = SnapshotPlan::capture(&root, [path.clone()], usize::MAX)?;
         let [
             SnapshotEntry {
                 change: SnapshotChange::Contents(bytes),
@@ -237,7 +318,7 @@ impl FileHistory {
             return Err(ReversalError::MissingFile);
         };
         let snapshot = workspace
-            .read_for_edit_limited(path.as_path(), MAX_EDIT_BYTES)
+            .read_for_edit_limited(path.as_path(), bytes.len())
             .map_err(ReversalError::EditSnapshot)?;
         if snapshot.text().as_bytes() != bytes.as_slice() {
             return Err(ReversalError::InconsistentSnapshot(reversal.name()));

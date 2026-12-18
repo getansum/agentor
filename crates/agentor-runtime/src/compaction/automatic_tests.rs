@@ -294,6 +294,72 @@ async fn failed_refresh_preserves_previous_summary_and_recent_context() {
     }
 }
 
+#[tokio::test]
+async fn interrupted_chunked_refresh_keeps_checkpoint_after_reopen_with_smaller_window() {
+    struct Interrupted(Fixture);
+    impl ModelProvider for Interrupted {
+        fn stream(&self, request: ModelRequest, cancellation: CancellationToken) -> ModelStream {
+            if self.0.requests.lock().unwrap().is_empty() {
+                return self.0.stream(request, cancellation);
+            }
+            self.0.requests.lock().unwrap().push(request);
+            stream::iter([Err(ModelError::Interrupted)]).boxed()
+        }
+    }
+    let (_, mut history, mut previous) = refresh_session();
+    history[2] = Message::User {
+        content: format!("decision: sqlite {}", "я\\\"\n".repeat(1700)),
+    };
+    previous.summary = format!("original goal {}", "decision ".repeat(380));
+    let open = |window| {
+        let mut session = Session::new("fixture".into(), "instructions".into(), vec![])
+            .with_model_limits(NonZeroU32::new(window), NonZeroU32::new(128));
+        session.restore_history(history.clone()).unwrap();
+        session.restore_compaction(previous.clone()).unwrap();
+        session.start_turn("continue".into()).unwrap();
+        session
+    };
+    let mut session = open(7200);
+    let interrupted = Interrupted(Fixture::new(Ok("partial checkpoint")));
+    let token = CancellationToken::new();
+    let result = maybe_generate_and_install(&mut session, &interrupted, &token).await;
+    assert!(
+        matches!(
+            result,
+            Err(GenerateCompactionError::Request(
+                super::super::CompactionRequestError::Summary(
+                    super::super::SummarizeError::IncompleteResponse
+                )
+            ))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(interrupted.0.requests.lock().unwrap().len(), 2);
+    assert_eq!(session.compaction_snapshot().as_ref(), Some(&previous));
+    session.abort_turn().unwrap();
+    assert!(session.history().unwrap().starts_with(&history));
+    let mut reopened = open(4500);
+    let recovered = Fixture::new(Ok("original goal; decision: sqlite"));
+    assert!(
+        maybe_generate_and_install(&mut reopened, &recovered, &token)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        reopened.compaction_snapshot().unwrap().summary,
+        "original goal; decision: sqlite"
+    );
+    reopened.abort_turn().unwrap();
+    assert!(reopened.history().unwrap().starts_with(&history));
+    let requests = recovered.requests.lock().unwrap();
+    assert!(requests.len() > 2);
+    assert!(
+        serde_json::to_string(&requests[0].messages)
+            .unwrap()
+            .contains("original goal")
+    );
+}
+
 #[test]
 fn stale_refresh_cannot_replace_a_newer_summary() {
     let (mut session, _, previous) = refresh_session();
@@ -314,7 +380,9 @@ fn stale_refresh_cannot_replace_a_newer_summary() {
 async fn preflights_the_standalone_request_and_leaves_failed_candidates_uninstalled() {
     let provider = Fixture::new(Err(ModelError::Network));
     let token = CancellationToken::new();
-    let (mut session, _) = started_session(5120, 9000);
+    // This window fits a regular request but not even the summary envelope
+    // plus its response reserve. No provider request may escape preflight.
+    let (mut session, _) = started_session(1720, 9000);
     assert!(matches!(
         maybe_generate_and_install(&mut session, &provider, &token).await,
         Err(GenerateCompactionError::Request(

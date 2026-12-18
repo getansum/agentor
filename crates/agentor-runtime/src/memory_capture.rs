@@ -1,5 +1,6 @@
 //! Deterministic extraction from an individual completed message.
 use agentor_memory::MemorySource;
+use std::borrow::Cow;
 
 pub(crate) struct Candidate {
     pub id: String,
@@ -21,39 +22,50 @@ pub(crate) fn opted_out(content: &str) -> bool {
     .any(|phrase| lower.contains(phrase))
 }
 
-/// Only a result paired with the question tool is a human answer.
-pub(crate) fn answer_opted_out(messages: &[agentor_model::Message]) -> bool {
+/// Text with user authority only. A tool result must match the question call in
+/// its own assistant batch; other results, model replies and files are not input.
+pub(crate) fn user_text(
+    messages: &[agentor_model::Message],
+) -> impl Iterator<Item = (usize, Cow<'_, str>)> {
     use crate::journal::{AnswerValue, SavedAnswer};
     use agentor_model::Message;
 
     let mut questions = std::collections::HashSet::new();
-    for message in messages {
-        match message {
-            Message::Assistant(reply) => questions.extend(
-                reply
-                    .tool_calls
-                    .iter()
-                    .filter(|call| call.name == "question")
-                    .map(|call| call.id.as_str()),
-            ),
-            Message::Tool(result) if questions.remove(result.tool_call_id.as_str()) => {
-                if let Ok(SavedAnswer::Answered(AnswerValue::Text { text })) =
-                    serde_json::from_str(&result.content)
-                    && opted_out(&text)
-                {
-                    return true;
+    messages
+        .iter()
+        .enumerate()
+        .filter_map(move |(index, message)| {
+            let text = match message {
+                Message::User { content } | Message::Steering { content } => {
+                    questions.clear();
+                    Cow::Borrowed(content.as_str())
                 }
-            }
-            _ => {}
-        }
-    }
-    false
+                Message::Assistant(reply) => {
+                    questions.clear();
+                    questions.extend(
+                        reply
+                            .tool_calls
+                            .iter()
+                            .filter(|call| call.name == "question")
+                            .map(|call| call.id.as_str()),
+                    );
+                    return None;
+                }
+                Message::Tool(result) if questions.remove(result.tool_call_id.as_str()) => {
+                    let Ok(SavedAnswer::Answered(AnswerValue::Text { text })) =
+                        serde_json::from_str(&result.content)
+                    else {
+                        return None;
+                    };
+                    Cow::Owned(text)
+                }
+                _ => return None,
+            };
+            Some((index, text))
+        })
 }
 
 pub(crate) fn candidates(content: &str, source: MemorySource, message: usize) -> Vec<Candidate> {
-    if content.len() > 32 * 1024 {
-        return Vec::new();
-    }
     let prefixes: &[(&str, &str)] = match source {
         MemorySource::User => &[
             ("Project decision ", "decision"),
@@ -68,7 +80,9 @@ pub(crate) fn candidates(content: &str, source: MemorySource, message: usize) ->
         MemorySource::Code => return Vec::new(),
     };
     let mut fence = None;
-    let mut found = Vec::<Candidate>::new();
+    // Fold by identity before writing: later decisions must win even when
+    // their first occurrence was far into the source message.
+    let mut found = std::collections::BTreeMap::new();
     for (index, line) in content.lines().enumerate() {
         let trimmed = line.trim_start();
         if let Some((delimiter, width)) = fence {
@@ -93,6 +107,7 @@ pub(crate) fn candidates(content: &str, source: MemorySource, message: usize) ->
         };
         let (id, text) = if source == MemorySource::User {
             let Some((topic, text)) = raw.split_once(':') else {
+                skip_candidate(source, message, index + 1, "missing_topic_separator");
                 continue;
             };
             let topic = topic.trim();
@@ -102,6 +117,7 @@ pub(crate) fn candidates(content: &str, source: MemorySource, message: usize) ->
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
             {
+                skip_candidate(source, message, index + 1, "invalid_topic");
                 continue;
             }
             (
@@ -116,6 +132,7 @@ pub(crate) fn candidates(content: &str, source: MemorySource, message: usize) ->
             )
         };
         if !safe(text) {
+            skip_candidate(source, message, index + 1, "observation_policy");
             continue;
         }
         let candidate = Candidate {
@@ -127,16 +144,19 @@ pub(crate) fn candidates(content: &str, source: MemorySource, message: usize) ->
                 index + 1
             ),
         };
-        if let Some(previous) = found
-            .iter_mut()
-            .find(|previous| previous.id == candidate.id)
-        {
-            *previous = candidate;
-        } else if found.len() < 8 {
-            found.push(candidate);
-        }
+        found.insert(candidate.id.clone(), candidate);
     }
-    found
+    found.into_values().collect()
+}
+
+fn skip_candidate(source: MemorySource, message: usize, line: usize, reason: &'static str) {
+    tracing::info!(
+        event = "memory_capture_skipped",
+        reason,
+        source = source.as_str(),
+        message,
+        line
+    );
 }
 
 fn safe(text: &str) -> bool {
@@ -176,6 +196,27 @@ mod tests {
     use agentor_model::{AssistantMessage, Message, ToolCall, ToolResult};
 
     #[test]
+    fn long_unicode_input_preserves_all_explicit_decisions_and_latest_correction() {
+        let mut text = format!(
+            "```\n{}\nProject decision ignored: quoted text\n```\n",
+            "Юникод\\\"\n".repeat(5000)
+        );
+        for n in 0..12 {
+            use std::fmt::Write as _;
+            writeln!(text, "Project decision topic-{n}: first choice").unwrap();
+        }
+        text.push_str("Project decision topic-0: revised choice\n");
+        let found = candidates(&text, MemorySource::User, 1);
+        assert_eq!(found.len(), 12);
+        assert!(
+            found
+                .iter()
+                .any(|c| c.id == "user-decision-topic-0" && c.text == "revised choice")
+        );
+        assert!(found.iter().all(|c| c.id != "user-decision-ignored"));
+    }
+
+    #[test]
     fn only_a_paired_human_answer_can_suppress_capture() {
         let exchange = |name: &str, result_id: &str| {
             [
@@ -193,8 +234,9 @@ mod tests {
                 }),
             ]
         };
-        assert!(answer_opted_out(&exchange("question", "q")));
-        assert!(!answer_opted_out(&exchange("read", "q")));
-        assert!(!answer_opted_out(&exchange("question", "unrelated")));
+        let veto = |messages: &[Message]| user_text(messages).any(|(_, text)| opted_out(&text));
+        assert!(veto(&exchange("question", "q")));
+        assert!(!veto(&exchange("read", "q")));
+        assert!(!veto(&exchange("question", "unrelated")));
     }
 }

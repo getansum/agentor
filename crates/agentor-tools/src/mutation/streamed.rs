@@ -17,9 +17,15 @@ const BUFFER: usize = 64 * 1024;
 /// Exact disk-backed UTF-8 snapshot, bound to a workspace and target path.
 #[derive(Debug)]
 pub struct EditFile {
+    version: EditFileVersion,
+    bytes: File,
+}
+
+/// Identity of the complete observed bytes, independent of a cached copy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EditFileVersion {
     root: PathBuf,
     path: PathBuf,
-    bytes: File,
     digest: blake3::Hash,
 }
 
@@ -54,8 +60,7 @@ pub struct StreamEdit {
 }
 
 pub struct PlannedEdit {
-    target: PathBuf,
-    base_digest: blake3::Hash,
+    version: EditFileVersion,
     staged: NamedTempFile,
     versions: Option<(File, File)>,
 }
@@ -69,10 +74,12 @@ impl Workspace {
         let digest = capture_utf8(&mut source, &mut bytes)?;
         tracing::debug!(event = "edit_snapshot_captured", backend = "streamed", path = %path.display(), bytes = bytes.metadata().ok().map(|metadata| metadata.len()));
         Ok(EditFile {
-            root: self.root().to_owned(),
-            path,
+            version: EditFileVersion {
+                root: self.root().to_owned(),
+                path,
+                digest,
+            },
             bytes,
-            digest,
         })
     }
 
@@ -160,7 +167,7 @@ impl Workspace {
         let mut edits = Vec::with_capacity(changes.len());
         for (index, change) in changes.iter().enumerate() {
             let label = |label, side| {
-                HashlineRef::parse_snapshot(base.digest, label).ok_or_else(|| io::Error::new(
+                HashlineRef::parse_snapshot(base.version.digest, label).ok_or_else(|| io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!("invalid {side} label in edit {index}; copy labels from the specified snapshot"),
                 )).inspect_err(|_| tracing::warn!(event = "hashline_edit_rejected", backend = "streamed", replacement_index = index, side, reason = "invalid_label"))
@@ -225,10 +232,10 @@ impl Workspace {
         base: &mut EditFile,
     ) -> Result<(PathBuf, File), MutationError> {
         let _commit = commit_lock()?;
-        let relative = self.verify_edit_target(path, base)?;
+        let relative = self.verify_edit_target(path, &base.version)?;
         base.bytes.rewind()?;
         let before = base.bytes.try_clone()?;
-        fs::remove_file(&base.path)?;
+        fs::remove_file(&base.version.path)?;
         Ok((relative, before))
     }
 
@@ -240,12 +247,12 @@ impl Workspace {
         base: &mut EditFile,
     ) -> Result<(PathBuf, PathBuf, File), MutationError> {
         let _commit = commit_lock()?;
-        let source = self.verify_edit_target(path, base)?;
+        let source = self.verify_edit_target(path, &base.version)?;
         let target = self.checked_new_path(destination)?;
         let destination = self.relative(&target)?.to_owned();
         base.bytes.rewind()?;
         let version = base.bytes.try_clone()?;
-        super::rename::rename_noreplace(&base.path, &target)?;
+        super::rename::rename_noreplace(&base.version.path, &target)?;
         Ok((source, destination, version))
     }
 
@@ -257,12 +264,16 @@ impl Workspace {
         Ok(())
     }
 
-    fn verify_edit_target(&self, path: &Path, base: &EditFile) -> Result<PathBuf, MutationError> {
-        base.verify_path(self, path)?;
-        let relative = self.relative(&base.path)?.to_owned();
+    fn verify_edit_target(
+        &self,
+        path: &Path,
+        version: &EditFileVersion,
+    ) -> Result<PathBuf, MutationError> {
+        version.verify_path(self, path)?;
+        let relative = self.relative(&version.path)?.to_owned();
         check_target(self.root(), &relative).map_err(stale_target)?;
-        let (mut live, _) = open_regular(&base.path).map_err(stale_target)?;
-        if digest(&mut live)? != base.digest {
+        let (mut live, _) = open_regular(&version.path).map_err(stale_target)?;
+        if digest(&mut live)? != version.digest {
             return Err(MutationError::StaleRead);
         }
         self.check_before_write(&relative)?;
@@ -297,8 +308,8 @@ impl Workspace {
         base: &mut EditFile,
         mut edits: Vec<(Range<u64>, &str, usize)>,
     ) -> Result<PlannedEdit, MutationError> {
-        base.verify_path(self, path)?;
-        let target = &base.path;
+        base.version.verify_path(self, path)?;
+        let target = &base.version.path;
         let parent = target
             .parent()
             .ok_or_else(|| io::Error::other("expected a file parent"))?;
@@ -330,7 +341,7 @@ impl Workspace {
             io::copy(&mut base.bytes, &mut writer)?;
             writer.flush()?;
         }
-        let changed = digest(staged.as_file_mut())? != base.digest;
+        let changed = digest(staged.as_file_mut())? != base.version.digest;
         let versions = if changed {
             staged.as_file().sync_all()?;
             base.bytes.rewind()?;
@@ -344,8 +355,7 @@ impl Workspace {
         };
 
         Ok(PlannedEdit {
-            target: target.clone(),
-            base_digest: base.digest,
+            version: base.version.clone(),
             staged,
             versions,
         })
@@ -357,8 +367,8 @@ impl Workspace {
         path: &Path,
         base: &EditFile,
     ) -> Result<PathBuf, MutationError> {
-        self.verify_edit_target(path, base)?;
-        Ok(base.path.canonicalize()?)
+        self.verify_edit_target(path, &base.version)?;
+        Ok(base.version.path.canonicalize()?)
     }
 
     /// Publishes a staged plan, rechecking the actual file under the commit lock.
@@ -368,18 +378,51 @@ impl Workspace {
         base: &EditFile,
         plan: PlannedEdit,
     ) -> Result<StreamEdit, MutationError> {
-        if plan.target != base.path || plan.base_digest != base.digest {
+        if plan.version != base.version {
             return Err(MutationError::StaleRead);
         }
-        let PlannedEdit {
-            staged, versions, ..
-        } = plan;
         let _commit = commit_lock()?;
-        base.verify_path(self, path)?;
-        let target = &base.path;
+        self.publish_checked_plan(path, plan)
+    }
+
+    /// Check every plan under the commit lock before publishing any of them.
+    /// Per-file rechecks still detect outside writes racing with publication.
+    #[cfg(feature = "builtin")]
+    pub(crate) fn publish_planned_batch(
+        &self,
+        plans: Vec<(String, PlannedEdit)>,
+    ) -> Result<Vec<Result<StreamEdit, MutationError>>, MutationError> {
+        let _commit = commit_lock()?;
+        for (path, plan) in &plans {
+            self.verify_edit_target(Path::new(path), &plan.version)?;
+        }
+        let mut results = Vec::with_capacity(plans.len());
+        for (path, plan) in plans {
+            let result = self.publish_checked_plan(Path::new(&path), plan);
+            let failed = result.is_err();
+            results.push(result);
+            if failed {
+                break;
+            }
+        }
+        Ok(results)
+    }
+
+    fn publish_checked_plan(
+        &self,
+        path: &Path,
+        plan: PlannedEdit,
+    ) -> Result<StreamEdit, MutationError> {
+        let PlannedEdit {
+            version,
+            staged,
+            versions,
+        } = plan;
+        version.verify_path(self, path)?;
+        let target = &version.path;
         let relative = self.relative(target)?.to_owned();
         let (mut live, metadata) = open_regular(target).map_err(stale_target)?;
-        if digest(&mut live)? != base.digest {
+        if digest(&mut live)? != version.digest {
             tracing::warn!(event = "file_verification_failed", backend = "streamed", path = %relative.display(), reason = "content_changed");
             return Err(MutationError::StaleRead);
         }
@@ -400,15 +443,16 @@ impl Workspace {
 }
 
 impl EditFile {
-    pub(crate) fn same_version(&self, other: &Self) -> bool {
-        self.root == other.root && self.path == other.path && self.digest == other.digest
+    #[cfg(feature = "builtin")]
+    pub(crate) fn version(&self) -> &EditFileVersion {
+        &self.version
     }
 
     /// Loads the base only when conflict resolution needs an in-memory snapshot.
     pub fn load_for_merge(&mut self, max_bytes: usize) -> io::Result<FileSnapshot> {
         let bytes = self.bytes.metadata()?.len();
         if bytes > max_bytes as u64 {
-            tracing::warn!(event = "edit_merge_budget_exceeded", path = %self.path.display(), bytes, limit_bytes = max_bytes);
+            tracing::warn!(event = "edit_merge_budget_exceeded", path = %self.version.path.display(), bytes, limit_bytes = max_bytes);
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -420,20 +464,11 @@ impl EditFile {
         let mut text = String::new();
         self.bytes.read_to_string(&mut text)?;
         Ok(FileSnapshot {
-            root: self.root.clone(),
-            path: self.path.clone(),
+            root: self.version.root.clone(),
+            path: self.version.path.clone(),
             text,
             strict_snapshot_path: false,
         })
-    }
-
-    fn verify_path(&self, workspace: &Workspace, path: &Path) -> Result<(), MutationError> {
-        if self.root != workspace.root()
-            || workspace.mutation_path(path).map_err(stale_target)? != self.path
-        {
-            return Err(MutationError::StaleRead);
-        }
-        Ok(())
     }
 
     /// Reads a window with a text byte budget. `start_byte` is relative to the
@@ -506,7 +541,7 @@ impl EditFile {
             }
             shown.end += bytes.len() as u64;
             lines.push(EditViewLine {
-                label: HashlineRef::for_snapshot(self.digest, number),
+                label: HashlineRef::for_snapshot(self.version.digest, number),
                 text: String::from_utf8(bytes).map_err(io::Error::other)?,
                 truncated,
             });
@@ -522,6 +557,17 @@ impl EditFile {
             next_byte,
             shown,
         })
+    }
+}
+
+impl EditFileVersion {
+    fn verify_path(&self, workspace: &Workspace, path: &Path) -> Result<(), MutationError> {
+        if self.root != workspace.root()
+            || workspace.mutation_path(path).map_err(stale_target)? != self.path
+        {
+            return Err(MutationError::StaleRead);
+        }
+        Ok(())
     }
 }
 
@@ -694,6 +740,30 @@ mod tests {
             workspace.edit_file_exact(path, &mut base, &[change]),
             Err(MutationError::AmbiguousMatch { lines: [1, 2], .. })
         ));
+        Ok(())
+    }
+
+    #[cfg(feature = "builtin")]
+    #[test]
+    fn batch_rechecks_all_targets_after_staging_before_any_publication()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let workspace = Workspace::new(directory.path())?;
+        let mut plans = Vec::new();
+        for name in ["first.txt", "last.txt"] {
+            let path = Path::new(name);
+            fs::write(directory.path().join(path), "base\n")?;
+            let mut base = workspace.capture_edit_file(path)?;
+            let plan = workspace.plan_replace_edit_file(path, &mut base, "patch\n", 0..5)?;
+            plans.push((name.to_owned(), plan));
+        }
+        fs::write(directory.path().join("last.txt"), "user\n")?;
+        assert!(matches!(
+            workspace.publish_planned_batch(plans),
+            Err(MutationError::StaleRead)
+        ));
+        assert_eq!(fs::read(directory.path().join("first.txt"))?, b"base\n");
+        assert_eq!(fs::read(directory.path().join("last.txt"))?, b"user\n");
         Ok(())
     }
 }

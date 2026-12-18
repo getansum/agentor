@@ -1,6 +1,6 @@
 use std::fs;
 
-use agentor_storage::{FileHistoryError, HistoryPath, RecordedFileChange};
+use agentor_storage::{FileHistoryError, FileRevision, HistoryPath, RecordedFileChange};
 use agentor_workspace::{
     SnapshotCaptureError, SnapshotChange, SnapshotPath, SnapshotPlan, WorkspaceRoot,
 };
@@ -73,6 +73,32 @@ impl UndoPreview<'_> {
 }
 
 impl FileHistory {
+    /// Continue a bounded preview of a saved revision using a byte offset.
+    /// Validates membership and verifies the full hash before returning any bytes.
+    pub fn version_preview_page(
+        &self,
+        revision: &FileRevision,
+        offset: usize,
+    ) -> Result<(Vec<u8>, Option<usize>), VersionReadError> {
+        let side = "Preview";
+        let (recorded, _) = self
+            .journal
+            .contains_versions(
+                &self.workspace,
+                &revision.path,
+                &revision.version,
+                &revision.version,
+            )
+            .map_err(VersionReadError::Journal)?;
+        if !recorded {
+            return Err(VersionReadError::NotRecorded { side });
+        }
+        self.versions
+            .load_page(&revision.version, offset, MAX_VERSION_BYTES)
+            .map_err(|source| VersionReadError::Load { side, source })?
+            .ok_or(VersionReadError::Missing { side })
+    }
+
     /// Look up the newest recorded change for a path without reading its snapshots.
     pub fn undo_preview(
         &self,

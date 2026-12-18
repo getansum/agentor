@@ -455,11 +455,26 @@ impl Team {
         member: &AgentInstanceId,
         change_set: String,
     ) -> Result<(), TeamError> {
+        self.accept_checked_publication(coordinator, item, member, change_set, Vec::new())
+    }
+
+    /// Save the publication and its journal evidence in the same board update.
+    pub fn accept_checked_publication(
+        &self,
+        coordinator: &AgentInstanceId,
+        item: &WorkItemId,
+        member: &AgentInstanceId,
+        change_set: String,
+        check_ids: Vec<i64>,
+    ) -> Result<(), TeamError> {
         self.require_coordinator(coordinator)?;
         self.update(|state| {
-            state
-                .board
-                .accept(item, member, self.current_goal()?, Some(change_set))
+            state.board.accept(
+                item,
+                member,
+                self.current_goal()?,
+                Some((change_set, check_ids)),
+            )
         })
     }
 

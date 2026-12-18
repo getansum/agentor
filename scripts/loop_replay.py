@@ -73,7 +73,8 @@ context_window=128000
         # can start another replan cycle, but no pause until new lines run out.
         assert decisions[-2:] == ['replan', 'pause'], (decisions, result.stdout[-500:], result.stderr)
         assert len(server.calls) > 20 and decisions.count('pause') == 1
-        assert any(e.get('event') == 'duplicate_reads_collapsed' for e in events)
+        # These reads request editable snapshots; context projection must retain them.
+        assert any(e.get('event') == 'source_coverage' for e in events)
         db = sqlite3.connect(local / 'sessions.sqlite3')
         try:
             saved = json.loads(db.execute('SELECT payload FROM sessions').fetchone()[0])

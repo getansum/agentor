@@ -5,7 +5,7 @@ use agentor_storage::{FileRevision, HistoryPath, HistoryWorkspaceId};
 
 use super::{
     ChangeSetId, ChangeSetOrigin, FileChange, FileHistory, HistoryMutation, MAX_EDIT_BYTES,
-    Reversal, ReversalError, SnapshotCaptureError, SnapshotPath, Workspace,
+    Reversal, ReversalError, SnapshotPath, Workspace,
 };
 
 fn open_history(directory: &Path) -> Result<FileHistory, Box<dyn Error>> {
@@ -62,6 +62,63 @@ fn publish(
         source,
         &path,
     )
+}
+
+#[test]
+fn reverses_large_presence_transitions_with_exact_versions_and_permissions()
+-> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let workspace = Workspace::new(directory.path())?;
+    let mut history = open_history(directory.path())?;
+    let name = "large.txt";
+    let path = SnapshotPath::new(name)?;
+    let live = directory.path().join(name);
+    let content = "\"ю\n".repeat(300_000);
+    let saved = revision(&mut history, name, content.as_bytes())?;
+    let source = ChangeSetId::new("delete")?;
+    history.journal.record(
+        &source,
+        &history.workspace,
+        &[FileChange::Deleted {
+            before: saved.clone(),
+        }],
+    )?;
+    let (page, next) = history.version_preview_page(&saved, 0)?;
+    let next = next.ok_or("expected preview continuation")?;
+    let (rest, end) = history.version_preview_page(&saved, next)?;
+    assert!(end.is_none());
+    assert_eq!([page, rest].concat(), content.as_bytes());
+    let HistoryMutation::Applied(undo) =
+        publish(Reversal::Undo, "delete large.txt", &mut history, &workspace)?
+    else {
+        return Err("expected Undo result".into());
+    };
+    assert_eq!(fs::read_to_string(&live)?, content);
+    assert!(matches!(
+        publish(
+            Reversal::Redo,
+            &format!("{} {name}", undo.as_str()),
+            &mut history,
+            &workspace
+        ),
+        Err(ReversalError::PermissionDenied(_))
+    ));
+    let allow = PermissionPolicy::new(
+        PermissionMode::ReadWrite,
+        DeletionPolicy::Allow,
+        WorkspaceTrust::Trusted,
+    );
+    fs::write(&live, "manual edit")?;
+    assert!(
+        history
+            .reverse(Reversal::Redo, &workspace, allow, undo.clone(), &path)
+            .is_err()
+    );
+    assert_eq!(fs::read_to_string(&live)?, "manual edit");
+    fs::write(&live, &content)?;
+    history.reverse(Reversal::Redo, &workspace, allow, undo, &path)?;
+    assert!(!live.exists());
+    Ok(())
 }
 
 #[test]
@@ -372,7 +429,40 @@ fn redo_reports_journal_failure_after_writing() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn rejects_oversized_saved_or_live_contents_and_non_text() -> Result<(), Box<dyn Error>> {
+fn reverses_large_saved_versions_without_losing_later_edits() -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let workspace = Workspace::new(directory.path())?;
+    let mut history = open_history(directory.path())?;
+    let body = "\\\"ю\n".repeat(250_000);
+    let before = format!("old\n{body}tail\n");
+    let after = format!("new\n{body}tail\n");
+    let before = revision(&mut history, "large.txt", before.as_bytes())?;
+    let after = revision(&mut history, "large.txt", after.as_bytes())?;
+    history.journal.record(
+        &ChangeSetId::new("large")?,
+        &history.workspace,
+        &[FileChange::Modified { before, after }],
+    )?;
+    let live = directory.path().join("large.txt");
+    fs::write(&live, format!("new\n{body}manual\n"))?;
+    let HistoryMutation::Applied(undo) =
+        publish(Reversal::Undo, "large large.txt", &mut history, &workspace)?
+    else {
+        return Err("expected an Undo record".into());
+    };
+    assert_eq!(fs::read_to_string(&live)?, format!("old\n{body}manual\n"));
+    publish(
+        Reversal::Redo,
+        &format!("{} large.txt", undo.as_str()),
+        &mut history,
+        &workspace,
+    )?;
+    assert_eq!(fs::read_to_string(&live)?, format!("new\n{body}manual\n"));
+    Ok(())
+}
+
+#[test]
+fn rejects_non_text_and_preserves_unrelated_live_contents() -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
     let workspace = Workspace::new(directory.path())?;
     let mut history = open_history(directory.path())?;
@@ -396,7 +486,7 @@ fn rejects_oversized_saved_or_live_contents_and_non_text() -> Result<(), Box<dyn
     for argument in ["big-before file.txt", "big-after file.txt"] {
         assert!(matches!(
             prepare(argument, &history, &workspace),
-            Err(ReversalError::Version(_))
+            Err(ReversalError::MissingFile)
         ));
     }
     assert!(matches!(
@@ -407,12 +497,12 @@ fn rejects_oversized_saved_or_live_contents_and_non_text() -> Result<(), Box<dyn
         prepare("regular file.txt", &history, &workspace),
         Err(ReversalError::MissingFile)
     ));
-    fs::write(directory.path().join("file.txt"), huge)?;
+    let live = directory.path().join("file.txt");
+    fs::write(&live, &huge)?;
     assert!(matches!(
         prepare("regular file.txt", &history, &workspace),
-        Err(ReversalError::Capture(
-            SnapshotCaptureError::TooLarge { .. }
-        ))
+        Err(ReversalError::Conflict(..))
     ));
+    assert_eq!(fs::read(live)?, huge);
     Ok(())
 }

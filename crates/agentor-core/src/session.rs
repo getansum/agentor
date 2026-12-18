@@ -156,6 +156,13 @@ impl Session {
         &self.request.model
     }
 
+    /// Returns the configured context window, when known.
+    pub fn model_context_window(&self) -> Option<NonZeroU32> {
+        self.context_budget
+            .and_then(|budget| u32::try_from(budget.window).ok())
+            .and_then(NonZeroU32::new)
+    }
+
     /// Replace the tool catalog between turns, keeping the conversation and its limits.
     pub fn replace_tools(&mut self, tools: Vec<ToolDefinition>) -> Result<(), SessionError> {
         self.replace_tool_catalog(tools, Vec::new())

@@ -650,7 +650,8 @@ async fn read_only_hides_and_rejects_file_mutations() {
             "github_search_repos",
             "web_download",
             "question",
-            "session_goal"
+            "session_goal",
+            "diagnostic_output",
         ]
     );
     assert!(
@@ -784,6 +785,7 @@ async fn writable_modes_can_create_but_never_overwrite_with_write() {
             "process_input",
             "process_resize",
             "session_goal",
+            "diagnostic_output",
         ]);
         assert_eq!(names, expected);
         assert_eq!(

@@ -25,6 +25,64 @@ use crate::{
 const CRASH_TEST_DIRECTORY: &str = "AGENTOR_TEST_EXTERNAL_ACTION_CRASH_DIR";
 
 #[test]
+fn worker_questions_require_proven_successful_continuations() -> Result<(), Box<dyn Error>> {
+    use ExternalActionStatus::*;
+    use agentor_protocol::QuestionId;
+    let directory = tempfile::tempdir()?;
+    let journal = Journal::open(
+        directory.path().join("sessions.db"),
+        "owner",
+        WorkspaceRoot::new(directory.path())?,
+    )?;
+    let mut goal = journal.operation_scope();
+    goal.set_goal(GoalId(1), GoalRevision(1));
+    let initial = goal.begin_agent("editor", None)?;
+    let first = initial.id();
+    initial.finish_worker(NeedsInput, None, Some(QuestionId(7)))?;
+    goal.begin_agent("editor", None)?.finish(Completed)?;
+    let parent = goal.unanswered_worker("editor", QuestionId(7))?;
+    assert_eq!(parent.id, first);
+    goal.begin_agent_continuation(&parent, QuestionId(7))?
+        .finish(Cancelled)?;
+    let second = goal.begin_agent_continuation(&parent, QuestionId(7))?;
+    let second_id = second.id();
+    second.finish_worker(NeedsInput, None, Some(QuestionId(8)))?;
+    let mut reopened = journal.operation_scope();
+    reopened.set_goal(GoalId(2), GoalRevision(1));
+    reopened.begin_agent("editor", None)?.finish(Completed)?;
+    reopened.set_goal(GoalId(1), GoalRevision(2));
+    let open = reopened.unresolved_for_goal(GoalId(1))?;
+    assert_eq!(
+        open.iter().map(|attempt| attempt.id).collect::<Vec<_>>(),
+        [second_id]
+    );
+    assert!(reopened.unresolved_for_goal(GoalId(2))?.is_empty());
+    let parent = reopened.unanswered_worker("editor", QuestionId(8))?;
+    reopened
+        .begin_agent_continuation(&parent, QuestionId(8))?
+        .finish(Completed)?;
+    assert!(reopened.unresolved_for_goal(GoalId(1))?.is_empty());
+    let lost = reopened.begin_agent("editor", None)?.id();
+    let uncertain = reopened.begin_agent("editor", None)?;
+    let uncertain_id = uncertain.id();
+    uncertain.finish(EffectsUnconfirmed)?;
+    let legacy = reopened.begin_agent("legacy", None)?;
+    let legacy_id = legacy.id();
+    legacy.finish(NeedsInput)?;
+    reopened.begin_agent("editor", None)?.finish(Completed)?;
+    assert_eq!(
+        journal
+            .unresolved_attempts()?
+            .iter()
+            .map(|attempt| attempt.id)
+            .collect::<Vec<_>>(),
+        [lost, uncertain_id, legacy_id]
+    );
+    assert!(reopened.unanswered_worker("legacy", QuestionId(8)).is_err());
+    Ok(())
+}
+
+#[test]
 fn write_effect_fixture() -> std::io::Result<()> {
     if let Some(directory) = std::env::var_os(CRASH_TEST_DIRECTORY) {
         let file = PathBuf::from(directory).join("effect.txt");
@@ -259,5 +317,123 @@ async fn failure_to_record_intent_prevents_launch() -> Result<(), Box<dyn Error>
     ));
     assert!(!root.join("effect.txt").exists());
     assert!(!root.join("missing.db").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn retained_diagnostics_reopen_without_relaunch() -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let path = root.join("sessions.db");
+    let journal = Journal::open(path.clone(), "owner", WorkspaceRoot::new(root)?)?;
+    let workspace = Workspace::new(root)?;
+    let mut dispatcher = Dispatcher::new(&workspace, policy());
+    dispatcher.attach_permissions(PermissionRequests::default());
+    let scope = journal.operation_scope();
+    dispatcher.set_external_actions(Some(scope.clone()));
+    let script = if cfg!(windows) {
+        "Add-Content effect.txt 'run'; [Console]::Write('A' * 70000); [Console]::Write('MIDDLE ERROR'); [Console]::Write('Z' * 70000); [Console]::Error.Write('stderr diagnostic'); exit 7"
+    } else {
+        "printf 'run\\n' >>effect.txt; printf '%070000d' 1; printf 'MIDDLE ERROR'; printf '%070000d' 2; printf 'stderr diagnostic' >&2; exit 7"
+    };
+    let ToolOutput::Data(outcome) = dispatcher
+        .invoke(&ToolCall {
+            id: "start".into(),
+            name: "shell".into(),
+            arguments: serde_json::from_value(json!({"script":script}))?,
+        })
+        .await?
+    else {
+        panic!("expected an outcome")
+    };
+    assert_eq!(outcome["exit_code"], 7);
+    assert_eq!(outcome["stdout"]["truncated"], true);
+    assert!(
+        !outcome["stdout"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("MIDDLE ERROR")
+    );
+    let attempt_id = outcome["diagnostics"]["attempt_id"].as_i64().unwrap();
+
+    let text = format!("{}💡{}", "Ж".repeat(32_767), "worker suffix".repeat(6000));
+    let mut worker = scope.begin_agent("reader", None)?;
+    let worker_id = worker.id();
+    let preview = crate::process::retain_worker_reply(&mut worker, &text);
+    assert_eq!(
+        preview.chars().count(),
+        crate::process::WORKER_PREVIEW_CHARS
+    );
+    worker.finish_result(ExternalActionStatus::Completed, Some(preview))?;
+    drop(dispatcher);
+    drop(journal);
+
+    let reopened = Journal::open(path.clone(), "owner", WorkspaceRoot::new(root)?)?;
+    let mut observer = Dispatcher::new(&workspace, crate::tools::read_only_policy());
+    observer.set_external_actions(Some(reopened.operation_scope()));
+    let query = |id, stream, cursor| ToolCall {
+        id: "read".into(),
+        name: "diagnostic_output".into(),
+        arguments: json!({"attempt_id": id, "stream":stream, "cursor":cursor})
+            .as_object()
+            .unwrap()
+            .clone(),
+    };
+    let ToolOutput::Data(first) = observer.invoke(&query(attempt_id, "stdout", 0)).await? else {
+        panic!("expected first page")
+    };
+    let ToolOutput::Data(second) = observer
+        .invoke(&query(
+            attempt_id,
+            "stdout",
+            first["next_cursor"].as_u64().unwrap(),
+        ))
+        .await?
+    else {
+        panic!("expected next page")
+    };
+    assert!(second["text"].as_str().unwrap().contains("MIDDLE ERROR"));
+    let ToolOutput::Data(stderr) = observer.invoke(&query(attempt_id, "stderr", 0)).await? else {
+        panic!("expected stderr")
+    };
+    assert_eq!(stderr["text"], "stderr diagnostic");
+
+    let mut reconstructed = String::new();
+    let mut cursor = 0;
+    loop {
+        let ToolOutput::Data(page) = observer.invoke(&query(worker_id, "reply", cursor)).await?
+        else {
+            panic!("expected worker page")
+        };
+        reconstructed.push_str(page["text"].as_str().unwrap());
+        match page["next_cursor"].as_u64() {
+            Some(next) => {
+                assert!(next > cursor);
+                cursor = next;
+            }
+            None => break,
+        }
+    }
+    assert_eq!(reconstructed, text);
+    let foreign = Journal::open(path, "other", WorkspaceRoot::new(root)?)?;
+    observer.set_external_actions(Some(foreign.operation_scope()));
+    assert!(
+        observer
+            .invoke(&query(attempt_id, "stdout", 0))
+            .await
+            .is_err()
+    );
+    assert!(
+        observer
+            .invoke(&query(worker_id, "reply", 0))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("effect.txt"))?
+            .lines()
+            .count(),
+        1
+    );
     Ok(())
 }

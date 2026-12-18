@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     error::Error,
     fs::File,
     io,
@@ -9,7 +9,7 @@ use std::{
 
 use crate::{
     DirectoryEntryKind, EditFile, MutationError, PlannedEdit, ReadOptions, ReadResult, Replacement,
-    StreamEdit, Workspace, WriteMode,
+    StreamEdit, Workspace, WriteMode, mutation::EditFileVersion,
 };
 use agentor_config::{EditConflictStrategy, EditFormat};
 use serde::Deserialize;
@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use super::{Editing, Tool, decode, hashline};
 
 const MERGE_BYTES: usize = 128 * 1024;
-const SNAPSHOTS_PER_TURN: usize = 8;
+const SNAPSHOT_CACHE_SIZE: usize = 8;
 const VIEW_BYTES: usize = 16 * 1024;
 const VIEW_LINES: usize = 200;
 
@@ -35,7 +35,7 @@ pub(super) fn read_definition(can_edit: bool, format: EditFormat) -> Value {
             EditFormat::Hashline => "lines with a label and exact text including any line ending",
         };
         definition["description"] = json!(format!(
-            "Read UTF-8 lines (1-based, inclusive) or list a directory (next_after → after). If editing, use for_edit:true on the first read for {contents} and a snapshot_id ({SNAPSHOTS_PER_TURN} recent snapshots per turn). Edit pages hold up to {VIEW_LINES} lines or {VIEW_BYTES} text bytes. Continue with next_line as start_line, or for a truncated first line keep start_line and pass next_byte as start_byte."
+            "Read UTF-8 lines (1-based, inclusive) or list a directory (next_after → after). If editing, use for_edit:true on the first read for {contents} and a snapshot_id for this turn. Edit pages hold up to {VIEW_LINES} lines or {VIEW_BYTES} text bytes. Continue with next_line as start_line, or for a truncated first line keep start_line and pass next_byte as start_byte."
         ));
         definition["parameters"]["properties"]["for_edit"] = json!({"type":"boolean"});
         definition["parameters"]["properties"]["start_byte"] = json!({"type":"integer","minimum":0,"description":"Zero-based UTF-8 byte offset in start_line; only with for_edit."});
@@ -87,7 +87,7 @@ pub(super) fn mutation_definitions(format: EditFormat) -> [Value; 3] {
         }),
         json!({"name":Tool::ApplyPatch.name(), "description":"Apply exact replacements to multiple existing UTF-8 files. Obtain a read-for-edit snapshot for every file. All files are checked before writing. A publication failure reports which paths were written.", "parameters":{
             "type":"object","required":["files"],"additionalProperties":false,
-            "properties":{"files":{"type":"array","minItems":1,"maxItems":SNAPSHOTS_PER_TURN,"items":{
+            "properties":{"files":{"type":"array","minItems":1,"items":{
                 "type":"object","required":["path","snapshot_id","changes"],"additionalProperties":false,
                 "properties":{"path":{"type":"string"},"snapshot_id":{"type":"string","pattern":"^[0-9a-f]{32}$"},
                     "changes":{"type":"array","minItems":1,"items":exact_change}}
@@ -183,8 +183,16 @@ struct Snapshot {
     shown: Range<u64>,
 }
 
+/// Keep the full base only while it is hot. Checked batches can reconstruct an
+/// evicted base only if the complete live version still matches this receipt.
+struct SnapshotReceipt {
+    path: String,
+    version: EditFileVersion,
+    shown: Range<u64>,
+}
+
 #[derive(Default)]
-pub(super) struct Snapshots(VecDeque<Snapshot>);
+pub(super) struct Snapshots(VecDeque<Snapshot>, HashMap<String, SnapshotReceipt>);
 
 /// A confirmed filesystem operation and the versions available for history recording.
 pub struct FileMutation {
@@ -324,7 +332,7 @@ impl Snapshots {
             // Reuse only after comparing the complete freshly captured version.
             // Never widen the edit range or change an earlier continuation cursor.
             if let Some(index) = self.0.iter().position(|old| {
-                old.path == path && old.shown == page.shown && old.file.same_version(&file)
+                old.path == path && old.shown == page.shown && old.file.version() == file.version()
             }) {
                 let snapshot = self
                     .0
@@ -339,13 +347,21 @@ impl Snapshots {
                 let mut bytes = [0; 16];
                 getrandom::fill(&mut bytes).map_err(|error| io::Error::other(error.to_string()))?;
                 let id = format!("{:032x}", u128::from_be_bytes(bytes));
-                if self.0.len() == SNAPSHOTS_PER_TURN
+                if self.0.len() == SNAPSHOT_CACHE_SIZE
                     && let Some(evicted) = self.0.pop_front()
                 {
                     tracing::debug!(
                         event = "edit_snapshot_evicted",
                         path = evicted.path,
                         snapshot_ref = &evicted.id[..12]
+                    );
+                    self.1.insert(
+                        evicted.id,
+                        SnapshotReceipt {
+                            path: evicted.path,
+                            version: evicted.file.version().clone(),
+                            shown: evicted.shown,
+                        },
                     );
                 }
                 self.0.push_back(Snapshot {
@@ -624,17 +640,44 @@ pub(super) fn mkdir(workspace: &Workspace, args: Value) -> Result<Value, Box<dyn
     Ok(json!({"status":"created","path":args.path}))
 }
 
+fn snapshot_unavailable() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "snapshot unavailable for this path; use read with for_edit: true and retry",
+    )
+}
+
 impl Snapshots {
     fn snapshot_index(&self, path: &str, id: &str) -> io::Result<usize> {
         self.0
             .iter()
             .position(|snapshot| snapshot.id == id && snapshot.path == path)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "snapshot unavailable for this path; use read with for_edit: true and retry",
-                )
-            })
+            .ok_or_else(snapshot_unavailable)
+    }
+
+    fn plan_from_snapshot(
+        &mut self,
+        workspace: &Workspace,
+        path: &str,
+        id: &str,
+        plan: impl FnOnce(&mut EditFile, Range<u64>) -> Result<PlannedEdit, MutationError>,
+    ) -> Result<(PathBuf, PlannedEdit), Box<dyn Error>> {
+        let target = Path::new(path);
+        let mut cold_file;
+        let (file, shown) = if let Ok(index) = self.snapshot_index(path, id) {
+            let snapshot = &mut self.0[index];
+            (&mut snapshot.file, snapshot.shown.clone())
+        } else if let Some(receipt) = self.1.get(id).filter(|receipt| receipt.path == path) {
+            cold_file = workspace.capture_edit_file(target)?;
+            if cold_file.version() != &receipt.version {
+                return Err(MutationError::StaleRead.into());
+            }
+            (&mut cold_file, receipt.shown.clone())
+        } else {
+            return Err(snapshot_unavailable().into());
+        };
+        let canonical = workspace.preflight_patch_target(target, file)?;
+        Ok((canonical, plan(file, shown)?))
     }
 
     pub(super) fn apply_patch(
@@ -643,10 +686,10 @@ impl Snapshots {
         args: Value,
     ) -> Result<(Vec<FileMutation>, Value), Box<dyn Error>> {
         let args: PatchArgs = decode(args)?;
-        if args.files.is_empty() || args.files.len() > SNAPSHOTS_PER_TURN {
+        if args.files.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "patch must contain 1 to 8 files",
+                "patch must contain at least one file",
             )
             .into());
         }
@@ -661,15 +704,6 @@ impl Snapshots {
                 .into());
             }
             let path = Path::new(&file.path);
-            let index = self.snapshot_index(&file.path, &file.snapshot_id)?;
-            let snapshot = &mut self.0[index];
-            if !targets.insert(workspace.preflight_patch_target(path, &snapshot.file)?) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "patch repeats the same target",
-                )
-                .into());
-            }
             let changes = file
                 .changes
                 .iter()
@@ -678,13 +712,20 @@ impl Snapshots {
                     new: &change.new,
                 })
                 .collect::<Vec<_>>();
-            let plan = workspace.plan_exact_edit(
-                path,
-                &mut snapshot.file,
-                &changes,
-                snapshot.shown.clone(),
+            let (target, plan) = self.plan_from_snapshot(
+                workspace,
+                &file.path,
+                &file.snapshot_id,
+                |base, shown| workspace.plan_exact_edit(path, base, &changes, shown),
             )?;
-            plans.push((file.path.clone(), index, plan));
+            if !targets.insert(target) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "patch repeats the same target",
+                )
+                .into());
+            }
+            plans.push((file.path.clone(), plan));
         }
         self.publish_batch(workspace, plans)
     }
@@ -695,18 +736,17 @@ impl Snapshots {
         edits: Vec<super::lsp::FileEdits>,
         bases: Vec<(String, String)>,
     ) -> Result<(Vec<FileMutation>, Value), Box<dyn Error>> {
-        if edits.is_empty() || edits.len() > SNAPSHOTS_PER_TURN || edits.len() != bases.len() {
+        if edits.is_empty() || edits.len() != bases.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "provide one complete snapshot for every affected file (1–8)",
+                "provide one complete snapshot for every affected file",
             )
             .into());
         }
-        let mut snapshots = std::collections::HashMap::new();
+        let mut snapshots = HashMap::new();
         for (path, id) in bases {
-            let index = self.snapshot_index(&path, &id)?;
-            let target = workspace.preflight_patch_target(Path::new(&path), &self.0[index].file)?;
-            if snapshots.insert(target, (path, index)).is_some() {
+            let target = workspace.resolve_file(Path::new(&path))?;
+            if snapshots.insert(target, (path, id)).is_some() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "duplicate rename snapshot target",
@@ -717,22 +757,18 @@ impl Snapshots {
         let mut plans = Vec::with_capacity(edits.len());
         for edit in edits {
             let target = workspace.resolve_file(&edit.path)?;
-            let (path, index) = snapshots.remove(&target).ok_or_else(|| {
+            let (path, id) = snapshots.remove(&target).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!("missing snapshot for rename target {target:?}"),
                 )
             })?;
-            let snapshot = &mut self.0[index];
-            let base = snapshot.file.load_for_merge(super::lsp::MAX_SOURCE)?;
-            let after = edit.apply(base.text())?;
-            let plan = workspace.plan_replace_edit_file(
-                Path::new(&path),
-                &mut snapshot.file,
-                &after,
-                snapshot.shown.clone(),
-            )?;
-            plans.push((path, index, plan));
+            let (_, plan) = self.plan_from_snapshot(workspace, &path, &id, |file, shown| {
+                let base = file.load_for_merge(super::lsp::MAX_SOURCE)?;
+                let after = edit.apply(base.text())?;
+                workspace.plan_replace_edit_file(Path::new(&path), file, &after, shown)
+            })?;
+            plans.push((path, plan));
         }
         self.publish_batch(workspace, plans)
     }
@@ -740,18 +776,20 @@ impl Snapshots {
     fn publish_batch(
         &mut self,
         workspace: &Workspace,
-        plans: Vec<(String, usize, PlannedEdit)>,
+        plans: Vec<(String, PlannedEdit)>,
     ) -> Result<(Vec<FileMutation>, Value), Box<dyn Error>> {
-        for (path, index, _) in &plans {
-            workspace.preflight_patch_target(Path::new(path), &self.0[*index].file)?;
-        }
+        let mut files = plans
+            .iter()
+            .map(|(path, _)| path.clone())
+            .collect::<Vec<_>>()
+            .into_iter();
+        let results = workspace.publish_planned_batch(plans)?;
         let mut confirmed = Vec::new();
         let mut written = Vec::new();
         let mut unchanged = Vec::new();
-        let mut files = plans.into_iter();
         let mut failure = None;
-        for (file, index, plan) in files.by_ref() {
-            match workspace.publish_planned_edit(Path::new(&file), &self.0[index].file, plan) {
+        for (file, result) in files.by_ref().zip(results) {
+            match result {
                 Ok(edit) => {
                     if edit.versions.is_some() {
                         written.push(file.clone());
@@ -771,14 +809,15 @@ impl Snapshots {
                 }
             }
         }
-        self.0.retain(|snapshot| {
-            !confirmed
-                .iter()
-                .any(|file| file.requested_path == snapshot.path)
-        });
+        let confirmed_paths: HashSet<_> =
+            confirmed.iter().map(|file| &file.requested_path).collect();
+        self.0
+            .retain(|snapshot| !confirmed_paths.contains(&snapshot.path));
+        self.1
+            .retain(|_, receipt| !confirmed_paths.contains(&receipt.path));
         let status = if let Some((failed, error)) = failure {
             json!({"status":"publication_failed","written":written,"unchanged":unchanged,"failed":failed,
-                "remaining":files.map(|(path, _, _)| path).collect::<Vec<_>>(),"error":error.to_string()})
+                "remaining":files.collect::<Vec<_>>(),"error":error.to_string()})
         } else {
             json!({"status":"applied","written":written,"unchanged":unchanged})
         };

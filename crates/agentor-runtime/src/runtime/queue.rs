@@ -135,12 +135,16 @@ impl SessionHandle {
     /// Submit a detached command. Commands behind another turn are validated
     /// against its resulting state when they reach the head of the queue.
     pub fn submit(&self, command: SessionCommand) -> Result<RunningTurn, RuntimeError> {
-        self.enqueue(command, true, CancelRecovery::KeepCheckpoint, |_| Ok(()))
+        self.enqueue(command, true, CancelRecovery::KeepCheckpoint, None, |_| {
+            Ok(())
+        })
     }
 
     /// Start immediately, returning `RuntimeError::Busy` instead of queuing.
     pub fn try_submit(&self, command: SessionCommand) -> Result<RunningTurn, RuntimeError> {
-        self.enqueue(command, false, CancelRecovery::KeepCheckpoint, |_| Ok(()))
+        self.enqueue(command, false, CancelRecovery::KeepCheckpoint, None, |_| {
+            Ok(())
+        })
     }
 
     /// Start immediately with a progress sink owned by the worker. Cancelling
@@ -152,7 +156,45 @@ impl SessionHandle {
         + Send
         + 'static,
     ) -> Result<RunningTurn, RuntimeError> {
-        self.enqueue(command, false, CancelRecovery::Abort, progress)
+        self.enqueue(command, false, CancelRecovery::Abort, None, progress)
+    }
+
+    /// Submit a claimed follow-up. On rejection it returns to the paused queue.
+    pub fn try_submit_pending(&self, id: u64) -> Result<RunningTurn, RuntimeError> {
+        self.submit_handoff(id, CancelRecovery::KeepCheckpoint, |_| Ok(()))
+    }
+
+    pub fn try_submit_pending_with_progress(
+        &self,
+        id: u64,
+        progress: impl for<'a> FnMut(Progress<'a>) -> io::Result<()> + Send + 'static,
+    ) -> Result<RunningTurn, RuntimeError> {
+        self.submit_handoff(id, CancelRecovery::Abort, progress)
+    }
+
+    fn submit_handoff(
+        &self,
+        id: u64,
+        cancellation: CancelRecovery,
+        progress: impl for<'a> FnMut(Progress<'a>) -> io::Result<()> + Send + 'static,
+    ) -> Result<RunningTurn, RuntimeError> {
+        let queue = self.pending_input();
+        let message = queue
+            .begin_submission(id)
+            .map_err(|error| RuntimeError::Persistence(error.to_string()))?;
+        let result = self.enqueue(
+            SessionCommand::Send(message),
+            false,
+            cancellation,
+            Some(id),
+            progress,
+        );
+        if result.is_err() {
+            queue
+                .release(id)
+                .map_err(|error| RuntimeError::Persistence(error.to_string()))?;
+        }
+        result
     }
 
     /// Request cancellation without a receipt. Returns false for unknown or finished IDs.
@@ -233,6 +275,7 @@ impl SessionHandle {
         command: SessionCommand,
         queue_if_busy: bool,
         cancellation: CancelRecovery,
+        handoff: Option<u64>,
         progress: impl for<'a> FnMut(agentor_protocol::Progress<'a>) -> std::io::Result<()>
         + Send
         + 'static,
@@ -244,9 +287,11 @@ impl SessionHandle {
         let (key, task) = self.register_turn_task()?;
         let task_handle = task.handle().clone();
         let queue = self.inner.queue.clone();
+        let pending = handoff.map(|_| self.pending_input().clone());
         let worker = executor.spawn(
             async move {
                 let result = {
+                    let mut entered_runtime = false;
                     let execution = async {
                         let mut slot = receiver.await.map_err(|_| RuntimeError::Cancelled)?;
                         let attempt = slot.attempt.take();
@@ -265,6 +310,7 @@ impl SessionHandle {
                             view.publish(SessionEventKind::Failed, |_| {});
                             return Err(error);
                         }
+                        entered_runtime = true;
                         let mut turn = ScopedTurn {
                             state,
                             view: &view,
@@ -277,7 +323,7 @@ impl SessionHandle {
                                 &view,
                                 &token,
                                 cancellation,
-                                attempt.as_ref().map(ExternalActionAttempt::id),
+                                (attempt.as_ref().map(ExternalActionAttempt::id), handoff),
                                 progress,
                             )
                             .await;
@@ -299,13 +345,23 @@ impl SessionHandle {
                         }
                         result
                     };
-                    tokio::pin!(execution);
-                    tokio::select! {
-                        result = &mut execution => result,
-                        () = task_handle.cancellation_requested() => {
-                            queue.cancel(id, &view);
-                            execution.await
+                    let result = {
+                        tokio::pin!(execution);
+                        tokio::select! {
+                            result = &mut execution => result,
+                            () = task_handle.cancellation_requested() => {
+                                queue.cancel(id, &view);
+                                execution.await
+                            }
                         }
+                    };
+                    if !entered_runtime && let Some((pending, id)) = pending.zip(handoff) {
+                        pending
+                            .release(id)
+                            .map_err(|err| RuntimeError::Persistence(err.to_string()))
+                            .and(result)
+                    } else {
+                        result
                     }
                 };
                 task.finish(match &result {

@@ -22,6 +22,9 @@ CREATE TABLE version_chunks (
 ) STRICT, WITHOUT ROWID;";
 const CHUNK_BYTES: usize = 64 * 1024;
 
+/// Page bytes and the next byte offset, if more data remains.
+pub type VersionPage = (Vec<u8>, Option<usize>);
+
 /// Синхронное хранилище байтов версий с одним SQLite-соединением.
 ///
 /// SQLite ждёт освобождения блокировки до пяти секунд. Одна база дедуплицирует
@@ -144,7 +147,49 @@ impl FileVersionStore {
                 max_bytes,
             });
         }
-        self.load_streamed(version, size_bytes).map(Some)
+        let mut bytes = Vec::new();
+        self.copy_chunks(version, size_bytes, &mut bytes)?;
+        Ok(Some(bytes))
+    }
+
+    /// Stream a version to a sink, checking its digest and chunk layout. The
+    /// sink must not publish these bytes unless this call returns success.
+    pub fn copy_verified(
+        &self,
+        version: &FileVersionId,
+        sink: &mut impl io::Write,
+    ) -> Result<Option<usize>, FileVersionError> {
+        let Some(size) = self.streamed_size(version)? else {
+            return Ok(None);
+        };
+        self.copy_chunks(version, size, sink)?;
+        Ok(Some(size))
+    }
+
+    /// Read only one byte page while verifying the entire version. Offsets are
+    /// byte offsets, so a page may split a UTF-8 code point.
+    pub fn load_page(
+        &self,
+        version: &FileVersionId,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Option<VersionPage>, FileVersionError> {
+        let Some(size) = self.streamed_size(version)? else {
+            return Ok(None);
+        };
+        let end = offset.saturating_add(limit).min(size);
+        let mut position = 0usize;
+        let mut bytes = Vec::new();
+        self.visit_chunks(version, size, |chunk| {
+            let start = offset.saturating_sub(position);
+            let finish = end.saturating_sub(position).min(chunk.len());
+            if start < finish {
+                bytes.extend_from_slice(&chunk[start..finish]);
+            }
+            position += chunk.len();
+            Ok(())
+        })?;
+        Ok(Some((bytes, (end < size && end > offset).then_some(end))))
     }
 
     fn streamed_size(&self, version: &FileVersionId) -> Result<Option<usize>, FileVersionError> {
@@ -162,32 +207,48 @@ impl FileVersionStore {
             .optional()?)
     }
 
-    fn load_streamed(
+    fn copy_chunks(
         &self,
         version: &FileVersionId,
         size: usize,
-    ) -> Result<Vec<u8>, FileVersionError> {
-        let mut statement = self
-            .connection
-            .prepare("SELECT bytes FROM version_chunks WHERE id = ?1 ORDER BY position")?;
+        sink: &mut impl io::Write,
+    ) -> Result<(), FileVersionError> {
+        self.visit_chunks(version, size, |chunk| sink.write_all(chunk))
+    }
+
+    fn visit_chunks(
+        &self,
+        version: &FileVersionId,
+        size: usize,
+        mut visit: impl FnMut(&[u8]) -> io::Result<()>,
+    ) -> Result<(), FileVersionError> {
+        let mut statement = self.connection.prepare(
+            "SELECT position, bytes FROM version_chunks WHERE id = ?1 ORDER BY position",
+        )?;
         let mut rows = statement.query([version.as_str()])?;
-        let mut bytes = Vec::new();
+        let mut count = 0usize;
+        let mut hash = blake3::Hasher::new();
         while let Some(row) = rows.next()? {
-            let chunk = row.get_ref(0)?.as_blob().map_err(rusqlite::Error::from)?;
-            if chunk.len() != CHUNK_BYTES.min(size.saturating_sub(bytes.len())) || chunk.is_empty()
+            let position: i64 = row.get(0)?;
+            let chunk = row.get_ref(1)?.as_blob().map_err(rusqlite::Error::from)?;
+            if usize::try_from(position).ok() != Some(count / CHUNK_BYTES)
+                || chunk.len() != CHUNK_BYTES.min(size.saturating_sub(count))
+                || chunk.is_empty()
             {
                 return Err(FileVersionError::ContentMismatch {
                     version: version.clone(),
                 });
             }
-            bytes.extend_from_slice(chunk);
+            count += chunk.len();
+            hash.update(chunk);
+            visit(chunk)?;
         }
-        if bytes.len() != size || blake3::hash(&bytes).to_hex().as_str() != version.as_str() {
+        if count != size || hash.finalize().to_hex().as_str() != version.as_str() {
             return Err(FileVersionError::ContentMismatch {
                 version: version.clone(),
             });
         }
-        Ok(bytes)
+        Ok(())
     }
 }
 

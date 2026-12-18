@@ -100,6 +100,16 @@ fn database_path(local: &Path, name: &str) -> io::Result<PathBuf> {
     Ok(local.join(format!("{name}.sqlite3")))
 }
 
+pub(crate) fn open_versions(root: &WorkspaceRoot) -> Result<agentor_storage::FileVersionStore> {
+    let project = root.as_path().join(".agentor");
+    check_directory(&project)?;
+    let local = project.join("local");
+    check_directory(&local)?;
+    Ok(agentor_storage::FileVersionStore::open(database_path(
+        &local, "versions",
+    )?)?)
+}
+
 pub(crate) fn recorded_publication(
     root: &WorkspaceRoot,
     change_set: &agentor_storage::ChangeSetId,

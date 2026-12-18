@@ -23,6 +23,7 @@ pub use restore::RestoreError;
 pub use reversal::{Reversal, ReversalError};
 pub use undo_preview::{LiveCheck, MAX_DETAIL_BYTES, SavedVersions, UndoPreview, check_live};
 
+#[cfg(test)]
 pub(crate) const MAX_EDIT_BYTES: usize = 128 * 1024;
 pub(crate) const MAX_VERSION_BYTES: usize = 1024 * 1024;
 

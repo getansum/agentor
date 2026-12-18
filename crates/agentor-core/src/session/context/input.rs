@@ -4,6 +4,8 @@ use std::borrow::Cow;
 use agentor_model::{Message, ModelRequest};
 use serde::Serialize;
 
+mod reads;
+
 pub(super) struct Counter(Option<&'static tiktoken_rs::CoreBPE>);
 
 impl Counter {
@@ -40,55 +42,29 @@ impl Counter {
         available: u64,
     ) -> serde_json::Result<(Cow<'a, [Message]>, u64)> {
         let base = self.count(envelope)?;
-        let mut cost = base.saturating_add(self.count(current)?);
         // Leave headroom for further tool rounds. Keep the request prefix stable
         // between reductions rather than rewriting it for each small addition.
         let target = available / 2;
         let mut projected = Cow::Borrowed(current);
         let active = super::last_turn_start(current);
         let latest = recent_batches(current, active, 1);
-        // Only the latest identical observation needs its full payload. Preserve
-        // tool pairing, fresh edit handles, and the complete durable transcript.
-        let mut seen = std::collections::HashSet::new();
-        let mut duplicates = Vec::new();
-        let mut calls = &[][..];
-        for (index, message) in current.iter().enumerate().skip(active) {
-            match message {
-                Message::Assistant(a) => calls = &a.tool_calls,
-                Message::Tool(t) if t.content.len() > 512 => {
-                    if let Some(c) = calls.iter().find(|c| {
-                        c.id == t.tool_call_id && matches!(c.name.as_str(), "read" | "read_batch")
-                    }) {
-                        duplicates.push((
-                            index,
-                            c.name.as_str(),
-                            serde_json::to_string(&c.arguments)?,
-                            &t.content,
-                        ));
-                    }
-                }
-                _ => (),
-            }
-        }
-        let mut omitted = 0;
-        for (index, name, args, content) in duplicates.into_iter().rev() {
-            if !seen.insert((name, args, content))
-                && index < latest
-                && let Message::Tool(t) = &mut projected.to_mut()[index]
-            {
-                t.content = r#"{"output_omitted":true,"duplicate_of_later_read":true}"#.into();
-                omitted += 1;
-            }
-        }
-        if omitted > 0 {
-            let old = cost;
-            cost = base.saturating_add(self.count(projected.as_ref())?);
+        let started = std::time::Instant::now();
+        let reads = reads::project(current, latest);
+        if reads.examined_lines != 0 {
             tracing::debug!(
-                event = "duplicate_reads_collapsed",
-                omitted,
-                saved_tokens = old.saturating_sub(cost)
+                event = "read_projection",
+                examined_lines = reads.examined_lines,
+                omitted_lines = reads.omitted_lines,
+                saved_json_bytes = reads.removed_bytes,
+                elapsed_us = started.elapsed().as_micros() as u64,
             );
         }
+        for (index, replacement) in reads.replacements {
+            if let Message::Tool(tool) = &mut projected.to_mut()[index] {
+                tool.content = replacement;
+            }
+        }
+        let mut cost = base.saturating_add(self.count(projected.as_ref())?);
         if cost <= available - available / 3 || base >= available {
             return Ok((projected, cost));
         }
@@ -132,6 +108,10 @@ impl Counter {
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
                 for key in [
                     "path",
+                    "snapshot_id",
+                    "next_line",
+                    "next_byte",
+                    "unchanged",
                     "success",
                     "exit_code",
                     "id",

@@ -23,6 +23,7 @@ pub enum ExternalActionKind {
     WorkflowRun,
     WorkflowStep,
     WorkItemPublication,
+    WorkerReconciled,
     QueuedTurn,
 }
 
@@ -102,6 +103,9 @@ pub struct ExternalAction {
     /// Saved question being continued, when recorded by this version.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub question_id: Option<agentor_protocol::QuestionId>,
+    /// Question opened by this attempt, distinct from the question it answered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opened_question_id: Option<agentor_protocol::QuestionId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -113,8 +117,10 @@ pub struct ExternalAction {
     pub status: ExternalActionStatus,
     #[serde(skip)]
     pub(crate) agent_reply: Option<String>,
-    #[serde(skip)]
-    pub(crate) checked_publications: std::collections::BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) project_check: Option<crate::coordination::ProjectCheck>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) check_error: Option<String>,
 }
 
 /// Identity of an attempted worktree publication and its proposed Undo group.
@@ -130,6 +136,10 @@ pub enum ExternalActionError {
         "continuation blocked by journal attempt #{0}; inspect session actions before starting a new dialogue"
     )]
     ContinuationBlocked(i64),
+    #[error(
+        "cannot reconcile saved worker question with the owner journal; inspect the worker checkpoint and session actions"
+    )]
+    WorkerQuestionMismatch,
     #[error("could not record external action intent; command was not launched")]
     IntentStorage(#[source] StorageError),
     #[error("could not encode external action intent; command was not launched")]
@@ -146,8 +156,8 @@ pub enum ExternalActionError {
 
 #[derive(Serialize, Deserialize)]
 struct Intent {
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    checked_publications: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project_check: Option<crate::coordination::ProjectCheck>,
     kind: ExternalActionKind,
     execution: ExternalActionExecution,
     executor: Option<String>,
@@ -168,6 +178,7 @@ struct Intent {
 pub(crate) struct ExternalActions {
     database: PathBuf,
     workspace: PathBuf,
+    root: WorkspaceRoot,
     session_id: SessionId,
     executor: Option<String>,
     command_id: Option<u64>,
@@ -252,6 +263,10 @@ impl ExternalActions {
         self
     }
 
+    pub(crate) fn workspace_root(&self) -> &WorkspaceRoot {
+        &self.root
+    }
+
     pub(crate) fn goal_reference(&self) -> Option<(GoalId, GoalRevision)> {
         self.goal
     }
@@ -270,6 +285,126 @@ impl ExternalActions {
 
     pub(crate) fn actions(&self) -> Result<Vec<ExternalAction>, SessionReadError> {
         Journal::read_actions(&self.database, &self.session_id, &self.workspace)
+    }
+
+    pub(crate) fn unresolved_for_goal(
+        &self,
+        goal: GoalId,
+    ) -> Result<Vec<ExternalAction>, SessionReadError> {
+        Ok(unresolved(self.actions()?)
+            .into_iter()
+            .filter(|action| {
+                action.goal.is_some_and(|(id, _)| id == goal)
+                    && (action.status == ExternalActionStatus::EffectsUnconfirmed
+                        || matches!(
+                            action.kind,
+                            ExternalActionKind::Exec
+                                | ExternalActionKind::Shell
+                                | ExternalActionKind::AgentTurn
+                                | ExternalActionKind::WorkItemPublication
+                                | ExternalActionKind::WorkflowCheck
+                                | ExternalActionKind::WorkflowRun
+                                | ExternalActionKind::WorkflowStep
+                        ))
+            })
+            .collect())
+    }
+
+    pub(crate) fn unresolved_workers(
+        &self,
+        agent: &str,
+        goal: Option<(GoalId, GoalRevision)>,
+    ) -> Result<Vec<ExternalAction>, SessionReadError> {
+        Ok(unresolved(self.actions()?)
+            .into_iter()
+            .filter(|action| {
+                action.kind == ExternalActionKind::AgentTurn
+                    && action.executor.as_deref() == Some(agent)
+                    && action.goal == goal
+            })
+            .collect())
+    }
+
+    pub(crate) fn unanswered_worker(
+        &self,
+        agent: &str,
+        question: agentor_protocol::QuestionId,
+    ) -> Result<ExternalAction, ExternalActionError> {
+        let actions = self
+            .actions()
+            .map_err(|_| ExternalActionError::WorkerQuestionMismatch)?;
+        let actions = unresolved(actions);
+        let mut matches = actions.iter().filter(|action| {
+            action.kind == ExternalActionKind::AgentTurn
+                && action.executor.as_deref() == Some(agent)
+        });
+        if let Some(action) = matches.clone().find(|action| {
+            matches!(
+                action.status,
+                ExternalActionStatus::OutcomeUnknown | ExternalActionStatus::EffectsUnconfirmed
+            )
+        }) {
+            return Err(ExternalActionError::ContinuationBlocked(action.id));
+        }
+        matches
+            .find(|action| {
+                action.status == ExternalActionStatus::NeedsInput
+                    && action.opened_question_id == Some(question)
+            })
+            .cloned()
+            .ok_or(ExternalActionError::WorkerQuestionMismatch)
+    }
+
+    pub(crate) fn begin_agent_continuation(
+        &self,
+        parent: &ExternalAction,
+        question: agentor_protocol::QuestionId,
+    ) -> Result<ExternalActionAttempt, ExternalActionError> {
+        let mut intent = self.intent(
+            ExternalActionKind::AgentTurn,
+            CommandExecution::Background,
+            None,
+        );
+        intent.executor = parent.executor.clone();
+        intent.goal = parent.goal;
+        intent.parent_id = Some(parent.id);
+        intent.question_id = Some(question);
+        self.record_intent(&intent)
+    }
+
+    pub(crate) fn reconcile_worker_question(
+        &self,
+        parent: &ExternalAction,
+    ) -> Result<(), ExternalActionError> {
+        let mut intent = self.intent(
+            ExternalActionKind::WorkerReconciled,
+            CommandExecution::Foreground,
+            None,
+        );
+        intent.executor = parent.executor.clone();
+        intent.goal = parent.goal;
+        intent.parent_id = Some(parent.id);
+        intent.question_id = parent.opened_question_id;
+        self.record_intent(&intent)?
+            .finish(ExternalActionStatus::Completed)
+    }
+
+    pub(crate) fn diagnostic_page(
+        &self,
+        attempt: i64,
+        stream: &str,
+        cursor: u64,
+        limit: usize,
+    ) -> Result<Option<(Vec<u8>, u64, bool)>, StorageError> {
+        SessionStore::diagnostic_page(
+            &self.database,
+            &self.session_id,
+            self.workspace.as_os_str().as_encoded_bytes(),
+            attempt,
+            stream,
+            cursor,
+            limit,
+        )
     }
 
     pub(crate) fn latest_agent(
@@ -306,6 +441,7 @@ impl ExternalActions {
         Self {
             database: database.to_owned(),
             workspace: binding(database, workspace).to_owned(),
+            root: workspace.clone(),
             session_id: session_id.clone(),
             executor: executor.map(str::to_owned),
             command_id: command_id.map(|id| id.0),
@@ -388,7 +524,7 @@ impl ExternalActions {
             )
         })?;
         self.parent_id = Some(pending.id());
-        Ok(ExternalActionAttempt(pending))
+        Ok(ExternalActionAttempt(pending, None))
     }
 
     pub(crate) fn queued_under(&mut self, admission: Option<i64>) {
@@ -409,11 +545,19 @@ impl ExternalActions {
         kind: ExternalActionKind,
         execution: CommandExecution,
         tool_call_id: Option<String>,
-        checked_publications: std::collections::BTreeMap<String, String>,
+        project_check: Option<crate::coordination::ProjectCheck>,
     ) -> Result<ExternalActionAttempt, ExternalActionError> {
         let mut intent = self.intent(kind, execution, tool_call_id);
-        intent.checked_publications = checked_publications;
-        let intent = serde_json::to_vec(&intent).map_err(ExternalActionError::IntentEncoding)?;
+        intent.project_check = project_check;
+        self.record_intent(&intent)
+    }
+
+    fn record_intent(&self, intent: &Intent) -> Result<ExternalActionAttempt, ExternalActionError> {
+        let validation = intent
+            .project_check
+            .clone()
+            .map(|check| (self.root.clone(), check));
+        let intent = serde_json::to_vec(intent).map_err(ExternalActionError::IntentEncoding)?;
         let pending = SessionStore::begin_external_action(
             &self.database,
             &self.session_id,
@@ -421,7 +565,7 @@ impl ExternalActions {
             &intent,
         )
         .map_err(ExternalActionError::IntentStorage)?;
-        Ok(ExternalActionAttempt(pending))
+        Ok(ExternalActionAttempt(pending, validation))
     }
 
     fn intent(
@@ -431,7 +575,7 @@ impl ExternalActions {
         tool_call_id: Option<String>,
     ) -> Intent {
         Intent {
-            checked_publications: Default::default(),
+            project_check: None,
             kind,
             execution: execution.into(),
             executor: self.executor.clone(),
@@ -452,11 +596,27 @@ struct RecordedOutcome {
     status: ExternalActionStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reply: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    opened_question_id: Option<agentor_protocol::QuestionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    check_error: Option<String>,
 }
 
-pub(crate) struct ExternalActionAttempt(PendingExternalAction);
+pub(crate) struct ExternalActionAttempt(
+    PendingExternalAction,
+    Option<(WorkspaceRoot, crate::coordination::ProjectCheck)>,
+);
 
 impl ExternalActionAttempt {
+    pub(crate) fn retain_diagnostic(
+        &mut self,
+        stream: &str,
+        complete: bool,
+        reader: impl std::io::Read,
+    ) -> Result<u64, StorageError> {
+        self.0.retain_diagnostic(stream, complete, reader)
+    }
+
     pub(crate) fn id(&self) -> i64 {
         self.0.id()
     }
@@ -477,20 +637,96 @@ impl ExternalActionAttempt {
         status: ExternalActionStatus,
         reply: Option<String>,
     ) -> Result<(), ExternalActionError> {
-        let outcome = serde_json::to_vec(&RecordedOutcome { status, reply })
-            .map_err(ExternalActionError::OutcomeEncoding)?;
+        self.finish_worker(status, reply, None)
+    }
+
+    pub(crate) fn finish_worker(
+        self,
+        status: ExternalActionStatus,
+        reply: Option<String>,
+        opened_question_id: Option<agentor_protocol::QuestionId>,
+    ) -> Result<(), ExternalActionError> {
+        let check_error = self.1.and_then(|(root, check)| {
+            check
+                .validate_inputs(&root)
+                .err()
+                .map(|error| error.to_string())
+        });
+        let outcome = serde_json::to_vec(&RecordedOutcome {
+            status,
+            reply,
+            check_error,
+            opened_question_id,
+        })
+        .map_err(ExternalActionError::OutcomeEncoding)?;
         self.0
             .finish(&outcome)
             .map_err(ExternalActionError::OutcomeStorage)
     }
 }
 
+impl ExternalAction {
+    pub(crate) fn reconciliation_hint(&self) -> &'static str {
+        match self.status {
+            ExternalActionStatus::NeedsInput if self.opened_question_id.is_some() => {
+                "answer the exact saved worker question in the host, or reconcile and return the assignment with team_rework"
+            }
+            ExternalActionStatus::NeedsInput => {
+                "legacy question without a proven link: compare the worker checkpoint and owner session actions before team_rework"
+            }
+            _ => {
+                "inspect session actions and the workspace for effects; do not rerun an uncertain operation"
+            }
+        }
+    }
+}
+
+// Only a durably successful answer can settle a question. Cancelled/failed
+// answers leave the parent open. A successful answer may itself open a new
+// question, which is tracked independently by its attempt ID.
+fn unresolved(actions: Vec<ExternalAction>) -> Vec<ExternalAction> {
+    use ExternalActionKind::AgentTurn;
+    use ExternalActionStatus::{Completed, EffectsUnconfirmed, NeedsInput, OutcomeUnknown};
+    let by_id: std::collections::BTreeMap<_, _> =
+        actions.iter().map(|action| (action.id, action)).collect();
+    let settled: std::collections::BTreeSet<_> = actions
+        .iter()
+        .filter_map(|child| {
+            let parent = *by_id.get(&child.parent_id?)?;
+            let resolution = (child.kind == AgentTurn
+                && matches!(child.status, Completed | NeedsInput)
+                && child.question_id.is_some())
+                || (child.kind == ExternalActionKind::WorkerReconciled
+                    && child.status == Completed);
+            (resolution
+                && parent.kind == AgentTurn
+                && parent.status == NeedsInput
+                && child.id > parent.id
+                && child.executor.is_some()
+                && child.executor == parent.executor
+                && child.goal == parent.goal
+                && child.question_id == parent.opened_question_id)
+                .then_some(parent.id)
+        })
+        .collect();
+    actions
+        .into_iter()
+        .filter(|action| {
+            matches!(action.status, OutcomeUnknown | EffectsUnconfirmed)
+                || action.status == NeedsInput && !settled.contains(&action.id)
+        })
+        .collect()
+}
+
 impl Journal {
     pub(crate) fn unresolved_attempts(&self) -> Result<Vec<ExternalAction>, SessionReadError> {
         let actions = Self::external_actions(&self.path, &self.id, &self.root)?;
-        Ok(actions
+        Ok(unresolved(actions)
             .into_iter()
-            .filter(|action| action.status == ExternalActionStatus::OutcomeUnknown)
+            .filter(|action| {
+                action.status != ExternalActionStatus::NeedsInput
+                    || action.kind == ExternalActionKind::AgentTurn
+            })
             .collect())
     }
 
@@ -506,6 +742,7 @@ impl Journal {
         ExternalActions {
             database: database.to_owned(),
             workspace: binding(database, root).to_owned(),
+            root: root.clone(),
             session_id: session.clone(),
             executor: None,
             command_id: None,
@@ -551,6 +788,8 @@ impl Journal {
                     Ok(RecordedOutcome {
                         status: ExternalActionStatus::OutcomeUnknown,
                         reply: None,
+                        opened_question_id: None,
+                        check_error: None,
                     }),
                     |outcome| {
                         serde_json::from_slice(outcome)
@@ -558,7 +797,8 @@ impl Journal {
                     },
                 )?;
                 Ok(ExternalAction {
-                    checked_publications: intent.checked_publications,
+                    project_check: intent.project_check,
+                    check_error: outcome.check_error,
                     id: record.id,
                     kind: intent.kind,
                     execution: intent.execution,
@@ -566,6 +806,7 @@ impl Journal {
                     command_id: intent.command_id,
                     tool_call_id: intent.tool_call_id,
                     question_id: intent.question_id,
+                    opened_question_id: outcome.opened_question_id,
                     parent_id: intent.parent_id,
                     workflow_step: intent.workflow_step,
                     publication: intent.publication,

@@ -1,6 +1,6 @@
 //! Inspect frozen bytes, never a live worker directory. A resolution is valid
 //! for one conflicting triple only. Publication rechecks the destination again.
-use super::{FrozenSnapshot, MANAGED_RECORD_BYTES, PendingModification, SnapshotPath, Workspace};
+use super::{FrozenSnapshot, PendingModification, SnapshotPath, Workspace};
 use agentor_tools::{MergeSnapshots, builtin::delegation::Resolution, merge_text};
 use agentor_workspace::{SnapshotChange, SnapshotEntry, SnapshotPlan, WorkspaceRoot};
 use serde_json::{Value, json};
@@ -35,11 +35,8 @@ impl FrozenSnapshot {
             .ok_or("not a worker change")?;
         let key = SnapshotPath::new(path)?;
         workspace.check_snapshot_source(&key)?;
-        let current = SnapshotPlan::capture(
-            &WorkspaceRoot::new(workspace.root())?,
-            [key],
-            MANAGED_RECORD_BYTES,
-        )?;
+        let current =
+            SnapshotPlan::capture(&WorkspaceRoot::new(workspace.root())?, [key], usize::MAX)?;
         let current = match &current.entries()[0].change {
             SnapshotChange::Delete => None,
             SnapshotChange::Contents(bytes) => Some(bytes.as_slice()),

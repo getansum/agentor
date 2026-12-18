@@ -24,7 +24,7 @@ pub(super) enum Outcome {
     },
     Detached(RunningTurn),
     Command(String),
-    Redirect(String),
+    Redirect(agentor_runtime::PendingMessage),
 }
 
 /// One receipt and progress stream survive any number of local commands.
@@ -37,24 +37,41 @@ pub(super) struct Live {
 
 enum Interrupt {
     Stop,
-    Replace(String),
+    Replace(agentor_runtime::PendingMessage),
+}
+
+enum Submission {
+    Direct(SessionCommand),
+    Pending(u64),
 }
 
 impl Live {
     /// Keep the replacement with this receipt until cancellation has completed.
-    pub fn interrupt(&mut self, replacement: Option<String>) {
+    pub fn interrupt(&mut self, replacement: Option<agentor_runtime::PendingMessage>) {
         self.receipt.cancel();
         self.interrupt = Some(replacement.map_or(Interrupt::Stop, Interrupt::Replace));
     }
 
     pub fn start(session: &SessionHandle, command: SessionCommand) -> Result<Self, RuntimeError> {
+        Self::submit(session, Submission::Direct(command))
+    }
+
+    pub fn start_pending(session: &SessionHandle, id: u64) -> Result<Self, RuntimeError> {
+        Self::submit(session, Submission::Pending(id))
+    }
+
+    fn submit(session: &SessionHandle, submission: Submission) -> Result<Self, RuntimeError> {
         let (tx, updates) = mpsc::unbounded_channel();
-        let receipt = session.try_submit_with_progress(command, move |event| {
+        let progress = move |event: agentor_protocol::Progress<'_>| {
             if !tx.is_closed() {
                 let _ = tx.send(Update::from(event));
             }
             Ok(())
-        })?;
+        };
+        let receipt = match submission {
+            Submission::Direct(command) => session.try_submit_with_progress(command, progress),
+            Submission::Pending(id) => session.try_submit_pending_with_progress(id, progress),
+        }?;
         Ok(Self {
             receipt,
             updates,
@@ -182,14 +199,14 @@ pub(super) async fn drive(
     };
     progress.finish_pending(renderer, tool_state)?;
     *live = None;
-    if let Some(Interrupt::Replace(text)) = stopping {
+    if let Some(Interrupt::Replace(item)) = stopping {
         if matches!(
             result,
             Err(RuntimeError::Cancelled) | Ok(CommandResult::Completed { .. })
         ) {
-            return Ok(Outcome::Redirect(pending.redirect(text)?));
+            return Ok(Outcome::Redirect(item));
         }
-        input.restore_draft(text);
+        pending.release(item.id)?;
     }
     Ok(Outcome::Finished {
         result,

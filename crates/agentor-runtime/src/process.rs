@@ -10,7 +10,7 @@ use agentor_core::{
     CommandRule, ConfirmationReason, DenialReason, PermissionAction, PermissionDecision,
     PermissionPolicy,
 };
-use agentor_process::{ExecRequest, exec};
+use agentor_process::{ExecRequest, OutputMirror, exec_with_output};
 use thiserror::Error;
 
 use crate::{
@@ -23,6 +23,12 @@ pub use crate::journal::{ExternalActionError, ExternalActionKind};
 pub use agentor_process::{CancellationToken, ExecOutcome, ExecTermination, LocalExecError};
 
 const OUTPUT_LIMIT: usize = 64 * 1024;
+
+#[path = "process/diagnostics.rs"]
+mod diagnostics;
+pub(crate) use diagnostics::{
+    DIAGNOSTIC_TOOL, WORKER_PREVIEW_CHARS, diagnostic_tool, read_diagnostic, retain_worker_reply,
+};
 
 /// The caller's confirmation for this command and its working directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +47,8 @@ pub enum ProcessError {
     Execute(#[from] LocalExecError),
     #[error(transparent)]
     ExternalAction(#[from] ExternalActionError),
+    #[error("diagnostic persistence task was interrupted; command outcome not recorded")]
+    DiagnosticTask(#[source] tokio::task::JoinError),
 }
 
 #[derive(Debug, Error)]
@@ -114,6 +122,18 @@ impl LocalCommand {
         confirmation: Confirmation,
         cancellation: CancellationToken,
     ) -> Result<ExecOutcome, ProcessError> {
+        self.run_with_output(root, policy, confirmation, cancellation, None)
+            .await
+    }
+
+    pub(crate) async fn run_with_output(
+        self,
+        root: &Path,
+        policy: PermissionPolicy,
+        confirmation: Confirmation,
+        cancellation: CancellationToken,
+        mirrors: Option<(&mut OutputMirror<'_>, &mut OutputMirror<'_>)>,
+    ) -> Result<ExecOutcome, ProcessError> {
         let decision = Self::permission(policy);
         tracing::info!(event = "local_command_permission", ?decision, mode = ?policy.mode(), confirmed = confirmation == Confirmation::Approved);
         match decision {
@@ -126,7 +146,7 @@ impl LocalCommand {
             PermissionDecision::Allow | PermissionDecision::RequireConfirmation(_) => {}
         }
 
-        Ok(exec(
+        Ok(exec_with_output(
             ExecRequest {
                 program: self.program,
                 args: self.args,
@@ -135,6 +155,7 @@ impl LocalCommand {
                 output_limit: OUTPUT_LIMIT,
             },
             cancellation,
+            mirrors,
         )
         .await?)
     }
@@ -160,15 +181,115 @@ pub(crate) async fn run_authorized(
     cancellation: CancellationToken,
     attempt: Option<ExternalActionAttempt>,
 ) -> Result<ExecOutcome, PermissionError> {
-    let outcome = command.run(cancellation).await;
-    if let Some(attempt) = attempt {
-        let status = outcome.as_ref().map_or(
-            ExternalActionStatus::Failed,
-            ExternalActionStatus::from_exec,
-        );
-        attempt.finish(status).map_err(ProcessError::from)?;
+    run_authorized_retained(command, cancellation, attempt)
+        .await
+        .0
+}
+
+pub(crate) struct RetainedDiagnostics {
+    pub(crate) attempt_id: i64,
+    pub(crate) stdout: Result<u64, String>,
+    pub(crate) stderr: Result<u64, String>,
+}
+
+pub(crate) async fn run_authorized_retained(
+    command: AuthorizedLocalCommand,
+    cancellation: CancellationToken,
+    attempt: Option<ExternalActionAttempt>,
+) -> (
+    Result<ExecOutcome, PermissionError>,
+    Option<RetainedDiagnostics>,
+) {
+    let Some(mut attempt) = attempt else {
+        return (command.run(cancellation, None).await, None);
+    };
+    let attempt_id = attempt.id();
+    // Anonymous temporary files spool pipes without growing RAM, exposing a
+    // project path, or leaving named files behind after interrupted execution.
+    let (outcome, diagnostics) = match (tempfile::tempfile(), tempfile::tempfile()) {
+        (Ok(stdout), Ok(stderr)) => {
+            let mut stdout = tokio::fs::File::from_std(stdout);
+            let mut stderr = tokio::fs::File::from_std(stderr);
+            let mut out = OutputMirror {
+                writer: &mut stdout,
+                error: None,
+            };
+            let mut err = OutputMirror {
+                writer: &mut stderr,
+                error: None,
+            };
+            let outcome = command.run(cancellation, Some((&mut out, &mut err))).await;
+            let out_error = out.error;
+            let err_error = err.error;
+            let out_complete = outcome.as_ref().is_ok_and(|o| o.stdout.reached_eof);
+            let err_complete = outcome.as_ref().is_ok_and(|o| o.stderr.reached_eof);
+            use tokio::io::AsyncWriteExt;
+            let out_flush = stdout.flush().await.err();
+            let err_flush = stderr.flush().await.err();
+            let out_error = out_error.or(out_flush);
+            let err_error = err_error.or(err_flush);
+            let stdout = stdout.into_std().await;
+            let stderr = stderr.into_std().await;
+            let saved = tokio::task::spawn_blocking(move || {
+                let stdout = retain_spool(&mut attempt, "stdout", stdout, out_complete, out_error);
+                let stderr = retain_spool(&mut attempt, "stderr", stderr, err_complete, err_error);
+                (attempt, stdout, stderr)
+            })
+            .await;
+            let (returned, stdout, stderr) = match saved {
+                Ok(saved) => saved,
+                Err(error) => return (Err(ProcessError::DiagnosticTask(error).into()), None),
+            };
+            attempt = returned;
+            (
+                outcome,
+                RetainedDiagnostics {
+                    attempt_id,
+                    stdout,
+                    stderr,
+                },
+            )
+        }
+        (Err(error), _) | (_, Err(error)) => {
+            let reason = format!("cannot spool diagnostic output: {error}");
+            let outcome = command.run(cancellation, None).await;
+            (
+                outcome,
+                RetainedDiagnostics {
+                    attempt_id,
+                    stdout: Err(reason.clone()),
+                    stderr: Err(reason),
+                },
+            )
+        }
+    };
+    let status = outcome.as_ref().map_or(
+        ExternalActionStatus::Failed,
+        ExternalActionStatus::from_exec,
+    );
+    let outcome = attempt
+        .finish(status)
+        .map_err(|error| PermissionError::from(ProcessError::from(error)))
+        .and(outcome);
+    (outcome, Some(diagnostics))
+}
+
+fn retain_spool(
+    attempt: &mut ExternalActionAttempt,
+    stream: &str,
+    mut spool: std::fs::File,
+    complete: bool,
+    capture_error: Option<std::io::Error>,
+) -> Result<u64, String> {
+    use std::io::{Seek, SeekFrom};
+    spool.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    let bytes = attempt
+        .retain_diagnostic(stream, complete && capture_error.is_none(), spool)
+        .map_err(|e| e.to_string())?;
+    if let Some(error) = capture_error {
+        tracing::warn!(event = "diagnostic_spool_incomplete", attempt_id = attempt.id(), stream, %error);
     }
-    outcome
+    Ok(bytes)
 }
 
 fn shell_flags(name: &OsStr, _interactive: bool) -> Option<&'static [&'static str]> {

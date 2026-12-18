@@ -23,7 +23,7 @@ use crate::{
 mod changes;
 mod integration;
 mod plain_checkout;
-pub(crate) use integration::integration_versions;
+pub(crate) use integration::{CheckInvocation, ProjectCheck, has_check_contract, project_check};
 use plain_checkout::PlainCheckout;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -31,7 +31,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 pub(super) struct CodingWork {
     team: Arc<Team>,
     // Held until the managed session is closed, including pending user input.
-    _checkout_lease: File,
+    _checkout_lease: CheckoutLease,
     item: WorkItemId,
     root: WorkspaceRoot,
     checkout: PathBuf,
@@ -113,6 +113,9 @@ impl CodingWork {
         saved.empty_initial = initial.is_empty();
         saved.omitted = selected.omitted;
         saved.initial = baseline.saved_initial();
+        saved
+            .initial
+            .save_versions(&mut crate::project_data::open_versions(&root)?)?;
         save_record(&record_path(&root, dispatch, id, "baseline")?, &saved)?;
         Ok(Self {
             team,
@@ -140,17 +143,7 @@ impl CodingWork {
         let root = WorkspaceRoot::new(workspace.root())?;
         let baseline_path = record_path(&root, scope, id, "baseline")?;
         let lease = checkout_lease(&root, scope, id)?;
-        let saved: SavedBaseline = load_record(&baseline_path)?;
-        let attempt = scope.latest_agent(&id.0)?.ok_or("missing worker attempt")?;
-        if attempt.goal != saved.goal
-            || !matches!(
-                attempt.status,
-                crate::journal::ExternalActionStatus::NeedsInput
-                    | crate::journal::ExternalActionStatus::OutcomeUnknown
-            )
-        {
-            return Err("last worker attempt has no resumable question".into());
-        }
+        let mut saved: SavedBaseline = load_record(&baseline_path)?;
         let assigned = team.work_item(&saved.item)?;
         let goal = scope.owner_goal(&root)?;
         if assigned.status != crate::team::WorkStatus::Assigned(id.clone())
@@ -189,6 +182,13 @@ impl CodingWork {
         let session = crate::SessionId::new(saved.session)?;
         let question = crate::journal::Journal::open_question(&database, &session, &checkout_root)?
             .ok_or("worker has no unanswered saved question")?;
+        let attempt = scope.unanswered_worker(&id.0, question.id)?;
+        if attempt.goal != saved.goal {
+            return Err("worker question belongs to another goal revision".into());
+        }
+        saved
+            .initial
+            .load_versions(&crate::project_data::open_versions(&root)?)?;
         let baseline =
             SnapshotBaseline::restore(checkout_root, saved.initial, saved.empty_initial)?;
         Ok((
@@ -378,9 +378,32 @@ impl Coordination {
             }
         }
         let root = WorkspaceRoot::new(workspace.root())?;
+        let _lease = if agents.contains_key(id) {
+            None
+        } else {
+            Some(checkout_lease(&root, scope, id)?)
+        };
         let _publication = IsolatedWorkItemRun::lock_unpublished(&root, scope, item)?;
         let team = self.team().shared_team()?;
+        let reference = team.work_item(item)?.goal.map(|goal| {
+            (
+                agentor_core::GoalId(goal.id),
+                agentor_core::GoalRevision(goal.revision),
+            )
+        });
+        let unresolved = scope.unresolved_workers(id.0.as_str(), reference)?;
+        if let Some(action) = unresolved
+            .iter()
+            .find(|action| action.status != crate::journal::ExternalActionStatus::NeedsInput)
+        {
+            return Err(format!("attempt #{}: {}", action.id, action.reconciliation_hint()).into());
+        }
+        // The checkout and publication leases exclude a competing worker or transfer.
+        // Only an explicit return of this exact assignment may abandon its questions.
         team.unassign_expected(team.coordinator(), item, id)?;
+        for action in &unresolved {
+            scope.reconcile_worker_question(action)?;
+        }
         Ok(json!({"status":"ready", "item":item.0}))
     }
 
@@ -480,13 +503,13 @@ impl Coordination {
             )
         }) && let Some(publication) = &action.publication
         {
+            let mut unknown_paths = Vec::new();
             let result = agentor_storage::ChangeSetId::new(&publication.change_set)
                 .map_err(|error| Box::new(error) as Box<dyn Error>)
                 .and_then(|id| {
-                    if authorize(policy).is_ok()
-                        && action.status == crate::journal::ExternalActionStatus::OutcomeUnknown
-                    {
-                        crate::isolated::recover_publication(&root, &id)?;
+                    if authorize(policy).is_ok() {
+                        unknown_paths =
+                            crate::isolated::recover_publication(&root, &id)?.unknown_paths;
                     }
                     crate::project_data::recorded_publication(&root, &id)
                 });
@@ -496,8 +519,18 @@ impl Coordination {
                 }
                 Ok(entries) => json!({"status":"recorded", "change_set":publication.change_set,
                     "paths":entries.iter().filter_map(|entry| entry.change.after().or_else(|| entry.change.before())).map(|revision| revision.path.as_str()).collect::<Vec<_>>(), "retry_safe":false}),
-                Err(_) => json!({"status":"unavailable", "retry_safe":false}),
+                Err(error) => {
+                    json!({"status":"unavailable", "reason":error.to_string(), "retry_safe":false})
+                }
             };
+            if !unknown_paths.is_empty() {
+                details["publication_history"]["unknown_paths"] = json!(
+                    unknown_paths
+                        .iter()
+                        .map(SnapshotPath::as_str)
+                        .collect::<Vec<_>>()
+                );
+            }
         }
         Some(details)
     }
@@ -557,7 +590,7 @@ impl Coordination {
         let result = match plan.publish_to(workspace, policy, cancellation) {
             Ok(result) => result,
             Err(crate::isolated::WorkItemRunError::Publication(error))
-                if !error.confirmed().is_empty() =>
+                if !error.confirmed().is_empty() || error.unknown_path().is_some() =>
             {
                 return Ok(json!({
                     "error": error.to_string(),
@@ -565,6 +598,7 @@ impl Coordination {
                     "retry_safe": false,
                     "checkout": work.checkout,
                     "confirmed_paths": error.confirmed().iter().map(SnapshotPath::as_path).collect::<Vec<_>>(),
+                    "unknown_paths": error.unknown_path().into_iter().map(SnapshotPath::as_str).collect::<Vec<_>>(),
                     "recorded_change_set": error.recorded_change_set().map(|id| id.as_str()),
                     "publication_stop": error.publication_stop().map(ToString::to_string),
                 }));
@@ -620,38 +654,7 @@ impl Coordination {
         } else {
             None
         };
-        let last_check = actions.iter().rev().find(|action| {
-            action.id > after
-                && action.goal == scope.goal_reference()
-                && matches!(
-                    action.kind,
-                    crate::journal::ExternalActionKind::Exec
-                        | crate::journal::ExternalActionKind::Shell
-                )
-        });
-        if !last_check.is_some_and(|action| {
-            matches!(
-                action.status,
-                crate::journal::ExternalActionStatus::Exited {
-                    success: true,
-                    exit_code: Some(0)
-                }
-            )
-        }) {
-            return Err(
-                "run a successful integration check in the coordinator after integration".into(),
-            );
-        }
         let current = integration::revision(&root, &work)?;
-        let checked = last_check
-            .and_then(|check| check.checked_publications.get(&work.attempt.to_string()))
-            .ok_or("run a fresh integration check after publication; missing file versions")?;
-        if checked != &current {
-            return Err(
-                "published files changed since the integration check; rerun it before acceptance"
-                    .into(),
-            );
-        }
         let review = work.snapshot.review_paths(workspace)?;
         let team = self.team().shared_team()?;
         if let Some(change_set) = change_set {
@@ -664,6 +667,13 @@ impl Coordination {
                 return Err(format!("No publication. Inspect all manually integrated changes using agent_diff and confirm reviewed_revision={current}").into());
             }
         }
+        let check_ids = integration::acceptance_checks(
+            &root,
+            &scope.actions()?,
+            scope.goal_reference(),
+            after,
+            &work,
+        )?;
         if !review.is_empty() && reviewed_revision != Some(current.as_str()) {
             tracing::info!(event = "integration_review_required", files = review.len());
             return Err(format!("Published lines changed during integration in {review:?}. Inspect the merged files and confirm the worker result is preserved with reviewed_revision={current}. Never reapply the old snapshot.").into());
@@ -676,8 +686,25 @@ impl Coordination {
             || format!("manual:{}:{current}", work.attempt),
             str::to_owned,
         );
-        team.accept_publication(team.coordinator(), &work.item, id, evidence)?;
+        let latest_checks = integration::acceptance_checks(
+            &root,
+            &scope.actions()?,
+            scope.goal_reference(),
+            after,
+            &work,
+        )?;
+        if latest_checks != check_ids {
+            return Err("checks changed during acceptance; review the latest results".into());
+        }
+        team.accept_checked_publication(
+            team.coordinator(),
+            &work.item,
+            id,
+            evidence,
+            check_ids.clone(),
+        )?;
         let mut details = work.details(change_set);
+        details["check_ids"] = json!(check_ids);
         details["accepted"] = json!(true);
         details["manual_integration"] = json!(change_set.is_none());
         Ok(details)
@@ -744,7 +771,8 @@ impl FreezeResult {
         if owned.checkout != self.checkout {
             return Err("worker checkout changed".into());
         }
-        let snapshot = changes::freeze(&self.root, &owned, &self.baseline)?;
+        let mut snapshot = changes::freeze(&self.root, &owned, &self.baseline)?;
+        snapshot.save_versions(&mut crate::project_data::open_versions(&self.root)?)?;
         let selected =
             std::collections::BTreeSet::from_iter(saved.selected.iter().map(String::as_str));
         let additional = snapshot
@@ -772,13 +800,10 @@ impl FreezeResult {
 
 fn save_record(path: &Path, data: &impl serde::Serialize) -> Result<()> {
     use std::io::Write;
-    let bytes = serde_json::to_vec(data)?;
-    if bytes.len() as u64 > MAX_SAVED_BYTES {
-        return Err("coding result exceeds storage limit".into());
-    }
     let parent = path.parent().ok_or("missing project data directory")?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    temp.write_all(&bytes)?;
+    serde_json::to_writer(&mut temp, data)?;
+    temp.flush()?;
     temp.as_file().sync_all()?;
     temp.persist_noclobber(path)?;
     #[cfg(unix)]
@@ -817,7 +842,7 @@ impl SavedWork {
 
     fn load(root: &WorkspaceRoot, scope: &ExternalActions, id: &AgentInstanceId) -> Result<Self> {
         let path = record_path(root, scope, id, "result")?;
-        let result: Self = load_record(&path)?;
+        let mut result: Self = load_record(&path)?;
         if result.version != 1 || result.goal != scope.goal_reference() {
             return Err("saved coding result belongs to a different goal or format".into());
         }
@@ -830,6 +855,9 @@ impl SavedWork {
         }) {
             return Err("coding completion was not committed to the journal".into());
         }
+        result
+            .snapshot
+            .load_versions(&crate::project_data::open_versions(root)?)?;
         Ok(result)
     }
 
@@ -859,11 +887,23 @@ fn load_record<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     Ok(serde_json::from_slice(&bytes)?)
 }
 
+struct CheckoutLease(File);
+
+impl Drop for CheckoutLease {
+    fn drop(&mut self) {
+        // On Unix a subprocess can briefly inherit the open file description
+        // between fork and exec. Release the lock explicitly on close.
+        if let Err(error) = self.0.unlock() {
+            tracing::warn!(%error, "failed to unlock worker checkout");
+        }
+    }
+}
+
 fn checkout_lease(
     root: &WorkspaceRoot,
     scope: &ExternalActions,
     id: &AgentInstanceId,
-) -> Result<File> {
+) -> Result<CheckoutLease> {
     let path = record_path(root, scope, id, "lease")?.with_extension("lock");
     match path.symlink_metadata() {
         Ok(metadata) if !metadata.is_file() => return Err("invalid checkout lease file".into()),
@@ -879,7 +919,7 @@ fn checkout_lease(
         .open(path)?;
     file.try_lock()
         .map_err(|error| format!("cannot acquire checkout lease: {error}"))?;
-    Ok(file)
+    Ok(CheckoutLease(file))
 }
 
 fn record_path(

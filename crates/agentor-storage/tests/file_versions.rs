@@ -70,6 +70,39 @@ fn limited_load_distinguishes_absent_empty_and_oversized_versions()
 }
 
 #[test]
+fn pages_verify_even_corruption_outside_requested_range() -> Result<(), Box<dyn std::error::Error>>
+{
+    let directory = tempfile::tempdir()?;
+    let database = directory.path().join("versions.sqlite3");
+    let mut store = FileVersionStore::open(&database)?;
+    let bytes = b"0123456789".repeat(120_000);
+    let id = store.put(&bytes)?;
+    let offset = 65_530;
+    assert_eq!(
+        store.load_page(&id, offset, 32)?,
+        Some((bytes[offset..offset + 32].to_vec(), Some(offset + 32)))
+    );
+    assert_eq!(
+        store.load_page(&id, bytes.len() - 2, 32)?,
+        Some((bytes[bytes.len() - 2..].to_vec(), None))
+    );
+    let connection = Connection::open(&database)?;
+    connection.execute(
+        "UPDATE version_chunks SET bytes=zeroblob(length(bytes)) WHERE id=?1 AND position=1",
+        [id.as_str()],
+    )?;
+    assert!(matches!(
+        store.load_page(&id, 0, 32),
+        Err(FileVersionError::ContentMismatch { .. })
+    ));
+    assert!(matches!(
+        store.copy_verified(&id, &mut std::io::sink()),
+        Err(FileVersionError::ContentMismatch { .. })
+    ));
+    Ok(())
+}
+
+#[test]
 fn detects_corrupt_bytes_and_does_not_overwrite_them_on_put()
 -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;

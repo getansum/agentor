@@ -26,7 +26,9 @@ use crate::{
 };
 
 mod coding;
-pub(crate) use coding::{integration_versions, worker_diff};
+pub(crate) use coding::{
+    CheckInvocation, ProjectCheck, has_check_contract, project_check, worker_diff,
+};
 
 #[derive(Default)]
 pub(crate) struct CoordinationState {
@@ -49,6 +51,37 @@ struct TrackedTurn {
     done: Shared<BoxFuture<'static, Result<bool, Arc<RuntimeError>>>>,
 }
 
+struct WorkerNotice {
+    mailbox: crate::agents::AgentMailbox,
+    coordinator: AgentInstanceId,
+    item: Option<String>,
+}
+
+impl WorkerNotice {
+    fn new(
+        handle: &AgentHandle,
+        team: &crate::team::Team,
+        work: Option<&coding::CodingWork>,
+    ) -> Self {
+        Self {
+            mailbox: handle.mailbox().clone(),
+            coordinator: team.coordinator().clone(),
+            item: work.map(|work| work.item().0.clone()),
+        }
+    }
+
+    fn send(&self, attempt: i64, status: &str, reason: &str, next: &str) {
+        let body = serde_json::json!({"event":"worker_outcome", "item":self.item, "attempt":attempt,
+            "status":status, "reason":reason, "next_action":next});
+        if let Err(error) = self
+            .mailbox
+            .send(self.coordinator.clone(), body.to_string())
+        {
+            tracing::warn!(%error, attempt, "worker notice not delivered; outcome remains in the journal");
+        }
+    }
+}
+
 impl TrackedTurn {
     fn monitor(&self) {
         let done = self.done.clone();
@@ -64,7 +97,9 @@ impl TrackedTurn {
         turn: AgentTurn,
         attempt: Option<ExternalActionAttempt>,
         freeze: Option<coding::FreezeResult>,
+        notice: Option<WorkerNotice>,
     ) -> Self {
+        let attempt_id = attempt.as_ref().map(ExternalActionAttempt::id);
         Self {
             id: turn.command_id(),
             done: async move {
@@ -84,16 +119,20 @@ impl TrackedTurn {
                         if let Some(attempt)=attempt {
                             attempt.finish(ExternalActionStatus::Failed).map_err(|e|Arc::new(RuntimeError::Persistence(e.to_string())))?;
                         }
+                        if let Some(notice) = &notice {
+                            notice.send(attempt_id, "failed", "could not freeze worker changes", "inspect the checkout before team_rework");
+                        }
                         tracing::warn!(event="worker_snapshot_failed",attempt_id);
                         return Err(Arc::new(RuntimeError::Persistence(format!("cannot freeze worker result: {error}; inspect the checkout and use team_rework"))));
                     }
                 }
-                if let Some(attempt) = attempt {
+                if let Some(mut attempt) = attempt {
                     use crate::CommandResult;
                     let status = match &result {
-                        Ok(CommandResult::Completed { .. }) => {
+                        Ok(CommandResult::Completed { .. }) if ready => {
                             Some(ExternalActionStatus::Completed)
                         }
+                        Ok(CommandResult::Completed { .. }) => Some(ExternalActionStatus::Failed),
                         Ok(CommandResult::WaitingForAnswer(_)) => {
                             Some(ExternalActionStatus::NeedsInput)
                         }
@@ -103,9 +142,9 @@ impl TrackedTurn {
                     };
                     if let Some(status) = status {
                         let reply = match &result {
-                            Ok(CommandResult::Completed { text, .. }) => {
-                                text.as_ref().map(|text| text.chars().take(8000).collect())
-                            }
+                            Ok(CommandResult::Completed { text, .. }) => text.as_ref().map(|text| {
+                                crate::process::retain_worker_reply(&mut attempt, text)
+                            }),
                             _ => None,
                         };
                         tracing::info!(
@@ -114,7 +153,11 @@ impl TrackedTurn {
                             ?status,
                             has_report = reply.is_some()
                         );
-                        attempt.finish_result(status, reply).map_err(|error| {
+                        let opened = match &result {
+                            Ok(CommandResult::WaitingForAnswer(question)) => Some(question.id),
+                            _ => None,
+                        };
+                        attempt.finish_worker(status, reply, opened).map_err(|error| {
                             Arc::new(RuntimeError::Persistence(error.to_string()))
                         })?;
                     }
@@ -123,6 +166,17 @@ impl TrackedTurn {
                     freeze
                         .submit()
                         .map_err(|error| Arc::new(RuntimeError::Persistence(error.to_string())))?;
+                }
+                if let (Some(notice), Some(attempt_id)) = (&notice, attempt_id) {
+                    use crate::CommandResult;
+                    let (status, reason, next) = match &result {
+                        Ok(CommandResult::WaitingForAnswer(_)) => ("needs_input", "worker saved a question", "answer the worker's saved question"),
+                        Ok(CommandResult::Completed { .. }) if ready => ("completed", "worker finished", "collect with agent_wait and review the result"),
+                        Err(RuntimeError::Cancelled) => ("cancelled", "worker command cancelled", "review the saved checkpoint or team_board"),
+                        Err(RuntimeError::Persistence(_)) => ("outcome_unknown", "worker could not confirm durable state", "inspect saved state; do not repeat the operation"),
+                        _ => ("failed", "worker did not finish successfully", "review team_board before team_rework"),
+                    };
+                    notice.send(attempt_id, status, reason, next);
                 }
                 result.map(|_| ready).map_err(Arc::new)
             }
@@ -398,7 +452,11 @@ impl Coordination {
                     Ok(turn) => {
                         let journaled = attempt.is_some();
                         let freeze = coding.as_ref().map(|work| work.freeze_result(&id));
-                        let turn = TrackedTurn::observe(turn, attempt, freeze);
+                        let notice = kickoff
+                            .journal
+                            .filter(|(scope, _)| scope.goal_reference().is_some())
+                            .map(|_| WorkerNotice::new(&handle, &team, coding.as_ref()));
+                        let turn = TrackedTurn::observe(turn, attempt, freeze, notice);
                         if journaled {
                             turn.monitor();
                         }
@@ -596,39 +654,53 @@ impl Coordination {
             )
             .into());
         }
-        let scope = self
+        let question = match &input {
+            SessionCommand::Answer(answer) => Some(answer.question_id),
+            SessionCommand::Resume => match agent.handle.phase() {
+                SessionPhase::AnswerRecorded(question) => Some(question.id),
+                _ => return Err(CoordinationError::NotWaiting(id.clone())),
+            },
+            SessionCommand::Send(_) => None,
+        };
+        let attempt = self
             .1
             .as_ref()
-            .map(|scope| {
-                let mut scope = scope.clone();
-                let goal = if matches!(&input, SessionCommand::Send(_)) {
-                    self.team()
+            .map(|scope| -> Result<_, CoordinationError> {
+                if let Some(question) = question {
+                    // The actor saves its question before publishing its phase. Drive
+                    // the observer once before consulting the owner journal.
+                    if agent
+                        .turn
+                        .as_ref()
+                        .is_some_and(|turn| turn.done.clone().now_or_never().is_none())
+                    {
+                        return Err(RuntimeError::Persistence(
+                            "worker result is still being recorded; wait for the worker".into(),
+                        )
+                        .into());
+                    }
+                    let parent = scope
+                        .unanswered_worker(&id.0, question)
+                        .map_err(|error| RuntimeError::Persistence(error.to_string()))?;
+                    scope.begin_agent_continuation(&parent, question)
+                } else {
+                    let mut scope = scope.clone().without_goal();
+                    if let Some(goal) = self
+                        .team()
                         .shared_team()?
                         .current_goal()
                         .map_err(LocalTeamError::from)?
-                        .map(|goal| {
-                            (
-                                agentor_core::GoalId(goal.id),
-                                agentor_core::GoalRevision(goal.revision),
-                            )
-                        })
-                } else {
-                    scope
-                        .latest_agent(&id.0)
-                        .map_err(|error| RuntimeError::Persistence(error.to_string()))?
-                        .and_then(|attempt| attempt.goal)
-                };
-                if let Some((id, revision)) = goal {
-                    scope.set_goal(id, revision);
+                    {
+                        scope.set_goal(
+                            agentor_core::GoalId(goal.id),
+                            agentor_core::GoalRevision(goal.revision),
+                        );
+                    }
+                    scope.begin_agent(&id.0, None)
                 }
-                Ok::<_, CoordinationError>(scope)
+                .map_err(|error| RuntimeError::Persistence(error.to_string()).into())
             })
             .transpose()?;
-        let attempt = scope
-            .as_ref()
-            .map(|scope| scope.begin_agent(&id.0, None))
-            .transpose()
-            .map_err(|error| RuntimeError::Persistence(error.to_string()))?;
         let turn = match agent.handle.start(input) {
             Ok(turn) => turn,
             Err(error) => {
@@ -639,8 +711,18 @@ impl Coordination {
             }
         };
         let journaled = attempt.is_some();
+        let notice = if attempt.is_some() {
+            self.team().shared_team().ok().and_then(|team| {
+                team.current_goal()
+                    .ok()
+                    .flatten()
+                    .map(|_| WorkerNotice::new(&agent.handle, &team, agent.coding.as_ref()))
+            })
+        } else {
+            None
+        };
         let freeze = agent.coding.as_ref().map(|work| work.freeze_result(id));
-        let turn = TrackedTurn::observe(turn, attempt, freeze);
+        let turn = TrackedTurn::observe(turn, attempt, freeze, notice);
         if journaled || agent.coding.is_some() {
             turn.monitor();
         }

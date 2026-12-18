@@ -56,7 +56,11 @@ pub(super) fn display(
     if messages.len() > 3 {
         rows.push(format!("  +{} more · /queue", messages.len() - 3));
     }
-    status.pending_input(rows, !messages.is_empty())
+    let unknown = queue.unconfirmed().len();
+    if unknown > 0 {
+        rows.push(format!("  {unknown} delivery outcome(s) unknown · /queue"));
+    }
+    status.pending_input(rows, unknown > 0 || !messages.is_empty())
 }
 
 pub(super) fn manage(
@@ -118,6 +122,20 @@ pub(super) fn manage(
                     item.id, item.kind, item.text
                 )))?;
             }
+            for item in queue.unconfirmed() {
+                renderer.render(TerminalEvent::Result(&format!(
+                    "#{} {:?} · delivery unconfirmed: {}\nInspect history; not resent automatically. /queue forget {} dismisses this notice.",
+                    item.id, item.kind, item.text, item.id
+                )))?;
+            }
+        }
+        "forget" if !value.is_empty() => {
+            if let Ok(id) = value.trim_start_matches('#').parse()
+                && queue.forget_unconfirmed(id)?
+            {
+                return Ok(());
+            }
+            renderer.render(TerminalEvent::Error("No unconfirmed handoff with that ID."))?;
         }
         "add" if !value.is_empty() => {
             queue.push(InputKind::Next, value.to_owned())?;
@@ -167,7 +185,7 @@ pub(super) fn manage(
             ))?;
         }
         _ => renderer.render(TerminalEvent::Error(
-            "/queue [add <text> | edit [id] | remove <id> | pause | resume | clear]",
+            "/queue [add <text> | edit [id] | remove <id> | pause | resume | clear | forget <id>]",
         ))?,
     }
     Ok(())

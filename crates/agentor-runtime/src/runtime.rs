@@ -1230,7 +1230,7 @@ impl SessionHandle {
                 &view,
                 &token,
                 CancelRecovery::Abort,
-                None,
+                (None, None),
                 progress,
             )
             .instrument(self.inner.span.clone())
@@ -1365,7 +1365,7 @@ impl LiveSession {
         view: &View,
         token: &CancellationToken,
         cancelled: CancelRecovery,
-        admission: Option<i64>,
+        (admission, handoff): (Option<i64>, Option<u64>),
         progress: impl for<'event> FnMut(Progress<'event>) -> io::Result<()> + Send,
     ) -> Result<CommandResult, RuntimeError> {
         if token.is_cancelled() {
@@ -1403,7 +1403,7 @@ impl LiveSession {
         let mut invoked_tool = false;
         let mut progress = progress;
         let mut result = self
-            .execute(command, view, token, actions, |event| {
+            .execute(command, view, token, actions, handoff, |event| {
                 invoked_tool |= matches!(event, Progress::ToolStarted { .. });
                 progress(event)
             })
@@ -1485,21 +1485,40 @@ impl LiveSession {
         view: &View,
         token: &CancellationToken,
         actions: Option<crate::journal::ExternalActions>,
+        handoff: Option<u64>,
         mut progress: impl for<'event> FnMut(Progress<'event>) -> io::Result<()> + Send,
     ) -> Result<CommandResult, RuntimeError> {
         match command {
             SessionCommand::Send(message) => {
                 self.session.start_turn(message.clone())?;
+                let guidance =
+                    handoff.map_or_else(Vec::new, |id| view.input.replacement_guidance(id));
+                for item in &guidance {
+                    self.session.steer(item.text.clone())?;
+                }
                 self.execution = Execution::default();
                 self.dispatcher.reset_turn();
                 self.restored = false;
                 view.publish(SessionEventKind::Started, |snapshot| {
                     snapshot.messages.push(DialogueMessage::User(message));
+                    snapshot.messages.extend(
+                        guidance
+                            .iter()
+                            .map(|item| DialogueMessage::User(item.text.clone())),
+                    );
                     snapshot.phase = SessionPhase::Running;
                 });
                 self.checkpoints
                     .save(&self.session, None)
                     .map_err(|error| RuntimeError::Persistence(error.to_string()))?;
+                if let Some(id) = handoff {
+                    let ids = std::iter::once(id)
+                        .chain(guidance.iter().map(|item| item.id))
+                        .collect::<Vec<_>>();
+                    view.input
+                        .acknowledge(&ids)
+                        .map_err(|error| RuntimeError::Persistence(error.to_string()))?;
+                }
                 if token.is_cancelled() {
                     return Err(RuntimeError::Cancelled);
                 }

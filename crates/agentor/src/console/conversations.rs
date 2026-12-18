@@ -1,6 +1,6 @@
 //! A switched-away conversation keeps its worker. Only the selected view paints progress.
 use super::{activity::Notices, foreground_turn::Live};
-use agentor_protocol::{CommandResult, FinishReason, SessionCommand, SessionInstanceId};
+use agentor_protocol::{CommandResult, FinishReason, SessionInstanceId};
 use agentor_runtime::{RuntimeError, SessionHandle};
 use std::{collections::HashMap, io};
 use tokio::{sync::oneshot, task::JoinHandle};
@@ -94,11 +94,5 @@ fn advance(
     let Some(item) = queue.take_next().map_err(|e| e.to_string())? else {
         return Err("finished".into());
     };
-    Live::start(session, SessionCommand::Send(item.text.clone())).map_err(|error| {
-        queue.pause(true);
-        match queue.push(item.kind, item.text) {
-            Ok(_) => error.to_string(),
-            Err(e) => format!("{error} · cannot restore message: {e}"),
-        }
-    })
+    Live::start_pending(session, item.id).map_err(|error| error.to_string())
 }

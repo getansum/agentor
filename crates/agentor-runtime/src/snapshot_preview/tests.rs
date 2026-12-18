@@ -12,6 +12,204 @@ use crate::tools::HistoryRecording;
 use SnapshotTransferMode::{AutoMerge, Strict};
 use history::{SnapshotApplyWithHistory, SnapshotApplyWithHistoryError, SnapshotHistoryError};
 
+#[test]
+fn managed_publication_roundtrips_large_escaped_versions() -> Result<(), Box<dyn std::error::Error>>
+{
+    let trees = Trees::new()?;
+    let paths = paths_for(&["a-create", "b-modify", "c-delete"]);
+    let small = "x".repeat(128 * 1024);
+    let medium = "m".repeat(1024 * 1024);
+    let large = "\\\"\n".repeat(3_300_000);
+    for tree in [&trees.proposed, &trees.current] {
+        fs::write(tree.join("b-modify"), &small)?;
+        fs::write(tree.join("c-delete"), &medium)?;
+    }
+    let index = |args: &[&str]| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&trees.current)
+            .output()?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
+        }
+        Ok(output.stdout)
+    };
+    index(&["init", "-q"])?;
+    index(&["add", "--", "b-modify", "c-delete"])?;
+    let before_index = index(&["ls-files", "--stage", "-z"])?;
+    let baseline = SnapshotBaseline::managed(&trees.proposed, &paths)?;
+    fs::write(trees.proposed.join("a-create"), &medium)?;
+    fs::write(trees.proposed.join("b-modify"), &large)?;
+    fs::remove_file(trees.proposed.join("c-delete"))?;
+    let mut journal = Journal::open(&trees)?;
+    let mut frozen = baseline.freeze(Vec::new())?;
+    frozen.save_versions(&mut journal.versions)?;
+    let serialized = serde_json::to_vec(&frozen)?;
+    assert!(serialized.len() < 1024);
+    let mut frozen: FrozenSnapshot = serde_json::from_slice(&serialized)?;
+    frozen.load_versions(&journal.versions)?;
+    let workspace = Workspace::new(&trees.current)?;
+    let root = WorkspaceRoot::new(&trees.current)?;
+    let receipts = root.as_path().join("receipts");
+    fs::create_dir(&receipts)?;
+    let plan = frozen.prepare(&workspace, Vec::new())?;
+    plan.check_current()?;
+    let id = ChangeSetId::new("large")?;
+    assert_eq!(
+        plan.publish_with_workspace_history(
+            &workspace,
+            || true,
+            journal.recording(&id),
+            &receipts
+        )?
+        .confirmed,
+        paths
+    );
+    assert_eq!(fs::read_to_string(trees.current.join("a-create"))?, medium);
+    assert_eq!(fs::read_to_string(trees.current.join("b-modify"))?, large);
+    assert!(!trees.current.join("c-delete").exists());
+    assert_eq!(index(&["ls-files", "--stage", "-z"])?, before_index);
+    let rows = journal.history.change_set(&journal.workspace, &id)?;
+    assert_eq!(rows.len(), 3);
+    let rev = rows[1].change.after().unwrap();
+    assert_eq!(
+        journal.versions.load(&rev.version)?.as_deref(),
+        Some(large.as_bytes())
+    );
+    Ok(())
+}
+
+#[test]
+fn recovers_large_acknowledged_prefix_without_assuming_started_write_completed()
+-> Result<(), Box<dyn std::error::Error>> {
+    let trees = Trees::new()?;
+    let workspace = Workspace::new(&trees.current)?;
+    let root = WorkspaceRoot::new(&trees.current)?;
+    let directory = root.as_path().join("receipts");
+    fs::create_dir(&directory)?;
+    let paths = paths_for(&["a", "b", "c"]);
+    let bytes = "\\\"Ю\n".repeat(250_000);
+    let pending = paths
+        .iter()
+        .map(|path| SnapshotDifference {
+            path,
+            transition: SnapshotTransition::Create {
+                after: bytes.as_bytes(),
+            },
+        })
+        .collect::<Vec<_>>();
+    let id = ChangeSetId::new("crash")?;
+    {
+        let mut journal = Journal::open(&trees)?;
+        let receipts =
+            receipts::Receipts::prepare(&root, &directory, &pending, &mut journal.recording(&id))?;
+        receipts.start(0)?;
+        publish_managed_edit(&workspace, pending[0])?;
+        receipts.confirm(0)?;
+        receipts.start(1)?;
+        publish_managed_edit(&workspace, pending[1])?;
+        // Simulate failure between the second filesystem write and acknowledgement.
+    }
+    fs::write(trees.current.join("a"), "manual")?;
+    let mut journal = Journal::open(&trees)?;
+    let recovered = recover_receipts(&root, &directory, journal.recording(&id), false)?;
+    assert_eq!(recovered.unknown_paths, paths_for(&["b"]));
+    let rows = journal.history.change_set(&journal.workspace, &id)?;
+    assert_eq!(rows.len(), 1);
+    let rev = rows[0].change.after().unwrap();
+    assert_eq!(
+        journal.versions.load(&rev.version)?.as_deref(),
+        Some(bytes.as_bytes())
+    );
+    assert_eq!(fs::read_to_string(trees.current.join("a"))?, "manual");
+    assert_eq!(fs::read_to_string(trees.current.join("b"))?, bytes);
+    assert!(!trees.current.join("c").exists());
+
+    fs::remove_file(directory.join("1.started"))?;
+    let recovered = recover_receipts(&root, &directory, journal.recording(&id), true)?;
+    assert_eq!(recovered.unknown_paths, paths_for(&["b"]));
+    fs::remove_file(directory.join("0.confirmed"))?;
+    let error = recover_receipts(&root, &directory, journal.recording(&id), true)
+        .err()
+        .ok_or("accepted history without corresponding confirmation")?;
+    assert!(error.to_string().contains("does not match"), "{error}");
+    fs::remove_file(directory.join("manifest.json"))?;
+    let error = recover_receipts(&root, &directory, journal.recording(&id), true)
+        .err()
+        .ok_or("accepted markers without a manifest")?;
+    assert!(error.to_string().contains("manifest is missing"), "{error}");
+    assert_eq!(fs::read_to_string(trees.current.join("a"))?, "manual");
+    Ok(())
+}
+
+#[test]
+fn legacy_recovery_rejects_a_gap_without_recording_a_partial_history()
+-> Result<(), Box<dyn std::error::Error>> {
+    let trees = Trees::new()?;
+    let root = WorkspaceRoot::new(&trees.current)?;
+    let directory = root.as_path().join("receipts");
+    fs::create_dir(&directory)?;
+    for (index, path) in [(0, "first"), (2, "third")] {
+        let receipt = serde_json::json!({"path": path, "before": null, "after": [65]});
+        fs::write(directory.join(format!("{index}.json")), receipt.to_string())?;
+    }
+    let mut journal = Journal::open(&trees)?;
+    let id = ChangeSetId::new("legacy gap")?;
+    let error = recover_receipts(&root, &directory, journal.recording(&id), false)
+        .err()
+        .ok_or("accepted a gap in the legacy receipts")?;
+    assert!(error.to_string().contains("complete prefix"), "{error}");
+    assert!(
+        journal
+            .history
+            .change_set(&journal.workspace, &id)?
+            .is_empty()
+    );
+    assert!(!trees.current.join("first").exists());
+    Ok(())
+}
+
+#[test]
+fn recovery_preparation_failure_leaves_workspace_untouched()
+-> Result<(), Box<dyn std::error::Error>> {
+    let trees = Trees::new()?;
+    let path = SnapshotPath::new("file")?;
+    fs::write(trees.current.join("file"), "before")?;
+    let root = WorkspaceRoot::new(&trees.current)?;
+    let workspace = Workspace::new(&root)?;
+    let directory = root.as_path().join("receipts");
+    fs::create_dir(&directory)?;
+    // Force the durable recovery allocation to fail before the first write.
+    fs::create_dir(directory.join("0.pending"))?;
+    let plan = PreparedSnapshotTransfer {
+        current_root: root,
+        edits: vec![PendingModification {
+            path,
+            before: Some(b"before".to_vec()),
+            after: Some(b"after".to_vec()),
+        }],
+    };
+    let mut journal = Journal::open(&trees)?;
+    let id = ChangeSetId::new("setup failure")?;
+    assert!(matches!(
+        plan.publish_with_workspace_history(
+            &workspace,
+            || true,
+            journal.recording(&id),
+            &directory
+        ),
+        Err(SnapshotApplyWithHistoryError::Setup(_))
+    ));
+    assert_eq!(fs::read_to_string(trees.current.join("file"))?, "before");
+    assert!(
+        journal
+            .history
+            .change_set(&journal.workspace, &id)?
+            .is_empty()
+    );
+    Ok(())
+}
+
 struct Trees {
     _directory: tempfile::TempDir,
     base: PathBuf,
@@ -606,7 +804,7 @@ fn prepared_transfer_stops_at_late_destination_drift_and_retries_from_baseline()
         plan.publish_with_history(journal.recording(&id)),
         Err(SnapshotApplyWithHistoryError::Apply {
             source: SnapshotApplyError::Publication {
-                confirmed, path, reason: SnapshotPublicationError::Mutation(MutationError::StaleRead),
+                confirmed, path, reason: SnapshotPublicationError::Mutation(MutationError::StaleRead), ..
             },
             recorded_change_set: Some(recorded),
         }) if confirmed == paths_for(&["a"]) && path.as_str() == "b" && recorded == id
@@ -674,6 +872,7 @@ fn reports_only_the_confirmed_prefix_on_publication_failure()
             confirmed,
             path,
             reason: SnapshotPublicationError::Mutation(MutationError::StaleRead),
+            ..
         } if confirmed == paths_for(&["a", "b"]) && path.as_str() == "c"
     ));
     for path in ["a", "b"] {
@@ -778,7 +977,7 @@ fn records_a_partial_publication_but_not_a_failure_before_confirmation()
         history::publish(&snapshots, Strict, journal.recording(&id)),
         Err(SnapshotApplyWithHistoryError::Apply {
             source: SnapshotApplyError::Publication {
-                confirmed, path, reason: SnapshotPublicationError::Mutation(MutationError::StaleRead),
+                confirmed, path, reason: SnapshotPublicationError::Mutation(MutationError::StaleRead), ..
             },
             recorded_change_set: Some(recorded),
         }) if confirmed == paths_for(&["a"]) && path.as_str() == "b" && recorded == id
@@ -838,7 +1037,7 @@ fn journal_failure_preserves_complete_and_partial_publication_results()
         SnapshotApplyWithHistoryError::History {
             change_set,
             publication: Err(SnapshotApplyError::Publication {
-                confirmed, path, reason: SnapshotPublicationError::Mutation(MutationError::StaleRead),
+                confirmed, path, reason: SnapshotPublicationError::Mutation(MutationError::StaleRead), ..
             }),
             source,
         } if change_set == id && confirmed == paths_for(&["a"]) && path.as_str() == "b"

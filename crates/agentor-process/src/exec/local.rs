@@ -1,13 +1,15 @@
 use std::{io, process::Stdio, time::Duration};
 
 use tokio::{
-    io::{AsyncRead, AsyncReadExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::Command,
     time::{Instant, sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
 
-use super::{CapturedOutput, ExecOutcome, ExecRequest, ExecTermination, LocalExecError};
+use super::{
+    CapturedOutput, ExecOutcome, ExecRequest, ExecTermination, LocalExecError, OutputMirror,
+};
 
 #[cfg_attr(windows, path = "local/windows.rs")]
 #[cfg_attr(unix, path = "local/unix.rs")]
@@ -18,6 +20,7 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) async fn run(
     request: ExecRequest,
     cancellation: CancellationToken,
+    mirrors: Option<(&mut OutputMirror<'_>, &mut OutputMirror<'_>)>,
 ) -> Result<ExecOutcome, LocalExecError> {
     if !request.program.is_absolute()
         || (cfg!(windows)
@@ -81,18 +84,29 @@ pub(super) async fn run(
         result = platform::spawn(command) => result.map_err(LocalExecError::Spawn)?,
     };
 
+    let (stdout_mirror, stderr_mirror) = mirrors.map_or((None, None), |(a, b)| (Some(a), Some(b)));
     let (termination, status) = {
         let drain = async {
             tokio::try_join!(
                 async {
-                    capture(stdout, &mut outcome.stdout, request.output_limit)
-                        .await
-                        .map_err(LocalExecError::Stdout)
+                    capture(
+                        stdout,
+                        &mut outcome.stdout,
+                        request.output_limit,
+                        stdout_mirror,
+                    )
+                    .await
+                    .map_err(LocalExecError::Stdout)
                 },
                 async {
-                    capture(stderr, &mut outcome.stderr, request.output_limit)
-                        .await
-                        .map_err(LocalExecError::Stderr)
+                    capture(
+                        stderr,
+                        &mut outcome.stderr,
+                        request.output_limit,
+                        stderr_mirror,
+                    )
+                    .await
+                    .map_err(LocalExecError::Stderr)
                 },
             )?;
             Ok(())
@@ -148,6 +162,7 @@ async fn capture(
     mut pipe: impl AsyncRead + Unpin,
     output: &mut CapturedOutput,
     limit: usize,
+    mut mirror: Option<&mut OutputMirror<'_>>,
 ) -> io::Result<()> {
     let mut buffer = [0; 8192];
     loop {
@@ -159,6 +174,12 @@ async fn capture(
         let retained = count.min(limit - output.bytes.len());
         output.bytes.extend_from_slice(&buffer[..retained]);
         output.truncated |= retained < count;
+        if let Some(mirror) = &mut mirror
+            && mirror.error.is_none()
+            && let Err(error) = mirror.writer.write_all(&buffer[..count]).await
+        {
+            mirror.error = Some(error);
+        }
         tokio::task::consume_budget().await;
     }
 }

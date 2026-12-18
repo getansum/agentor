@@ -61,6 +61,26 @@ impl SnapshotApplyWithHistoryError {
         }
     }
 
+    /// The path may have been written, but publication could not confirm it.
+    pub fn unknown_path(&self) -> Option<&SnapshotPath> {
+        let source = match self {
+            Self::Apply { source, .. } => source,
+            Self::History {
+                publication: Err(source),
+                ..
+            } => source,
+            _ => return None,
+        };
+        match source {
+            SnapshotApplyError::Publication {
+                outcome_unknown: true,
+                path,
+                ..
+            } => Some(path),
+            _ => None,
+        }
+    }
+
     pub fn recorded_change_set(&self) -> Option<&ChangeSetId> {
         match self {
             Self::Apply {
@@ -123,6 +143,8 @@ pub enum SnapshotHistoryError {
     Versions(#[from] FileVersionError),
     #[error("cannot append the snapshot change set: {0}")]
     Journal(#[source] FileHistoryError),
+    #[error("cannot record confirmed publication: {0}")]
+    Recovery(#[source] Box<dyn std::error::Error>),
 }
 
 /// Applies the same authorized transfer as [`super::apply`] and records one
@@ -196,28 +218,16 @@ pub(super) fn record_publication(
 
 fn record(
     recording: HistoryRecording<'_>,
-    edits: Vec<super::PublishedEdit>,
+    edits: Vec<agentor_tools::ConfirmedEdit>,
 ) -> Result<Option<ChangeSetId>, SnapshotHistoryError> {
     let receipts = edits
         .into_iter()
         .map(|edit| {
-            use super::PublishedEdit;
-            let (path, before, after) = match edit {
-                PublishedEdit::Modified(edit) => {
-                    let (path, before, after) = edit.into_parts();
-                    (path, Some(before.into_bytes()), Some(after.into_bytes()))
-                }
-                PublishedEdit::Created(path, after) => {
-                    (path.as_path().to_owned(), None, Some(after))
-                }
-                PublishedEdit::Deleted(path, before) => {
-                    (path.as_path().to_owned(), Some(before), None)
-                }
-            };
+            let (path, before, after) = edit.into_parts();
             Receipt {
                 path,
-                before,
-                after,
+                before: Some(before.into_bytes()),
+                after: Some(after.into_bytes()),
             }
         })
         .collect();
@@ -231,7 +241,8 @@ struct Receipt {
     after: Option<Vec<u8>>,
 }
 
-pub(super) fn save_receipt(
+#[cfg(test)]
+fn save_receipt(
     directory: &Path,
     sequence: usize,
     edit: agentor_workspace::SnapshotDifference<'_>,
@@ -257,50 +268,6 @@ pub(super) fn save_receipt(
     file.persist_noclobber(directory.join(format!("{sequence}.json")))?;
     #[cfg(unix)]
     std::fs::File::open(directory)?.sync_all()?;
-    Ok(())
-}
-
-pub(crate) fn recover_receipts(
-    directory: &Path,
-    recording: HistoryRecording<'_>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    use std::{fs, io::Read};
-    if !directory.symlink_metadata()?.is_dir() || directory.canonicalize()? != directory {
-        return Err("invalid publication receipt directory".into());
-    }
-    let mut receipts = Vec::new();
-    // The committed prefix ends at the first missing receipt. Use the actual
-    // directory size as an upper bound, even for a large multi-file change.
-    let count =
-        fs::read_dir(directory)?.try_fold(0usize, |count, entry| entry.map(|_| count + 1))?;
-    for sequence in 0..count {
-        let path = directory.join(format!("{sequence}.json"));
-        match path.symlink_metadata() {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-            Ok(meta) if meta.is_file() && meta.len() <= 8 * 1024 * 1024 => (),
-            _ => return Err("invalid publication receipt".into()),
-        }
-        let mut bytes = Vec::new();
-        fs::File::open(path)?
-            .take(8 * 1024 * 1024 + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > 8 * 1024 * 1024 {
-            return Err("publication receipt too large".into());
-        }
-        let receipt: Receipt = serde_json::from_slice(&bytes)?;
-        agentor_workspace::SnapshotPath::new(&receipt.path)?;
-        if receipt.before == receipt.after
-            || receipt
-                .before
-                .iter()
-                .chain(&receipt.after)
-                .any(|bytes| bytes.len() > crate::file_history::MAX_EDIT_BYTES)
-        {
-            return Err("invalid publication receipt versions".into());
-        }
-        receipts.push(receipt);
-    }
-    record_receipts(recording, receipts)?;
     Ok(())
 }
 

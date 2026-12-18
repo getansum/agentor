@@ -16,7 +16,6 @@ use super::{
 use crate::{
     CancellationToken, PermissionPolicy, RuntimeError, SnapshotPath, WorkspaceRoot,
     application::SessionServices,
-    file_history::MAX_EDIT_BYTES,
     journal::{
         ExternalActionError, ExternalActionStatus, Journal, SessionReadError, WorkItemPublication,
     },
@@ -172,12 +171,6 @@ pub async fn run_work_item(
         cancellation,
     )
     .await?;
-    if let Some(path) = result.transfer.oversized_revisions(MAX_EDIT_BYTES) {
-        return Err(WorkItemRunError::UndoLimit {
-            checkout: result.checkout,
-            path: path.clone(),
-        });
-    }
     Ok(IsolatedWorkItemRun {
         checkout: result.checkout,
         text: result.text,
@@ -233,12 +226,6 @@ impl IsolatedWorkItemRun {
                 .is_some_and(|goal| goal.status != agentor_core::GoalStatus::Active)
         {
             return Err(WorkItemRunError::GoalChanged);
-        }
-        if let Some(path) = transfer.oversized_revisions(MAX_EDIT_BYTES) {
-            return Err(WorkItemRunError::UndoLimit {
-                checkout,
-                path: path.clone(),
-            });
         }
         let change_set = change_set(&session, item)?;
         require_unattempted(&local_path(&root), &change_set)?;
@@ -489,7 +476,7 @@ fn receipt_directory(local: &Path, id: &ChangeSetId) -> PathBuf {
 pub(crate) fn recover_publication(
     root: &WorkspaceRoot,
     id: &ChangeSetId,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<crate::snapshot_preview::Recovery, Box<dyn Error>> {
     if !id
         .as_str()
         .strip_prefix("work-item-")
@@ -499,12 +486,12 @@ pub(crate) fn recover_publication(
     }
     let local = local_path(root);
     let _lock = publication_lock(&local)?;
-    if !crate::project_data::recorded_publication(root, id)?.is_empty() {
-        return Ok(());
-    }
+    let already_recorded = !crate::project_data::recorded_publication(root, id)?.is_empty();
     let receipts = receipt_directory(&local, id);
     match receipts.symlink_metadata() {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err("publication receipt directory is missing; reconcile the journal and working tree without replaying publication".into());
+        }
         result => {
             result?;
         }
@@ -515,7 +502,12 @@ pub(crate) fn recover_publication(
         .history
         .ok_or("missing publication history")?
         .open()?;
-    crate::snapshot_preview::history::recover_receipts(&receipts, history.recording(id))
+    crate::snapshot_preview::recover_receipts(
+        root,
+        &receipts,
+        history.recording(id),
+        already_recorded,
+    )
 }
 
 fn reservation_path(local: &Path, id: &ChangeSetId) -> PathBuf {

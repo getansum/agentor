@@ -19,7 +19,7 @@ pub(super) fn rename_definition() -> serde_json::Result<ToolDefinition> {
         json!({"name":"apply_rename_symbol","description":"Perform a checked language-server rename. First use rename_symbol to discover paths, then read each file completely for edit. Supply a snapshot for every LSP target.","parameters":{
             "type":"object","required":["path","language","line","character","new_name","bases"],"additionalProperties":false,
             "properties":{"path":{"type":"string"},"language":{"type":"string"},"line":{"type":"integer","minimum":0},
-                "character":{"type":"integer","minimum":0},"new_name":{"type":"string"},"bases":{"type":"array","minItems":1,"maxItems":8,
+                "character":{"type":"integer","minimum":0},"new_name":{"type":"string"},"bases":{"type":"array","minItems":1,
                 "items":{"type":"object","required":["path","snapshot_id"],"additionalProperties":false,
                 "properties":{"path":{"type":"string"},"snapshot_id":{"type":"string"}}}}}
         }}),
@@ -49,8 +49,8 @@ pub(super) async fn rename(
         .into_iter()
         .map(|base| (base.path, base.snapshot_id))
         .collect::<Vec<_>>();
-    if !(1..=8).contains(&bases.len()) {
-        return Err(invalid("provide 1–8 rename snapshots").into());
+    if bases.is_empty() {
+        return Err(invalid("provide at least one rename snapshot").into());
     }
     let result = invoke(server, workspace, "rename_symbol", Value::Object(arguments)).await?;
     let edit: WorkspaceEdit =

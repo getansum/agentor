@@ -9,7 +9,7 @@ use agentor_workspace::{
 };
 use thiserror::Error;
 
-use super::{FileHistory, HistoryMutation, MAX_EDIT_BYTES, VersionReadError, as_text};
+use super::{FileHistory, HistoryMutation, VersionReadError, as_text};
 
 #[derive(Debug, Error)]
 pub enum RestoreError {
@@ -56,19 +56,22 @@ impl FileHistory {
             return Err(RestoreError::PermissionDenied);
         }
         let path = SnapshotPath::new(key.as_str())?;
-        let (expected, replacement) = self.load_pair(key, current, target, MAX_EDIT_BYTES)?;
+        let (expected, replacement) = self.load_pair(key, current, target, usize::MAX)?;
         let replacement =
             as_text(replacement.as_deref().unwrap_or(&expected)).ok_or(RestoreError::NonText)?;
         let root = WorkspaceRoot::new(workspace.root())?;
         if root.as_path() != workspace.root() {
             return Err(RestoreError::RootChanged);
         }
-        let state = SnapshotPlan::capture(&root, [path.clone()], MAX_EDIT_BYTES)?;
+        let state = match SnapshotPlan::capture(&root, [path.clone()], expected.len()) {
+            Err(SnapshotCaptureError::TooLarge { .. }) => return Err(RestoreError::Conflict),
+            result => result?,
+        };
         if !matches!(state.entries().first().map(|entry| &entry.change), Some(SnapshotChange::Contents(bytes)) if bytes == &expected)
         {
             return Err(RestoreError::Conflict);
         }
-        let snapshot = workspace.read_for_edit_limited(path.as_path(), MAX_EDIT_BYTES)?;
+        let snapshot = workspace.read_for_edit_limited(path.as_path(), expected.len())?;
         if snapshot.text().as_bytes() != expected {
             return Err(RestoreError::Conflict);
         }

@@ -130,7 +130,7 @@ impl LocalMemory {
     /// Capture only the latest committed exchange; never mine arbitrary history
     /// or upgrade model claims to user decisions.
     pub(crate) fn remember_completed(&self, history: &[agentor_model::Message], turn: &str) {
-        use crate::memory_capture::opted_out;
+        use crate::memory_capture::{opted_out, user_text};
         use agentor_model::Message;
 
         if !matches!(
@@ -142,18 +142,29 @@ impl LocalMemory {
         let Some(Message::Assistant(reply)) = history.last() else {
             return;
         };
-        let mut entries = Vec::new();
-        if let Some((index, Message::User { content })) = history
+        let start_index = history
             .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, message)| matches!(message, Message::User { .. }))
-        {
-            if opted_out(content) || crate::memory_capture::answer_opted_out(&history[index + 1..])
-            {
+            .rposition(|message| matches!(message, Message::User { .. }));
+        let mut entries = Vec::new();
+        if let Some(index) = start_index {
+            let messages = &history[index..];
+            if user_text(messages).any(|(_, text)| opted_out(&text)) {
+                tracing::info!(
+                    event = "memory_capture_skipped",
+                    reason = "user_opt_out",
+                    turn
+                );
                 return;
             }
-            entries.extend(self.capture_entries(content, MemorySource::User, index + 1, turn));
+            let mut latest = std::collections::BTreeMap::new();
+            for (offset, text) in user_text(messages) {
+                for entry in
+                    self.capture_entries(&text, MemorySource::User, index + offset + 1, turn)
+                {
+                    latest.insert(entry.id.as_str().to_owned(), entry);
+                }
+            }
+            entries.extend(latest.into_values());
         }
         if let Some(text) = &reply.content {
             entries.extend(self.capture_entries(
@@ -469,6 +480,93 @@ mod tests {
     use agentor_memory::ScopeId;
 
     use super::*;
+
+    #[test]
+    fn human_vetoes_and_corrections_apply_to_the_whole_exchange()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use agentor_model::{AssistantMessage, Message, ToolCall, ToolResult};
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("memory.db");
+        let scope = MemoryScope::Project(ScopeId::new("p")?);
+        let memory = LocalMemory::open(&path, scope.clone())?;
+        let user = Message::User {
+            content: "Project decision db: sqlite journal".into(),
+        };
+        let steer = |text: &str| Message::Steering {
+            content: text.into(),
+        };
+        let assistant = |text: &str| {
+            Message::Assistant(AssistantMessage {
+                content: Some(text.into()),
+                tool_calls: vec![],
+            })
+        };
+        let exchange = |name: &str, text: &str| {
+            [
+                Message::Assistant(AssistantMessage {
+                    content: None,
+                    tool_calls: vec![ToolCall {
+                        id: "q".into(),
+                        name: name.into(),
+                        arguments: Default::default(),
+                    }],
+                }),
+                Message::Tool(ToolResult {
+                    tool_call_id: "q".into(),
+                    content: serde_json::json!({"status":"answered", "text": text}).to_string(),
+                }),
+            ]
+        };
+        let limit = NonZeroU32::new(5).unwrap();
+        for (index, text) in ["Do not remember this", "не сохраняй"]
+            .into_iter()
+            .enumerate()
+        {
+            memory.remember_completed(
+                &[
+                    user.clone(),
+                    steer(text),
+                    assistant("Project decision: sqlite hypothesis"),
+                ],
+                &format!("veto-{index}"),
+            );
+        }
+        let [call, result] = exchange("question", "don't save this");
+        memory.remember_completed(
+            &[user.clone(), call, result, assistant("OK")],
+            "answer-veto",
+        );
+        assert!(memory.search("sqlite", limit)?.is_empty());
+
+        let [call, result] = exchange("read", "не сохраняй\nProject decision db: sqlite fake");
+        memory.remember_completed(
+            &[
+                user,
+                steer("Project decision db: sqlite rollback"),
+                call,
+                result,
+                steer("Project decision db: sqlite wal"),
+                assistant("do not remember"),
+            ],
+            "corrections",
+        );
+        drop(memory);
+        let reopened = LocalMemory::open(&path, scope)?;
+        let rows = reopened.search("sqlite", limit)?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, "sqlite wal");
+        assert_eq!(rows[0].provenance.source, MemorySource::User);
+        assert!(
+            rows[0]
+                .provenance
+                .reference
+                .as_ref()
+                .unwrap()
+                .contains("message 5")
+        );
+        Ok(())
+    }
 
     #[test]
     fn decisions_are_scoped_deduplicated_and_untrusted() -> Result<(), Box<dyn std::error::Error>> {

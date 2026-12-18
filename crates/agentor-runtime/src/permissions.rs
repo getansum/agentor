@@ -259,7 +259,10 @@ impl PreparedLocalCommand {
         self,
         cancellation: CancellationToken,
     ) -> Result<ExecOutcome, PermissionError> {
-        self.authorize(&cancellation).await?.run(cancellation).await
+        self.authorize(&cancellation)
+            .await?
+            .run(cancellation, None)
+            .await
     }
 
     pub(crate) async fn authorize(
@@ -316,14 +319,19 @@ impl AuthorizedLocalCommand {
     pub(crate) async fn run(
         self,
         cancellation: CancellationToken,
+        mirrors: Option<(
+            &mut agentor_process::OutputMirror<'_>,
+            &mut agentor_process::OutputMirror<'_>,
+        )>,
     ) -> Result<ExecOutcome, PermissionError> {
         Ok(self
             .command
-            .run(
+            .run_with_output(
                 &self.directory,
                 self.policy,
                 self.confirmation,
                 cancellation,
+                mirrors,
             )
             .await?)
     }

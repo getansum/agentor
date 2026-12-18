@@ -99,11 +99,12 @@ impl CompactionTasks {
         };
         let candidate = session.prepare_compaction(count.get())?;
         let model = session.model().to_owned();
+        let window = session.model_context_window();
         let provider = Arc::clone(&self.provider);
         let task = self
             .registry
             .spawn(self.info.clone(), move |cancellation| async move {
-                match request_summary(provider.as_ref(), &model, &candidate, None, &cancellation)
+                match request_summary(provider.as_ref(), &model, &candidate, window, &cancellation)
                     .await
                 {
                     _ if cancellation.is_cancelled() => TaskOutcome::Cancelled,

@@ -1,15 +1,13 @@
 //! Count source information, not range permutations or freshly issued edit IDs.
 use agentor_model::ToolCall;
 use serde_json::Value;
-use std::{
-    collections::HashSet,
-    hash::{DefaultHasher, Hash, Hasher},
-};
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+use super::seen::Seen;
 
 #[derive(Default)]
 pub(super) struct Coverage {
-    lines: HashSet<u64>,
-    previous: HashSet<u64>,
+    lines: Seen<65536>,
     repeated_lines: usize,
     new_lines: usize,
     repeated_page: bool,
@@ -30,14 +28,7 @@ impl Coverage {
             )
                 .hash(&mut h);
             total += 1;
-            // Rotate bounded generations; reaching capacity must neither turn
-            // every future line into a repeat nor disable detection for the turn.
-            if self.lines.len() >= 65536 {
-                std::mem::swap(&mut self.previous, &mut self.lines);
-                self.lines.clear();
-            }
-            let key = h.finish();
-            if self.lines.insert(key) && !self.previous.contains(&key) {
+            if self.lines.insert(h.finish()) {
                 new += 1;
             }
         };
@@ -84,31 +75,23 @@ impl Coverage {
                     }
                 }
             }
-            "exec" | "shell" => {
-                let Some(text) = value["stdout"]["text"].as_str() else {
-                    return false;
-                };
-                // Use output rather than script spelling for long repeated dumps.
-                if text.lines().take(8).count() < 8 && self.repeated_lines == 0 {
-                    return false;
-                }
-                for line in text.lines().filter(|line| !line.trim().is_empty()) {
-                    add("", 0, line);
+            "exec" | "shell" | "process_output" | "process_wait" => {
+                for stream in ["stdout", "stderr", "terminal"] {
+                    if let Some(text) = value[stream]["text"].as_str() {
+                        for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+                            add(stream, 0, line);
+                        }
+                    }
                 }
             }
             "edit" | "write" | "apply_patch" | "move" | "delete" | "agent_accept"
             | "team_rework" | "team_accept" => {
-                self.progress = true;
-                return false;
-            }
-            "agent_publish" if value["work"]["published"] == true => {
-                self.progress = true;
-                return false;
+                return true;
             }
             _ => return false,
         }
         if total == 0 {
-            return false;
+            return matches!(call.name.as_str(), "read" | "read_batch" | "grep");
         }
         tracing::debug!(event = "source_coverage", lines = total, new_lines = new);
         self.observed_source = true;
@@ -138,14 +121,26 @@ impl Coverage {
         if progress || self.new_lines >= self.repeated_lines || (novelty && !source) {
             self.new_lines = 0;
             self.repeated_lines = 0;
-        } else if !redundant && novelty {
-            return Step::Incidental;
+        } else if novelty {
+            return if redundant {
+                Step::Stalled
+            } else {
+                Step::Incidental
+            };
         }
         if progress || novelty {
             Step::Progress
         } else {
             Step::Stalled
         }
+    }
+
+    pub(super) fn publication(&mut self) {
+        self.progress = true;
+    }
+
+    pub(super) fn unavailable(&self) -> bool {
+        self.lines.unavailable()
     }
 
     pub(super) fn repeating(&self) -> bool {

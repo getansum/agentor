@@ -1,6 +1,7 @@
 use std::{ffi::OsString, io, path::PathBuf, process::ExitStatus, time::Duration};
 
 use thiserror::Error;
+use tokio::io::AsyncWrite;
 use tokio_util::sync::CancellationToken;
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -102,14 +103,30 @@ pub async fn exec(
     request: ExecRequest,
     cancellation: CancellationToken,
 ) -> Result<ExecOutcome, LocalExecError> {
+    exec_with_output(request, cancellation, None).await
+}
+
+/// Optional mirrors of the command pipes, independent of the in-memory previews.
+/// Failure to save a diagnostic must not change the process exit status.
+pub struct OutputMirror<'a> {
+    pub writer: &'a mut (dyn AsyncWrite + Unpin + Send),
+    pub error: Option<io::Error>,
+}
+
+/// Runs the same lifecycle as `exec`, writing drained bytes to the supplied mirrors.
+pub async fn exec_with_output(
+    request: ExecRequest,
+    cancellation: CancellationToken,
+    mirrors: Option<(&mut OutputMirror<'_>, &mut OutputMirror<'_>)>,
+) -> Result<ExecOutcome, LocalExecError> {
     let started = std::time::Instant::now();
     tracing::info!(event = "process_started", program = %request.program.display(), current_dir = ?request.current_dir, arg_count = request.args.len(), timeout_ms = ?request.timeout.map(|timeout| timeout.as_millis() as u64), output_limit = request.output_limit);
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-    let result = local::run(request, cancellation).await;
+    let result = local::run(request, cancellation, mirrors).await;
 
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     let result = {
-        let _ = cancellation;
+        let _ = (cancellation, mirrors);
         Err::<ExecOutcome, _>(LocalExecError::UnsupportedPlatform)
     };
     let elapsed_ms = started.elapsed().as_millis() as u64;

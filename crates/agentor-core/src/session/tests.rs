@@ -9,6 +9,7 @@ use crate::{GoalError, GoalId, GoalRevision, GoalSpec, GoalStatus};
 use super::*;
 
 mod compaction;
+mod read_projection;
 
 #[tokio::test]
 async fn mid_turn_displacement_preserves_questions_even_when_summary_fails() {
