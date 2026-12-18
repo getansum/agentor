@@ -127,69 +127,102 @@ impl LocalMemory {
         }
     }
 
-    /// Only explicit, public decision lines from committed replies. Never turn
-    /// an assistant assertion into a user statement or replace existing notes.
-    pub(crate) fn remember_decisions(&self, reply: &str) {
+    /// Capture only the latest committed exchange; never mine arbitrary history
+    /// or upgrade model claims to user decisions.
+    pub(crate) fn remember_completed(&self, history: &[agentor_model::Message], turn: &str) {
+        use crate::memory_capture::opted_out;
+        use agentor_model::Message;
+
         if !matches!(
             self.scope,
             MemoryScope::Project(_) | MemoryScope::Worktree { .. }
         ) {
             return;
         }
-        let mut fenced = false;
-        for (index, line) in reply.lines().enumerate() {
-            if line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~") {
-                fenced = !fenced;
-                continue;
-            }
-            if fenced {
-                continue;
-            }
-            let Some(text) = ["Project decision:", "Решение проекта:"]
-                .iter()
-                .find_map(|prefix| line.strip_prefix(prefix))
-                .map(str::trim)
-            else {
-                continue;
-            };
-            let lower = text.to_lowercase();
-            if text.is_empty()
-                || text.len() > 512
-                || [
-                    "secret",
-                    "token=",
-                    "password",
-                    "пароль",
-                    "bearer ",
-                    "private key",
-                    "api_key",
-                    "sk-",
-                    "://",
-                ]
-                .iter()
-                .any(|s| lower.contains(s))
+        let Some(Message::Assistant(reply)) = history.last() else {
+            return;
+        };
+        let mut entries = Vec::new();
+        if let Some((index, Message::User { content })) = history
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, message)| matches!(message, Message::User { .. }))
+        {
+            if opted_out(content) || crate::memory_capture::answer_opted_out(&history[index + 1..])
             {
-                continue;
+                return;
             }
-            let Ok(id) = MemoryId::new(format!(
-                "decision-{}",
-                blake3::hash(text.as_bytes()).to_hex()
-            )) else {
+            entries.extend(self.capture_entries(content, MemorySource::User, index + 1, turn));
+        }
+        if let Some(text) = &reply.content {
+            entries.extend(self.capture_entries(
+                text,
+                MemorySource::Hypothesis,
+                history.len(),
+                turn,
+            ));
+        }
+        if entries.is_empty() {
+            return;
+        }
+        let start = std::time::Instant::now();
+        match self
+            .connection()
+            .and_then(|store| Ok(store.apply_automatic_batch(&entries)?))
+        {
+            Ok(outcomes) => {
+                for (entry, outcome) in entries.iter().zip(outcomes) {
+                    tracing::info!(
+                        event = "memory_capture",
+                        ?outcome,
+                        source = entry.provenance.source.as_str(),
+                        scope = self.scope_kind(),
+                        model_calls = 0,
+                        elapsed_ms = start.elapsed().as_millis() as u64
+                    );
+                }
+            }
+            Err(_) => tracing::warn!(event = "memory_capture_failed", candidates = entries.len()),
+        }
+    }
+
+    fn capture_entries(
+        &self,
+        content: &str,
+        source: MemorySource,
+        message: usize,
+        turn: &str,
+    ) -> Vec<MemoryEntry> {
+        let mut entries = Vec::new();
+        for candidate in crate::memory_capture::candidates(content, source, message) {
+            let Ok(provenance) = provenance(
+                source,
+                Some(format!("turn {turn}, {}", candidate.reference)),
+            ) else {
                 continue;
             };
-            if matches!(self.preview(&id), Ok(None)) {
-                let _ = self.save_observation(
-                    id,
-                    text.to_owned(),
-                    ObservationSource::Hypothesis,
-                    Some(format!(
-                        "Assistant decision in completed reply, line {}",
-                        index + 1
-                    )),
-                    None,
-                );
-            }
+            let Ok(id) = MemoryId::new(candidate.id) else {
+                continue;
+            };
+            entries.push(MemoryEntry {
+                scope: self.scope.clone(),
+                id,
+                text: candidate.text,
+                provenance,
+            });
         }
+        entries
+    }
+
+    pub fn automatic_enabled(&self) -> Result<bool, LocalMemoryError> {
+        Ok(self.connection()?.automatic_enabled(&self.scope)?)
+    }
+
+    pub fn set_automatic_enabled(&self, enabled: bool) -> Result<(), LocalMemoryError> {
+        Ok(self
+            .connection()?
+            .set_automatic_enabled(&self.scope, enabled)?)
     }
 
     pub fn open(database: impl AsRef<Path>, scope: MemoryScope) -> Result<Self, MemoryError> {
@@ -330,8 +363,17 @@ impl LocalMemory {
         };
         let provenance = provenance(source, reference)?;
         let Some(revision) = replace_revision else {
-            self.insert(id, text, provenance)?;
-            return Ok(SaveObservationOutcome::Saved);
+            let saved = self.connection()?.insert_observation(&MemoryEntry {
+                scope: self.scope.clone(),
+                id,
+                text,
+                provenance,
+            })?;
+            return Ok(if saved {
+                SaveObservationOutcome::Saved
+            } else {
+                SaveObservationOutcome::Conflict
+            });
         };
         let Some(expected) = self.preview(&id)? else {
             return Ok(SaveObservationOutcome::NotFound);
@@ -435,7 +477,10 @@ mod tests {
         let memory = LocalMemory::open(&db, MemoryScope::Project(ScopeId::new("p")?))?;
         let user = LocalMemory::open(&db, MemoryScope::User)?;
         for store in [&memory, &memory, &user] {
-            store.remember_decisions("```\nProject decision: sqlite example\n```\nРешение проекта: sqlite journal\nProject decision: sqlite password");
+            store.remember_completed(&[agentor_model::Message::Assistant(agentor_model::AssistantMessage {
+                tool_calls: Vec::new(),
+                content: Some("```\nProject decision: sqlite example\n```\nРешение проекта: sqlite journal\nProject decision: sqlite password".into()),
+            })], "fixture");
         }
         let limit = NonZeroU32::new(5).unwrap();
         let rows = memory.search("sqlite", limit)?;
@@ -444,7 +489,7 @@ mod tests {
         assert_eq!(rows[0].provenance.source, MemorySource::Hypothesis);
         assert_eq!(
             rows[0].provenance.reference.as_deref(),
-            Some("Assistant decision in completed reply, line 4")
+            Some("turn fixture, hypothesis hypothesis, message 1, line 4")
         );
         let mut other = rows[0].clone();
         other.scope = MemoryScope::Project(ScopeId::new("other")?);

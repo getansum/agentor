@@ -56,24 +56,33 @@ pub(super) async fn summarize(
     cancellation: CancellationToken,
 ) -> Result<String, SummarizeError> {
     check_cancellation(&cancellation)?;
-    let history = encode_history(candidate);
-    check_cancellation(&cancellation)?;
-    let mut request = TextRequest {
-        model: model.to_owned(),
-        instructions: Some(INSTRUCTIONS.to_owned()),
-        prompt: history?,
-        generation: GenerationOptions {
-            max_output_tokens: Some(MAX_OUTPUT_TOKENS),
-            ..GenerationOptions::default()
-        },
-        max_response_bytes: MAX_SUMMARY_BYTES,
+    let prepare = |prompt| {
+        TextRequest {
+            model: model.to_owned(),
+            instructions: Some(INSTRUCTIONS.to_owned()),
+            prompt,
+            generation: GenerationOptions {
+                max_output_tokens: Some(MAX_OUTPUT_TOKENS),
+                ..GenerationOptions::default()
+            },
+            max_response_bytes: MAX_SUMMARY_BYTES,
+        }
+        .prepare()
+    };
+    let mut request = match encode_history(candidate, false) {
+        Ok(history) => prepare(history),
+        Err(SummarizeError::HistoryTooLarge) => prepare(encode_history(candidate, true)?),
+        Err(error) => return Err(error),
+    };
+    if request.validate_context(window).is_err() {
+        request = prepare(encode_history(candidate, true)?);
+        request
+            .validate_context(window)
+            .map_err(|_| SummarizeError::RequestOverBudget)?;
     }
-    .prepare();
-    request
-        .validate_context(window)
-        .map_err(|_| SummarizeError::RequestOverBudget)?;
-
-    text_generation::generate_prepared(provider, request, &cancellation)
+    check_cancellation(&cancellation)?;
+    let started = std::time::Instant::now();
+    let result = text_generation::generate_prepared(provider, request, &cancellation)
         .await
         .map_err(|error| match error {
             TextGenerationError::Cancelled => SummarizeError::Cancelled,
@@ -85,7 +94,14 @@ pub(super) async fn summarize(
             }
             TextGenerationError::EmptyResponse => SummarizeError::EmptySummary,
             TextGenerationError::Provider(error) => SummarizeError::Provider(error),
-        })
+        });
+    tracing::debug!(
+        event = "compaction_generation",
+        model_calls = 1,
+        success = result.is_ok(),
+        elapsed_ms = started.elapsed().as_millis() as u64
+    );
+    result
 }
 
 fn check_cancellation(cancellation: &CancellationToken) -> Result<(), SummarizeError> {
@@ -95,7 +111,10 @@ fn check_cancellation(cancellation: &CancellationToken) -> Result<(), SummarizeE
     Ok(())
 }
 
-fn encode_history(candidate: &CompactionCandidate) -> Result<String, SummarizeError> {
+fn encode_history(
+    candidate: &CompactionCandidate,
+    digest_only: bool,
+) -> Result<String, SummarizeError> {
     let mut history = BoundedHistory(Vec::new());
     let turns = Turns(candidate);
     let input = match candidate.previous_summary() {
@@ -105,13 +124,10 @@ fn encode_history(candidate: &CompactionCandidate) -> Result<String, SummarizeEr
         },
         None => SummaryInput::Initial(turns),
     };
-    if let Err(error) = serde_json::to_writer(&mut history, &input) {
-        if error.io_error_kind() != Some(io::ErrorKind::FileTooLarge) {
-            return Err(SummarizeError::EncodeHistory);
-        }
-        // Oversized tool transcripts: keep the human exchanges and narrative,
-        // never a byte-truncated JSON document or a dangling tool result.
-        history.0.clear();
+    if !digest_only {
+        serde_json::to_writer(&mut history, &input).map_err(encoding_error)?;
+    } else {
+        // Keep human exchanges, narrative and tool identity, never raw tool payloads.
         let turns = candidate
             .groups()
             .map(|group| {
@@ -122,10 +138,13 @@ fn encode_history(candidate: &CompactionCandidate) -> Result<String, SummarizeEr
                         Message::User { content } => Some(serde_json::json!({"user":content})),
                         Message::Assistant(a) => {
                             questions = &a.tool_calls;
-                            a.content
-                                .as_ref()
-                                .filter(|s| !s.is_empty())
-                                .map(|s| serde_json::json!({"assistant":s}))
+                            let calls: Vec<_> = a
+                                .tool_calls
+                                .iter()
+                                .map(|call| (&call.id, &call.name))
+                                .collect();
+                            (a.content.is_some() || !calls.is_empty())
+                                .then(|| serde_json::json!({"assistant":a.content,"tools": calls}))
                         }
                         Message::Tool(t) => questions
                             .iter()
@@ -139,14 +158,16 @@ fn encode_history(candidate: &CompactionCandidate) -> Result<String, SummarizeEr
             })
             .collect::<Vec<_>>();
         let digest = serde_json::json!({"previous_summary": candidate.previous_summary().map(|s| &s.summary), "new_turns":turns, "tool_transcript_omitted":true});
-        serde_json::to_writer(&mut history, &digest).map_err(|error| {
-            match error.io_error_kind() {
-                Some(io::ErrorKind::FileTooLarge) => SummarizeError::HistoryTooLarge,
-                _ => SummarizeError::EncodeHistory,
-            }
-        })?;
+        serde_json::to_writer(&mut history, &digest).map_err(encoding_error)?;
     }
     String::from_utf8(history.0).map_err(|_| SummarizeError::EncodeHistory)
+}
+
+fn encoding_error(error: serde_json::Error) -> SummarizeError {
+    match error.io_error_kind() {
+        Some(io::ErrorKind::FileTooLarge) => SummarizeError::HistoryTooLarge,
+        _ => SummarizeError::EncodeHistory,
+    }
 }
 
 #[derive(Serialize)]

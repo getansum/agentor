@@ -33,6 +33,30 @@ impl MemoryView {
     }
 }
 
+pub(super) fn automatic(
+    argument: &str,
+    memory: Option<&MemoryView>,
+    output: &mut impl Write,
+) -> io::Result<()> {
+    let mut renderer = TerminalRenderer::new(output);
+    let Some(memory) = memory else {
+        return renderer.render(TerminalEvent::Error(DISABLED));
+    };
+    let status = match argument {
+        "" => memory.0.automatic_enabled(),
+        "off" | "on" => {
+            let enabled = argument == "on";
+            memory.0.set_automatic_enabled(enabled).map(|()| enabled)
+        }
+        _ => return renderer.render(TerminalEvent::Error("Usage: /memory-auto [on|off]")),
+    };
+    match status {
+        Ok(true) => renderer.render(TerminalEvent::Result("Automatic memory capture is on.")),
+        Ok(false) => renderer.render(TerminalEvent::Result("Automatic memory capture is off.")),
+        Err(error) => renderer.render(TerminalEvent::Error(&error.to_string())),
+    }
+}
+
 pub(super) fn show(
     query: &str,
     memory: Option<&MemoryView>,

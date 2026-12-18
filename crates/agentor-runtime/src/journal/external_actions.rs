@@ -174,6 +174,15 @@ pub(crate) struct ExternalActions {
 }
 
 impl ExternalActions {
+    pub(crate) fn turn_reference(&self) -> Option<String> {
+        let attempt = self.parent_id?;
+        let mut hash = blake3::Hasher::new();
+        hash.update(self.database.as_os_str().as_encoded_bytes());
+        hash.update(b"\0");
+        hash.update(self.session_id.as_str().as_bytes());
+        Some(format!("{}/{}", hash.finalize().to_hex(), attempt))
+    }
+
     pub(crate) fn set_goal(&mut self, id: GoalId, revision: GoalRevision) {
         self.goal = Some((id, revision));
     }

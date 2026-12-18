@@ -30,7 +30,9 @@ pub fn sessions(directory: &Path) -> Result<(WorkspaceRoot, Vec<agentor_storage:
     }
     let database = database_path(&local, "sessions")?;
     let entries = match database.symlink_metadata() {
-        Ok(_) => SessionStore::catalog_existing(&database, ".")?,
+        Ok(_) => {
+            SessionStore::catalog_existing(&database, &catalog_key(&memory_scope(root.as_path())?))?
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
         Err(error) => return Err(error.into()),
     };
@@ -51,6 +53,7 @@ pub(crate) struct ProjectData {
     pub database: PathBuf,
     pub store: SessionStore,
     pub mode_key: ModeKey,
+    pub catalog_key: String,
 }
 
 fn ensure_directory(path: &Path) -> io::Result<()> {
@@ -112,11 +115,50 @@ pub(crate) fn recorded_publication(
     )?)
 }
 
-fn memory_options(local: &Path) -> Result<MemoryOptions> {
+fn memory_options(root: &Path, local: &Path) -> Result<MemoryOptions> {
     Ok(MemoryOptions {
         database: database_path(local, "memory")?,
-        scope: MemoryScope::Project(ScopeId::new("project")?),
+        scope: memory_scope(root)?,
     })
+}
+
+fn memory_scope(root: &Path) -> Result<MemoryScope> {
+    let project = ScopeId::new("project")?;
+    if !root.join(".git").try_exists()? {
+        return Ok(MemoryScope::Project(project));
+    }
+    let Some(repository) = agentor_git::Repository::discover(root)? else {
+        // A .git marker can also be used only to identify the configuration root.
+        return Ok(MemoryScope::Project(project));
+    };
+    let worktree = repository
+        .worktrees()?
+        .into_iter()
+        .find(|tree| tree.path == root)
+        .ok_or("Git workspace not listed")?;
+    let (kind, key) = match &worktree.head {
+        agentor_git::WorktreeHead::Branch { reference, .. } => ("branch", reference.as_slice()),
+        agentor_git::WorktreeHead::Detached {
+            commit: Some(commit),
+        } => ("detached", commit.as_bytes()),
+        _ => return Err("Git workspace has no identifiable HEAD".into()),
+    };
+    Ok(MemoryScope::Worktree {
+        project,
+        worktree: ScopeId::new(format!("{kind}-{}", blake3::hash(key).to_hex()))?,
+    })
+}
+
+/// Resolves the catalog namespace for a canonical workspace on its current Git branch.
+pub fn session_catalog_key(root: &WorkspaceRoot) -> Result<String> {
+    Ok(catalog_key(&memory_scope(root.as_path())?))
+}
+
+fn catalog_key(scope: &MemoryScope) -> String {
+    match scope {
+        MemoryScope::Worktree { worktree, .. } => format!("./{}", worktree.as_str()),
+        _ => ".".into(),
+    }
 }
 
 /// Resolves the default memory for this canonical workspace without creating directories.
@@ -125,7 +167,7 @@ pub(crate) fn project_memory_options(root: &Path) -> Result<MemoryOptions> {
     check_directory(&project)?;
     let local = project.join("local");
     check_directory(&local)?;
-    memory_options(&local)
+    memory_options(root, &local)
 }
 
 /// Prepares the default local area and checks the memory file and its sidecars.
@@ -169,8 +211,13 @@ impl ProjectData {
                 workspace: HistoryWorkspaceId::new("project")?,
             });
         }
+        let scope = memory_scope(root.as_path())?;
+        let catalog_key = catalog_key(&scope);
         if services.memory.is_none() {
-            services.memory = Some(memory_options(&local)?);
+            services.memory = database_path(&local, "memory")
+                .map(|database| MemoryOptions { database, scope })
+                .inspect_err(|_| tracing::warn!(event = "project_memory_unavailable"))
+                .ok();
         }
         let database = database_path(&local, "sessions")?;
         let store = SessionStore::open(&database)?;
@@ -182,6 +229,7 @@ impl ProjectData {
             store,
             database,
             mode_key,
+            catalog_key,
         })
     }
 }

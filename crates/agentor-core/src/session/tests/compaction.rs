@@ -508,6 +508,86 @@ async fn installation_checks_required_context_without_promising_room_for_the_nex
     assert!(provider.requests.lock().unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn resumed_summary_bounds_covered_history_without_losing_recent_corrections() {
+    let old = vec![user(&"obsolete transcript ".repeat(500)); 8];
+    let recent = [
+        user("  Исправление: оставь \"report.txt\".\n"),
+        Message::Assistant(tool_response(&[("read-before", "read"), ("ask", "question")]).message),
+        Message::Tool(tool_result("read-before")),
+        Message::Tool(ToolResult {
+            tool_call_id: "ask".into(),
+            content: "Да.\n  Не запускай снова. ".into(),
+        }),
+        Message::Assistant(done_response().message),
+        user("  Сохрани результат, не меняй файлы.\n"),
+    ];
+    let history = [old.clone(), recent.to_vec()].concat();
+    let new_session = || {
+        Session::new("model".into(), "instructions".into(), Vec::new())
+            .with_model_limits(NonZeroU32::new(2048), NonZeroU32::new(64))
+    };
+    let mut original = new_session();
+    original.restore_history(history.clone()).unwrap();
+    let candidate = original.prepare_compaction(10).unwrap();
+    original
+        .install_compaction(
+            candidate,
+            "Older work already finished; verify before any repeat.".into(),
+        )
+        .unwrap();
+    let snapshot = original.compaction_snapshot().unwrap();
+
+    let mut resumed = new_session();
+    resumed.restore_history(history.clone()).unwrap();
+    resumed.restore_compaction(snapshot).unwrap();
+    resumed.set_goal(Goal::new(GoalId(42), goal("authoritative revised goal")));
+    resumed
+        .start_turn("Continue with the report.".into())
+        .unwrap();
+    let provider = Provider::new([done_response()]);
+    resumed
+        .step(&provider, CancellationToken::new(), |_| Ok(()))
+        .await
+        .unwrap();
+
+    assert!(resumed.history().unwrap().starts_with(&history));
+    let requests = provider.requests.lock().unwrap();
+    let [request] = requests.as_slice() else {
+        panic!("expected one conversation request")
+    };
+    let [
+        Message::System { content },
+        first,
+        Message::Assistant(question),
+        answer,
+        second,
+        Message::Assistant(summary),
+        current,
+    ] = request.messages.as_slice()
+    else {
+        panic!("expected the goal, verbatim human overlap, summary, and current turn")
+    };
+    assert!(content.contains("authoritative revised goal"));
+    assert!(first == &recent[0] && answer == &recent[3] && second == &recent[5]);
+    assert_eq!(question.tool_calls.len(), 1);
+    assert_eq!(question.tool_calls[0].id, "ask");
+    assert!(question.content.is_none());
+    assert!(
+        summary
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("verify before any repeat")
+    );
+    assert!(current == &user("Continue with the report."));
+    let report = resumed.last_context_report().unwrap();
+    assert_eq!(report.summarized_history_turns, 10);
+    assert!(
+        report.estimated_input_tokens.unwrap() <= report.budget.unwrap().available_input_tokens
+    );
+}
+
 fn user(content: &str) -> Message {
     Message::User {
         content: content.into(),

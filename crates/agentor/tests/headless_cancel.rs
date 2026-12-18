@@ -27,15 +27,21 @@ unsafe extern "C" {
 
 #[test]
 fn ctrl_c_cancels_headless_json() -> Result<(), Box<dyn Error>> {
-    check_cancellation("json")
+    check_interruption("json", false)
 }
 
 #[test]
 fn ctrl_c_cancels_headless_jsonl_after_a_text_delta() -> Result<(), Box<dyn Error>> {
-    check_cancellation("jsonl")
+    check_interruption("jsonl", false)
 }
 
-fn check_cancellation(format: &str) -> Result<(), Box<dyn Error>> {
+#[test]
+fn abrupt_exit_preserves_admitted_prompt_without_committing_partial_reply()
+-> Result<(), Box<dyn Error>> {
+    check_interruption("jsonl", true)
+}
+
+fn check_interruption(format: &str, abrupt: bool) -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
     let listener = TcpListener::bind("127.0.0.1:0")?;
     listener.set_nonblocking(true)?;
@@ -99,7 +105,11 @@ fn check_cancellation(format: &str) -> Result<(), Box<dyn Error>> {
             child.wait_for_fixture(deadline, "JSONL text delta")?;
         }
     }
-    child.interrupt()?;
+    if abrupt {
+        child.0.kill()?;
+    } else {
+        child.interrupt()?;
+    }
     let deadline = Instant::now() + TIMEOUT;
     let status = loop {
         if let Some(status) = child.0.try_wait()? {
@@ -110,22 +120,32 @@ fn check_cancellation(format: &str) -> Result<(), Box<dyn Error>> {
     drop(stream);
 
     let output = fs::read_to_string(&stdout)?;
-    assert_eq!(
-        status.code(),
-        Some(1),
-        "stdout: {output}\nstderr: {}",
-        fs::read_to_string(stderr)?
-    );
-    let result = json!({"type": "result", "session_id": SESSION, "artifacts": [],
-        "status": "failed", "error": "cancelled"});
-    if format == "jsonl" {
+    if abrupt {
+        use std::os::unix::process::ExitStatusExt;
+        assert!(status.signal().is_some());
         let records = output
             .lines()
             .map(serde_json::from_str)
             .collect::<Result<Vec<Value>, _>>()?;
-        assert_eq!(records, [delta, result]);
+        assert_eq!(records, [delta]);
     } else {
-        assert_eq!(serde_json::from_str::<Value>(&output)?, result);
+        assert_eq!(
+            status.code(),
+            Some(1),
+            "stdout: {output}\nstderr: {}",
+            fs::read_to_string(stderr)?
+        );
+        let result = json!({"type": "result", "session_id": SESSION, "artifacts": [],
+        "status": "failed", "error": "cancelled"});
+        if format == "jsonl" {
+            let records = output
+                .lines()
+                .map(serde_json::from_str)
+                .collect::<Result<Vec<Value>, _>>()?;
+            assert_eq!(records, [delta, result]);
+        } else {
+            assert_eq!(serde_json::from_str::<Value>(&output)?, result);
+        }
     }
     let saved = SessionStore::load_existing(
         directory.path().join("sessions.sqlite3"),

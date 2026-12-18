@@ -113,7 +113,7 @@ pub(super) fn build_request(
     summary: Option<&InstalledSummary>,
     turn_context: Option<&TurnContextSource>,
 ) -> Result<(ModelRequest, ContextReport), SessionError> {
-    let (mut request, current_goal) = request_envelope(full, goal, summary);
+    let (mut request, current_goal) = request_envelope(full, goal, summary, true);
     let (covered_messages, summarized_history_turns) = summary.map_or((0, 0), |summary| {
         (summary.covered_messages, summary.snapshot.covered_turns)
     });
@@ -124,8 +124,13 @@ pub(super) fn build_request(
     let Some(budget) = budget else {
         let required = required_cost(&request, current);
         request.messages.extend_from_slice(history);
-        let optional_context_json_bytes =
-            include_optional_context(&mut request, current, turn_context, OPTIONAL_CONTEXT_LIMIT);
+        let optional_context_json_bytes = include_optional_context(
+            &mut request,
+            current,
+            turn_context,
+            goal,
+            OPTIONAL_CONTEXT_LIMIT,
+        );
         // Diagnostics must not introduce validation or encoding errors on this path.
         let estimate = required
             .and_then(|required_json_bytes| {
@@ -164,6 +169,9 @@ pub(super) fn build_request(
         .and_then(|left| left.checked_sub(budget.protocol_reserve))
         .ok_or(BudgetError::ReservesExceedWindow)?;
     let counter = Counter::new(&request.model);
+    if summary.is_some() && counter.required(&request, current)? > available_input_tokens {
+        request = request_envelope(full, goal, summary, false).0;
+    }
     // Reduce observations across the entire unsummarized conversation before
     // dropping a turn. The journal and compaction candidate always use originals.
     let (projection, _) = counter.fit(&request, tail, available_input_tokens)?;
@@ -171,8 +179,8 @@ pub(super) fn build_request(
     let history = turns(history)
         .map(|turn| Ok(HistoryGroup::new(turn, counter.count(turn)?)?))
         .collect::<Result<Vec<_>, SessionError>>()?;
-    // Once a group leaves the suffix, reserve its exact user statements and
-    // question exchanges. Re-select if that reservation displaces more groups.
+    // Preserve exact human input from omitted turns only when it fits alongside
+    // the current turn. The original prefix remains available to compaction.
     let mut omitted = 0;
     let selected = loop {
         let selected = budget.select(
@@ -188,7 +196,11 @@ pub(super) fn build_request(
         }
         let end = omitted + selected.omitted_prefix_groups;
         for group in &history[omitted..end] {
+            let before = request.messages.len();
             retain_mission(&mut request.messages, group.messages());
+            if counter.required(&request, current)? > available_input_tokens {
+                request.messages.truncate(before);
+            }
         }
         omitted = end;
     };
@@ -208,6 +220,7 @@ pub(super) fn build_request(
         &mut request,
         current,
         turn_context,
+        goal,
         (available_input_tokens - selected.input_tokens).min(OPTIONAL_CONTEXT_LIMIT),
     );
     let optional_tokens = request.messages[before..]
@@ -277,6 +290,7 @@ fn include_optional_context(
     request: &mut ModelRequest,
     current: &[Message],
     source: Option<&TurnContextSource>,
+    goal: Option<&Goal>,
     mut remaining: u64,
 ) -> u64 {
     let Some((source, Message::User { content })) = source.zip(current.first()) else {
@@ -286,7 +300,21 @@ fn include_optional_context(
         return 0;
     }
     let available = remaining;
-    for content in source(content) {
+    let query;
+    let query = if let Some(goal) = goal.filter(|goal| goal.status() == GoalStatus::Active) {
+        query = format!(
+            "{content}\n{}\n{}",
+            goal.spec().outcome,
+            goal.spec().constraints.join("\n")
+        );
+        query.as_str()
+    } else {
+        content.as_str()
+    };
+    let mut offered = 0;
+    let mut included = 0;
+    for content in source(query) {
+        offered += 1;
         // Retrieved data does not have system or user authority.
         let message = Message::Assistant(AssistantMessage {
             content: Some(content),
@@ -300,8 +328,16 @@ fn include_optional_context(
         if let Some(after_message) = remaining.checked_sub(bytes) {
             request.messages.push(message);
             remaining = after_message;
+            included += 1;
         }
     }
+    tracing::debug!(
+        event = "optional_context_budget",
+        offered,
+        included,
+        available_bytes = available,
+        included_bytes = available - remaining
+    );
     available - remaining
 }
 
@@ -313,7 +349,7 @@ pub(super) fn validate_compaction_budget(
     current: &[Message],
     retained_history: &[HistoryGroup<'_>],
 ) -> Result<(), SessionError> {
-    let (envelope, current_goal) = request_envelope(full, goal, Some(summary));
+    let (envelope, current_goal) = request_envelope(full, goal, Some(summary), false);
     let counter = Counter::new(&envelope.model);
     let input_tokens =
         retained_history
@@ -345,6 +381,7 @@ fn request_envelope(
     full: &ModelRequest,
     goal: Option<&Goal>,
     summary: Option<&InstalledSummary>,
+    verbatim_overlap: bool,
 ) -> (ModelRequest, Option<String>) {
     let goal = goal.filter(|goal| goal.status() == GoalStatus::Active);
     let current_goal = goal.map(|goal| {
@@ -373,10 +410,12 @@ fn request_envelope(
         generation: full.generation,
     };
     if let Some(summary) = summary {
-        retain_mission(
-            &mut request.messages,
-            &full.messages[..summary.covered_messages],
-        );
+        if verbatim_overlap {
+            retain_mission(
+                &mut request.messages,
+                &full.messages[summary.verbatim_start..summary.covered_messages],
+            );
+        }
         request.messages.push(summary.message());
     }
     (request, current_goal)
@@ -416,7 +455,10 @@ mod tests {
             },
         );
         let source = |query: &str| {
-            assert_eq!(query, "Current user request");
+            assert_eq!(
+                query.lines().collect::<Vec<_>>(),
+                ["Current user request", "Active goal"]
+            );
             vec!["large option".repeat(100), "small option".into()]
         };
         let (required, report) = build_request(&full, Some(&goal), None, None, None).unwrap();
@@ -499,12 +541,9 @@ mod tests {
             response_reserve: 64,
             protocol_reserve: 32,
         };
-        assert!(matches!(
-            build_request(&full, None, Some(budget), None, None),
-            Err(SessionError::Context(
-                BudgetError::RequiredContextTooLarge { .. }
-            ))
-        ));
+        let (request, report) = build_request(&full, None, Some(budget), None, None).unwrap();
+        assert_eq!(report.omitted_history_turns, 1);
+        assert!(request.messages == full.messages[2..]);
         assert_eq!(full.messages.len(), 3);
         assert!(matches!(
             build_request(

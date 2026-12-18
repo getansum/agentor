@@ -455,10 +455,10 @@ fn validates_inputs_and_rejects_foreign_or_newer_databases()
             Err(MemoryError::InvalidText)
         ));
     }
-    rusqlite::Connection::open(&path)?.pragma_update(None, "user_version", 2)?;
+    rusqlite::Connection::open(&path)?.pragma_update(None, "user_version", 3)?;
     assert!(matches!(
         MemoryStore::open(&path),
-        Err(MemoryError::UnsupportedSchemaVersion { found: 2 })
+        Err(MemoryError::UnsupportedSchemaVersion { found: 3 })
     ));
 
     let foreign = directory.path().join("foreign.sqlite");

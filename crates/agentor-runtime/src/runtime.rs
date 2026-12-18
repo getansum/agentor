@@ -857,6 +857,34 @@ impl SessionHandle {
         state.save_change(&self.inner.view, SessionEventKind::CompactionChanged)
     }
 
+    /// Reads a bounded page of a recorded tool result without invoking the tool.
+    /// Returns `(fragment, next_byte, total_bytes)`; offsets are UTF-8 boundaries.
+    pub fn recorded_tool_output(
+        &self,
+        id: &str,
+        offset: usize,
+    ) -> Result<Option<(String, usize, usize)>, RuntimeError> {
+        let state = self
+            .inner
+            .state
+            .try_lock()
+            .map_err(|_| RuntimeError::Busy)?;
+        let state = state.as_ref().ok_or(RuntimeError::Closed)?;
+        let history = state.session.history()?;
+        let Some(agentor_model::Message::Tool(result)) = history.iter().rev().find(|message| {
+            matches!(message, agentor_model::Message::Tool(result) if result.tool_call_id == id)
+        }) else { return Ok(None); };
+        let text = &result.content;
+        if !text.is_char_boundary(offset) {
+            return Ok(None);
+        }
+        let mut end = offset.saturating_add(4096).min(text.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        Ok(Some((text[offset..end].to_owned(), end, text.len())))
+    }
+
     pub fn context_report(&self) -> Result<Option<ContextReport>, RuntimeError> {
         self.context_status().map(|(_, report)| report)
     }
@@ -1548,11 +1576,11 @@ impl LiveSession {
                     view.update_goal(goal);
                     tracing::info!(event = "completion_gate", decision = "verified_complete");
                 }
-                if finish_reason == agentor_model::FinishReason::Stop {
-                    self.dispatcher.remember_decisions(result.as_deref());
-                }
                 self.pending = None;
                 let messages = self.session.history()?;
+                if finish_reason == agentor_model::FinishReason::Stop {
+                    self.dispatcher.remember_completed(messages);
+                }
                 view.publish(SessionEventKind::Completed, |snapshot| {
                     snapshot.phase = SessionPhase::Idle;
                     snapshot.messages = dialogue(messages);

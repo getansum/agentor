@@ -185,13 +185,16 @@ where
             tokio::task::spawn_blocking(move || {
                 let span = tracing::info_span!(parent: &span, "tool", tool_call_id = call.id, tool = call.name);
                 span.in_scope(|| {
+                    let started = std::time::Instant::now();
                     tracing::info!(event = "tool_started");
                     let result = match dispatcher.invoke_inspection(&call) {
                         Ok(data) => data,
                         Err(error) => json!({"error": error.to_string()}),
                     };
-                    tracing::info!(event = "tool_finished", ok = result.get("error").is_none());
-                    result
+                    let content = result.to_string();
+                    tracing::info!(event = "tool_finished", ok = result.get("error").is_none(),
+                        result_bytes = content.len(), elapsed_ms = started.elapsed().as_millis() as u64);
+                    (result, content)
                 })
             })
         });
@@ -200,12 +203,12 @@ where
             .iter()
             .zip(results)
             .map(|(call, result)| {
-                let data = result.map_err(io::Error::other)?;
+                let (data, content) = result.map_err(io::Error::other)?;
                 self.gate.observe(call, &data);
                 (self.progress)(tool_summary(call, &data, None, 0))?;
                 Ok(ToolOutcome::Result {
                     ok: data.get("error").is_none(),
-                    content: data.to_string(),
+                    content,
                 })
             })
             .collect()
@@ -432,9 +435,11 @@ where
                 unread=self.dispatcher.unread().ok(), attempt_id=data["attempt"]["id"].as_i64(),
                 has_report=data["reply"].is_string(), stale=data["stale"].as_bool(), phase=data["phase"].as_str(), status=data["status"].as_str());
         }
+        let content = data.to_string();
         tracing::info!(
             event = "tool_finished",
             ok,
+            result_bytes = content.len(),
             elapsed_ms = started.elapsed().as_millis() as u64
         );
         (self.progress)(tool_summary(
@@ -443,10 +448,7 @@ where
             changes,
             started.elapsed().as_millis() as u64,
         ))?;
-        Ok(ToolOutcome::Result {
-            ok,
-            content: data.to_string(),
-        })
+        Ok(ToolOutcome::Result { ok, content })
     }
 }
 
@@ -1266,7 +1268,7 @@ pub async fn run_once(
                         FinishError::Session(error) => OneShotError::Session(error),
                     })?;
                 if finish_reason == agentor_model::FinishReason::Stop {
-                    dispatcher.remember_decisions(text.as_deref());
+                    dispatcher.remember_completed(session.history()?);
                 }
                 Ok(completed(text, finish_reason))
             }

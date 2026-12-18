@@ -2,7 +2,7 @@
 use std::io::{self, Write};
 
 use agentor_protocol::{DialogueMessage, SessionPhase};
-use agentor_runtime::SessionHandle;
+use agentor_runtime::{SessionHandle, goal::GoalSnapshot};
 use agentor_tui::{TerminalEvent, TerminalRenderer, TerminalStatus};
 
 pub(super) fn show(
@@ -12,6 +12,16 @@ pub(super) fn show(
 ) -> io::Result<()> {
     let snapshot = session.snapshot();
     let mut renderer = TerminalRenderer::new(output);
+    if let Some(line) = session.subscribe_goal().borrow().as_ref().map(goal_summary) {
+        renderer.render(TerminalEvent::Result(&line))?;
+    }
+    let unknown = session.unresolved_attempts_at_open().len();
+    if unknown != 0 {
+        renderer.render(TerminalEvent::Result(&format!(
+            "Saved actions: {unknown} with outcome_unknown at open (not replayed). \
+             They may still be running. See /tasks before retrying."
+        )))?;
+    }
     let messages = &snapshot.messages;
     if messages.is_empty() {
         return Ok(());
@@ -57,6 +67,21 @@ pub(super) fn show(
         )))?;
     }
     Ok(())
+}
+
+fn goal_summary(goal: &GoalSnapshot) -> String {
+    let check = match goal.verification.as_ref() {
+        Some(check) if check.passed => "passed",
+        Some(_) => "failed",
+        None => "not recorded",
+    };
+    format!(
+        "Saved goal #{} (revision {}, {:?}): {} · verification: {check}",
+        goal.id.0,
+        goal.revision.0,
+        goal.status,
+        excerpt(&goal.spec.outcome)
+    )
 }
 
 fn excerpt(text: &str) -> String {

@@ -1,0 +1,318 @@
+use agentor_memory::{
+    AutomaticOutcome::{Disabled, Duplicate, Inserted, Protected, Stale, Unchanged, Updated},
+    MemoryDeleteOutcome, MemoryEntry, MemoryError, MemoryId, MemoryScope, MemorySource,
+    MemoryStore, MemoryUpdateOutcome, Provenance, ScopeId,
+};
+use tempfile::tempdir;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+fn decision(text: &str, reference: &str, time: i64) -> Result<MemoryEntry, MemoryError> {
+    Ok(MemoryEntry {
+        scope: MemoryScope::Project(ScopeId::new("project")?),
+        id: MemoryId::new("user-decision-storage")?,
+        text: text.to_owned(),
+        provenance: Provenance {
+            source: MemorySource::User,
+            reference: Some(reference.to_owned()),
+            recorded_at_unix_ms: time,
+        },
+    })
+}
+
+#[test]
+fn formatting_variants_do_not_duplicate_hypotheses_or_suppress_corrections() -> TestResult {
+    let directory = tempdir()?;
+    let store = MemoryStore::open(directory.path().join("memory.sqlite"))?;
+    let first = decision("Use SQLite.", "turn-1", 10)?;
+    let mut variant = decision("USE  SQLITE", "turn-2", 20)?;
+    variant.id = MemoryId::new("variant")?;
+    variant.provenance.source = MemorySource::Hypothesis;
+    assert_eq!(store.apply_automatic(&first)?, Inserted);
+    assert_eq!(store.apply_automatic(&variant)?, Duplicate);
+    variant.text = "Do not use SQLite.".into();
+    variant.provenance.reference = Some("turn-3".into());
+    assert_eq!(store.apply_automatic(&variant)?, Inserted);
+    let correction = decision("Use  SQLite", "turn-4", 40)?;
+    assert_eq!(store.apply_automatic(&correction)?, Updated);
+    Ok(())
+}
+
+#[test]
+fn model_writes_cannot_recreate_a_deleted_id() -> TestResult {
+    let directory = tempdir()?;
+    let store = MemoryStore::open(directory.path().join("memory.sqlite"))?;
+    let mut note = decision("Use files", "turn-1", 10)?;
+    note.provenance.source = MemorySource::Hypothesis;
+    assert!(store.insert_observation(&note)?);
+    assert!(store.delete(&note.scope, &note.id)?);
+    assert!(!store.insert_observation(&note)?);
+    assert!(store.get(&note.scope, &note.id)?.is_none());
+    store.insert(&note)?;
+    Ok(())
+}
+
+#[test]
+fn explicit_confirmation_supersedes_only_automatic_hypotheses() -> TestResult {
+    let directory = tempdir()?;
+    let store = MemoryStore::open(directory.path().join("memory.sqlite"))?;
+    let old = decision("Use files", "turn-1", 10)?;
+    let confirmed = decision("Use SQLite", "turn-3", 30)?;
+    let mut hypothesis = decision("Use SQLite", "turn-2", 20)?;
+    hypothesis.id = MemoryId::new("hypothesis")?;
+    hypothesis.provenance.source = MemorySource::Hypothesis;
+    assert_eq!(store.apply_automatic(&old)?, Inserted);
+    assert_eq!(store.apply_automatic(&hypothesis)?, Inserted);
+    assert_eq!(store.apply_automatic(&confirmed)?, Updated);
+    assert_eq!(store.get(&confirmed.scope, &confirmed.id)?, Some(confirmed));
+    assert_eq!(store.apply_automatic(&hypothesis)?, Protected);
+    Ok(())
+}
+
+#[test]
+fn revisions_require_authority_freshness_and_a_new_source_reference() -> TestResult {
+    let directory = tempdir()?;
+    let path = directory.path().join("memory.sqlite");
+    let first = decision("Use files", "turn-1", 10)?;
+    let second = decision("Use SQLite", "turn-2", 20)?;
+    {
+        let store = MemoryStore::open(&path)?;
+        assert_eq!(store.apply_automatic(&first)?, Inserted);
+        assert_eq!(store.apply_automatic(&first)?, Unchanged);
+        assert_eq!(store.apply_automatic(&second)?, Updated);
+    }
+    let store = MemoryStore::open(&path)?;
+    assert_eq!(store.apply_automatic(&first)?, Stale);
+    let mut replay = first.clone();
+    replay.provenance.recorded_at_unix_ms = 30;
+    assert_eq!(store.apply_automatic(&replay)?, Stale);
+    assert_eq!(
+        store.apply_automatic(&decision("Use files", "turn-0", 9)?)?,
+        Stale
+    );
+    assert_eq!(
+        store.apply_automatic(&decision("Use MySQL", "turn-tie", 20)?)?,
+        Stale
+    );
+    assert_eq!(
+        store.apply_automatic(&decision("Use SQLite", "turn-3", 30)?)?,
+        Unchanged
+    );
+    assert_eq!(
+        store.apply_automatic(&decision("Use MySQL", "turn-late", 25)?)?,
+        Stale
+    );
+    assert_eq!(store.get(&first.scope, &first.id)?, Some(second.clone()));
+
+    let mut hypothesis = decision("Use a text file", "turn-4", 40)?;
+    hypothesis.provenance.source = MemorySource::Hypothesis;
+    assert_eq!(store.apply_automatic(&hypothesis)?, Protected);
+    let third = decision("Use an embedded database", "turn-5", 50)?;
+    assert_eq!(store.apply_automatic(&third)?, Updated);
+    assert_eq!(
+        store.apply_automatic(&decision("Use SQLite", "turn-3", 60)?)?,
+        Stale
+    );
+    assert_eq!(store.get(&first.scope, &first.id)?, Some(third));
+    Ok(())
+}
+
+#[test]
+fn concurrent_writers_keep_the_newest_revision() -> TestResult {
+    use std::sync::Barrier;
+    use std::thread;
+
+    let directory = tempdir()?;
+    let path = directory.path().join("memory.sqlite");
+    let store = MemoryStore::open(&path)?;
+    let initial = decision("Use files", "turn-1", 10)?;
+    let older = decision("Use MySQL", "turn-2", 20)?;
+    let newest = decision("Use SQLite", "turn-3", 30)?;
+    assert_eq!(store.apply_automatic(&initial)?, Inserted);
+    let barrier = Barrier::new(2);
+    // Open both connections before the barrier so a setup failure cannot deadlock it.
+    let other = MemoryStore::open(&path)?;
+    thread::scope(|threads| -> TestResult {
+        let worker_barrier = &barrier;
+        let writer = threads.spawn(move || {
+            worker_barrier.wait();
+            other.apply_automatic(&older)
+        });
+        barrier.wait();
+        assert_eq!(store.apply_automatic(&newest)?, Updated);
+        assert!(matches!(
+            writer.join().map_err(|_| "writer panicked")??,
+            Stale | Updated
+        ));
+        Ok(())
+    })?;
+    assert_eq!(store.get(&newest.scope, &newest.id)?, Some(newest));
+    Ok(())
+}
+
+#[test]
+fn consolidation_tombstones_the_retired_automatic_observation() -> TestResult {
+    let directory = tempdir()?;
+    let path = directory.path().join("memory.sqlite");
+    let retained = decision("Use SQLite for durable project state", "turn-1", 10)?;
+    let mut retired = decision("Maybe use SQLite", "turn-2", 20)?;
+    retired.id = MemoryId::new("decision-sqlite")?;
+    retired.provenance.source = MemorySource::Hypothesis;
+    {
+        let mut store = MemoryStore::open(&path)?;
+        store.insert(&retained)?;
+        assert_eq!(store.apply_automatic(&retired)?, Inserted);
+        let preview = store
+            .preview_consolidation(&retired.scope, &retained.id, &retired.id)?
+            .ok_or("missing consolidation preview")?;
+        assert!(store.apply_consolidation(preview)?);
+    }
+    let store = MemoryStore::open(&path)?;
+    assert_eq!(store.apply_automatic(&retired)?, Protected);
+    assert_eq!(store.get(&retired.scope, &retired.id)?, None);
+    assert_eq!(store.get(&retained.scope, &retained.id)?, Some(retained));
+    Ok(())
+}
+
+#[test]
+fn manual_update_and_deletion_protect_the_topic_across_reopens() -> TestResult {
+    let directory = tempdir()?;
+    let path = directory.path().join("memory.sqlite");
+    let first = decision("Use SQLite", "turn-1", 10)?;
+    let next = decision("Use files", "turn-2", 20)?;
+    let mut direct_update = decision("Decide release format", "turn-1", 10)?;
+    direct_update.id = MemoryId::new("user-decision-format")?;
+    let mut direct_delete = decision("Decide terminal appearance", "turn-1", 10)?;
+    direct_delete.id = MemoryId::new("user-decision-terminal")?;
+    {
+        let mut store = MemoryStore::open(&path)?;
+        assert_eq!(store.apply_automatic(&first)?, Inserted);
+        assert_eq!(store.apply_automatic(&direct_update)?, Inserted);
+        assert_eq!(store.apply_automatic(&direct_delete)?, Inserted);
+        assert!(store.update(&direct_update)?); // Even an explicit identical edit protects ownership.
+        assert!(store.delete(&direct_delete.scope, &direct_delete.id)?);
+        assert_eq!(
+            store.update_if_unchanged(&first, "Use files (manual edit)", &first.provenance)?,
+            MemoryUpdateOutcome::Updated
+        );
+    }
+    {
+        let mut store = MemoryStore::open(&path)?;
+        assert_eq!(store.apply_automatic(&next)?, Protected);
+        assert_eq!(store.apply_automatic(&direct_update)?, Protected);
+        assert_eq!(store.apply_automatic(&direct_delete)?, Protected);
+        let updated = store
+            .get(&first.scope, &first.id)?
+            .ok_or("missing manual edit")?;
+        assert_eq!(updated.text, "Use files (manual edit)");
+        assert_eq!(
+            store.delete_if_unchanged(&updated)?,
+            MemoryDeleteOutcome::Deleted
+        );
+    }
+    let store = MemoryStore::open(&path)?;
+    assert_eq!(store.apply_automatic(&first)?, Protected);
+    assert_eq!(store.apply_automatic(&next)?, Protected);
+    assert_eq!(store.get(&first.scope, &first.id)?, None);
+    // The tombstone blocks automatic writes, not explicit manual recreation.
+    store.insert(&next)?;
+    assert_eq!(store.get(&first.scope, &first.id)?, Some(next));
+    Ok(())
+}
+
+#[test]
+fn rejected_edits_and_invalid_observations_do_not_claim_the_topic() -> TestResult {
+    let directory = tempdir()?;
+    let store = MemoryStore::open(directory.path().join("memory.sqlite"))?;
+    let original = decision("Use files", "turn-1", 10)?;
+    let replacement = decision("Use SQLite", "turn-2", 20)?;
+    let mut manual = decision("Use SQLite", "manual", 5)?;
+    manual.id = MemoryId::new("manual-storage-choice")?;
+    store.insert(&manual)?;
+    assert_eq!(store.apply_automatic(&original)?, Inserted);
+    assert_eq!(store.apply_automatic(&replacement)?, Duplicate);
+    assert!(matches!(
+        store.update(&replacement),
+        Err(MemoryError::DuplicateEntry)
+    ));
+    assert_eq!(
+        store.get(&original.scope, &original.id)?,
+        Some(original.clone())
+    );
+    assert!(store.delete(&manual.scope, &manual.id)?);
+    assert_eq!(store.apply_automatic(&replacement)?, Stale);
+
+    let invalid = decision("   ", "turn-3", 30)?;
+    assert!(matches!(
+        store.apply_automatic(&invalid),
+        Err(MemoryError::InvalidText)
+    ));
+    let corrected = decision("Use SQLite", "turn-3", 30)?;
+    assert_eq!(store.apply_automatic(&corrected)?, Updated);
+    assert_eq!(store.get(&corrected.scope, &corrected.id)?, Some(corrected));
+    Ok(())
+}
+
+#[test]
+fn automatic_preferences_are_persistent_and_scope_local() -> TestResult {
+    let directory = tempdir()?;
+    let path = directory.path().canonicalize()?.join("memory.sqlite");
+    let mut other_scope = decision("Use SQLite", "turn-1", 10)?;
+    let entry = other_scope.clone();
+    other_scope.scope = MemoryScope::Worktree {
+        project: ScopeId::new("project")?,
+        worktree: ScopeId::new("branch")?,
+    };
+    {
+        let store = MemoryStore::open(&path)?;
+        assert!(store.automatic_enabled(&entry.scope)?);
+        store.set_automatic_enabled(&entry.scope, false)?;
+    }
+    let reader = MemoryStore::open_read_only(&path)?;
+    assert!(!reader.automatic_enabled(&entry.scope)?);
+    let store = MemoryStore::open(&path)?;
+    assert_eq!(store.apply_automatic(&entry)?, Disabled);
+    assert_eq!(store.apply_automatic(&other_scope)?, Inserted);
+    assert_eq!(store.get(&entry.scope, &entry.id)?, None);
+    store.set_automatic_enabled(&entry.scope, true)?;
+    assert!(reader.automatic_enabled(&entry.scope)?);
+    assert_eq!(store.apply_automatic(&entry)?, Inserted);
+    Ok(())
+}
+
+#[test]
+fn v1_remains_readable_and_migrates_without_claiming_legacy_entries() -> TestResult {
+    let directory = tempdir()?;
+    let path = directory.path().canonicalize()?.join("memory.sqlite");
+    let legacy = decision("Use files", "turn-1", 10)?;
+    {
+        let connection = rusqlite::Connection::open(&path)?;
+        connection.pragma_update(None, "application_id", i32::from_be_bytes(*b"AGMM"))?;
+        connection.pragma_update(None, "user_version", 1)?;
+        connection.execute_batch(
+            "CREATE TABLE entries (
+                 scope_kind TEXT NOT NULL, scope_namespace TEXT NOT NULL,
+                 scope_subject TEXT NOT NULL, id TEXT NOT NULL,
+                 text TEXT NOT NULL, search_text TEXT NOT NULL,
+                 source TEXT NOT NULL CHECK (source IN ('user', 'code', 'hypothesis')),
+                 source_reference TEXT, recorded_at_unix_ms INTEGER NOT NULL,
+                 PRIMARY KEY (scope_kind, scope_namespace, scope_subject, id),
+                 UNIQUE (scope_kind, scope_namespace, scope_subject, text)
+             ) STRICT;
+             INSERT INTO entries VALUES ('project', '', 'project', 'user-decision-storage',
+                 'Use files', 'use files', 'user', 'turn-1', 10);",
+        )?;
+    }
+    {
+        let reader = MemoryStore::open_read_only(&path)?;
+        assert_eq!(reader.get(&legacy.scope, &legacy.id)?, Some(legacy.clone()));
+        assert!(reader.automatic_enabled(&legacy.scope)?);
+    }
+    let store = MemoryStore::open(&path)?;
+    let mut next = decision("Use SQLite", "turn-2", 20)?;
+    assert_eq!(store.apply_automatic(&next)?, Protected);
+    assert_eq!(store.get(&legacy.scope, &legacy.id)?, Some(legacy));
+    next.id = MemoryId::new("user-decision-cache")?;
+    assert_eq!(store.apply_automatic(&next)?, Inserted);
+    Ok(())
+}

@@ -48,12 +48,27 @@ pub(super) struct CompactionState {
     pub(super) summary: Option<InstalledSummary>,
 }
 
+// The summary and journal carry older turns. Keep a short verbatim overlap so
+// recent human corrections need not survive a model paraphrase to remain exact.
+const VERBATIM_COVERED_TURNS: usize = 2;
+
 pub(super) struct InstalledSummary {
     pub(super) snapshot: CompactionSnapshot,
     pub(super) covered_messages: usize,
+    pub(super) verbatim_start: usize,
 }
 
 impl InstalledSummary {
+    fn new(snapshot: CompactionSnapshot, prefix: &[HistoryGroup<'_>]) -> Self {
+        Self {
+            snapshot,
+            covered_messages: covered_messages(prefix),
+            verbatim_start: covered_messages(
+                &prefix[..prefix.len().saturating_sub(VERBATIM_COVERED_TURNS)],
+            ),
+        }
+    }
+
     pub(super) fn message(&self) -> Message {
         Message::Assistant(AssistantMessage {
             content: Some(format!(
@@ -106,11 +121,7 @@ impl Session {
                 required: snapshot.covered_turns,
                 available: groups.len(),
             })?;
-        let covered_messages = covered_messages(prefix);
-        self.publish_compaction(InstalledSummary {
-            snapshot,
-            covered_messages,
-        });
+        self.publish_compaction(InstalledSummary::new(snapshot, prefix));
         Ok(())
     }
 
@@ -215,14 +226,13 @@ impl Session {
         } else {
             &[]
         };
-        let covered_messages = covered_messages(&groups[..covered_turns]);
-        let proposed = InstalledSummary {
-            snapshot: CompactionSnapshot {
+        let proposed = InstalledSummary::new(
+            CompactionSnapshot {
                 covered_turns,
                 summary,
             },
-            covered_messages,
-        };
+            &groups[..covered_turns],
+        );
         if let Some(budget) = self.context_budget {
             let current = if self.abort_boundary.is_some() {
                 &self.request.messages[last_turn_start(&self.request.messages)..]

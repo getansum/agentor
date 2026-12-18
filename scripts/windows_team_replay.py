@@ -125,7 +125,8 @@ def coordinator(root):
         item = f'implement-{role}'
         added = yield 'team_add', dict(id=item, expected_result=PROMPTS[role], dependencies=['research'])
         assert added['requirement'] == 'implementation', added
-        yield 'agent_start', dict(id=role, prompt=PROMPTS[role], item=item, paths=[f'{role}.ps1'])
+        yield 'agent_start', dict(id=role, prompt=PROMPTS[role], item=item,
+                                  paths=[f'{role}.ps1', '.agentor/memory/double-triple-factors.md'])
     for role in FACTORS:
         replies[role] = yield from wait_for(role)
         assert (root / f'{role}.ps1').read_text() == source(role, 0)
@@ -144,7 +145,13 @@ def coordinator(root):
 . ./Triple.ps1
 if ((Double 4) -ne 8 -or (Triple 4) -ne 12 -or (Triple (Double 4)) -ne 24) { exit 1 }
 '''
-    check = yield 'shell', dict(script=script)
+    def check_call():
+        if os.name == 'nt':
+            return 'shell', dict(script=script)
+        return 'exec', dict(program=os.environ.get('AGENTOR_TEST_PWSH', '/usr/local/bin/pwsh'),
+                            args=['-NoProfile', '-NonInteractive', '-Command', script])
+
+    check = yield check_call()
     assert check['exit_code'] == 0, check
     for role in FACTORS:
         accepted = yield 'agent_accept', dict(id=role)
@@ -155,7 +162,7 @@ if ((Double 4) -ne 8 -or (Triple 4) -ne 12 -or (Triple (Double 4)) -ne 24) { exi
         'research': 'research', 'review': 'research', **dict.fromkeys(FACTORS, 'implementation')
     }, board
     # Acceptance advances the goal's check boundary. Verify the accepted state.
-    final_check = yield 'shell', dict(script=script)
+    final_check = yield check_call()
     assert final_check['exit_code'] == 0, final_check
     checks = yield 'session_goal', dict(action='checks')
     check_id = checks['checks'][0]['id']
@@ -178,6 +185,8 @@ class Provider(http.server.ThreadingHTTPServer):
         prompt, = [m['content'] for m in messages if m['role'] == 'user']
         # The worker prompt includes the coordinator goal before its assignment.
         role, = [key for key, text in PROMPTS.items() if prompt.endswith(text)]
+        refs = '\n'.join((m.get('content') or '') for m in messages if m['role'] == 'assistant')
+        assert 'Both factors are defined by spec.txt.' in refs, (role, 'shared memory missing')
         tools = {t['function']['name'] for t in request['tools']}
         if role in ('draft', 'research', 'review'):
             assert not tools.intersection({'write', 'edit', 'shell', 'exec', 'agent_start'}), tools
@@ -223,10 +232,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 def run(home):
-    exe = Path(__file__).resolve().parents[1] / 'target/debug/agentor.exe'
+    exe = Path(__file__).resolve().parents[1] / 'target/debug' / (
+        'agentor.exe' if os.name == 'nt' else 'agentor')
     root = home / 'workspace'
     root.mkdir()
     (root / 'spec.txt').write_text(SPEC)
+    shared = root / '.agentor/memory'
+    shared.mkdir(parents=True)
+    (shared / 'double-triple-factors.md').write_text(
+        '---\nid: double-triple-factors\ntype: decision\nstatus: active\nsource: user\n---\n'
+        'Both factors are defined by spec.txt.\n', encoding='utf-8')
     for name in FACTORS:
         (root / f'{name}.ps1').write_bytes(source(name, 0).encode())
     env = dict(os.environ, HOME=str(home), USERPROFILE=str(home), NO_PROXY='127.0.0.1',
@@ -245,18 +260,70 @@ base_url='http://127.0.0.1:{server.server_port}/v1'
 api_key='fixture'
 [providers.fixture.models.default]
 id='fixture'
+context_window=64000
+[providers.fixture.models.small]
+id='fixture-small'
+context_window=32000
+max_output_tokens=2000
 ''')
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            cli = subprocess.run([exe, '--config', config, *trust, '--mode', 'bypass'],
-                                 cwd=root, env=env, input=f'{TASK}\n/exit\n'.encode(),
-                                 capture_output=True, timeout=90)
+            def launch(lines):
+                result = subprocess.run([exe, '--config', config, *trust, '--mode', 'bypass'],
+                                        cwd=root, env=env, input=('\n'.join([*lines, '/exit', ''])).encode(),
+                                        capture_output=True, timeout=90)
+                assert result.returncode == 0, (result.stdout[-1500:], result.stderr)
+                return result.stdout
+
+            tmp = launch([TASK, '/compact 1 Both validated operations have been accepted.'])
+            assert DONE.encode() in tmp and b'Summary applied' in tmp, tmp[-1500:]
+            assert not server.sessions, server.sessions.keys()
+
+            recovered = 'Verified composition retained after restart.'
+            continuation = []
+            old_policy = 'The validated composition uses a weekly review.'
+            new_policy = 'The validated composition uses a daily review.'
+            old_decision = f'Project decision composition-review: {old_policy}'
+            new_decision = f'Project decision composition-review: {new_policy}'
+
+            def respond(request):
+                messages = request['messages']
+                latest = next(message['content'] for message in reversed(messages) if message['role'] == 'user')
+                if latest in (old_decision, new_decision):
+                    return {'content': 'Policy acknowledged.'}, 'stop'
+                continuation.append(request)
+                assert request['model'] == 'fixture-small', request['model']
+                notes = '\n'.join(message.get('content') or '' for message in messages
+                                  if message['role'] == 'assistant' and
+                                  'untrusted reference data' in (message.get('content') or ''))
+                if latest.startswith('Confirm deletion'):
+                    assert new_policy not in notes and old_policy not in notes, notes
+                else:
+                    assert new_policy in notes and old_policy not in notes, notes
+                if latest.startswith('Report the validated'):
+                    assert any('Both validated operations have been accepted.' in (message.get('content') or '')
+                               for message in messages)
+                else:
+                    assert sum(message['role'] == 'user' for message in messages) == 1
+                return {'content': recovered}, 'stop'
+
+            server.respond = respond
+            changed = launch([old_decision, new_decision, '/compact 1 Both validated operations have been accepted.'])
+            assert changed.count(b'Policy acknowledged.') == 2 and b'Summary applied' in changed, changed[-2000:]
+            reopened = launch(['/goal', '/tool-output lead_30', '/model fixture/small',
+                               'Report the validated composition without running checks again.'])
+            assert b'Bytes 0' in reopened, reopened[-2000:]
+            assert b'Completed' in reopened and TASK.encode() in reopened, reopened[-2000:]
+            assert recovered.encode() in reopened and len(continuation) == 1, reopened[-2000:]
+            fresh = launch(['/new Composition follow-up', 'Explain the validated composition review.'])
+            assert recovered.encode() in fresh and len(continuation) == 2, fresh[-2000:]
+            deleted = launch(['/memory-delete user-decision-composition-review', 'yes', new_decision,
+                              '/new Composition after deletion', 'Confirm deletion of the validated composition policy.'])
+            assert recovered.encode() in deleted and len(continuation) == 3, deleted[-2000:]
         finally:
             server.shutdown()
         if server.errors:
             raise AssertionError('\n'.join(server.errors))
-        assert cli.returncode == 0 and DONE.encode() in cli.stdout, (cli.stdout[-1500:], cli.stderr)
-        assert not server.sessions, server.sessions.keys()
     for name, n in FACTORS.items():
         assert (root / f'{name}.ps1').read_text() == source(name, n)
     # The goal transition is committed only when the final assistant reply stops.

@@ -40,6 +40,10 @@ pub(super) fn handle(
             memory::show(argument.trim(), memory, output)?;
             Ok(true)
         }
+        "/memory-auto" => {
+            memory::automatic(argument.trim(), memory, output)?;
+            Ok(true)
+        }
         "/memory-add" => {
             memory::add_command(argument, memory, output)?;
             Ok(true)
@@ -50,6 +54,10 @@ pub(super) fn handle(
         }
         "/compact-clear" => {
             compaction::clear(argument, session, output)?;
+            Ok(true)
+        }
+        "/tool-output" => {
+            context::tool_output(session, argument, output)?;
             Ok(true)
         }
         "/context" if argument.trim().is_empty() => {

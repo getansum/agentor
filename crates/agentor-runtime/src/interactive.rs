@@ -169,6 +169,7 @@ impl InteractiveSessions {
         } else {
             Vec::new()
         };
+        let implicit_memory = services.journal.is_none() && services.memory.is_none();
         let (mut catalog, id) = if let Some(j) = &services.journal {
             let database = options.directory.join(&j.database);
             let store = SessionStore::open(&database)?;
@@ -193,17 +194,28 @@ impl InteractiveSessions {
                 store,
                 database,
                 mode_key,
+                catalog_key,
             } = ProjectData::open(&root, options.home, &mut services)?;
             (
                 Catalog {
                     store,
                     database,
-                    key: ".".into(),
+                    key: catalog_key,
                     mode_key: Some(mode_key),
                 },
                 None,
             )
         };
+        if implicit_memory
+            && let Some(memory) = &services.memory
+            && crate::memory::LocalMemory::open(&memory.database, memory.scope.clone()).is_err()
+        {
+            tracing::warn!(
+                event = "project_memory_unavailable",
+                reason = "database_open_failed"
+            );
+            services.memory = None;
+        }
         let select = selection != LaunchSession::Default;
         let lookup = |number| -> Result<SessionEntry> {
             catalog
@@ -252,7 +264,12 @@ impl InteractiveSessions {
         let created = title.is_some();
         let entry = if let Some(title) = title {
             let source = entry.as_ref().map(|entry| &entry.id);
-            catalog.store.create_session(&catalog.key, &title, source)?
+            catalog.store.create_session_checked(
+                &catalog.key,
+                &title,
+                source,
+                crate::journal::validate_fork,
+            )?
         } else {
             entry.ok_or("No session selected")?
         };
@@ -533,7 +550,9 @@ impl InteractiveSessions {
     pub fn create(&mut self, title: &str, fork: bool) -> Result<ConfiguredSession> {
         let source = fork.then_some(&self.current.id);
         let c = &mut self.catalog;
-        let e = c.store.create_session(&c.key, title, source)?;
+        let e =
+            c.store
+                .create_session_checked(&c.key, title, source, crate::journal::validate_fork)?;
         let number = e.number;
         let result = self.activate(e, self.choices.clone(), true);
         if result.is_err() {

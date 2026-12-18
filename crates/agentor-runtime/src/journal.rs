@@ -104,6 +104,20 @@ struct Snapshot<M, Q> {
     compaction: Option<SavedCompaction>,
 }
 
+/// Forks have no source operation journal. They cannot inherit a resumable effect.
+pub(crate) fn validate_fork(payload: &SessionPayload) -> Result<(), StorageError> {
+    use serde::de::IgnoredAny;
+    if payload.version != VERSION {
+        return Err(StorageError::SessionUnavailable);
+    }
+    let snapshot: Snapshot<IgnoredAny, IgnoredAny> =
+        serde_json::from_slice(&payload.bytes).map_err(|_| StorageError::SessionUnavailable)?;
+    if snapshot.question.is_some() {
+        return Err(StorageError::ForkPendingQuestion);
+    }
+    Ok(())
+}
+
 /// Never reuse an ID already present in the pending checkpoint.
 pub(crate) fn last_question_id(payload: &SessionPayload) -> Result<QuestionId, serde_json::Error> {
     #[derive(Deserialize)]
@@ -821,6 +835,22 @@ mod tests {
             {"role":"user", "content":"Inspect"},
             {"role":"assistant", "content":null, "tool_calls":[{"id":"q", "name":"question", "arguments":{}}]}
         ])
+    }
+
+    #[test]
+    fn fork_rejects_a_checkpoint_even_if_its_answer_is_recorded() {
+        let payload = |question| SessionPayload {
+            version: VERSION,
+            bytes: serde_json::to_vec(&json!({
+                "root": ".", "messages": question_history(), "question": question,
+            }))
+            .unwrap(),
+        };
+        assert!(matches!(
+            validate_fork(&payload(json!({"answer": {"status": "skipped"}}))),
+            Err(StorageError::ForkPendingQuestion)
+        ));
+        assert!(validate_fork(&payload(Value::Null)).is_ok());
     }
 
     #[test]

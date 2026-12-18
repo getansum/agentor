@@ -3,6 +3,34 @@ use std::io::{self, Write};
 use agentor_runtime::ContextReport;
 use agentor_tui::{TerminalEvent, TerminalRenderer};
 
+pub(super) fn tool_output(
+    session: &agentor_runtime::SessionHandle,
+    argument: &str,
+    output: &mut impl Write,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut words = argument.split_whitespace();
+    let mut renderer = TerminalRenderer::new(output);
+    let id = words.next();
+    let offset = words.next().unwrap_or("0").parse::<usize>();
+    match (id, offset, words.next()) {
+        (Some(id), Ok(offset), None) => match session.recorded_tool_output(id, offset)? {
+            Some((text, end, total)) => {
+                renderer.render(TerminalEvent::Result(&text))?;
+                renderer.render(TerminalEvent::Result(&format!(
+                    "Bytes {offset}–{end} of {total}"
+                )))?;
+            }
+            None => renderer.render(TerminalEvent::Error(
+                "No recorded result or invalid UTF-8 offset.",
+            ))?,
+        },
+        _ => renderer.render(TerminalEvent::Error(
+            "Usage: /tool-output <call-id> [byte-offset]",
+        ))?,
+    }
+    Ok(())
+}
+
 pub(super) fn status_label(window: Option<u64>, report: Option<ContextReport>) -> String {
     if let Some(idle) = report.map(|r| r.idle.as_secs()).filter(|s| *s > 0) {
         return if idle >= 60 {

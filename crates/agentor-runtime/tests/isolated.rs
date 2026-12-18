@@ -1366,7 +1366,10 @@ impl Fixture {
         let local = self.source.join(".agentor/local");
         fs::create_dir_all(&local)?;
         let database = local.join("sessions.sqlite3");
-        let session = SessionStore::open(&database)?.create_session(".", "Fixture board", None)?;
+        let key = agentor_runtime::project_data::session_catalog_key(
+            &agentor_workspace::WorkspaceRoot::new(&self.source)?,
+        )?;
+        let session = SessionStore::open(&database)?.create_session(&key, "Fixture board", None)?;
         let coordinator = AgentInstanceId("local".into());
         let team = Team::new(
             TeamId("fixture".into()),

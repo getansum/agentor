@@ -313,12 +313,22 @@ impl Dispatcher {
         Ok(())
     }
 
-    pub(crate) fn remember_decisions(&self, reply: Option<&str>) {
+    pub(crate) fn remember_completed(&self, history: &[agentor_model::Message]) {
         if !self.local_only
             && self.policy.workspace_trust() != agentor_core::WorkspaceTrust::Untrusted
-            && let (Some(memory), Some(text)) = (&self.memory, reply)
+            && let Some(memory) = &self.memory
         {
-            memory.remember_decisions(text);
+            let reference = self
+                .external_actions()
+                .and_then(|actions| actions.turn_reference());
+            let reference = reference.or_else(|| {
+                let mut bytes = [0; 32];
+                getrandom::fill(&mut bytes).ok()?;
+                Some(blake3::Hash::from_bytes(bytes).to_hex().to_string())
+            });
+            if let Some(reference) = reference {
+                memory.remember_completed(history, &reference);
+            }
         }
     }
 

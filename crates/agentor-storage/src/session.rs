@@ -37,6 +37,10 @@ pub struct SessionPayload {
 pub enum StorageError {
     #[error("session unavailable in this workspace or changed by another client")]
     SessionUnavailable,
+    #[error(
+        "cannot fork a pending question without its operation journal; use the original session or start a new one"
+    )]
+    ForkPendingQuestion,
     /// Пустой путь, специальное имя SQLite `:memory:` или URI с префиксом `file:`.
     #[error("session storage requires a persistent database path")]
     InvalidPath,

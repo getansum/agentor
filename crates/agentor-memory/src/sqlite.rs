@@ -13,12 +13,14 @@ use crate::{
     MemoryUpdateOutcome, Provenance, recall::lowercase,
 };
 
+mod automatic;
 mod consolidation;
 
 pub use consolidation::ConsolidationPreview;
 
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"AGMM");
-const SCHEMA_VERSION: i32 = 1;
+const LEGACY_SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 
 /// Синхронное хранилище с одним SQLite-соединением.
 ///
@@ -51,7 +53,7 @@ impl MemoryStore {
             Duration::ZERO,
         )?;
         match schema_identity(&connection)? {
-            (APPLICATION_ID, SCHEMA_VERSION) => Ok(Self { connection }),
+            (APPLICATION_ID, LEGACY_SCHEMA_VERSION | SCHEMA_VERSION) => Ok(Self { connection }),
             (APPLICATION_ID, found) => Err(MemoryError::UnsupportedSchemaVersion { found }),
             _ => Err(MemoryError::NotMemoryDatabase),
         }
@@ -60,28 +62,26 @@ impl MemoryStore {
     /// Создаёт запись. Совпадение ID или точного текста в области даёт
     /// [`MemoryError::DuplicateEntry`] и оставляет существующие данные без изменений.
     pub fn insert(&self, entry: &MemoryEntry) -> Result<(), MemoryError> {
-        let (kind, namespace, subject) = scope_key(&entry.scope);
-        let search_text = searchable_text(&entry.text)?;
-        self.connection
-            .execute(
-                "INSERT INTO entries (
-                     scope_kind, scope_namespace, scope_subject, id,
-                     text, search_text, source, source_reference, recorded_at_unix_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    kind,
-                    namespace,
-                    subject,
-                    entry.id.as_str(),
-                    entry.text,
-                    search_text,
-                    entry.provenance.source.as_str(),
-                    entry.provenance.reference,
-                    entry.provenance.recorded_at_unix_ms,
-                ],
-            )
-            .map_err(write_error)?;
+        let transaction = begin_write(&self.connection)?;
+        insert_entry(&transaction, entry)?;
+        automatic::protect_topic(&transaction, &entry.scope, &entry.id)?;
+        transaction.commit()?;
         Ok(())
+    }
+
+    /// Inserts a model observation without allowing it to recreate an operator-deleted ID.
+    /// Explicit operator inserts use `insert` and may deliberately reuse that ID.
+    pub fn insert_observation(&self, entry: &MemoryEntry) -> Result<bool, MemoryError> {
+        let tx = begin_write(&self.connection)?;
+        if automatic::protected_topic(&tx, &entry.scope, &entry.id)?
+            && get_entry(&tx, &entry.scope, &entry.id)?.is_none()
+        {
+            return Ok(false);
+        }
+        insert_entry(&tx, entry)?;
+        automatic::protect_topic(&tx, &entry.scope, &entry.id)?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Возвращает запись по ID в указанной области, если она существует.
@@ -170,13 +170,19 @@ impl MemoryStore {
     /// Возвращает `false`, если запись отсутствует. При конфликте текста
     /// возвращает [`MemoryError::DuplicateEntry`] и сохраняет старую запись.
     pub fn update(&self, entry: &MemoryEntry) -> Result<bool, MemoryError> {
-        update_entry(
-            &self.connection,
+        let transaction = begin_write(&self.connection)?;
+        let updated = update_entry(
+            &transaction,
             &entry.scope,
             &entry.id,
             &entry.text,
             &entry.provenance,
-        )
+        )?;
+        if updated {
+            automatic::protect_topic(&transaction, &entry.scope, &entry.id)?;
+        }
+        transaction.commit()?;
+        Ok(updated)
     }
 
     /// Атомарно заменяет текст и происхождение, если запись по области и ID
@@ -205,6 +211,7 @@ impl MemoryStore {
                     text,
                     provenance,
                 )?;
+                automatic::protect_topic(&transaction, &expected.scope, &expected.id)?;
                 MemoryUpdateOutcome::Updated
             }
             Some(_) => MemoryUpdateOutcome::Conflict,
@@ -215,7 +222,10 @@ impl MemoryStore {
 
     /// Удаляет запись в указанной области. Повторное удаление возвращает `false`.
     pub fn delete(&self, scope: &MemoryScope, id: &MemoryId) -> Result<bool, MemoryError> {
-        delete_entry(&self.connection, scope, id)
+        let transaction = begin_write(&self.connection)?;
+        let deleted = delete_entry(&transaction, scope, id)?;
+        transaction.commit()?;
+        Ok(deleted)
     }
 
     /// Атомарно удаляет запись по области и ID из `expected`, только если она
@@ -239,6 +249,35 @@ impl MemoryStore {
         transaction.commit()?;
         Ok(outcome)
     }
+}
+
+fn begin_write(connection: &Connection) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+    rusqlite::Transaction::new_unchecked(connection, TransactionBehavior::Immediate)
+}
+
+fn insert_entry(connection: &Connection, entry: &MemoryEntry) -> Result<(), MemoryError> {
+    let (kind, namespace, subject) = scope_key(&entry.scope);
+    let search_text = searchable_text(&entry.text)?;
+    connection
+        .execute(
+            "INSERT INTO entries (
+                 scope_kind, scope_namespace, scope_subject, id,
+                 text, search_text, source, source_reference, recorded_at_unix_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                kind,
+                namespace,
+                subject,
+                entry.id.as_str(),
+                entry.text,
+                search_text,
+                entry.provenance.source.as_str(),
+                entry.provenance.reference,
+                entry.provenance.recorded_at_unix_ms,
+            ],
+        )
+        .map_err(write_error)?;
+    Ok(())
 }
 
 fn get_entry(
@@ -301,6 +340,9 @@ fn delete_entry(
          WHERE scope_kind = ?1 AND scope_namespace = ?2 AND scope_subject = ?3 AND id = ?4",
         params![kind, namespace, subject, id.as_str()],
     )?;
+    if changed != 0 {
+        automatic::protect_topic(connection, scope, id)?;
+    }
     Ok(changed != 0)
 }
 
@@ -324,6 +366,7 @@ fn initialize_schema(connection: &mut Connection) -> Result<(), MemoryError> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     match schema_identity(&transaction)? {
         (APPLICATION_ID, SCHEMA_VERSION) => {}
+        (APPLICATION_ID, LEGACY_SCHEMA_VERSION) => automatic::initialize(&transaction)?,
         (APPLICATION_ID, found) => return Err(MemoryError::UnsupportedSchemaVersion { found }),
         (0, 0) => {
             let has_objects: bool = transaction.query_row(
@@ -350,7 +393,7 @@ fn initialize_schema(connection: &mut Connection) -> Result<(), MemoryError> {
                  ) STRICT;",
             )?;
             transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
-            transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            automatic::initialize(&transaction)?;
         }
         _ => return Err(MemoryError::NotMemoryDatabase),
     }

@@ -38,6 +38,7 @@ mod journal;
 mod local_toml;
 pub mod mcp_check;
 pub mod memory;
+mod memory_capture;
 pub mod permissions;
 pub mod process;
 pub mod project_data;

@@ -127,7 +127,7 @@ impl Runtime {
             None => {
                 let mut project =
                     crate::project_data::ProjectData::open(&setup.root, home, &mut services)?;
-                let entry = project.store.register_session(".", None)?;
+                let entry = project.store.register_session(&project.catalog_key, None)?;
                 JournalOptions {
                     database: project.database,
                     id: entry.id.as_str().into(),

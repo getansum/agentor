@@ -123,7 +123,7 @@ pub async fn run_work_item(
     let project = open_project(&root, &mut SessionServices::default())?;
     let session = project
         .store
-        .catalog(".")?
+        .catalog(&project.catalog_key)?
         .into_iter()
         .find(|entry| entry.number == selection.session_number)
         .ok_or(WorkItemRunError::UnknownSession(selection.session_number))?
@@ -195,7 +195,7 @@ impl IsolatedWorkItemRun {
         root: &WorkspaceRoot,
         scope: &crate::journal::ExternalActions,
         item: &WorkItemId,
-    ) -> Result<File, WorkItemRunError> {
+    ) -> Result<impl Drop + use<>, WorkItemRunError> {
         let owner = scope
             .project_owner(&root.as_path().join(SESSION_PATH))
             .ok_or(WorkItemRunError::NoTeam)?;
@@ -431,7 +431,19 @@ fn local_path(root: &WorkspaceRoot) -> PathBuf {
     root.as_path().join(".agentor/local")
 }
 
-fn publication_lock(local: &Path) -> Result<File, WorkItemRunError> {
+struct PublicationLock(File);
+
+impl Drop for PublicationLock {
+    fn drop(&mut self) {
+        // A concurrently forked child can still hold a copy of this descriptor
+        // until exec. Release the lock explicitly rather than relying on close.
+        if self.0.unlock().is_err() {
+            tracing::warn!(event = "publication_unlock_failed");
+        }
+    }
+}
+
+fn publication_lock(local: &Path) -> Result<PublicationLock, WorkItemRunError> {
     if local.canonicalize()? != local {
         return Err(io::Error::other("project data directory changed").into());
     }
@@ -451,7 +463,7 @@ fn publication_lock(local: &Path) -> Result<File, WorkItemRunError> {
         .truncate(false)
         .open(path)?;
     file.try_lock().map_err(io::Error::from)?;
-    Ok(file)
+    Ok(PublicationLock(file))
 }
 
 fn require_no_intent(

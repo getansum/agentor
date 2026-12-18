@@ -1,6 +1,6 @@
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
-use crate::{SessionId, SessionStore, StorageError};
+use crate::{SessionId, SessionPayload, SessionStore, StorageError};
 
 /// Lightweight workspace index. Settings are opaque to the snapshot store.
 #[derive(Clone, Debug)]
@@ -81,6 +81,17 @@ impl SessionStore {
         title: &str,
         fork: Option<&SessionId>,
     ) -> Result<SessionEntry, StorageError> {
+        self.create_session_checked(workspace, title, fork, |_| Ok(()))
+    }
+
+    /// Validates the exact payload to be copied while holding the writer transaction.
+    pub fn create_session_checked(
+        &mut self,
+        workspace: &str,
+        title: &str,
+        fork: Option<&SessionId>,
+        validate: impl FnOnce(&SessionPayload) -> Result<(), StorageError>,
+    ) -> Result<SessionEntry, StorageError> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -98,6 +109,21 @@ impl SessionStore {
             )?;
             if !valid {
                 return Err(StorageError::SessionUnavailable);
+            }
+            let payload = tx
+                .query_row(
+                    "SELECT payload_version,payload FROM sessions WHERE id=?",
+                    [source.as_str()],
+                    |row| {
+                        Ok(SessionPayload {
+                            version: row.get(0)?,
+                            bytes: row.get(1)?,
+                        })
+                    },
+                )
+                .optional()?;
+            if let Some(payload) = payload {
+                validate(&payload)?;
             }
             tx.execute(
                 "INSERT INTO sessions (id, payload_version, payload)

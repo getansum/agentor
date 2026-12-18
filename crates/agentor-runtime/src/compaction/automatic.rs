@@ -34,7 +34,23 @@ pub(crate) fn before_model<'a>(
     Box::pin(async move {
         super::request_summary(provider, model, candidate, Some(window), cancellation)
             .await
-            .inspect_err(|error| tracing::debug!(event="summary_unavailable", error=%error))
+            .inspect_err(|error| {
+                use super::{CompactionRequestError::Summary, SummarizeError::*};
+                let reason = match error {
+                    Summary(Cancelled) => "cancelled",
+                    Summary(HistoryTooLarge | RequestOverBudget) => "budget",
+                    Summary(EncodeHistory) => "encoding",
+                    Summary(Provider(_)) => "provider",
+                    Summary(
+                        SummaryTooLarge
+                        | ToolCall
+                        | IncompleteResponse
+                        | UnsuccessfulFinish(_)
+                        | EmptySummary,
+                    ) => "invalid_response",
+                };
+                tracing::debug!(event = "summary_unavailable", reason);
+            })
             .ok()
     })
 }

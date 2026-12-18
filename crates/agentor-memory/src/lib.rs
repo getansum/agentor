@@ -8,8 +8,8 @@ mod recall;
 mod sqlite;
 
 pub use contract::{
-    MemoryDeleteOutcome, MemoryEntry, MemoryError, MemoryId, MemoryScope, MemorySource,
-    MemoryUpdateOutcome, Provenance, ScopeId,
+    AutomaticOutcome, MemoryDeleteOutcome, MemoryEntry, MemoryError, MemoryId, MemoryScope,
+    MemorySource, MemoryUpdateOutcome, Provenance, ScopeId,
 };
 pub use recall::recall_terms;
 pub use sqlite::{ConsolidationPreview, MemoryStore};
