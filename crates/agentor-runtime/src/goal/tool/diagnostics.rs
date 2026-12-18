@@ -21,7 +21,7 @@ pub(super) fn validate_fresh_project_check(
         return Err(format!("check #{id} was superseded by a later attempt"));
     }
     action
-        .validate_project_check(journal.workspace_root())
+        .validate_project_check(journal)
         .map_err(|e| e.to_string())
 }
 

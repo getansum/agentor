@@ -1245,17 +1245,36 @@ impl<'a> Checkpoints<'a> {
         session: &Session,
         checkpoint: Option<&QuestionCheckpoint>,
     ) -> Result<bool, SaveError> {
+        self.save_with_capture(session, checkpoint, None)
+    }
+
+    fn save_with_capture(
+        &mut self,
+        session: &Session,
+        checkpoint: Option<&QuestionCheckpoint>,
+        capture: Option<(&[u8; 32], &str, &[u8])>,
+    ) -> Result<bool, SaveError> {
         let last_id = checkpoint.map_or(self.last_id, |checkpoint| {
             self.last_id.max(checkpoint.question.id.0)
         });
         let saved = match &mut self.storage {
             JournalAccess::Disabled => false,
-            JournalAccess::Run(journal, expected) => {
-                save_run(journal, expected, session, checkpoint, QuestionId(last_id))?
-            }
-            JournalAccess::Owned(journal, expected) => {
-                save_run(journal, expected, session, checkpoint, QuestionId(last_id))?
-            }
+            JournalAccess::Run(journal, expected) => save_run(
+                journal,
+                expected,
+                session,
+                checkpoint,
+                QuestionId(last_id),
+                capture,
+            )?,
+            JournalAccess::Owned(journal, expected) => save_run(
+                journal,
+                expected,
+                session,
+                checkpoint,
+                QuestionId(last_id),
+                capture,
+            )?,
             JournalAccess::Resume(journal, expected) => {
                 let published = journal
                     .save_and_return_payload_with_last_question_id(
@@ -1263,6 +1282,7 @@ impl<'a> Checkpoints<'a> {
                         checkpoint,
                         expected,
                         QuestionId(last_id),
+                        capture,
                     )
                     .map_err(SaveError::Storage)?
                     .ok_or(SaveError::ResumeConflict)?;
@@ -1274,13 +1294,65 @@ impl<'a> Checkpoints<'a> {
         Ok(saved)
     }
 
-    /// Commits a finished turn and returns its final message. A cancellation
-    /// observed before this call leaves the previous saved state intact.
-    pub fn finish(
+    pub(crate) fn capture_outbox(&self) -> Option<crate::journal::CaptureOutbox<'_>> {
+        match &self.storage {
+            JournalAccess::Disabled => None,
+            JournalAccess::Run(journal, _) => Some(journal.capture_outbox()),
+            JournalAccess::Owned(journal, _) => Some(journal.capture_outbox()),
+            JournalAccess::Resume(journal, _) => Some(journal.capture_outbox()),
+        }
+    }
+
+    pub(crate) fn finish_turn(
         &mut self,
         session: &mut Session,
         cancellation: &CancellationToken,
         verified_goal: Option<agentor_core::Goal>,
+        finish_reason: agentor_model::FinishReason,
+        dispatcher: &Dispatcher,
+    ) -> Result<Option<String>, FinishError> {
+        check_cancellation(cancellation)?;
+        let intent = if finish_reason == agentor_model::FinishReason::Stop {
+            dispatcher.prepare_memory(session.history()?, cancellation)
+        } else {
+            None
+        };
+        let payload = intent
+            .as_ref()
+            .filter(|_| self.is_persistent())
+            .and_then(|intent| {
+                serde_json::to_vec(intent)
+                    .inspect_err(|_| {
+                        tracing::warn!(event = "memory_capture_failed", stage = "outbox_encode")
+                    })
+                    .ok()
+                    .map(|bytes| (&intent.scope, intent.turn.as_str(), bytes))
+            });
+        let result = self.finish_with_capture(
+            session,
+            cancellation,
+            verified_goal,
+            payload
+                .as_ref()
+                .map(|(scope, turn, bytes)| (*scope, *turn, bytes.as_slice())),
+        )?;
+        if !self.is_persistent()
+            && let Some(intent) = intent
+        {
+            dispatcher.enqueue_unsaved_memory(intent, cancellation);
+        }
+        if finish_reason == agentor_model::FinishReason::Stop {
+            dispatcher.resume_memory(self.capture_outbox(), cancellation);
+        }
+        Ok(result)
+    }
+
+    fn finish_with_capture(
+        &mut self,
+        session: &mut Session,
+        cancellation: &CancellationToken,
+        verified_goal: Option<agentor_core::Goal>,
+        capture: Option<(&[u8; 32], &str, &[u8])>,
     ) -> Result<Option<String>, FinishError> {
         let Some(Message::Assistant(message)) = session.history()?.last() else {
             return Err(SessionError::InvalidResponse.into());
@@ -1288,7 +1360,7 @@ impl<'a> Checkpoints<'a> {
         let text = message.content.clone();
         check_cancellation(cancellation)?;
         let previous = verified_goal.and_then(|goal| session.set_goal(goal));
-        if let Err(error) = self.save(session, None) {
+        if let Err(error) = self.save_with_capture(session, None, capture) {
             if let Some(goal) = previous {
                 session.set_goal(goal);
             }
@@ -1333,6 +1405,7 @@ fn save_run(
     session: &Session,
     checkpoint: Option<&QuestionCheckpoint>,
     last_id: QuestionId,
+    capture: Option<(&[u8; 32], &str, &[u8])>,
 ) -> Result<bool, SaveError> {
     let published = journal
         .save_run_and_return_payload_with_last_question_id(
@@ -1340,6 +1413,7 @@ fn save_run(
             checkpoint,
             expected.as_ref(),
             last_id,
+            capture,
         )
         .map_err(SaveError::Storage)?
         .ok_or(SaveError::RunConflict)?;
@@ -1548,6 +1622,7 @@ pub async fn run_once(
         } => {
             let (checkpoints, pending) =
                 Checkpoints::restore(journal, &mut session).map_err(|_| OneShotError::Restore)?;
+            dispatcher.resume_memory(checkpoints.capture_outbox(), cancellation);
             if pending.is_some() {
                 return Err(OneShotError::WaitingForAnswer);
             }
@@ -1556,9 +1631,10 @@ pub async fn run_once(
             (checkpoints, None)
         }
         OneShot::Resume(journal) => {
-            let (checkpoints, checkpoint) = Checkpoints::resume(journal, &mut session)
-                .map_err(|_| OneShotError::Restore)?
-                .ok_or(OneShotError::NoCheckpoint)?;
+            let restored =
+                Checkpoints::resume(journal, &mut session).map_err(|_| OneShotError::Restore)?;
+            dispatcher.resume_memory(Some(journal.capture_outbox()), cancellation);
+            let (checkpoints, checkpoint) = restored.ok_or(OneShotError::NoCheckpoint)?;
             continue_question(&mut session, &checkpoint, true, cancellation).map_err(|error| {
                 match error {
                     ContinueError::Session(error) => OneShotError::Session(error),
@@ -1608,14 +1684,17 @@ pub async fn run_once(
         {
             TurnOutcome::Finished(finish_reason) => {
                 let text = checkpoints
-                    .finish(&mut session, cancellation, execution.take_verified_goal())
+                    .finish_turn(
+                        &mut session,
+                        cancellation,
+                        execution.take_verified_goal(),
+                        finish_reason,
+                        dispatcher,
+                    )
                     .map_err(|error| match error {
                         FinishError::Save(error) => OneShotError::Save(error),
                         FinishError::Session(error) => OneShotError::Session(error),
                     })?;
-                if finish_reason == agentor_model::FinishReason::Stop {
-                    dispatcher.remember_completed(session.history()?);
-                }
                 Ok(completed(text, finish_reason))
             }
             TurnOutcome::NeedsInput { call_id, question } => {

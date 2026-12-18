@@ -74,16 +74,7 @@ pub(crate) fn recover_standalone(
         let path = directory.join("manifest.json");
         match path.symlink_metadata() {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                // Setup may stop before the manifest is installed. A started
-                // or confirmed write without its manifest is corruption.
-                for entry in fs::read_dir(&directory)? {
-                    if matches!(
-                        entry?.path().extension().and_then(|s| s.to_str()),
-                        Some("started" | "confirmed")
-                    ) {
-                        return Err("publication manifest is missing".into());
-                    }
-                }
+                pending_without_manifest(&directory)?;
                 continue;
             }
             Ok(meta) if meta.is_file() => (),
@@ -234,18 +225,13 @@ pub(crate) fn recover(
         Ok(metadata) if metadata.is_file() => (),
         Ok(_) => return Err("invalid publication manifest".into()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            for entry in fs::read_dir(directory)? {
-                let entry = entry?;
-                if matches!(
-                    entry.path().extension().and_then(|s| s.to_str()),
-                    Some("pending" | "started" | "confirmed")
-                ) {
-                    return Err(
-                        "publication manifest is missing; marker paths cannot be reconciled".into(),
-                    );
-                }
+            let has_pending = pending_without_manifest(directory)?;
+            if has_pending && already_recorded {
+                return Err(
+                    "publication manifest is missing; recorded history cannot be reconciled".into(),
+                );
             }
-            if !already_recorded {
+            if !has_pending && !already_recorded {
                 recover_legacy(root, directory, recording)?;
             }
             return Ok(Recovery::default());
@@ -255,6 +241,38 @@ pub(crate) fn recover(
     let manifest: Manifest =
         serde_json::from_reader(io::BufReader::new(fs::File::open(manifest_path)?))?;
     recover_manifest(root, directory, recording, already_recorded, manifest)
+}
+
+/// Setup allocates pending markers before installing the manifest. A started
+/// or confirmed write without its manifest is corruption, not failed setup.
+fn pending_without_manifest(directory: &Path) -> Result<bool> {
+    let mut pending = false;
+    let mut legacy = false;
+    for entry in fs::read_dir(directory)? {
+        let name = entry?.file_name();
+        let path = Path::new(&name);
+        match path.extension().and_then(|ext| ext.to_str()) {
+            Some("started" | "confirmed") => {
+                return Err(
+                    "publication manifest is missing; marker paths cannot be reconciled".into(),
+                );
+            }
+            Some("pending") => pending = true,
+            Some("json")
+                if path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str()?.parse::<usize>().ok())
+                    .is_some() =>
+            {
+                legacy = true;
+            }
+            _ => (),
+        }
+    }
+    if pending && legacy {
+        return Err("mixed legacy and pending publication receipts without a manifest".into());
+    }
+    Ok(pending)
 }
 
 fn recover_manifest(

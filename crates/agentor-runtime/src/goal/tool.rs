@@ -600,6 +600,8 @@ fn validate_checks(
     let actions = checks(journal, goal)?;
     let journal = journal.ok_or("this session has no operation journal")?;
     let mut all_passed = true;
+    let mut named_evidence = false;
+    let mut covered = std::collections::BTreeSet::new();
     for id in ids {
         let action = actions
             .iter()
@@ -624,6 +626,8 @@ fn validate_checks(
             }
             if passed {
                 validate_fresh_project_check(journal, &actions, action)?;
+                named_evidence = true;
+                covered.extend(check.criteria.iter().copied());
             }
         }
         match action.status {
@@ -636,7 +640,49 @@ fn validate_checks(
     if passed != all_passed {
         return Err("reported verification disagrees with the recorded check exits".into());
     }
-    if passed && criterion.is_none() && goal.is_some_and(|goal| goal.assignment.is_some()) {
+    if passed
+        && (actions.iter().any(|action| action.project_check.is_some())
+            || crate::coordination::has_check_approval(
+                journal.workspace_root(),
+                journal.operator_home(),
+            )
+            .map_err(|err| err.to_string())?)
+    {
+        if !named_evidence {
+            return Err("passing verification requires fresh approved project check evidence; ordinary commands cannot replace it".into());
+        }
+        let missing = match criterion {
+            Some(id) => (!covered.contains(&id)).then_some(id),
+            None => goal.and_then(|goal| {
+                (0..=goal.acceptance().constraints.len()).find(|id| !covered.contains(id))
+            }),
+        };
+        if let Some(id) = missing {
+            return Err(format!(
+                "no fresh approved project check covers criterion {id}"
+            ));
+        }
+    }
+    if passed && !named_evidence {
+        // A legacy exit has no identity tying it to the failed operation.
+        // Do not infer that a later, unrelated success supersedes that failure.
+        if let Some(failed) = actions.iter().find(|action| {
+            matches!(
+                action.status,
+                ExternalActionStatus::Exited { success: false, .. }
+            )
+        }) {
+            return Err(format!(
+                "ordinary command #{} failed; a later ordinary success cannot reconcile it. Run an approved project check",
+                failed.id
+            ));
+        }
+    }
+    if passed
+        && !named_evidence
+        && criterion.is_none()
+        && goal.is_some_and(|goal| goal.assignment.is_some())
+    {
         // We cannot tell a foreground check from a command that rewrites the
         // deliverable. Do not accept a set that omits a later command.
         if actions

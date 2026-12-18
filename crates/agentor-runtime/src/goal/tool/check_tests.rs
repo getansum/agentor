@@ -8,13 +8,16 @@ use std::error::Error;
 fn unapproved_profile_allows_ordinary_evidence_but_not_failed_exits() -> Result<(), Box<dyn Error>>
 {
     let dir = tempfile::tempdir()?;
-    let root = WorkspaceRoot::new(dir.path().canonicalize()?)?;
+    let home = tempfile::tempdir()?;
+    let root = WorkspaceRoot::new(dir.path())?;
     std::fs::create_dir(root.as_path().join(".agentor"))?;
+    let contract = root.as_path().join(".agentor/checks.json");
     std::fs::write(
-        root.as_path().join(".agentor/checks.json"),
+        &contract,
         r#"{"test":{"script":"cargo test","criteria":[0],"inputs":[]}}"#,
     )?;
-    let journal = Journal::open(dir.path().join("sessions.db"), "owner", root)?;
+    let journal = Journal::open(dir.path().join("sessions.db"), "owner", root.clone())?
+        .with_operator_home(Some(home.path()));
     let mut session = Session::new(String::new(), String::new(), vec![]);
     let goal = new_goal(
         None,
@@ -39,7 +42,16 @@ fn unapproved_profile_allows_ordinary_evidence_but_not_failed_exits() -> Result<
     let result = validate_checks(Some(&scope), Some(&snapshot), &[failed], true, None);
     assert!(result.is_err_and(|error| error.contains("recorded check exits")));
     let passed = run(true)?;
-    validate_checks(Some(&scope), Some(&snapshot), &[passed], true, None)?;
+    assert!(
+        validate_checks(Some(&scope), Some(&snapshot), &[passed], true, None)
+            .is_err_and(|error| error.contains("a later ordinary success cannot reconcile it"))
+    );
+    let (digest, _) = crate::coordination::inspect_check_contract(&root)?;
+    crate::coordination::approve_check_contract(&root, home.path(), &digest)?;
+    let check_ordinary = || validate_checks(Some(&scope), Some(&snapshot), &[passed], true, None);
+    assert!(check_ordinary().is_err_and(|error| error.contains("fresh approved project check")));
+    std::fs::remove_file(contract)?;
+    assert!(check_ordinary().is_err_and(|error| error.contains("fresh approved project check")));
     Ok(())
 }
 

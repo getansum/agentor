@@ -432,6 +432,29 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_content_not_cursor_or_attempt_drives_progress() {
+        let (mut gate, mut session) = fixture();
+        for index in 0..12 {
+            observe(
+                &mut gate,
+                "diagnostic_output",
+                json!({"attempt_id":1,"cursor":index}),
+                json!({"stream":"stderr","text":format!("failure detail {index}")}),
+            );
+            gate.before_model(&mut session).unwrap();
+        }
+        for index in 0..8 {
+            observe(
+                &mut gate,
+                "diagnostic_output",
+                json!({"attempt_id":index+2,"cursor":index}),
+                json!({"stream":"stderr","text":format!("failure detail {index}")}),
+            );
+            assert_eq!(gate.before_model(&mut session).is_err(), index == 7);
+        }
+    }
+
+    #[test]
     fn fresh_work_resets_the_partial_stop_streak() {
         let (mut gate, mut session) = fixture();
         for _ in 0..10 {

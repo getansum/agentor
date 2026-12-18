@@ -10,6 +10,14 @@ use serde_json::{Value, json};
 mod support;
 use support::{FixtureChild as Child, FixtureCommand, accept_request, wait_without_model_request};
 
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
+#[path = "cli/combined_replay.rs"]
+mod combined_replay;
+
 #[test]
 fn headless_run_resumes_the_named_session_across_processes() -> io::Result<()> {
     let directory = tempfile::tempdir()?;

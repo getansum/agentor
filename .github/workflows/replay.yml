@@ -1,0 +1,38 @@
+name: Offline CLI replay
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cli-replay:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: rustup update stable --no-self-update
+      - name: Combined PTY replay with request metrics
+        run: cargo +stable test -p agentor --locked --test cli portable_combined_cli_replay -- --nocapture
+      - name: Build the CLI used by the replay scripts
+        run: cargo +stable build -p agentor --locked
+      - run: python scripts/loop_replay.py
+      - run: python scripts/memory_replay.py
+      - name: Team replay (native PowerShell on Windows, pwsh on macOS)
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            export AGENTOR_TEST_PWSH="$(command -v pwsh)"
+            test -x "$AGENTOR_TEST_PWSH"
+          fi
+          python scripts/windows_team_replay.py

@@ -30,7 +30,7 @@ pub(crate) fn user_text(
     use crate::journal::{AnswerValue, SavedAnswer};
     use agentor_model::Message;
 
-    let mut questions = std::collections::HashSet::new();
+    let mut questions = std::collections::HashMap::new();
     messages
         .iter()
         .enumerate()
@@ -49,17 +49,31 @@ pub(crate) fn user_text(
                             .tool_calls
                             .iter()
                             .filter(|call| call.name == "question")
-                            .map(|call| call.id.as_str()),
+                            .map(|call| (call.id.as_str(), &call.arguments)),
                     );
                     return None;
                 }
-                Message::Tool(result) if questions.remove(result.tool_call_id.as_str()) => {
-                    let Ok(SavedAnswer::Answered(AnswerValue::Text { text })) =
-                        serde_json::from_str(&result.content)
-                    else {
-                        return None;
-                    };
-                    Cow::Owned(text)
+                Message::Tool(result) => {
+                    let arguments = questions.remove(result.tool_call_id.as_str())?;
+                    match serde_json::from_str(&result.content).ok()? {
+                        SavedAnswer::Answered(AnswerValue::Text { text }) => Cow::Owned(text),
+                        SavedAnswer::Answered(AnswerValue::Selected { selected }) => {
+                            // Selected labels may veto capture, but their model-authored
+                            // text must not be persisted as a user decision.
+                            let options = arguments.get("options")?.as_array()?;
+                            let veto = options.iter().any(|option| {
+                                option["id"]
+                                    .as_str()
+                                    .is_some_and(|id| selected.iter().any(|choice| choice == id))
+                                    && option["label"].as_str().is_some_and(opted_out)
+                            });
+                            if !veto {
+                                return None;
+                            }
+                            Cow::Borrowed("do not remember")
+                        }
+                        _ => return None,
+                    }
                 }
                 _ => return None,
             };
@@ -241,5 +255,25 @@ mod tests {
         assert!(veto(&exchange("question", "q")));
         assert!(!veto(&exchange("read", "q")));
         assert!(!veto(&exchange("question", "unrelated")));
+        let mut selection = exchange("question", "q");
+        let Message::Assistant(reply) = &mut selection[0] else {
+            return;
+        };
+        reply.tool_calls[0].arguments.insert(
+            "options".into(),
+            serde_json::json!([
+                {"id":"save","label":"Save"}, {"id":"skip","label":"Do not save"}
+            ]),
+        );
+        let Message::Tool(result) = &mut selection[1] else {
+            return;
+        };
+        result.content = r#"{"status":"answered","selected":["skip"]}"#.into();
+        assert!(veto(&selection));
+        let Message::Tool(result) = &mut selection[1] else {
+            return;
+        };
+        result.content = r#"{"status":"answered","selected":["save"]}"#.into();
+        assert!(!veto(&selection));
     }
 }

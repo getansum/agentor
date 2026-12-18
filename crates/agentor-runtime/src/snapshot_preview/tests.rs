@@ -29,8 +29,11 @@ fn restart_between_write_and_ack_recovers_only_confirmed_undo()
     use agentor_core::{DeletionPolicy, PermissionMode, PermissionPolicy, WorkspaceTrust};
     const CHILD: &str = "AGENTOR_TEST_SNAPSHOT_ABORT_ROOT";
     let id = ChangeSetId::new("interrupted")?;
-    let paths = paths_for(&["a", "b", "c"]);
-    let large = "ю\"\\\n".repeat(250_000);
+    let paths = paths_for(&["a-create", "b-modify", "c-delete", "d-unknown", "e-pending"]);
+    let small = "ю".repeat(64 * 1024);
+    let medium = "é".repeat(512 * 1024);
+    let large = "ю\"\\\n".repeat(2 * 1024 * 1024);
+    assert!(large.len() + medium.len() > 9 * 1024 * 1024);
     if let Some(parent) = std::env::var_os(CHILD) {
         let parent = PathBuf::from(parent);
         let root = WorkspaceRoot::new(parent.join("current"))?;
@@ -38,26 +41,55 @@ fn restart_between_write_and_ack_recovers_only_confirmed_undo()
         let mut history = reopened(&parent)?;
         let mut recording = history.recording(&id);
         let (directory, _lock) = receipts::reserve(&root, &recording)?;
-        let pending = paths
-            .iter()
-            .map(|path| SnapshotDifference {
-                path,
-                transition: SnapshotTransition::Create {
+        let pending = std::array::from_fn::<_, 5, _>(|index| SnapshotDifference {
+            path: &paths[index],
+            transition: match index {
+                0 => SnapshotTransition::Create {
+                    after: medium.as_bytes(),
+                },
+                1 => SnapshotTransition::Modify {
+                    before: small.as_bytes(),
                     after: large.as_bytes(),
                 },
-            })
-            .collect::<Vec<_>>();
+                2 => SnapshotTransition::Delete {
+                    before: medium.as_bytes(),
+                },
+                _ => SnapshotTransition::Create {
+                    after: b"published",
+                },
+            },
+        });
         let receipts = receipts::Receipts::prepare(&root, &directory, &pending, &mut recording)?;
-        receipts.start(0)?;
-        publish_managed_edit(&workspace, pending[0])?;
-        receipts.confirm(0)?;
-        receipts.start(1)?;
-        publish_managed_edit(&workspace, pending[1])?;
-        // No destructors, no final history append, no acknowledgement for b.
-        std::process::exit(73);
+        for (index, edit) in pending.into_iter().take(4).enumerate() {
+            receipts.start(index)?;
+            publish_managed_edit(&workspace, edit)?;
+            if index == 3 {
+                // No destructors, no history append, and no acknowledgement for this write.
+                std::process::exit(73);
+            }
+            receipts.confirm(index)?;
+        }
+        return Err("child did not reach the crash boundary".into());
     }
     let trees = Trees::new()?;
     let parent = trees._directory.path();
+    fs::write(trees.current.join("b-modify"), &small)?;
+    fs::write(trees.current.join("c-delete"), &medium)?;
+    // Stage versions different from the eventual worktree, and verify the actual index bytes.
+    let git = |args: &[&str]| -> Result<(), Box<dyn std::error::Error>> {
+        let result = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&trees.current)
+            .output()?;
+        if !result.status.success() {
+            return Err(format!("git {args:?}: {result:?}").into());
+        }
+        Ok(())
+    };
+    git(&["init", "-q"])?;
+    git(&["add", "--", "b-modify", "c-delete"])?;
+    let index = trees.current.join(".git/index");
+    let original_index = fs::read(&index)?;
     let status = std::process::Command::new(std::env::current_exe()?)
         .args([
             "--exact",
@@ -73,7 +105,17 @@ fn restart_between_write_and_ack_recovers_only_confirmed_undo()
         DeletionPolicy::Allow,
         WorkspaceTrust::Trusted,
     );
-    fs::write(trees.current.join("a"), "manual")?;
+    let assert_published = |created: &str| -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(fs::read_to_string(trees.current.join("a-create"))?, created);
+        assert!(fs::read(trees.current.join("b-modify"))? == large.as_bytes());
+        assert!(!trees.current.join("c-delete").exists());
+        assert_eq!(fs::read(trees.current.join("d-unknown"))?, b"published");
+        assert!(!trees.current.join("e-pending").exists());
+        assert_eq!(fs::read(&index)?, original_index);
+        Ok(())
+    };
+    assert_published(&medium)?;
+    fs::write(trees.current.join("a-create"), "manual")?;
     for _ in 0..2 {
         let mut history = reopened(parent)?;
         let results = history.recover_snapshot_publications(&root)?;
@@ -81,26 +123,43 @@ fn restart_between_write_and_ack_recovers_only_confirmed_undo()
             return Err("missing recovery".into());
         };
         assert_eq!(result.change_set, id);
-        assert_eq!(result.confirmed, paths_for(&["a"]));
-        assert_eq!(result.unknown_paths, paths_for(&["b"]));
-        assert!(
-            history
-                .reverse(Reversal::Undo, &workspace, policy, id.clone(), &paths[0])
-                .is_err()
-        );
-        assert_eq!(fs::read_to_string(trees.current.join("a"))?, "manual");
+        assert_eq!(result.confirmed, paths[..3]);
+        assert_eq!(result.unknown_paths, paths[3..4]);
+        assert!(matches!(
+            history.reverse(Reversal::Undo, &workspace, policy, id.clone(), &paths[0]),
+            Err(crate::file_history::ReversalError::Mutation(_))
+        ));
+        for path in &paths[3..] {
+            assert!(
+                history
+                    .recent_history(&HistoryPath::new(path.as_str())?, 1)?
+                    .entries
+                    .is_empty()
+            );
+        }
+        assert_published("manual")?;
     }
-    fs::write(trees.current.join("a"), &large)?;
-    let HistoryMutation::Applied(undo) =
-        reopened(parent)?.reverse(Reversal::Undo, &workspace, policy, id, &paths[0])?
-    else {
-        return Err("expected undo".into());
-    };
-    assert!(!trees.current.join("a").exists());
-    reopened(parent)?.reverse(Reversal::Redo, &workspace, policy, undo, &paths[0])?;
-    assert_eq!(fs::read_to_string(trees.current.join("a"))?, large);
-    assert_eq!(fs::read_to_string(trees.current.join("b"))?, large);
-    assert!(!trees.current.join("c").exists());
+    fs::write(trees.current.join("a-create"), &medium)?;
+    let mut undone = Vec::new();
+    for path in &paths[..3] {
+        let HistoryMutation::Applied(undo) =
+            reopened(parent)?.reverse(Reversal::Undo, &workspace, policy, id.clone(), path)?
+        else {
+            return Err("expected undo".into());
+        };
+        undone.push((path, undo));
+    }
+    assert!(!trees.current.join("a-create").exists());
+    assert_eq!(fs::read_to_string(trees.current.join("b-modify"))?, small);
+    assert_eq!(fs::read_to_string(trees.current.join("c-delete"))?, medium);
+    assert_eq!(fs::read(&index)?, original_index);
+    for (path, undo) in undone {
+        assert!(matches!(
+            reopened(parent)?.reverse(Reversal::Redo, &workspace, policy, undo, path)?,
+            HistoryMutation::Applied(_)
+        ));
+    }
+    assert_published(&medium)?;
     Ok(())
 }
 
@@ -449,15 +508,23 @@ fn recovery_preparation_failure_leaves_workspace_untouched()
     let workspace = Workspace::new(&root)?;
     let directory = root.as_path().join("receipts");
     fs::create_dir(&directory)?;
-    // Force the durable recovery allocation to fail before the first write.
-    fs::create_dir(directory.join("0.pending"))?;
+    // Fail after the first pending marker is allocated, before installing the manifest.
+    let obstruction = directory.join("1.pending");
+    fs::create_dir(&obstruction)?;
     let plan = PreparedSnapshotTransfer {
-        current_root: root,
-        edits: vec![PendingModification {
-            path,
-            before: Some(b"before".to_vec()),
-            after: Some(b"after".to_vec()),
-        }],
+        current_root: root.clone(),
+        edits: vec![
+            PendingModification {
+                path,
+                before: Some(b"before".to_vec()),
+                after: Some(b"after".to_vec()),
+            },
+            PendingModification {
+                path: SnapshotPath::new("second")?,
+                before: None,
+                after: Some(b"created".to_vec()),
+            },
+        ],
     };
     let mut journal = Journal::open(&trees)?;
     let id = ChangeSetId::new("setup failure")?;
@@ -470,7 +537,24 @@ fn recovery_preparation_failure_leaves_workspace_untouched()
         ),
         Err(SnapshotApplyWithHistoryError::Setup(_))
     ));
+    assert!(directory.join("0.pending").is_file());
+    assert!(!directory.join("manifest.json").exists());
+    fs::remove_dir(obstruction)?;
+    drop(journal);
+    let mut journal = Journal::open(&trees)?;
+    let recovered = recover_receipts(&root, &directory, journal.recording(&id), false)?;
+    assert!(recovered.confirmed.is_empty() && recovered.unknown_paths.is_empty());
+    // A legacy acknowledgement in the same directory no longer proves failed setup.
+    fs::write(
+        directory.join("0.json"),
+        r#"{"path":"file","before":null,"after":[65]}"#,
+    )?;
+    let error = recover_receipts(&root, &directory, journal.recording(&id), false)
+        .err()
+        .ok_or("accepted mixed publication receipts without a manifest")?;
+    assert!(error.to_string().contains("mixed legacy"), "{error}");
     assert_eq!(fs::read_to_string(trees.current.join("file"))?, "before");
+    assert!(!trees.current.join("second").exists());
     assert!(
         journal
             .history

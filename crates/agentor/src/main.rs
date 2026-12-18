@@ -107,6 +107,25 @@ async fn run(
             print!("{help}");
             Ok(ExitCode::SUCCESS)
         }
+        Command::CheckContract { confirm } => {
+            let root = agentor_runtime::project_data::workspace(&env::current_dir()?, false)?;
+            if let Some(digest) = confirm {
+                let home = user_home().ok_or("operator home directory unavailable")?;
+                agentor_runtime::coordination::approve_check_contract(&root, &home, &digest)?;
+                println!(
+                    "Approved project check contract {digest} for {:?}",
+                    root.as_path()
+                );
+            } else {
+                let (digest, contract) =
+                    agentor_runtime::coordination::inspect_check_contract(&root)?;
+                println!(
+                    "{}",
+                    serde_json::json!({"digest": digest, "contract": contract, "workspace": root.as_path()})
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Command::ProjectSessions { json } => {
             startup_sessions::list(&env::current_dir()?, json)?;
             Ok(ExitCode::SUCCESS)

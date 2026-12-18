@@ -207,6 +207,7 @@ class Provider(http.server.ThreadingHTTPServer):
         self.sessions['lead'] = coordinator(root)
         self.calls = {}
         self.tools = {}
+        self.metrics = {}
         self.errors = []
 
     def respond(self, request):
@@ -214,6 +215,11 @@ class Provider(http.server.ThreadingHTTPServer):
         prompt, = [m['content'] for m in messages if m['role'] == 'user']
         # The worker prompt includes the coordinator goal before its assignment.
         role, = [key for key, text in PROMPTS.items() if prompt.endswith(text)]
+        stats = self.metrics.setdefault(role, dict(requests=0, message_json_bytes=0, reads=0,
+                                                    input_tokens=None, cached_input_tokens=None,
+                                                    output_tokens=None, cost=None))
+        stats['requests'] += 1
+        stats['message_json_bytes'] += len(json.dumps(messages, ensure_ascii=False).encode('utf-8'))
         step = self.calls.get(role, 0)
         if step == 0:
             refs = '\n'.join((m.get('content') or '') for m in messages if m['role'] == 'assistant')
@@ -232,6 +238,7 @@ class Provider(http.server.ThreadingHTTPServer):
             del self.sessions[role]
             return {'content': stop.value}, 'stop'
         assert name in tools, (role, name, tools)
+        stats['reads'] += name == 'read'
         self.calls[role] = step + 1
         call_id = f'{role}_{step + 1}'
         self.tools[call_id] = name
@@ -312,9 +319,24 @@ max_output_tokens=2000
                 return result.stdout
 
             write_checks(root)
+            def contract_command(*args):
+                result = subprocess.run([exe, 'checks', *args],
+                                        cwd=root, env=env, capture_output=True, timeout=30)
+                assert result.returncode == 0, (result.stdout, result.stderr)
+                return result.stdout
+            digest = json.loads(contract_command('inspect'))['digest']
+            contract_command('approve', '--confirm', digest)
             tmp = launch([TASK, '/compact 1 Both validated operations have been accepted.'])
             assert DONE.encode() in tmp and b'Summary applied' in tmp, (server.errors, tmp[-1500:])
             assert not server.sessions, server.sessions.keys()
+            # The fixture does not emit usage; report unknown rather than zero.
+            print(json.dumps({'scenario': 'team-acceptance', 'coordinator': server.metrics['lead'],
+                              'worker_attempts': {role: dict(stats, result=(
+                                  'incomplete report rejected' if role == 'draft' else 'completed'))
+                                                  for role, stats in server.metrics.items() if role != 'lead'},
+                              'compaction': 'operator summary, no provider request',
+                              'approach_changes': ['rework incomplete draft research before acceptance'],
+                              'result': 'verified complete'}), flush=True)
 
             recovered = 'Verified composition retained after restart.'
             continuation = []

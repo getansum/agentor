@@ -8,6 +8,58 @@ use tempfile::tempdir;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 #[test]
+fn deferred_capture_does_not_cross_revocation_or_overtake_newer_turns() -> TestResult {
+    use agentor_memory::CaptureAdmission;
+    let directory = tempdir()?;
+    let db = directory.path().join("memory.sqlite");
+    let old = decision("old decision", "turn 1 line 1", 100)?;
+    let scope = &old.scope;
+    let store = MemoryStore::open(&db)?;
+    store.initialize_capture_scope(scope)?;
+    let (permit, watermark) = store.capture_anchor(scope)?.unwrap();
+    let lock = rusqlite::Connection::open(&db)?;
+    lock.execute_batch("BEGIN IMMEDIATE")?;
+    assert_eq!(store.capture_anchor(scope)?, Some((permit, watermark)));
+    assert!(
+        store
+            .reserve_capture_matching(scope, 100, Some(&permit))
+            .is_err()
+    );
+    lock.execute_batch("ROLLBACK")?;
+    drop(store);
+    let store = MemoryStore::open(&db)?;
+    let entries = std::slice::from_ref(&old);
+    let deliver = |turn, permit: &[u8; 16], watermark| {
+        store.enqueue_deferred_capture(scope, turn, entries, permit, watermark)
+    };
+    assert_eq!(
+        deliver("initial", &permit, watermark)?,
+        CaptureAdmission::Queued
+    );
+    assert_eq!(
+        deliver("initial", &permit, watermark)?,
+        CaptureAdmission::AlreadySeen
+    );
+    let (permit, watermark) = store.capture_anchor(scope)?.unwrap();
+    store
+        .reserve_capture_matching(scope, 101, Some(&permit))?
+        .unwrap();
+    assert_eq!(
+        deliver("superseded", &permit, watermark)?,
+        CaptureAdmission::Disabled
+    );
+    let (permit, watermark) = store.capture_anchor(scope)?.unwrap();
+    store.set_automatic_enabled(scope, false)?;
+    store.set_automatic_enabled(scope, true)?;
+    assert_eq!(
+        deliver("revoked", &permit, watermark)?,
+        CaptureAdmission::Disabled
+    );
+    assert!(store.resume_capture(scope, || false)?.is_none());
+    Ok(())
+}
+
+#[test]
 fn capture_restarts_at_atomic_boundary_and_honors_intervening_deletion() -> TestResult {
     use agentor_memory::CaptureAdmission::{AlreadySeen, Queued};
     let directory = tempdir()?;
@@ -86,6 +138,40 @@ fn disabling_discards_payload_and_reenable_does_not_replay() -> TestResult {
     }
     assert!(store.resume_capture(scope, || false)?.is_none());
     assert!(store.get(scope, &entries[0].id)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn reserved_capture_replay_keeps_original_observation_order() -> TestResult {
+    use agentor_memory::CaptureAdmission::Queued;
+    let directory = tempdir()?;
+    let db = directory.path().join("memory.sqlite");
+    let store = MemoryStore::open(&db)?;
+    let mut first = decision("old choice", "older committed turn", 42)?;
+    let mut second = decision("new choice", "newer committed turn", 42)?;
+    let scope = first.scope.clone();
+    let (permit, older) = store.reserve_capture(&scope, 42)?.unwrap();
+    let (second_permit, newer) = store.reserve_capture(&scope, 42)?.unwrap();
+    assert_eq!(permit, second_permit);
+    assert!(newer > older);
+    first.provenance.recorded_at_unix_ms = older;
+    second.provenance.recorded_at_unix_ms = newer;
+    assert_eq!(
+        store.enqueue_reserved_capture(&scope, "second", &[second.clone()], &permit)?,
+        Queued
+    );
+    store.resume_capture(&scope, || false)?.unwrap();
+    drop(store);
+    let store = MemoryStore::open(&db)?;
+    assert_eq!(
+        store.enqueue_reserved_capture(&scope, "first", &[first], &permit)?,
+        Queued
+    );
+    assert_eq!(
+        store.resume_capture(&scope, || false)?.unwrap().outcomes,
+        vec![(MemorySource::User, Stale)]
+    );
+    assert_eq!(store.get(&scope, &second.id)?, Some(second));
     Ok(())
 }
 

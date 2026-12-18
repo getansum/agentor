@@ -46,21 +46,22 @@ impl MemoryStore {
         enabled: bool,
     ) -> Result<(), MemoryError> {
         let (kind, namespace, subject) = scope_key(scope);
+        let tx = begin_write(&self.connection)?;
         if enabled {
-            self.connection.execute(
+            tx.execute(
                 "DELETE FROM automatic_disabled
                  WHERE scope_kind = ?1 AND scope_namespace = ?2 AND scope_subject = ?3",
                 params![kind, namespace, subject],
             )?;
+            super::capture::initialize_scope(&tx, scope)?;
         } else {
-            let tx = begin_write(&self.connection)?;
             tx.execute(
                 "INSERT INTO automatic_disabled VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
                 params![kind, namespace, subject],
             )?;
             super::capture::discard_pending(&tx, scope)?;
-            tx.commit()?;
         }
+        tx.commit()?;
         Ok(())
     }
 }

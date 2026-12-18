@@ -1,12 +1,18 @@
 use std::{error::Error, fs, process::Command};
 
-use agentor_storage::{FileHistoryStore, HistoryPath, HistoryWorkspaceId};
+use agentor_storage::{FileHistoryStore, FileVersionStore, HistoryPath, HistoryWorkspaceId};
 
 #[test]
 fn snapshot_recover_reconciles_only_the_acknowledged_prefix() -> Result<(), Box<dyn Error>> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
-    for (tree, contents) in [("base", "old"), ("proposed", "new"), ("current", "old")] {
+    let before = "é".repeat(64 * 1024);
+    let after = "ю\"\\\n".repeat(32 * 1024);
+    for (tree, contents) in [
+        ("base", &before),
+        ("proposed", &after),
+        ("current", &before),
+    ] {
         fs::create_dir(root.join(tree))?;
         for file in ["a", "b"] {
             fs::write(root.join(tree).join(file), contents)?;
@@ -61,8 +67,15 @@ fn snapshot_recover_reconciles_only_the_acknowledged_prefix() -> Result<(), Box<
         .path();
     fs::rename(receipts.join("1.confirmed"), receipts.join("1.started"))?;
     fs::write(root.join("current/a"), "manual")?;
-    fs::remove_dir_all(root.join("proposed"))?;
+    fs::rename(root.join("proposed"), root.join("detached"))?;
     let workspace = HistoryWorkspaceId::new("destination")?;
+    // A moved receipt tree must not write history for a different destination,
+    // even with the original databases and matching workspace ID.
+    fs::rename(root.join("current"), root.join("relocated"))?;
+    let relocated = snapshot("recover").arg("relocated").output()?;
+    assert!(!relocated.status.success(), "{relocated:?}");
+    assert!(String::from_utf8(relocated.stderr)?.contains("different workspace"));
+    fs::rename(root.join("relocated"), root.join("current"))?;
     let unconfirmed = Command::new(env!("CARGO_BIN_EXE_agentor"))
         .current_dir(root)
         .args([
@@ -90,14 +103,25 @@ fn snapshot_recover_reconciles_only_the_acknowledged_prefix() -> Result<(), Box<
         let diagnostic = String::from_utf8(result.stderr)?;
         assert!(diagnostic.contains("Outcome unknown") && diagnostic.contains("\"b\""));
         let store = FileHistoryStore::open(&journal)?;
-        assert_eq!(store.history(&workspace, &HistoryPath::new("a")?)?.len(), 1);
+        let entries = store.history(&workspace, &HistoryPath::new("a")?)?;
+        let [entry] = entries.as_slice() else {
+            return Err("expected exactly one confirmed history row".into());
+        };
+        let versions = FileVersionStore::open(root.join("versions.db"))?;
+        for (revision, expected) in [
+            (entry.change.before(), &before),
+            (entry.change.after(), &after),
+        ] {
+            let version = &revision.ok_or("expected a saved version")?.version;
+            assert!(versions.load(version)?.as_deref() == Some(expected.as_bytes()));
+        }
         assert!(
             store
                 .history(&workspace, &HistoryPath::new("b")?)?
                 .is_empty()
         );
         assert_eq!(fs::read(root.join("current/a"))?, b"manual");
-        assert_eq!(fs::read(root.join("current/b"))?, b"new");
+        assert!(fs::read(root.join("current/b"))? == after.as_bytes());
     }
     Ok(())
 }

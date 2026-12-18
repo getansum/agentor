@@ -300,7 +300,7 @@ pub(super) fn validate_accepted_checks<'a>(
                 ));
             }
             latest
-                .validate_project_check(scope.workspace_root())
+                .validate_project_check(scope)
                 .map_err(|error| format!("work item {}: {error}", item.spec.id.0))?;
         }
     }

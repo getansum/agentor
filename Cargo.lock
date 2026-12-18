@@ -265,6 +265,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.4",
  "image",
+ "rusqlite",
  "serde",
  "serde_json",
  "similar",

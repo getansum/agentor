@@ -24,7 +24,8 @@ mod changes;
 mod integration;
 mod plain_checkout;
 mod recovery;
-pub(crate) use integration::{CheckInvocation, ProjectCheck, project_check};
+pub(crate) use integration::{CheckInvocation, ProjectCheck, has_check_approval, project_check};
+pub use integration::{approve_check_contract, inspect_check_contract};
 use plain_checkout::PlainCheckout;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -716,7 +717,7 @@ impl Coordination {
             }
         }
         let check_ids = integration::acceptance_checks(
-            &root,
+            scope,
             &scope.actions()?,
             scope.goal_reference(),
             after,
@@ -735,7 +736,7 @@ impl Coordination {
             str::to_owned,
         );
         let latest_checks = integration::acceptance_checks(
-            &root,
+            scope,
             &scope.actions()?,
             scope.goal_reference(),
             after,

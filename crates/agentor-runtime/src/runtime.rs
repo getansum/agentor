@@ -559,7 +559,7 @@ impl SessionHandle {
             }
             notes
         });
-        dispatcher.resume_memory();
+        dispatcher.resume_memory(checkpoints.capture_outbox(), &CancellationToken::new());
         let scope = checkpoints.external_actions(&session, None, None);
         if !dispatcher.is_local_only()
             && let Some(scope) = &scope
@@ -1664,7 +1664,13 @@ impl LiveSession {
                 let completed_goal = verified.as_ref().map(agentor_core::Goal::snapshot);
                 let mut result = self
                     .checkpoints
-                    .finish(&mut self.session, token, verified)
+                    .finish_turn(
+                        &mut self.session,
+                        token,
+                        verified,
+                        finish_reason,
+                        &self.dispatcher,
+                    )
                     .map_err(|error| match error {
                         FinishError::Session(SessionError::Model(ModelError::Cancelled)) => {
                             RuntimeError::Cancelled
@@ -1692,9 +1698,6 @@ impl LiveSession {
                 }
                 self.pending = None;
                 let messages = self.session.history()?;
-                if finish_reason == agentor_model::FinishReason::Stop {
-                    self.dispatcher.remember_completed(messages);
-                }
                 view.publish(SessionEventKind::Completed, |snapshot| {
                     snapshot.phase = SessionPhase::Idle;
                     snapshot.messages = dialogue(messages);

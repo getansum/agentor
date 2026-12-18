@@ -453,25 +453,46 @@ impl Dispatcher {
         })
     }
 
-    pub(crate) fn resume_memory(&self) {
-        if let Some(memory) = self.capture_memory() {
-            memory.resume_capture(&self.cancellation);
+    pub(crate) fn resume_memory(
+        &self,
+        outbox: Option<crate::journal::CaptureOutbox<'_>>,
+        cancellation: &agentor_model::CancellationToken,
+    ) {
+        let Some(memory) = self.capture_memory() else {
+            return;
+        };
+        if let Some(outbox) = outbox {
+            outbox.deliver(memory, cancellation);
         }
+        memory.resume_capture(cancellation);
     }
 
-    pub(crate) fn remember_completed(&self, history: &[agentor_model::Message]) {
-        if let Some(memory) = self.capture_memory() {
-            let reference = self
-                .external_actions()
-                .and_then(|actions| actions.turn_reference());
-            let reference = reference.or_else(|| {
+    pub(crate) fn prepare_memory(
+        &self,
+        history: &[agentor_model::Message],
+        cancellation: &agentor_model::CancellationToken,
+    ) -> Option<crate::memory::CaptureIntent> {
+        let memory = self.capture_memory()?;
+        let reference = self
+            .external_actions()
+            .and_then(|actions| actions.turn_reference())
+            .or_else(|| {
                 let mut bytes = [0; 32];
                 getrandom::fill(&mut bytes).ok()?;
                 Some(blake3::Hash::from_bytes(bytes).to_hex().to_string())
-            });
-            if let Some(reference) = reference {
-                memory.capture_completed(history, &reference, &self.cancellation);
-            }
+            })?;
+        memory.prepare_capture(history, &reference, cancellation)
+    }
+
+    pub(crate) fn enqueue_unsaved_memory(
+        &self,
+        intent: crate::memory::CaptureIntent,
+        cancellation: &agentor_model::CancellationToken,
+    ) {
+        if !cancellation.is_cancelled()
+            && let Some(memory) = self.capture_memory()
+        {
+            memory.enqueue_intent(intent);
         }
     }
 

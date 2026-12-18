@@ -252,7 +252,7 @@ impl Processes {
         if let (Some(scope), Some(check)) = (&scope, &checked) {
             // Approval can take arbitrarily long. Do not run a command against
             // a different contract or inputs than those announced in its intent.
-            check.validate_inputs(scope.workspace_root())?;
+            check.validate(scope)?;
         }
         let begin = move || {
             scope

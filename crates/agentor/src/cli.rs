@@ -28,6 +28,8 @@ pub(crate) const USAGE: &str =
        agentor session answer --session-db PATH --session ID --question ID -- ANSWER
         agentor workspace trust-status --trust-db PATH
         agentor workspace trust-set --trust-db PATH --confirm trusted|untrusted
+       agentor checks inspect
+       agentor checks approve --confirm DIGEST
        agentor profiles list PATH
        agentor prompt inspect [--config PATH] [--agent NAME] [--show-text]
        agentor workflow check PATH
@@ -82,6 +84,9 @@ pub(crate) enum Command {
         json: bool,
     },
     PromptLicenses,
+    CheckContract {
+        confirm: Option<String>,
+    },
     PromptInspect {
         config: Option<PathBuf>,
         agent: Option<String>,
@@ -271,6 +276,15 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> io::Result<Comm
     }
     match args.as_slice() {
         [flag] if flag == "--prompt-licenses" => Ok(Command::PromptLicenses),
+        [checks, tail @ ..] if checks == "checks" => match tail {
+            [inspect] if inspect == "inspect" => Ok(Command::CheckContract { confirm: None }),
+            [approve, confirm, digest] if approve == "approve" && confirm == "--confirm" => {
+                Ok(Command::CheckContract {
+                    confirm: Some(digest.to_str().ok_or_else(invalid)?.into()),
+                })
+            }
+            _ => Err(invalid()),
+        },
         [prompt, inspect, flags @ ..] if prompt == "prompt" && inspect == "inspect" => {
             if flags == ["--help"] {
                 return Ok(Command::Help);

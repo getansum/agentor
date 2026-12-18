@@ -43,6 +43,7 @@ tempfile = "3"
 toml_edit = "0.25"
 
 [dev-dependencies]
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
 tokio = { version = "1", features = ["test-util"] }
 
 [lints]

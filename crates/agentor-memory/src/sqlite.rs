@@ -22,7 +22,8 @@ pub use consolidation::ConsolidationPreview;
 
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"AGMM");
 const LEGACY_SCHEMA_VERSION: i32 = 1;
-const SCHEMA_VERSION: i32 = 3;
+const CAPTURE_SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i32 = 4;
 
 /// Синхронное хранилище с одним SQLite-соединением.
 ///
@@ -246,7 +247,7 @@ impl MemoryStore {
 
     /// Missing, legacy and concurrently replaced observations are unverified.
     pub fn source_digest(&self, entry: &MemoryEntry) -> Result<Option<[u8; 32]>, MemoryError> {
-        if schema_identity(&self.connection)?.1 < SCHEMA_VERSION {
+        if schema_identity(&self.connection)?.1 < CAPTURE_SCHEMA_VERSION {
             return Ok(None);
         }
         let (kind, namespace, subject) = scope_key(&entry.scope);
@@ -416,8 +417,10 @@ fn schema_identity(connection: &Connection) -> rusqlite::Result<(i32, i32)> {
 
 fn initialize_schema(connection: &mut Connection) -> Result<(), MemoryError> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    match schema_identity(&transaction)? {
+    let identity = schema_identity(&transaction)?;
+    match identity {
         (APPLICATION_ID, SCHEMA_VERSION) => return Ok(()),
+        (APPLICATION_ID, CAPTURE_SCHEMA_VERSION) => {}
         (APPLICATION_ID, 2) => {}
         (APPLICATION_ID, LEGACY_SCHEMA_VERSION) => automatic::initialize(&transaction)?,
         (APPLICATION_ID, found) => return Err(MemoryError::UnsupportedSchemaVersion { found }),
@@ -450,7 +453,10 @@ fn initialize_schema(connection: &mut Connection) -> Result<(), MemoryError> {
         }
         _ => return Err(MemoryError::NotMemoryDatabase),
     }
-    capture::initialize(&transaction)?;
+    if identity != (APPLICATION_ID, CAPTURE_SCHEMA_VERSION) {
+        capture::initialize(&transaction)?;
+    }
+    capture::initialize_permits(&transaction)?;
     transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     transaction.commit()?;
     Ok(())

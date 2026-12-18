@@ -178,6 +178,7 @@ struct Intent {
 
 #[derive(Clone)]
 pub(crate) struct ExternalActions {
+    operator_home: Option<PathBuf>,
     database: PathBuf,
     workspace: PathBuf,
     root: WorkspaceRoot,
@@ -263,6 +264,10 @@ impl ExternalActions {
     pub(crate) fn without_goal(mut self) -> Self {
         self.goal = None;
         self
+    }
+
+    pub(crate) fn operator_home(&self) -> Option<&Path> {
+        self.operator_home.as_deref()
     }
 
     pub(crate) fn workspace_root(&self) -> &WorkspaceRoot {
@@ -441,6 +446,7 @@ impl ExternalActions {
         command_id: Option<CommandId>,
     ) -> Self {
         Self {
+            operator_home: super::default_operator_home(),
             database: database.to_owned(),
             workspace: binding(database, workspace).to_owned(),
             root: workspace.clone(),
@@ -563,7 +569,7 @@ impl ExternalActions {
         let validation = intent
             .project_check
             .clone()
-            .map(|check| (self.root.clone(), check));
+            .map(|check| (self.clone(), check));
         let intent = serde_json::to_vec(intent).map_err(ExternalActionError::IntentEncoding)?;
         let pending = SessionStore::begin_external_action(
             &self.database,
@@ -613,7 +619,7 @@ struct RecordedOutcome {
 
 pub(crate) struct ExternalActionAttempt(
     PendingExternalAction,
-    Option<(WorkspaceRoot, crate::coordination::ProjectCheck)>,
+    Option<(ExternalActions, crate::coordination::ProjectCheck)>,
 );
 
 impl ExternalActionAttempt {
@@ -674,12 +680,9 @@ impl ExternalActionAttempt {
         opened_question_id: Option<agentor_protocol::QuestionId>,
         timeout_reason: Option<String>,
     ) -> Result<(), ExternalActionError> {
-        let check_error = self.1.and_then(|(root, check)| {
-            check
-                .validate_inputs(&root)
-                .err()
-                .map(|error| error.to_string())
-        });
+        let check_error = self
+            .1
+            .and_then(|(scope, check)| check.validate(&scope).err().map(|error| error.to_string()));
         let outcome = serde_json::to_vec(&RecordedOutcome {
             timeout_reason,
             status,
@@ -760,7 +763,9 @@ impl Journal {
     }
 
     pub(crate) fn operation_scope(&self) -> ExternalActions {
-        Self::operation_scope_at(&self.path, &self.id, &self.root)
+        let mut scope = Self::operation_scope_at(&self.path, &self.id, &self.root);
+        scope.operator_home.clone_from(&self.operator_home);
+        scope
     }
 
     pub(crate) fn operation_scope_at(
@@ -769,6 +774,7 @@ impl Journal {
         root: &WorkspaceRoot,
     ) -> ExternalActions {
         ExternalActions {
+            operator_home: super::default_operator_home(),
             database: database.to_owned(),
             workspace: binding(database, root).to_owned(),
             root: root.clone(),
@@ -788,9 +794,11 @@ impl Journal {
         executor: Option<&str>,
         command_id: Option<CommandId>,
     ) -> ExternalActions {
-        ExternalActions::new(
+        let mut scope = ExternalActions::new(
             &self.path, &self.root, &self.id, session, executor, command_id,
-        )
+        );
+        scope.operator_home.clone_from(&self.operator_home);
+        scope
     }
 
     /// Reads attempts for this exact workspace and session without changing the

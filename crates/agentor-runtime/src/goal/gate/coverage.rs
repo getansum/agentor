@@ -75,6 +75,15 @@ impl Coverage {
                     }
                 }
             }
+            "diagnostic_output" => {
+                if let (Some(stream), Some(text)) =
+                    (value["stream"].as_str(), value["text"].as_str())
+                {
+                    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+                        add(stream, 0, line);
+                    }
+                }
+            }
             "exec" | "shell" | "process_output" | "process_wait" => {
                 for stream in ["stdout", "stderr", "terminal"] {
                     if let Some(text) = value[stream]["text"]
@@ -94,7 +103,10 @@ impl Coverage {
             _ => return false,
         }
         if total == 0 {
-            return matches!(call.name.as_str(), "read" | "read_batch" | "grep");
+            return matches!(
+                call.name.as_str(),
+                "read" | "read_batch" | "grep" | "diagnostic_output"
+            );
         }
         tracing::debug!(event = "source_coverage", lines = total, new_lines = new);
         self.observed_source = true;

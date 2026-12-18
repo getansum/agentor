@@ -435,8 +435,8 @@ async fn one_batch_starts_eight_workers_with_overlapping_directory_selections()
         SessionServices::default(),
         Some(PermissionMode::Bypass),
     )?;
-    let batch = |stream, name: &'static str| {
-        let calls: Vec<_> = (0..8).map(|index| {
+    let batch = |stream, name: &'static str, members: Vec<usize>| {
+        let calls: Vec<_> = members.into_iter().enumerate().map(|(position, index)| {
             let id = format!("worker-{index}");
             let args = match name {
                 "team_add" => json!({"id":id, "expected_result":"Update source"}),
@@ -450,7 +450,7 @@ async fn one_batch_starts_eight_workers_with_overlapping_directory_selections()
                 }
                 _ => json!({"id":id}),
             };
-            json!({"index":index,"id":format!("{name}-{index}"),"type":"function","function":{"name":name,"arguments":args.to_string()}})
+            json!({"index":position,"id":format!("{name}-{index}"),"type":"function","function":{"name":name,"arguments":args.to_string()}})
         }).collect();
         send(
             stream,
@@ -459,8 +459,8 @@ async fn one_batch_starts_eight_workers_with_overlapping_directory_selections()
     };
     timeout(Duration::from_secs(60), async {
         let run = view.session.send_message("Coordinate".into())?;
-        batch(accept(listener).await?.0, "team_add").await?;
-        batch(accept(listener).await?.0, "agent_start").await?;
+        batch(accept(listener).await?.0, "team_add", (0..8).collect()).await?;
+        batch(accept(listener).await?.0, "agent_start", (0..8).collect()).await?;
         let mut workers = Vec::new();
         let mut owner = None;
         for _ in 0..9 {
@@ -486,34 +486,43 @@ async fn one_batch_starts_eight_workers_with_overlapping_directory_selections()
             owner = Some(stream);
         }
         assert_eq!(workers.len(), 8);
-        batch(owner.unwrap(), "agent_wait").await?;
+        let mut pending: Vec<_> = (0..8).collect();
+        batch(owner.unwrap(), "agent_wait", pending.clone()).await?;
         for worker in workers {
             complete(worker, "stop").await?;
         }
-        let (stream, reply) = accept(listener).await?;
-        for (i, message) in reply["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .rev()
-            .take(8)
-            .enumerate()
-        {
-            let result: Value = serde_json::from_str(message["content"].as_str().unwrap())?;
-            assert_eq!(result["work"]["ready"], true, "{result}");
-            assert_eq!(
-                result["work"]["changed_paths"],
-                json!(["src/builtin/files.rs"])
-            );
-            assert_eq!(
-                result["work"]["additional_paths"],
-                if i == 7 {
-                    json!(["src/builtin/files.rs"])
-                } else {
-                    json!([])
+        let stream = loop {
+            let (stream, reply) = accept(listener).await?;
+            let mut yielded = Vec::new();
+            let messages = reply["messages"].as_array().unwrap();
+            for (member, message) in pending.into_iter().rev().zip(messages.iter().rev()) {
+                let result: Value = serde_json::from_str(message["content"].as_str().unwrap())?;
+                if result["status"] == "wait_yielded" {
+                    assert_eq!(result["cancelled"], false, "{result}");
+                    yielded.push(member);
+                    continue;
                 }
-            );
-        }
+                assert_eq!(result["work"]["ready"], true, "{result}");
+                assert_eq!(
+                    result["work"]["changed_paths"],
+                    json!(["src/builtin/files.rs"])
+                );
+                assert_eq!(
+                    result["work"]["additional_paths"],
+                    if member == 0 {
+                        json!(["src/builtin/files.rs"])
+                    } else {
+                        json!([])
+                    }
+                );
+            }
+            if yielded.is_empty() {
+                break stream;
+            }
+            yielded.reverse();
+            pending = yielded;
+            batch(stream, "agent_wait", pending.clone()).await?;
+        };
         complete(stream, "stop").await?;
         run.wait().await?;
         Ok::<_, Box<dyn Error>>(())
@@ -675,7 +684,7 @@ async fn extra_files_require_review_and_integrated_versions_require_fresh_checks
         const CHECK: &str = "if ((Get-Content untracked.rs) -cne 'worker + IDE 2' -or (Get-Content check-input) -cne 'ready') { exit 1 }; if (Test-Path change-during-check) { Set-Content check-input changed }";
         #[cfg(not(windows))]
         const CHECK: &str = "grep -Fx 'worker + IDE 2' untracked.rs && grep -Fx ready check-input && if test -f change-during-check; then printf 'changed\\n' > check-input; fi";
-        write_checks(fixture.source(), &[("merge", CHECK, &["check-input"])])?;
+        write_checks(&fixture, &[("merge", CHECK, &["check-input"])])?;
         fs::write(fixture.source().join("check-input"), "not ready\n")?;
         tool(stream, "shell", project_check_args("merge", CHECK, "editor")).await?;
         let (stream, reply) = accept(listener).await?;
@@ -786,7 +795,7 @@ async fn manually_integrated_rename_requires_both_paths_and_a_checked_revision()
             "if ((Test-Path old.rs) -or (Get-Content new.rs) -cne 'original') { exit 1 }";
         #[cfg(not(windows))]
         const CHECK: &str = "test ! -e old.rs && grep -Fx original new.rs";
-        write_checks(root, &[("rename", CHECK, &[])])?;
+        write_checks(&fixture, &[("rename", CHECK, &[])])?;
         tool(
             stream,
             "shell",
@@ -842,7 +851,8 @@ const BODY_CHECK: &str = "if ((Get-Content file) -cnotcontains 'agent body') { e
 #[cfg(not(windows))]
 const BODY_CHECK: &str = "grep -Fx 'agent body' file";
 
-fn write_checks(root: &Path, profiles: &[(&str, &str, &[&str])]) -> io::Result<()> {
+fn write_checks(fixture: &Fixture, profiles: &[(&str, &str, &[&str])]) -> io::Result<()> {
+    let root = fixture.source();
     let config: serde_json::Map<String, Value> = profiles
         .iter()
         .map(|(name, script, inputs)| {
@@ -857,7 +867,14 @@ fn write_checks(root: &Path, profiles: &[(&str, &str, &[&str])]) -> io::Result<(
         root.join(".agentor/checks.json"),
         serde_json::to_vec(&config)?,
     )?;
-    Ok(())
+    approve_fixture_checks(fixture).map_err(|error| io::Error::other(error.to_string()))
+}
+
+fn approve_fixture_checks(fixture: &Fixture) -> Result<(), Box<dyn Error>> {
+    use agentor_runtime::coordination::{approve_check_contract, inspect_check_contract};
+    let root = agentor_runtime::project_data::workspace(fixture.source(), false)?;
+    let (digest, _) = inspect_check_contract(&root)?;
+    approve_check_contract(&root, fixture.directory.path(), &digest)
 }
 
 fn project_check_args(name: &str, script: &str, worker: &str) -> Value {
@@ -975,10 +992,7 @@ async fn verify_interactive_delegation(in_git: bool) -> Result<(), Box<dyn Error
         #[cfg(not(windows))]
         let footer = "grep -Fx 'agent footer' file";
         if in_git {
-            write_checks(
-                fixture.source(),
-                &[("body", body, &[]), ("footer", footer, &[])],
-            )?;
+            write_checks(&fixture, &[("body", body, &[]), ("footer", footer, &[])])?;
         }
         for (id, name, script) in [("editor-1", "body", body), ("editor-2", "footer", footer)] {
             let args = if in_git {
@@ -1536,7 +1550,7 @@ async fn resumes_saved_worker_question_with_original_baseline() -> Result<(), Bo
         assert_eq!(last.question_id, second.opened_question_id);
         assert_eq!(last.goal, Some((goal.id, goal.revision)));
         let script = BODY_CHECK;
-        write_checks(fixture.source(), &[("body", script, &["file"])])?;
+        write_checks(&fixture, &[("body", script, &["file"])])?;
         let run = view.session.send_message("Publish saved body".into())?;
         timeout(Duration::from_secs(60), async {
             let (stream, _) = accept(&fixture.listener).await?;
@@ -1583,6 +1597,10 @@ async fn resumes_saved_worker_question_with_original_baseline() -> Result<(), Bo
             let original_contract = fs::read(&contract)?;
             let replacement = "echo 'not a test'";
             fs::write(&contract, json!({"body":{"script":replacement,"criteria":[0],"inputs":["file"]}}).to_string())?;
+            tool(stream,"shell",json!({"script":replacement,"check":"body","check_worker":"editor"})).await?;
+            let (stream, reply) = accept(&fixture.listener).await?;
+            assert!(tool_result(&reply)?["error"].as_str().is_some_and(|error| error.contains("not approved")), "{reply}");
+            approve_fixture_checks(&fixture)?;
             tool(stream,"shell",json!({"script":replacement,"check":"body","check_worker":"editor"})).await?;
             let (stream, reply) = accept(&fixture.listener).await?;
             assert_eq!(tool_result(&reply)?["exit_code"], 0, "{reply}");

@@ -141,7 +141,8 @@ impl Runtime {
             None => setup.workspace,
         };
         let root = setup.root.as_path().to_owned();
-        let journal = Journal::open(journal_options.database, &journal_options.id, setup.root)?;
+        let journal = Journal::open(journal_options.database, &journal_options.id, setup.root)?
+            .with_operator_home(home);
         let id = journal.id().clone();
         tracing::Span::current().record("session_id", id.as_str());
         let history = services.history.map(HistoryOptions::open).transpose()?;

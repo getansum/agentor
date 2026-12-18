@@ -14,6 +14,8 @@ const SCHEMA: &str = include_str!("sessions.sql");
 mod catalog;
 #[path = "external_actions.rs"]
 mod external_actions;
+#[path = "memory_outbox.rs"]
+mod memory_outbox;
 #[path = "session_teams.rs"]
 mod teams;
 pub use catalog::SessionEntry;
@@ -141,10 +143,26 @@ impl SessionStore {
         expected: &SessionPayload,
         replacement: &SessionPayload,
     ) -> Result<bool, StorageError> {
+        Self::compare_and_swap_existing_with_capture(path, id, expected, replacement, None)
+    }
+
+    /// Same conditional write, optionally committing one memory outbox record alongside it.
+    pub fn compare_and_swap_existing_with_capture(
+        path: impl AsRef<Path>,
+        id: &SessionId,
+        expected: &SessionPayload,
+        replacement: &SessionPayload,
+        capture: Option<(&[u8], &str, &[u8])>,
+    ) -> Result<bool, StorageError> {
         let mut connection = connect(path.as_ref(), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         validate_database(&transaction, APPLICATION_ID)?;
         let updated = replace_snapshot(&transaction, id, expected, replacement)?;
+        if updated != 0
+            && let Some(capture) = capture
+        {
+            memory_outbox::insert(&transaction, id, capture)?;
+        }
         transaction.commit()?;
         Ok(updated != 0)
     }
@@ -158,6 +176,17 @@ impl SessionStore {
         id: &SessionId,
         expected: Option<&SessionPayload>,
         replacement: &SessionPayload,
+    ) -> Result<bool, StorageError> {
+        self.compare_and_swap_with_capture(id, expected, replacement, None)
+    }
+
+    /// Same conditional write, optionally committing one memory outbox record alongside it.
+    pub fn compare_and_swap_with_capture(
+        &self,
+        id: &SessionId,
+        expected: Option<&SessionPayload>,
+        replacement: &SessionPayload,
+        capture: Option<(&[u8], &str, &[u8])>,
     ) -> Result<bool, StorageError> {
         // The store does not expose its connection or keep transactions across calls.
         let transaction =
@@ -177,6 +206,11 @@ impl SessionStore {
                 ],
             )?,
         };
+        if updated != 0
+            && let Some(capture) = capture
+        {
+            memory_outbox::insert(&transaction, id, capture)?;
+        }
         transaction.commit()?;
         Ok(updated != 0)
     }

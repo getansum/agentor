@@ -287,3 +287,36 @@ impl From<DatabaseOpenError> for FileVersionError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sqlite_full_rolls_back_new_version_and_preserves_existing_bytes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let mut store = FileVersionStore::open(dir.path().join("versions.sqlite3"))?;
+        let existing = store.put(b"before publication")?;
+        let pages: i64 = store
+            .connection
+            .pragma_query_value(None, "page_count", |row| row.get(0))?;
+        store
+            .connection
+            .pragma_update(None, "max_page_count", pages)?;
+        let bytes = "é\\\"".repeat(CHUNK_BYTES);
+        let missing = FileVersionId::from_blake3(blake3::hash(bytes.as_bytes()));
+        let error = store
+            .put(bytes.as_bytes())
+            .expect_err("page limit must exhaust the database");
+        assert!(
+            matches!(error, FileVersionError::Sqlite(rusqlite::Error::SqliteFailure(failure, _)) if failure.code == rusqlite::ErrorCode::DiskFull)
+        );
+        assert_eq!(store.load(&missing)?, None);
+        assert_eq!(
+            store.load(&existing)?.as_deref(),
+            Some(b"before publication".as_slice())
+        );
+        Ok(())
+    }
+}

@@ -90,7 +90,29 @@ impl MemoryPreview {
 #[derive(Clone)]
 pub struct LocalMemory {
     store: Arc<Mutex<MemoryStore>>,
+    destination: std::path::PathBuf,
     scope: MemoryScope,
+}
+
+/// Only policy-filtered observations and their original provenance are persisted
+/// in the outbox; recovery does not mine the saved conversation again.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct CaptureIntent {
+    pub(crate) turn: String,
+    pub(crate) scope: [u8; 32],
+    permit: [u8; 16],
+    observed: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deferred_watermark: Option<i64>,
+    candidates: Vec<CaptureCandidate>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CaptureCandidate {
+    id: String,
+    text: String,
+    user: bool,
+    reference: String,
 }
 
 /// A local review tied to the originating database and its exact scope.
@@ -155,19 +177,37 @@ impl LocalMemory {
         }
     }
 
+    pub(crate) fn capture_scope(&self) -> [u8; 32] {
+        let key = match &self.scope {
+            MemoryScope::Project(project) => serde_json::json!(["project", project.as_str()]),
+            MemoryScope::Worktree { project, worktree } => {
+                serde_json::json!(["worktree", project.as_str(), worktree.as_str()])
+            }
+            _ => serde_json::json!([self.scope_kind()]),
+        };
+        let mut hash = blake3::Hasher::new_derive_key("agentor memory outbox destination v1");
+        hash.update(blake3::hash(key.to_string().as_bytes()).as_bytes());
+        hash.update(self.destination.as_os_str().as_encoded_bytes());
+        *hash.finalize().as_bytes()
+    }
+
     /// Capture only the latest committed exchange; never mine arbitrary history
     /// or upgrade model claims to user decisions.
     #[cfg(test)]
     pub(crate) fn remember_completed(&self, history: &[agentor_model::Message], turn: &str) {
-        self.capture_completed(history, turn, &CancellationToken::new());
+        let cancellation = CancellationToken::new();
+        if let Some(intent) = self.prepare_capture(history, turn, &cancellation) {
+            assert!(self.enqueue_intent(intent));
+            self.resume_capture(&cancellation);
+        }
     }
 
-    pub(crate) fn capture_completed(
+    pub(crate) fn prepare_capture(
         &self,
         history: &[agentor_model::Message],
         turn: &str,
         cancellation: &CancellationToken,
-    ) {
+    ) -> Option<CaptureIntent> {
         use crate::memory_capture::{opted_out, user_text};
         use agentor_model::Message;
 
@@ -177,13 +217,13 @@ impl LocalMemory {
                 MemoryScope::Project(_) | MemoryScope::Worktree { .. }
             )
         {
-            return;
+            return None;
         }
         let Some(Message::Assistant(reply)) = history.last() else {
-            return;
+            return None;
         };
         if !reply.tool_calls.is_empty() {
-            return;
+            return None;
         }
         let start_index = history.iter().rposition(|message| {
             matches!(message, Message::User { .. } | Message::UserMedia { .. })
@@ -197,12 +237,12 @@ impl LocalMemory {
                     reason = "user_opt_out",
                     turn
                 );
-                return;
+                return None;
             }
             let mut latest = std::collections::BTreeMap::new();
             for (offset, text) in user_text(messages) {
                 if cancellation.is_cancelled() {
-                    return;
+                    return None;
                 }
                 for entry in
                     self.capture_entries(&text, MemorySource::User, index + offset + 1, turn)
@@ -220,35 +260,131 @@ impl LocalMemory {
                 turn,
             ));
         }
-        if !entries.is_empty() && !cancellation.is_cancelled() {
-            match self
-                .connection()
-                .and_then(|store| Ok(store.enqueue_capture(&self.scope, turn, &entries)?))
-            {
-                Ok(agentor_memory::CaptureAdmission::Disabled) => {
-                    for entry in &entries {
-                        tracing::info!(
-                            event = "memory_capture",
-                            outcome = "Disabled",
-                            source = entry.provenance.source.as_str(),
-                            scope = self.scope_kind(),
-                            model_calls = 0,
-                        );
-                    }
-                }
-                Ok(admission) => tracing::info!(
-                    event = "memory_capture_admission",
-                    ?admission,
-                    candidates = entries.len()
-                ),
-                Err(_) => tracing::warn!(
+        if cancellation.is_cancelled() {
+            return None;
+        }
+        let timestamp = entries.first()?.provenance.recorded_at_unix_ms;
+        let anchor = self
+            .connection()
+            .and_then(|store| Ok(store.capture_anchor(&self.scope)?));
+        let (permit, watermark) = match anchor {
+            Ok(Some(anchor)) => anchor,
+            Ok(None) => {
+                self.report_disabled_capture(&entries);
+                return None;
+            }
+            Err(_) => {
+                tracing::warn!(
                     event = "memory_capture_failed",
-                    stage = "enqueue",
-                    candidates = entries.len()
-                ),
+                    stage = "read_authorization"
+                );
+                return None;
+            }
+        };
+        let reservation = self.connection().and_then(|store| {
+            Ok(store.reserve_capture_matching(&self.scope, timestamp, Some(&permit))?)
+        });
+        let (permit, observed, deferred_watermark) = match reservation {
+            Ok(Some((permit, observed))) => (permit, observed, None),
+            Ok(None) => {
+                self.report_disabled_capture(&entries);
+                return None;
+            }
+            Err(_) => {
+                tracing::info!(event = "memory_capture_deferred", stage = "reserve");
+                (
+                    permit,
+                    timestamp.max(watermark.checked_add(1)?),
+                    Some(watermark),
+                )
+            }
+        };
+        Some(CaptureIntent {
+            turn: turn.to_owned(),
+            scope: self.capture_scope(),
+            permit,
+            observed,
+            deferred_watermark,
+            candidates: entries
+                .into_iter()
+                .filter_map(|entry| {
+                    Some(CaptureCandidate {
+                        id: entry.id.as_str().to_owned(),
+                        text: entry.text,
+                        user: entry.provenance.source == MemorySource::User,
+                        reference: entry.provenance.reference?,
+                    })
+                })
+                .collect(),
+        })
+    }
+
+    fn report_disabled_capture(&self, entries: &[MemoryEntry]) {
+        for entry in entries {
+            tracing::info!(
+                event = "memory_capture",
+                outcome = "Disabled",
+                source = entry.provenance.source.as_str(),
+                scope = self.scope_kind(),
+                model_calls = 0
+            );
+        }
+    }
+
+    pub(crate) fn enqueue_intent(&self, intent: CaptureIntent) -> bool {
+        if intent.scope != self.capture_scope() {
+            tracing::warn!(event = "memory_capture_failed", stage = "outbox_scope");
+            return false;
+        }
+        let result = intent
+            .candidates
+            .into_iter()
+            .map(|candidate| {
+                Ok(MemoryEntry {
+                    scope: self.scope.clone(),
+                    id: MemoryId::new(candidate.id)?,
+                    text: candidate.text,
+                    provenance: Provenance {
+                        source: if candidate.user {
+                            MemorySource::User
+                        } else {
+                            MemorySource::Hypothesis
+                        },
+                        reference: Some(candidate.reference),
+                        recorded_at_unix_ms: intent.observed,
+                    },
+                })
+            })
+            .collect::<Result<Vec<_>, MemoryError>>()
+            .map_err(LocalMemoryError::from)
+            .and_then(|entries| {
+                let store = self.connection()?;
+                Ok(match intent.deferred_watermark {
+                    Some(watermark) => store.enqueue_deferred_capture(
+                        &self.scope,
+                        &intent.turn,
+                        &entries,
+                        &intent.permit,
+                        watermark,
+                    )?,
+                    None => store.enqueue_reserved_capture(
+                        &self.scope,
+                        &intent.turn,
+                        &entries,
+                        &intent.permit,
+                    )?,
+                })
+            });
+        match result {
+            Ok(admission) => {
+                tracing::info!(event = "memory_capture_admission", ?admission);
+                true
+            }
+            Err(_) => {
+                tracing::warn!(event = "memory_capture_failed", stage = "enqueue");
+                false
             }
         }
-        self.resume_capture(cancellation);
     }
 
     /// Run only after the dispatcher authorizes coordinator capture. Each page
@@ -320,14 +456,23 @@ impl LocalMemory {
     }
 
     pub fn set_automatic_enabled(&self, enabled: bool) -> Result<(), LocalMemoryError> {
-        Ok(self
-            .connection()?
-            .set_automatic_enabled(&self.scope, enabled)?)
+        let store = self.connection()?;
+        store.set_automatic_enabled(&self.scope, enabled)?;
+        if enabled {
+            store.initialize_capture_scope(&self.scope)?;
+        }
+        Ok(())
     }
 
     pub fn open(database: impl AsRef<Path>, scope: MemoryScope) -> Result<Self, MemoryError> {
+        let store = MemoryStore::open(database.as_ref())?;
+        store.initialize_capture_scope(&scope)?;
         Ok(Self {
-            store: Arc::new(Mutex::new(MemoryStore::open(database)?)),
+            store: Arc::new(Mutex::new(store)),
+            destination: database
+                .as_ref()
+                .canonicalize()
+                .map_err(|_| MemoryError::InvalidPath)?,
             scope,
         })
     }
@@ -337,7 +482,11 @@ impl LocalMemory {
         scope: MemoryScope,
     ) -> Result<Self, MemoryError> {
         Ok(Self {
-            store: Arc::new(Mutex::new(MemoryStore::open_read_only(database)?)),
+            store: Arc::new(Mutex::new(MemoryStore::open_read_only(database.as_ref())?)),
+            destination: database
+                .as_ref()
+                .canonicalize()
+                .map_err(|_| MemoryError::InvalidPath)?,
             scope,
         })
     }

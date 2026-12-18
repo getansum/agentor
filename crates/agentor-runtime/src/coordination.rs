@@ -26,7 +26,10 @@ use crate::{
 };
 
 mod coding;
-pub(crate) use coding::{CheckInvocation, ProjectCheck, project_check, worker_diff};
+pub(crate) use coding::{
+    CheckInvocation, ProjectCheck, has_check_approval, project_check, worker_diff,
+};
+pub use coding::{approve_check_contract, inspect_check_contract};
 
 #[derive(Default)]
 pub(crate) struct CoordinationState {

@@ -60,3 +60,52 @@ fn search(
         json!({"entries":output,"truncated":truncated,"scope":memory.scope_kind(),"storage":"sqlite"}),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agentor_memory::{MemoryScope, ScopeId};
+
+    #[test]
+    fn search_after_reopen_flags_changed_source_but_preserves_user_decision()
+    -> Result<(), Box<dyn Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let db = root.join("memory.sqlite3");
+        let scope = MemoryScope::Project(ScopeId::new("fixture")?);
+        let source = root.join("source.rs");
+        std::fs::write(&source, "fn original() {}")?;
+        let store = LocalMemory::open(&db, scope.clone())?;
+        store.add(
+            MemoryId::new("decision")?,
+            "keep the source decision".into(),
+        )?;
+        let request = Request::parse(
+            "memory_add",
+            json!({"id":"observation","source":"code","text":"source contains original","reference":"source.rs"}),
+        )?;
+        assert_eq!(invoke(&store, request, &root)?["status"], "saved");
+        drop(store);
+        let store = LocalMemory::open(&db, scope)?;
+        let search = || invoke(&store, Request::Search("source".into()), &root);
+        assert!(
+            search()?["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|note| note["id"] == "observation" && note["needs_verification"] == false)
+        );
+        std::fs::write(&source, "fn changed() {}")?;
+        let results = search()?;
+        let entries = results["entries"].as_array().unwrap();
+        assert!(
+            entries
+                .iter()
+                .any(|note| note["id"] == "observation" && note["needs_verification"] == true)
+        );
+        assert!(entries.iter().any(|note| note["id"] == "decision"
+            && note["source"] == "user"
+            && note["needs_verification"].is_null()));
+        Ok(())
+    }
+}

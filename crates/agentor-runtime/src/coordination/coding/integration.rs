@@ -22,6 +22,18 @@ use crate::{
 
 const CONFIG: &str = ".agentor/checks.json";
 
+mod approval;
+pub(crate) use approval::has_approval as has_check_approval;
+pub use approval::{approve_check_contract, inspect_check_contract};
+
+fn read_contract(root: &WorkspaceRoot) -> Result<(String, BTreeMap<String, Profile>)> {
+    let file =
+        open_input(root, &SnapshotPath::new(CONFIG)?)?.ok_or("missing .agentor/checks.json")?;
+    let text = io::read_to_string(file)?;
+    let profiles = serde_json::from_str(&text)?;
+    Ok((text, profiles))
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ProjectCheck {
     pub name: String,
@@ -31,6 +43,8 @@ pub struct ProjectCheck {
     pub(crate) inputs: Vec<String>,
     pub input_version: String,
     pub command_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    contract_version: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -64,13 +78,9 @@ pub(crate) fn project_check(
     command: &crate::process::LocalCommand,
 ) -> Result<ProjectCheck> {
     let root = WorkspaceRoot::new(root)?;
-    let config = SnapshotPath::new(CONFIG)?;
-    let read_config = || -> Result<String> {
-        let file = open_input(&root, &config)?.ok_or("missing .agentor/checks.json")?;
-        Ok(io::read_to_string(file)?)
-    };
-    let definitions = read_config()?;
-    let profiles: BTreeMap<String, Profile> = serde_json::from_str(&definitions)?;
+    let (definitions, profiles) = read_contract(&root)?;
+    let contract_version = blake3::hash(definitions.as_bytes()).to_hex().to_string();
+    approval::require_approval(&root, scope.operator_home(), &contract_version)?;
     let profile = profiles
         .get(name)
         .ok_or_else(|| format!("unknown project check {name:?} in {CONFIG}"))?;
@@ -144,9 +154,7 @@ pub(crate) fn project_check(
     inputs.sort_unstable();
     inputs.dedup();
     let input_version = inputs_version(&root, &inputs)?;
-    if read_config()? != definitions {
-        return Err("check definition changed while preparing command; retry".into());
-    }
+    validate_contract_version(&root, &contract_version)?;
     let mut digest = blake3::Hasher::new();
     hash_field(
         &mut digest,
@@ -163,10 +171,33 @@ pub(crate) fn project_check(
         inputs,
         input_version,
         command_version: digest.finalize().to_hex().to_string(),
+        contract_version: Some(contract_version),
     })
 }
 
+fn validate_contract_version(root: &WorkspaceRoot, version: &str) -> Result<()> {
+    let current = open_input(root, &SnapshotPath::new(CONFIG)?)?
+        .map(|mut file| file_version(&mut file))
+        .transpose()?;
+    if !current.is_some_and(|hash| hash.to_hex().as_str() == version) {
+        return Err(
+            "check definition changed; inspect, approve and rerun the project check".into(),
+        );
+    }
+    Ok(())
+}
+
 impl ProjectCheck {
+    pub(crate) fn validate(&self, scope: &ExternalActions) -> Result<()> {
+        let root = scope.workspace_root();
+        let version = self.contract_version.as_deref().ok_or(
+            "older project check has no authenticated contract; approve the current contract and rerun",
+        )?;
+        approval::require_approval(root, scope.operator_home(), version)?;
+        validate_contract_version(root, version)?;
+        self.validate_inputs(root)
+    }
+
     pub(crate) fn validate_inputs(&self, root: &WorkspaceRoot) -> Result<()> {
         if inputs_version(root, &self.inputs)? != self.input_version {
             return Err("check inputs changed; rerun the project check".into());
@@ -176,7 +207,7 @@ impl ProjectCheck {
 }
 
 impl ExternalAction {
-    pub(crate) fn validate_project_check(&self, root: &WorkspaceRoot) -> Result<()> {
+    pub(crate) fn validate_project_check(&self, scope: &ExternalActions) -> Result<()> {
         if let Some(error) = &self.check_error {
             return Err(format!("check #{}: {error}", self.id).into());
         }
@@ -185,13 +216,13 @@ impl ExternalAction {
             .as_ref()
             .ok_or("ordinary command is not a project check")?;
         check
-            .validate_inputs(root)
+            .validate(scope)
             .map_err(|error| format!("check #{}: {error}", self.id).into())
     }
 }
 
 pub(super) fn acceptance_checks(
-    root: &WorkspaceRoot,
+    scope: &ExternalActions,
     actions: &[ExternalAction],
     goal: Option<(agentor_core::GoalId, agentor_core::GoalRevision)>,
     after: i64,
@@ -211,7 +242,7 @@ pub(super) fn acceptance_checks(
     }
     let mut checks = Vec::new();
     for action in latest.into_values() {
-        action.validate_project_check(root)?;
+        action.validate_project_check(scope)?;
         if !matches!(
             action.status,
             ExternalActionStatus::Exited {

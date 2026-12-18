@@ -25,8 +25,13 @@ pub(crate) use external_actions::{ExternalActionAttempt, ExternalActions};
 const VERSION: u32 = 1;
 const SESSION_LIST_LIMIT: u32 = 1_000;
 
+pub(crate) fn default_operator_home() -> Option<PathBuf> {
+    std::env::home_dir().filter(|path| path.is_absolute())
+}
+
 /// Persists completed turns and interactive question checkpoints with the current goal.
 pub struct Journal {
+    operator_home: Option<PathBuf>,
     path: PathBuf,
     store: SessionStore,
     id: SessionId,
@@ -275,7 +280,13 @@ impl Journal {
             id,
             root,
             path,
+            operator_home: default_operator_home(),
         })
+    }
+
+    pub(crate) fn with_operator_home(mut self, home: Option<&Path>) -> Self {
+        self.operator_home = home.map(Path::to_owned);
+        self
     }
 
     /// Binds an existing-only journal. The database is opened on the first restore.
@@ -620,7 +631,9 @@ impl Journal {
             .map(last_question_id)
             .transpose()?
             .unwrap_or(QuestionId(0));
-        self.save_run_and_return_payload_with_last_question_id(session, checkpoint, expected, last)
+        self.save_run_and_return_payload_with_last_question_id(
+            session, checkpoint, expected, last, None,
+        )
     }
 
     /// Conditionally saves a turn or checkpoint with its question ID counter.
@@ -631,6 +644,7 @@ impl Journal {
         checkpoint: Option<&QuestionCheckpoint>,
         expected: Option<&SessionPayload>,
         last_question_id: QuestionId,
+        capture: Option<PreparedCapture<'_>>,
     ) -> Result<Option<SessionPayload>, Box<dyn Error>> {
         let replacement = Self::snapshot_payload(
             binding(&self.path, &self.root),
@@ -638,9 +652,10 @@ impl Journal {
             checkpoint,
             last_question_id,
         )?;
+        let key = capture.map(|(scope, _, _)| self.capture_outbox().key(scope));
         let saved = self
             .store
-            .compare_and_swap(&self.id, expected, &replacement)
+            .compare_and_swap_with_capture(&self.id, expected, &replacement, capture.zip(key.as_ref()).map(|((_, turn, payload), key)| (key.as_slice(), turn, payload)))
             .inspect_err(|error| tracing::warn!(event = "session_save_failed", session_id = self.id.as_str(), error = %error))?;
         log_save(&self.id, saved, &replacement, checkpoint);
         Ok(saved.then_some(replacement))
@@ -763,6 +778,7 @@ impl ExistingJournal {
             checkpoint,
             expected,
             last_question_id(expected)?,
+            None,
         )
     }
 
@@ -774,6 +790,7 @@ impl ExistingJournal {
         checkpoint: Option<&QuestionCheckpoint>,
         expected: &SessionPayload,
         last_question_id: QuestionId,
+        capture: Option<PreparedCapture<'_>>,
     ) -> Result<Option<SessionPayload>, Box<dyn Error>> {
         let replacement = Journal::snapshot_payload(
             binding(&self.path, &self.root),
@@ -781,11 +798,91 @@ impl ExistingJournal {
             checkpoint,
             last_question_id,
         )?;
-        let saved =
-            SessionStore::compare_and_swap_existing(&self.path, &self.id, expected, &replacement)
+        let key = capture.map(|(scope, _, _)| self.capture_outbox().key(scope));
+        let saved = SessionStore::compare_and_swap_existing_with_capture(
+            &self.path, &self.id, expected, &replacement,
+            capture.zip(key.as_ref()).map(|((_, turn, payload), key)| (key.as_slice(), turn, payload)),
+        )
                 .inspect_err(|error| tracing::warn!(event = "session_save_failed", session_id = self.id.as_str(), error = %error))?;
         log_save(&self.id, saved, &replacement, checkpoint);
         Ok(saved.then_some(replacement))
+    }
+}
+
+pub(crate) type PreparedCapture<'a> = (&'a [u8; 32], &'a str, &'a [u8]);
+
+pub(crate) struct CaptureOutbox<'a> {
+    path: &'a Path,
+    id: &'a SessionId,
+    root: &'a WorkspaceRoot,
+}
+
+impl CaptureOutbox<'_> {
+    fn key(&self, scope: &[u8; 32]) -> [u8; 32] {
+        let mut key = blake3::Hasher::new();
+        key.update(scope);
+        key.update(binding(self.path, self.root).as_os_str().as_encoded_bytes());
+        *key.finalize().as_bytes()
+    }
+
+    pub(crate) fn deliver(
+        self,
+        memory: &crate::memory::LocalMemory,
+        cancellation: &agentor_model::CancellationToken,
+    ) {
+        let workspace = self.key(&memory.capture_scope());
+        let mut after = 0;
+        while !cancellation.is_cancelled() {
+            let (seq, payload) = match SessionStore::pending_memory_capture_after(
+                self.path, self.id, &workspace, after,
+            ) {
+                Ok(Some(record)) => record,
+                Ok(None) => break,
+                Err(_) => {
+                    tracing::warn!(event = "memory_capture_failed", stage = "outbox_read");
+                    break;
+                }
+            };
+            after = seq;
+            let Ok(intent) = serde_json::from_slice(&payload) else {
+                // Keep the original for reconciliation, but allow later jobs to run.
+                tracing::warn!(
+                    event = "memory_capture_failed",
+                    stage = "outbox_decode",
+                    seq
+                );
+                continue;
+            };
+            if cancellation.is_cancelled() || !memory.enqueue_intent(intent) {
+                break;
+            }
+            if SessionStore::acknowledge_memory_capture(self.path, self.id, &workspace, seq)
+                .is_err()
+            {
+                tracing::warn!(event = "memory_capture_failed", stage = "outbox_ack");
+                break;
+            }
+        }
+    }
+}
+
+impl Journal {
+    pub(crate) fn capture_outbox(&self) -> CaptureOutbox<'_> {
+        CaptureOutbox {
+            path: &self.path,
+            id: &self.id,
+            root: &self.root,
+        }
+    }
+}
+
+impl ExistingJournal {
+    pub(crate) fn capture_outbox(&self) -> CaptureOutbox<'_> {
+        CaptureOutbox {
+            path: &self.path,
+            id: &self.id,
+            root: &self.root,
+        }
     }
 }
 
@@ -835,6 +932,220 @@ mod tests {
             Journal::open(directory.path().join("sessions.sqlite3"), "test", root).unwrap();
         let session = Session::new("fixture".into(), String::new(), Vec::new());
         (directory, journal, session)
+    }
+
+    #[test]
+    fn terminal_memory_outbox_recovers_and_respects_revocation() {
+        use crate::memory::{LocalMemory, MemoryScope, ScopeId};
+        use agentor_model::CancellationToken;
+        use std::num::NonZeroU32;
+
+        let (directory, journal, mut session) = fixture();
+        let path = journal.path.clone();
+        let root = journal.root.clone();
+        let db = directory.path().join("memory.sqlite3");
+        let scope = MemoryScope::Project(ScopeId::new("test").unwrap());
+        let token = CancellationToken::new();
+        let latest = |memory: &LocalMemory| {
+            memory
+                .search("sqlite", NonZeroU32::MIN)
+                .unwrap()
+                .pop()
+                .map(|entry| entry.text)
+        };
+        let mut expected = None;
+        for (turn, text, revoke) in [
+            ("a", "sqlite first", false),
+            ("b", "sqlite revoked", true),
+            ("c", "sqlite after reenable", false),
+        ] {
+            let journal = Journal::open(path.clone(), "test", root.clone()).unwrap();
+            let memory = LocalMemory::open(&db, scope.clone()).unwrap();
+            session
+                .restore_history(
+                    serde_json::from_value(json!([
+                        {"role":"user", "content":format!("Project decision db: {text}")},
+                        {"role":"assistant", "content":"OK", "tool_calls":[]}
+                    ]))
+                    .unwrap(),
+                )
+                .unwrap();
+            // Hold the destination writer during the first terminal commit:
+            // reading consent still works, but reservation and delivery do not.
+            let lock = if turn == "a" {
+                let connection = rusqlite::Connection::open(&db).unwrap();
+                connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+                Some(connection)
+            } else {
+                None
+            };
+            let intent = memory
+                .prepare_capture(session.history().unwrap(), turn, &token)
+                .unwrap();
+            let bytes = serde_json::to_vec(&intent).unwrap();
+            if expected.is_some() {
+                let stale = SessionPayload {
+                    version: VERSION,
+                    bytes: vec![],
+                };
+                assert!(
+                    journal
+                        .save_run_and_return_payload_with_last_question_id(
+                            &session,
+                            None,
+                            Some(&stale),
+                            QuestionId(0),
+                            Some((&intent.scope, turn, &bytes)),
+                        )
+                        .unwrap()
+                        .is_none()
+                );
+                let outbox = journal.capture_outbox();
+                assert!(
+                    SessionStore::pending_memory_capture(
+                        outbox.path,
+                        outbox.id,
+                        &outbox.key(&intent.scope)
+                    )
+                    .unwrap()
+                    .is_none()
+                );
+            }
+            expected = journal
+                .save_run_and_return_payload_with_last_question_id(
+                    &session,
+                    None,
+                    expected.as_ref(),
+                    QuestionId(0),
+                    Some((&intent.scope, turn, &bytes)),
+                )
+                .unwrap();
+            assert!(expected.is_some());
+            // Simulate a crash at terminal commit: do not enqueue here.
+            drop(journal);
+            drop(memory);
+            drop(lock);
+            let reopened = Journal::open_existing(path.clone(), "test", root.clone()).unwrap();
+            let memory = LocalMemory::open(&db, scope.clone()).unwrap();
+            let outbox = reopened.capture_outbox();
+            let key = outbox.key(&intent.scope);
+            let pending =
+                || SessionStore::pending_memory_capture(&path, &reopened.id, &key).unwrap();
+            assert!(pending().is_some());
+            let other_branch = LocalMemory::open(
+                &db,
+                MemoryScope::Worktree {
+                    project: ScopeId::new("test").unwrap(),
+                    worktree: ScopeId::new("different").unwrap(),
+                },
+            )
+            .unwrap();
+            reopened.capture_outbox().deliver(&other_branch, &token);
+            assert!(pending().is_some());
+            assert!(latest(&other_branch).is_none());
+            let other_db =
+                LocalMemory::open(directory.path().join("other-memory.sqlite3"), scope.clone())
+                    .unwrap();
+            reopened.capture_outbox().deliver(&other_db, &token);
+            assert!(
+                pending().is_some(),
+                "another database must not acknowledge this intent"
+            );
+            assert!(latest(&other_db).is_none());
+            assert_eq!(
+                latest(&memory).as_deref(),
+                (turn != "a").then_some("sqlite first")
+            );
+            let cancelled = CancellationToken::new();
+            cancelled.cancel();
+            reopened.capture_outbox().deliver(&memory, &cancelled);
+            assert!(pending().is_some());
+            if revoke {
+                memory.set_automatic_enabled(false).unwrap();
+                memory.set_automatic_enabled(true).unwrap();
+            }
+            if turn == "c" {
+                // Simulate a crash after enqueue but before acknowledgement.
+                let (_, bytes) = pending().unwrap();
+                assert!(memory.enqueue_intent(serde_json::from_slice(&bytes).unwrap()));
+                assert!(pending().is_some());
+            }
+            outbox.deliver(&memory, &token);
+            assert!(pending().is_none());
+            memory.resume_capture(&token);
+            assert_eq!(
+                latest(&memory).as_deref(),
+                Some(if revoke { "sqlite first" } else { text })
+            );
+        }
+    }
+
+    #[test]
+    fn corrupt_outbox_record_does_not_block_later_capture() {
+        use crate::memory::LocalMemory;
+        use agentor_memory::{MemoryScope, ScopeId};
+        use agentor_model::CancellationToken;
+
+        let (directory, journal, mut session) = fixture();
+        let memory = LocalMemory::open(
+            directory.path().join("memory.db"),
+            MemoryScope::Project(ScopeId::new("test").unwrap()),
+        )
+        .unwrap();
+        let token = CancellationToken::new();
+        session
+            .restore_history(
+                serde_json::from_value(json!([
+                    {"role":"user", "content":"Project decision db: sqlite recovered"},
+                    {"role":"assistant", "content":"OK", "tool_calls":[]}
+                ]))
+                .unwrap(),
+            )
+            .unwrap();
+        let intent = memory
+            .prepare_capture(session.history().unwrap(), "later", &token)
+            .unwrap();
+        let first = journal
+            .save_run_and_return_payload_with_last_question_id(
+                &session,
+                None,
+                None,
+                QuestionId(0),
+                Some((&intent.scope, "bad", b"{invalid")),
+            )
+            .unwrap()
+            .unwrap();
+        let bytes = serde_json::to_vec(&intent).unwrap();
+        assert!(
+            journal
+                .save_run_and_return_payload_with_last_question_id(
+                    &session,
+                    None,
+                    Some(&first),
+                    QuestionId(0),
+                    Some((&intent.scope, "later", &bytes)),
+                )
+                .unwrap()
+                .is_some()
+        );
+        let outbox = journal.capture_outbox();
+        let key = outbox.key(&intent.scope);
+        outbox.deliver(&memory, &token);
+        memory.resume_capture(&token);
+        let (seq, original) =
+            SessionStore::pending_memory_capture(&journal.path, &journal.id, &key)
+                .unwrap()
+                .unwrap();
+        assert_eq!(original, b"{invalid");
+        assert!(
+            SessionStore::pending_memory_capture_after(&journal.path, &journal.id, &key, seq)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            memory.search("sqlite", std::num::NonZeroU32::MIN).unwrap()[0].text,
+            "sqlite recovered"
+        );
     }
 
     fn revised_goal() -> Goal {
@@ -1410,6 +1721,7 @@ mod tests {
                 None,
                 &committed,
                 QuestionId(1),
+                None,
             )
             .unwrap()
             .unwrap();
@@ -1426,6 +1738,7 @@ mod tests {
                 Some(&checkpoint),
                 Some(&completed),
                 QuestionId(2),
+                None,
             )
             .unwrap()
             .unwrap();
