@@ -52,7 +52,21 @@
 
 На Windows, Linux и macOS проверить пути с пробелами и Unicode, переводы строк, потоки вывода, отмену дерева процессов, закрытие клиента и повторное открытие базы. Отдельно проверить интерактивный терминал и перенаправление stdout/stderr в headless. Контракт реального opencodex проверять [отдельным сценарием](providers.md).
 
-Команды для [проверки всего workspace](implementation-status.md#воспроизведение-проверки) запускайте на каждой целевой ОС. Кросс-проверка через `cargo check --target …` не линкует и не запускает тестовые бинарники.
+Из корня репозитория на каждой целевой ОС:
+
+```sh
+cargo fmt --all -- --check
+cargo lint
+cargo test --workspace --locked
+```
+
+`cargo check --target …` не линкует и не запускает тестовые бинарники. Для проверки делегирования через локальный HTTP-сервер и интеграции с установленным `rust-analyzer` в PowerShell:
+
+```powershell
+cargo test -p agentor --test cli --locked --offline interactive_model_delegates_read_only_without_manually_creating_a_team -- --ignored
+$env:AGENTOR_TEST_LSP = rustup which rust-analyzer
+cargo test -p agentor-index --test lsp --locked --offline -- --ignored
+```
 
 | Сценарий | Что проверить |
 |---|---|
