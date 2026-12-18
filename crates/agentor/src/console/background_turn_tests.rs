@@ -243,7 +243,7 @@ async fn check_question_and_result_routing(detach: bool, detach_at_confirmation:
         if detach_at_confirmation {
             assert!(!directory.path().join("process-started").exists());
             let request = owner.permissions().subscribe().snapshot().pop().unwrap();
-            assert_eq!(request.owner, Some((owner_id, turns.entries[0].command)));
+            assert_eq!(request.owner, Some((owner_id, turns.entries[0].command())));
             let notice = tokio::time::timeout(Duration::from_secs(1), async {
                 loop {
                     if let Some(notice) = notices.drain().pop() {

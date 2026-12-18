@@ -17,8 +17,11 @@ use agentor_workspace::{
 use thiserror::Error;
 
 const MAX_SNAPSHOT_BYTES: usize = 1024 * 1024;
+/// Managed snapshots use the durable record budget, independent of CLI previews.
+pub(crate) const MANAGED_RECORD_BYTES: usize = 9 * 1024 * 1024;
 
 pub mod history;
+mod review;
 
 /// How pending changes are calculated before preview or strict publication.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -221,7 +224,21 @@ impl SnapshotBaseline {
     }
 
     pub(crate) fn saved_initial(&self) -> FrozenSnapshot {
-        FrozenSnapshot::new(&self.initial, &self.initial)
+        // Restore consumes only the before side. Do not persist two copies.
+        let mut initial = FrozenSnapshot::new(&self.initial, &self.initial);
+        for entry in &mut initial.0 {
+            entry.after = None;
+        }
+        initial
+    }
+
+    pub(crate) fn managed(
+        checkout: &Path,
+        paths: &[SnapshotPath],
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let root = WorkspaceRoot::new(checkout)?;
+        let initial = SnapshotPlan::capture(&root, paths.iter().cloned(), MANAGED_RECORD_BYTES)?;
+        Ok(Self { root, initial })
     }
 
     pub(crate) fn restore(
@@ -229,16 +246,7 @@ impl SnapshotBaseline {
         saved: FrozenSnapshot,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         use agentor_workspace::{SnapshotChange, SnapshotEntry};
-        if saved.0.is_empty()
-            || saved.0.len() > 64
-            || saved
-                .0
-                .iter()
-                .filter_map(|entry| entry.before.as_ref())
-                .map(Vec::len)
-                .sum::<usize>()
-                > MAX_SNAPSHOT_BYTES
-        {
+        if saved.0.is_empty() {
             return Err("invalid worker baseline size".into());
         }
         let initial = SnapshotPlan::new(
@@ -258,14 +266,20 @@ impl SnapshotBaseline {
         Ok(Self { root, initial })
     }
 
-    pub(crate) fn freeze(&self) -> Result<FrozenSnapshot, SnapshotPreviewError> {
-        let paths = self
-            .initial
-            .entries()
-            .iter()
-            .map(|entry| entry.path.clone());
-        let proposed = capture_at(SnapshotTree::Proposed, &self.root, paths)?;
-        Ok(FrozenSnapshot::new(&self.initial, &proposed))
+    pub(crate) fn freeze(
+        &self,
+        extra: Vec<agentor_workspace::SnapshotEntry>,
+    ) -> Result<FrozenSnapshot, Box<dyn std::error::Error>> {
+        let initial = SnapshotPlan::new(self.initial.entries().iter().cloned().chain(extra))?;
+        let paths = initial.entries().iter().map(|entry| entry.path.clone());
+        let proposed = SnapshotPlan::capture(&self.root, paths, MANAGED_RECORD_BYTES)?;
+        let mut frozen = FrozenSnapshot::new(&initial, &proposed);
+        frozen.0.retain(|entry| entry.before != entry.after);
+        Ok(frozen)
+    }
+
+    pub(crate) fn contains(&self, path: &SnapshotPath) -> bool {
+        self.initial.entries().iter().any(|e| &e.path == path)
     }
 
     /// Reads the finished checkout and destination and plans only the agent's
@@ -329,11 +343,111 @@ pub(crate) struct FrozenSnapshot(Vec<FrozenEntry>);
 #[derive(serde::Serialize, serde::Deserialize)]
 struct FrozenEntry {
     path: String,
+    #[serde(with = "saved_text")]
     before: Option<Vec<u8>>,
+    #[serde(with = "saved_text")]
     after: Option<Vec<u8>>,
 }
 
+// Persist UTF-8 once rather than encoding each byte as a decimal JSON number.
+// Previous sessions stored arrays; retain their exact bytes on restore.
+mod saved_text {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        value: &Option<Vec<u8>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(bytes) => serializer
+                .serialize_str(std::str::from_utf8(bytes).map_err(serde::ser::Error::custom)?),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Vec<u8>>, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Saved {
+            Text(String),
+            Bytes(Vec<u8>),
+        }
+        Ok(
+            Option::<Saved>::deserialize(deserializer)?.map(|saved| match saved {
+                Saved::Text(text) => text.into_bytes(),
+                Saved::Bytes(bytes) => bytes,
+            }),
+        )
+    }
+}
+
 impl FrozenSnapshot {
+    /// A second publication is not an acceptance check. Allow independent edits,
+    /// flag overlapping integrations, and reject missing or reverted results.
+    pub(crate) fn review_paths(
+        &self,
+        workspace: &Workspace,
+    ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        use agentor_workspace::SnapshotChange;
+        let paths = self
+            .paths()
+            .map(SnapshotPath::new)
+            .collect::<Result<Vec<_>, _>>()?;
+        for path in &paths {
+            workspace.check_snapshot_path(path)?;
+        }
+        let current = SnapshotPlan::capture(
+            &WorkspaceRoot::new(workspace.root())?,
+            paths,
+            MANAGED_RECORD_BYTES,
+        )?;
+        let mut review = Vec::new();
+        for (saved, entry) in self
+            .0
+            .iter()
+            .filter(|e| e.before != e.after)
+            .zip(current.entries())
+        {
+            if saved.path != entry.path.as_str() {
+                return Err("publication paths changed".into());
+            }
+            let bytes = match &entry.change {
+                SnapshotChange::Delete => None,
+                SnapshotChange::Contents(bytes) => Some(bytes),
+            };
+            if bytes == saved.after.as_ref() {
+                continue;
+            }
+            let (Some(now), Some(after)) = (bytes, saved.after.as_ref()) else {
+                return Err("published file presence changed".into());
+            };
+            if Some(now) == saved.before.as_ref() || now.contains(&0) {
+                return Err("published result reverted or invalid".into());
+            }
+            let current = std::str::from_utf8(now)?;
+            if let Some(before) = &saved.before
+                && agentor_tools::merge_text(agentor_tools::MergeSnapshots {
+                    base: std::str::from_utf8(before)?,
+                    current,
+                    proposed: std::str::from_utf8(after)?,
+                })
+                .is_ok_and(|merged| merged == current)
+            {
+                continue;
+            }
+            review.push(saved.path.clone());
+        }
+        Ok(review)
+    }
+
+    pub(crate) fn paths(&self) -> impl Iterator<Item = &str> {
+        self.0
+            .iter()
+            .filter(|e| e.before != e.after)
+            .map(|entry| entry.path.as_str())
+    }
     fn new(initial: &SnapshotPlan, proposed: &SnapshotPlan) -> Self {
         use agentor_workspace::SnapshotChange;
         fn bytes(change: &SnapshotChange) -> Option<Vec<u8>> {
@@ -359,25 +473,10 @@ impl FrozenSnapshot {
     pub(crate) fn prepare(
         &self,
         workspace: &Workspace,
+        mut resolutions: Vec<agentor_tools::builtin::delegation::Resolution>,
     ) -> Result<PreparedSnapshotTransfer, Box<dyn std::error::Error>> {
         use agentor_workspace::{SnapshotChange, SnapshotEntry};
-        if self.0.is_empty()
-            || self.0.len() > 64
-            || self
-                .0
-                .iter()
-                .filter_map(|entry| entry.before.as_ref())
-                .map(Vec::len)
-                .sum::<usize>()
-                > MAX_SNAPSHOT_BYTES
-            || self
-                .0
-                .iter()
-                .filter_map(|entry| entry.after.as_ref())
-                .map(Vec::len)
-                .sum::<usize>()
-                > MAX_SNAPSHOT_BYTES
-        {
+        if self.0.is_empty() {
             return Err("invalid saved coding snapshot size".into());
         }
         let plan = |after| -> Result<SnapshotPlan, Box<dyn std::error::Error>> {
@@ -386,7 +485,11 @@ impl FrozenSnapshot {
                 .iter()
                 .map(|entry| {
                     let path = SnapshotPath::new(&entry.path)?;
-                    workspace.check_snapshot_path(&path)?;
+                    workspace.check_snapshot_path(&path).map_err(|err|{
+                        if err.kind()==io::ErrorKind::NotFound && entry.before.is_none(){
+                            io::Error::new(err.kind(),format!("missing parent for {path:?}; review agent_diff and create directories with mkdir before publishing"))
+                        }else{err}
+                    })?;
                     let bytes = if after { &entry.after } else { &entry.before };
                     Ok(SnapshotEntry {
                         path,
@@ -400,12 +503,16 @@ impl FrozenSnapshot {
         };
         let base = plan(false)?;
         let proposed = plan(true)?;
-        let (current_root, current) = capture(
-            SnapshotTree::Current,
-            workspace.root(),
+        let current_root = WorkspaceRoot::new(workspace.root())?;
+        let current = SnapshotPlan::capture(
+            &current_root,
             base.entries().iter().map(|entry| entry.path.clone()),
+            MANAGED_RECORD_BYTES,
         )?;
         let mut edits = Vec::new();
+        if resolutions.iter().map(|r| r.merged.len()).sum::<usize>() > MANAGED_RECORD_BYTES {
+            return Err("resolution exceeds snapshot budget".into());
+        }
         let mut ordinary = Vec::new();
         for ((base, proposed), current) in base
             .entries()
@@ -424,7 +531,19 @@ impl FrozenSnapshot {
                 (&base.change, &proposed.change),
                 (SnapshotChange::Contents(_), SnapshotChange::Contents(_))
             ) {
-                ordinary.push((base.clone(), proposed.clone(), current.clone()));
+                if let Some(index) = resolutions
+                    .iter()
+                    .position(|r| r.path == base.path.as_str())
+                {
+                    edits.push(review::resolve(
+                        base,
+                        proposed,
+                        current,
+                        resolutions.swap_remove(index),
+                    )?);
+                } else {
+                    ordinary.push((base.clone(), proposed.clone(), current.clone()));
+                }
             } else {
                 if base.change != current.change {
                     return Err(format!("publication conflict at {:?}", base.path.as_path()).into());
@@ -443,10 +562,17 @@ impl FrozenSnapshot {
                 });
             }
         }
+        if !resolutions.is_empty() {
+            return Err("unexpected or duplicate conflict resolution".into());
+        }
         let base = SnapshotPlan::new(ordinary.iter().map(|entry| entry.0.clone()))?;
         let proposed = SnapshotPlan::new(ordinary.iter().map(|entry| entry.1.clone()))?;
         let current = SnapshotPlan::new(ordinary.into_iter().map(|entry| entry.2))?;
-        for edit in preflight_auto_merge_transfer(&base, &proposed, &current)? {
+        let merged=preflight_auto_merge_transfer(&base, &proposed, &current).map_err(|error|match error {
+            SnapshotAutoMergeError::Conflict{..}=>format!("{error}; use agent_diff to inspect base/current/proposed, then supply resolutions or team_rework"),
+            _=>error.to_string()
+        })?;
+        for edit in merged {
             let difference = edit.as_difference();
             let SnapshotTransition::Modify { before, after } = difference.transition else {
                 unreachable!("auto merge prepares only modifications");
@@ -458,6 +584,15 @@ impl FrozenSnapshot {
             });
         }
         edits.sort_by(|a, b| a.path.cmp(&b.path));
+        if edits
+            .iter()
+            .filter_map(|e| e.after.as_ref())
+            .map(Vec::len)
+            .sum::<usize>()
+            > MANAGED_RECORD_BYTES
+        {
+            return Err("merged publication exceeds snapshot budget".into());
+        }
         Ok(PreparedSnapshotTransfer {
             current_root,
             edits,
@@ -772,6 +907,17 @@ fn publish_in(
     })
 }
 
+/// Managed startup is restricted to a newly created, verified worktree. Unlike
+/// the general CLI apply command it can reproduce additions and removals.
+pub(crate) fn seed_checkout(
+    root: &WorkspaceRoot,
+    pending: &[SnapshotDifference<'_>],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let workspace = Workspace::new(root)?;
+    publish_managed(root, &workspace, pending, || true, |_| Ok(()))?.into_result()?;
+    Ok(())
+}
+
 fn publish_managed(
     root: &WorkspaceRoot,
     workspace: &Workspace,
@@ -797,7 +943,7 @@ fn publish_managed(
         } else {
             match change.transition {
                 SnapshotTransition::Modify { .. } => workspace
-                    .publish_snapshot_modify(change, MAX_SNAPSHOT_BYTES)
+                    .publish_snapshot_modify(change, MANAGED_RECORD_BYTES)
                     .map(PublishedEdit::Modified),
                 SnapshotTransition::Create { after } => std::str::from_utf8(after)
                     .map_err(|error| {
@@ -813,7 +959,7 @@ fn publish_managed(
                     })
                     .map(|()| PublishedEdit::Created(path.clone(), after.to_vec())),
                 SnapshotTransition::Delete { before } => workspace
-                    .publish_snapshot_delete(path, before, MAX_SNAPSHOT_BYTES)
+                    .publish_snapshot_delete(path, before, MANAGED_RECORD_BYTES)
                     .map(|()| PublishedEdit::Deleted(path.clone(), before.to_vec()))
                     .map_err(Into::into),
             }

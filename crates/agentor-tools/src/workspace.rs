@@ -99,6 +99,16 @@ impl Workspace {
         }
     }
 
+    /// For snapshot reads only: a removed directory also means its children
+    /// are absent. SnapshotPlan::capture still rejects links in every prefix.
+    pub fn check_snapshot_source(&self, path: &agentor_workspace::SnapshotPath) -> io::Result<()> {
+        self.relative(&self.root.join(path.as_path()))?;
+        match self.check_snapshot_path(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+
     /// Разрешает только родительский каталог: конечный элемент может ещё не существовать.
     pub(crate) fn mutation_path(&self, path: &Path) -> io::Result<PathBuf> {
         let last = path

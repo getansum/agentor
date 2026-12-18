@@ -6,12 +6,14 @@ use std::{
 };
 
 use agentor_protocol::{CommandResult, PermissionResponse, SessionCommand};
-use agentor_runtime::{RunningTurn, RuntimeError, SessionHandle, permissions::PermissionError};
+use agentor_runtime::{
+    InputKind, RunningTurn, RuntimeError, SessionHandle, permissions::PermissionError,
+};
 use agentor_tui::{PromptInput, RawInput, TerminalRenderer, TerminalState, TurnAction};
 use tokio::sync::mpsc;
 
 use super::{
-    permission_prompt,
+    pending_input, permission_prompt,
     tool_progress::{ToolProgress, Update},
 };
 
@@ -21,6 +23,7 @@ pub(super) enum Outcome {
         interrupted: bool,
     },
     Detached(RunningTurn),
+    Redirect(String),
 }
 
 pub(super) async fn drive(
@@ -55,6 +58,8 @@ pub(super) async fn drive(
         }
     };
     let mut progress = ToolProgress::default();
+    let pending = session.pending_input();
+    let mut urgent = None;
     let owner = Some((session.snapshot().instance_id, receipt.id()));
     let mut keyboard = tokio::time::interval(Duration::from_millis(33));
     tokio::pin!(signal);
@@ -83,8 +88,20 @@ pub(super) async fn drive(
             })(),
             Some(update) = updates.recv() => progress.render(renderer, update, status.as_ref()).map(|()| None),
         };
-        match action {
-            Ok(None) => (),
+        let handled = match action {
+            Ok(None) => continue,
+            Ok(Some(TurnAction::Urgent(text))) => {
+                urgent = Some(text);
+                receipt.cancel();
+                break Ok((receipt.wait_mut().await, true));
+            }
+            Ok(Some(TurnAction::Recall)) => pending_input::manage("edit", pending, input, renderer),
+            Ok(Some(TurnAction::Queue(text))) => {
+                pending_input::enqueue(pending, InputKind::Next, text, input, renderer)
+            }
+            Ok(Some(TurnAction::Submit(text))) => {
+                pending_input::submit(text, pending, input, renderer)
+            }
             Ok(Some(TurnAction::Cancel)) => {
                 receipt.cancel();
                 break Ok((receipt.wait_mut().await, true));
@@ -103,7 +120,10 @@ pub(super) async fn drive(
                     Err(error) => break Err(error),
                 }
             }
-            Err(error) => break Err(error),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = handled {
+            break Err(error);
         }
     };
     let (result, interrupted) = match stopped {
@@ -123,6 +143,15 @@ pub(super) async fn drive(
         _ => "interrupted",
     };
     progress.finish_pending(renderer, tool_state)?;
+    if let Some(text) = urgent {
+        if matches!(
+            result,
+            Err(RuntimeError::Cancelled) | Ok(CommandResult::Completed { .. })
+        ) {
+            return Ok(Outcome::Redirect(pending.redirect(text)?));
+        }
+        input.restore_draft(text);
+    }
     Ok(Outcome::Finished {
         result,
         interrupted,

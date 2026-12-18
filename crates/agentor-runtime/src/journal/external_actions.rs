@@ -113,6 +113,8 @@ pub struct ExternalAction {
     pub status: ExternalActionStatus,
     #[serde(skip)]
     pub(crate) agent_reply: Option<String>,
+    #[serde(skip)]
+    pub(crate) checked_publications: std::collections::BTreeMap<String, String>,
 }
 
 /// Identity of an attempted worktree publication and its proposed Undo group.
@@ -144,6 +146,8 @@ pub enum ExternalActionError {
 
 #[derive(Serialize, Deserialize)]
 struct Intent {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    checked_publications: std::collections::BTreeMap<String, String>,
     kind: ExternalActionKind,
     execution: ExternalActionExecution,
     executor: Option<String>,
@@ -397,8 +401,19 @@ impl ExternalActions {
         execution: CommandExecution,
         tool_call_id: Option<String>,
     ) -> Result<ExternalActionAttempt, ExternalActionError> {
-        let intent = serde_json::to_vec(&self.intent(kind, execution, tool_call_id))
-            .map_err(ExternalActionError::IntentEncoding)?;
+        self.begin_checked(kind, execution, tool_call_id, Default::default())
+    }
+
+    pub(crate) fn begin_checked(
+        &self,
+        kind: ExternalActionKind,
+        execution: CommandExecution,
+        tool_call_id: Option<String>,
+        checked_publications: std::collections::BTreeMap<String, String>,
+    ) -> Result<ExternalActionAttempt, ExternalActionError> {
+        let mut intent = self.intent(kind, execution, tool_call_id);
+        intent.checked_publications = checked_publications;
+        let intent = serde_json::to_vec(&intent).map_err(ExternalActionError::IntentEncoding)?;
         let pending = SessionStore::begin_external_action(
             &self.database,
             &self.session_id,
@@ -416,6 +431,7 @@ impl ExternalActions {
         tool_call_id: Option<String>,
     ) -> Intent {
         Intent {
+            checked_publications: Default::default(),
             kind,
             execution: execution.into(),
             executor: self.executor.clone(),
@@ -542,6 +558,7 @@ impl Journal {
                     },
                 )?;
                 Ok(ExternalAction {
+                    checked_publications: intent.checked_publications,
                     id: record.id,
                     kind: intent.kind,
                     execution: intent.execution,

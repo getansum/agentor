@@ -17,6 +17,7 @@ struct ActiveTool {
 
 /// Display updates cross from the turn worker to the foreground console.
 pub(super) enum Update {
+    Steering(String),
     TextDelta(String),
     ModelStepEnded,
     ToolStarted {
@@ -39,6 +40,7 @@ pub(super) enum Update {
 impl From<Progress<'_>> for Update {
     fn from(event: Progress<'_>) -> Self {
         match event {
+            Progress::Steering(text) => Self::Steering(text.to_owned()),
             Progress::TextDelta(text) => Self::TextDelta(text.to_owned()),
             Progress::ModelStepEnded => Self::ModelStepEnded,
             Progress::ToolStarted {
@@ -115,6 +117,10 @@ impl ToolProgress {
         status: Option<&TerminalStatus>,
     ) -> io::Result<()> {
         match (event, status) {
+            (Update::Steering(text), Some(status)) => status.restore_prompt(&text),
+            (Update::Steering(text), None) => {
+                renderer.render(TerminalEvent::Result(&format!("You › {text}")))
+            }
             (Update::TextDelta(text), Some(status)) => {
                 status.activity(TerminalState::Responding, None)?;
                 status.markdown_delta(&text)

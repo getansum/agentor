@@ -15,6 +15,37 @@ pub struct SessionEntry {
 }
 
 impl SessionStore {
+    /// Optional extension for editable input. Older catalogs acquire it on
+    /// first use. Queue writes must not change the conversation revision.
+    pub fn pending_input(&self, id: &SessionId) -> Result<Option<Vec<u8>>, StorageError> {
+        self.connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS session_input (
+            id TEXT PRIMARY KEY NOT NULL, payload BLOB NOT NULL) STRICT;
+            CREATE TRIGGER IF NOT EXISTS delete_session_input AFTER DELETE ON session_catalog
+            BEGIN DELETE FROM session_input WHERE id=OLD.id; END;",
+        )?;
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT payload FROM session_input WHERE id=?",
+                [id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Compare-and-swap prevents a stale console overwriting another's queue.
+    pub fn replace_pending_input(
+        &self,
+        id: &SessionId,
+        prior: Option<&[u8]>,
+        next: &[u8],
+    ) -> Result<bool, StorageError> {
+        Ok(self.connection.execute("INSERT INTO session_input(id,payload)
+            SELECT id,?2 FROM session_catalog WHERE id=?1 AND ?3 IS (SELECT payload FROM session_input WHERE id=?1)
+            ON CONFLICT(id) DO UPDATE SET payload=excluded.payload", params![id.as_str(), next, prior])? == 1)
+    }
+
     pub fn catalog(&self, workspace: &str) -> Result<Vec<SessionEntry>, StorageError> {
         read_catalog(&self.connection, workspace)
     }

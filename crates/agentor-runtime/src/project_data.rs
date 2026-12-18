@@ -131,10 +131,11 @@ fn memory_scope(root: &Path) -> Result<MemoryScope> {
         // A .git marker can also be used only to identify the configuration root.
         return Ok(MemoryScope::Project(project));
     };
+    let canonical = WorkspaceRoot::new(root)?;
     let worktree = repository
         .worktrees()?
         .into_iter()
-        .find(|tree| tree.path == root)
+        .find(|tree| WorkspaceRoot::new(&tree.path).is_ok_and(|candidate| candidate == canonical))
         .ok_or("Git workspace not listed")?;
     let (kind, key) = match &worktree.head {
         agentor_git::WorktreeHead::Branch { reference, .. } => ("branch", reference.as_slice()),

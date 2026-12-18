@@ -253,6 +253,20 @@ impl TerminalStatus {
         )
     }
 
+    pub(crate) fn has_pending(&self) -> io::Result<bool> {
+        Ok(self.screen()?.has_pending)
+    }
+
+    pub fn pending_input(&self, rows: Vec<String>, has_pending: bool) -> io::Result<()> {
+        let mut screen = self.screen()?;
+        screen.has_pending = has_pending;
+        if screen.pending_input != rows {
+            screen.pending_input = rows;
+            screen.draw("")?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn edit(&self, prompt: &str, value: &str, cursor: usize) -> io::Result<()> {
         let mut screen = self.screen()?;
         if screen
@@ -415,6 +429,8 @@ struct Screen {
     activity: Option<String>,
     background: Vec<String>,
     background_count: usize,
+    pending_input: Vec<String>,
+    has_pending: bool,
     partial: String,
     markdown: MarkdownPreview,
     editor: Option<(String, String, usize)>,
@@ -488,6 +504,18 @@ impl Screen {
         let prompt_rows = draft.as_ref().map_or(0, |(rows, _, _)| rows.len() as u16);
         // Leave one transcript row on screen when a long preview fills the terminal.
         let body_rows = usize::from(height.saturating_sub(1 + footer_height + prompt_rows));
+        let hint = (self.state.is_busy() && self.editor.is_some()).then_some(if self.has_pending {
+            "  ↑ edit · Enter steer · Ctrl+Q queue · Ctrl+S send now · Esc stop"
+        } else {
+            "  Enter steer · Ctrl+Q queue · Ctrl+S send now · Esc stop"
+        });
+        let pending = self
+            .pending_input
+            .iter()
+            .map(String::as_str)
+            .chain(hint)
+            .take(body_rows.saturating_sub(1));
+        let body_rows = body_rows.saturating_sub(pending.clone().count());
         let activity = self
             .activity
             .iter()
@@ -505,6 +533,7 @@ impl Screen {
         rows.extend(response.iter().map(|line| fit(line, width)));
         let spinner = self.spinner();
         rows.extend(activity.map(|line| activity_row(line, width, spinner)));
+        rows.extend(pending.map(|line| accent(&fit(line, width), Color::DarkGrey)));
         let mut cursor_row = rows.len() as u16;
         let cursor_column = if let Some((draft, row, column)) = draft {
             cursor_row += row as u16;

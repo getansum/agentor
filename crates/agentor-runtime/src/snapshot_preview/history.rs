@@ -269,7 +269,11 @@ pub(crate) fn recover_receipts(
         return Err("invalid publication receipt directory".into());
     }
     let mut receipts = Vec::new();
-    for sequence in 0..=128 {
+    // The committed prefix ends at the first missing receipt. Use the actual
+    // directory size as an upper bound, even for a large multi-file change.
+    let count =
+        fs::read_dir(directory)?.try_fold(0usize, |count, entry| entry.map(|_| count + 1))?;
+    for sequence in 0..count {
         let path = directory.join(format!("{sequence}.json"));
         match path.symlink_metadata() {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,

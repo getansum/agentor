@@ -86,6 +86,7 @@ impl Activity {
             .collect();
         let mut events = session.subscribe();
         let mut context_updates = session.subscribe_context();
+        let mut input_updates = session.pending_input().subscribe();
         let mut goal_updates = session.subscribe_goal();
         let snapshot = session.snapshot();
         let session = session.clone();
@@ -113,6 +114,10 @@ impl Activity {
             loop {
                 let mut messages = Vec::new();
                 tokio::select! {
+                    Ok(()) = input_updates.changed() => {
+                        if super::pending_input::display(session.pending_input(), &status).is_err() { break; }
+                        continue;
+                    }
                     Ok(()) = goal_updates.changed() => {
                         if update_goal(&status, &mut goal_updates).is_err() { break; }
                         continue;

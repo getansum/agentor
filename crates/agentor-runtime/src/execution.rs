@@ -109,25 +109,46 @@ fn process_failed(call: &ToolCall, data: &Value) -> bool {
     ) && data["success"].as_bool() == Some(false)
 }
 
-struct Host<'a, F> {
+struct Host<'a, 'journal, F> {
+    input: &'a crate::PendingInput,
     dispatcher: &'a mut Dispatcher,
     history: Option<&'a mut FileHistory>,
     progress: F,
     context: Option<&'a tokio::sync::watch::Sender<Option<agentor_core::ContextReport>>>,
     goal_observer: Option<&'a GoalObserver>,
     gate: &'a mut goal::gate::Gate,
-    persist_goal: &'a mut (dyn FnMut(&GoalSnapshot) -> Result<(), String> + Send),
+    checkpoints: Option<&'a mut Checkpoints<'journal>>,
 }
 
-impl<F> TurnHost for Host<'_, F>
+impl<F> TurnHost for Host<'_, '_, F>
 where
     F: for<'event> FnMut(Progress<'event>) -> io::Result<()> + Send,
 {
     fn before_model(&mut self, session: &mut Session) -> Result<(), SessionError> {
         session.set_unread_messages(self.dispatcher.unread().map_err(io::Error::other)?);
+        let (open, submitted) = self
+            .dispatcher
+            .pending_work(session)
+            .map_err(io::Error::other)?;
+        session.set_pending_work(open, submitted);
         self.gate
             .before_model(session)
-            .map_err(SessionError::IncompleteAssignment)
+            .map_err(SessionError::IncompleteAssignment)?;
+        let guidance = self.input.guidance()?;
+        for item in &guidance {
+            session.steer(item.text.clone())?;
+        }
+        if !guidance.is_empty()
+            && let Some(store) = &mut self.checkpoints
+        {
+            store
+                .save(session, None)
+                .map_err(|err| io::Error::other(err.to_string()))?;
+        }
+        for item in guidance {
+            (self.progress)(Progress::Steering(&item.text))?;
+        }
+        Ok(())
     }
 
     fn context_report(&mut self, report: agentor_core::ContextReport) {
@@ -282,7 +303,7 @@ where
                 call,
                 self.dispatcher.external_actions(),
                 self.dispatcher.report_workspace(),
-                &mut *self.persist_goal,
+                |snapshot: &GoalSnapshot| persist_goal(&mut self.checkpoints, snapshot),
             )
         };
         if let Some(goal) = changed {
@@ -330,7 +351,7 @@ where
     }
 }
 
-impl<F> Host<'_, F>
+impl<F> Host<'_, '_, F>
 where
     F: for<'event> FnMut(Progress<'event>) -> io::Result<()> + Send,
 {
@@ -340,7 +361,7 @@ where
         goal: agentor_core::Goal,
     ) -> Result<(), String> {
         let snapshot = goal.snapshot();
-        (self.persist_goal)(&snapshot)?;
+        persist_goal(&mut self.checkpoints, &snapshot)?;
         session.set_goal(goal);
         self.dispatcher.update_action_goal(&snapshot);
         if let Some(observe) = self.goal_observer {
@@ -542,11 +563,12 @@ async fn nonzero_shell_exit_reaches_model_and_progress_as_failure() {
     dispatcher.attach_permissions(crate::permissions::PermissionRequests::default());
     let mut exit_code = None;
     let mut host = Host {
+        input: &crate::PendingInput::default(),
         dispatcher: &mut dispatcher,
         history: None,
         context: None,
         goal_observer: None,
-        persist_goal: &mut |_| Ok(()),
+        checkpoints: None,
         gate: &mut goal::gate::Gate::default(),
         progress: |event: Progress<'_>| {
             if let Progress::ToolSummary {
@@ -581,6 +603,7 @@ async fn nonzero_shell_exit_reaches_model_and_progress_as_failure() {
 
 /// State of one turn, retained while it waits for user input.
 pub struct Execution {
+    pub(crate) input: crate::PendingInput,
     turn: Turn,
     gate: goal::gate::Gate,
     verified_goal: Option<agentor_core::Goal>,
@@ -591,6 +614,18 @@ pub struct Execution {
 }
 
 type GoalObserver = dyn Fn(GoalSnapshot) + Send + Sync;
+
+fn persist_goal(
+    checkpoints: &mut Option<&mut Checkpoints<'_>>,
+    goal: &GoalSnapshot,
+) -> Result<(), String> {
+    match checkpoints {
+        Some(checkpoints) => checkpoints
+            .save_goal(goal)
+            .map_err(|error| error.to_string()),
+        None => Ok(()),
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct TurnStorage<'a, 'journal> {
@@ -603,6 +638,7 @@ impl Default for Execution {
         static NEXT_TURN: AtomicU64 = AtomicU64::new(1);
         Self {
             turn: Turn::default(),
+            input: crate::PendingInput::default(),
             gate: goal::gate::Gate::default(),
             verified_goal: None,
             id: NEXT_TURN.fetch_add(1, Ordering::Relaxed),
@@ -656,26 +692,21 @@ impl Execution {
         session: &mut Session,
         provider: &dyn ModelProvider,
         dispatcher: &mut Dispatcher,
-        mut storage: TurnStorage<'_, '_>,
+        storage: TurnStorage<'_, '_>,
         cancellation: &CancellationToken,
         progress: impl for<'event> FnMut(Progress<'event>) -> io::Result<()> + Send,
     ) -> Result<TurnOutcome, SessionError> {
         dispatcher.set_cancellation(cancellation);
         session.set_summarizer(crate::compaction::before_model);
         dispatcher.set_external_actions(self.external_actions.clone());
-        let mut persist_goal = |goal: &GoalSnapshot| match storage.checkpoints.as_deref_mut() {
-            Some(checkpoints) => checkpoints
-                .save_goal(goal)
-                .map_err(|error| error.to_string()),
-            None => Ok(()),
-        };
         let mut host = Host {
+            input: &self.input,
             dispatcher,
             history: storage.history,
             progress,
             context: self.context.as_ref(),
             goal_observer: self.goal_observer.as_deref(),
-            persist_goal: &mut persist_goal,
+            checkpoints: storage.checkpoints,
             gate: &mut self.gate,
         };
         let span = tracing::info_span!("turn", turn_id = self.id, model = session.model());

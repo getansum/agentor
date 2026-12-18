@@ -3,7 +3,10 @@
 use std::{
     collections::HashSet,
     io::{self, Write},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use agentor_protocol::{
@@ -34,7 +37,7 @@ struct Turn {
     owner: SessionHandle,
     instance: SessionInstanceId,
     label: String,
-    command: CommandId,
+    command: Arc<AtomicU64>,
     outcome: Arc<Mutex<Option<TurnOutcome>>>,
     observer: JoinHandle<()>,
 }
@@ -65,6 +68,12 @@ impl BackgroundTurns {
 
     pub(super) fn has_owner(&self, instance: SessionInstanceId) -> bool {
         self.entries.iter().any(|turn| turn.instance == instance)
+    }
+
+    pub(super) fn running(&self, instance: SessionInstanceId) -> bool {
+        self.entries
+            .iter()
+            .any(|turn| turn.instance == instance && turn.outcome().is_none())
     }
 
     /// Track the same receipt when the console stops following a foreground turn.
@@ -104,7 +113,7 @@ impl BackgroundTurns {
 
     pub(super) async fn stop_all(self) {
         for turn in &self.entries {
-            turn.owner.cancel_command(turn.command);
+            turn.owner.cancel_command(turn.command());
         }
         for turn in self.entries {
             let _ = turn.observer.await;
@@ -212,7 +221,7 @@ impl BackgroundTurns {
                             }
                         }
                     }
-                    "cancel" if turn.owner.cancel_command(turn.command) => {
+                    "cancel" if turn.owner.cancel_command(turn.command()) => {
                         renderer.render(TerminalEvent::Result("Cancellation requested."))?;
                     }
                     "cancel" => {
@@ -237,7 +246,7 @@ impl BackgroundTurns {
                 .subscribe()
                 .snapshot()
                 .into_iter()
-                .filter(move |request| request.owner == Some((turn.instance, turn.command)))
+                .filter(move |request| request.owner == Some((turn.instance, turn.command())))
                 .map(move |request| (turn, request))
         })
     }
@@ -274,6 +283,9 @@ fn permission_notice(label: &str, id: PermissionRequestId) -> String {
 }
 
 impl Turn {
+    fn command(&self) -> CommandId {
+        CommandId(self.command.load(Ordering::Acquire))
+    }
     fn watch(
         id: usize,
         owner: SessionHandle,
@@ -282,25 +294,67 @@ impl Turn {
         receipt: RunningTurn,
         notices: Notices,
     ) -> Self {
-        let command = receipt.id();
+        let command = Arc::new(AtomicU64::new(receipt.id().0));
+        let active = command.clone();
         let outcome = Arc::new(Mutex::new(None));
         let result = outcome.clone();
         let owner_label = label.clone();
         let observed_owner = owner.clone();
         notices.track_turn(id, Some(label.clone()));
         let observer = tokio::spawn(async move {
-            let wait = receipt.wait();
-            tokio::pin!(wait);
-            let outcome = tokio::select! {
-                outcome = &mut wait => outcome,
-                () = watch_permissions(&observed_owner, command, &notices, &owner_label) => wait.await,
-            };
-            let notice = summary(&owner_label, id, Some(&outcome));
-            notices.track_turn(id, None);
-            *result
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(outcome);
-            notices.push(notice);
+            let mut receipt = receipt;
+            loop {
+                let command = receipt.id();
+                let wait = receipt.wait();
+                tokio::pin!(wait);
+                let outcome = tokio::select! {
+                    outcome = &mut wait => outcome,
+                    () = watch_permissions(&observed_owner, command, &notices, &owner_label) => wait.await,
+                };
+                let mut slot = result
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let pending = observed_owner.pending_input();
+                if matches!(
+                    outcome,
+                    Ok(CommandResult::Completed {
+                        finish_reason: FinishReason::Stop,
+                        ..
+                    })
+                ) {
+                    match pending.take_next() {
+                        Ok(Some(item)) => match observed_owner
+                            .try_submit(SessionCommand::Send(item.text.clone()))
+                        {
+                            Ok(next) => {
+                                active.store(next.id().0, Ordering::Release);
+                                receipt = next;
+                                notices
+                                    .push(format!("{owner_label} · running queued #{}", item.id));
+                                continue;
+                            }
+                            Err(error) => {
+                                pending.pause(true);
+                                if let Err(save) = pending.push(item.kind, item.text) {
+                                    notices.push(save.to_string());
+                                }
+                                notices.push(error.to_string());
+                            }
+                        },
+                        Err(error) => notices.push(error.to_string()),
+                        Ok(None) => (),
+                    }
+                } else if !matches!(outcome, Ok(CommandResult::WaitingForAnswer(_)))
+                    && !pending.snapshot().1.is_empty()
+                {
+                    pending.pause(true);
+                }
+                let notice = summary(&owner_label, id, Some(&outcome));
+                notices.track_turn(id, None);
+                *slot = Some(outcome);
+                notices.push(notice);
+                break;
+            }
         });
         Self {
             owner,

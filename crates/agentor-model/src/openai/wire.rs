@@ -86,7 +86,7 @@ impl<'a> From<&'a Message> for ChatMessage<'a> {
     fn from(message: &'a Message) -> Self {
         match message {
             Message::System { content } => Self::System { content },
-            Message::User { content } => Self::User { content },
+            Message::User { content } | Message::Steering { content } => Self::User { content },
             Message::Assistant(message) => Self::Assistant {
                 content: message.content.as_deref(),
                 tool_calls: message.tool_calls.iter().map(ChatToolCall::from).collect(),

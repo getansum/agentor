@@ -40,6 +40,7 @@ pub(super) fn read_definition(can_edit: bool, format: EditFormat) -> Value {
         definition["parameters"]["properties"]["for_edit"] = json!({"type":"boolean"});
         definition["parameters"]["properties"]["start_byte"] = json!({"type":"integer","minimum":0,"description":"Zero-based UTF-8 byte offset in start_line; only with for_edit."});
         definition["parameters"]["properties"]["snapshot_id"] = json!({"type":"string","pattern":"^[0-9a-f]{32}$","description":"Continue the same read-for-edit snapshot at next_line/next_byte; only with for_edit."});
+        definition["parameters"]["properties"]["if_unchanged"] = json!({"type":"string","pattern":"^[0-9a-f]{32}$","description":"With for_edit, pass a prior snapshot ID and the same range to get unchanged:true instead of repeating identical text. Otherwise returns a fresh page. Not for continuation."});
     }
     definition
 }
@@ -104,6 +105,7 @@ struct ReadArgs {
     start_byte: Option<u64>,
     after: Option<String>,
     snapshot_id: Option<String>,
+    if_unchanged: Option<String>,
     #[serde(default)]
     for_edit: bool,
 }
@@ -259,15 +261,15 @@ impl Snapshots {
             end_line = args.end_line
         );
         if args.for_edit {
-            if args.after.is_some() {
+            if args.after.is_some() || (args.if_unchanged.is_some() && args.snapshot_id.is_some()) {
                 return Err(invalid_read_options().into());
             }
             return self.capture(workspace, args, format);
         }
-        if args.start_byte.is_some() || args.snapshot_id.is_some() {
+        if args.start_byte.is_some() || args.snapshot_id.is_some() || args.if_unchanged.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "start_byte and snapshot_id require for_edit: true",
+                "start_byte, snapshot_id and if_unchanged require for_edit: true",
             )
             .into());
         }
@@ -286,6 +288,7 @@ impl Snapshots {
             end_line,
             start_byte,
             snapshot_id,
+            if_unchanged,
             ..
         } = args;
         let start = start_line.unwrap_or(1);
@@ -318,26 +321,41 @@ impl Snapshots {
         } else {
             let mut file = workspace.capture_edit_file(&path)?;
             let page = file.page(start, end, start_byte.unwrap_or(0), VIEW_LINES, VIEW_BYTES)?;
-            // The model gets the ID from the result, not from guessing within a tool batch.
-            let mut bytes = [0; 16];
-            getrandom::fill(&mut bytes).map_err(|error| io::Error::other(error.to_string()))?;
-            let id = format!("{:032x}", u128::from_be_bytes(bytes));
-            if self.0.len() == SNAPSHOTS_PER_TURN
-                && let Some(evicted) = self.0.pop_front()
-            {
-                tracing::debug!(
-                    event = "edit_snapshot_evicted",
-                    path = evicted.path,
-                    snapshot_ref = &evicted.id[..12]
-                );
+            // Reuse only after comparing the complete freshly captured version.
+            // Never widen the edit range or change an earlier continuation cursor.
+            if let Some(index) = self.0.iter().position(|old| {
+                old.path == path && old.shown == page.shown && old.file.same_version(&file)
+            }) {
+                let snapshot = self
+                    .0
+                    .remove(index)
+                    .ok_or_else(|| io::Error::other("missing edit snapshot"))?;
+                let id = snapshot.id.clone();
+                self.0.push_back(snapshot);
+                tracing::debug!(event = "edit_snapshot_reused");
+                (id, page)
+            } else {
+                // The model gets the ID from the result, not from guessing within a tool batch.
+                let mut bytes = [0; 16];
+                getrandom::fill(&mut bytes).map_err(|error| io::Error::other(error.to_string()))?;
+                let id = format!("{:032x}", u128::from_be_bytes(bytes));
+                if self.0.len() == SNAPSHOTS_PER_TURN
+                    && let Some(evicted) = self.0.pop_front()
+                {
+                    tracing::debug!(
+                        event = "edit_snapshot_evicted",
+                        path = evicted.path,
+                        snapshot_ref = &evicted.id[..12]
+                    );
+                }
+                self.0.push_back(Snapshot {
+                    id: id.clone(),
+                    path: path.clone(),
+                    file,
+                    shown: page.shown.clone(),
+                });
+                (id, page)
             }
-            self.0.push_back(Snapshot {
-                id: id.clone(),
-                path: path.clone(),
-                file,
-                shown: page.shown.clone(),
-            });
-            (id, page)
         };
         tracing::debug!(
             event = "edit_snapshot_page",
@@ -357,6 +375,10 @@ impl Snapshots {
             // A long line continues on this page's starting line, regardless of EOF.
             output["next_line"] = json!(start);
             output["next_byte"] = json!(next_byte);
+        }
+        if if_unchanged.as_deref() == Some(id.as_str()) {
+            output["unchanged"] = json!(true);
+            return Ok(output);
         }
         match format {
             EditFormat::Exact => {

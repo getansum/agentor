@@ -13,6 +13,8 @@ use crate::journal::{ExternalActionKind as Kind, ExternalActionStatus as Status,
 
 type Revision = (agentor_core::GoalId, agentor_core::GoalRevision);
 
+mod coverage;
+
 #[derive(Default)]
 pub(crate) struct Gate {
     pub engaged: bool,
@@ -23,6 +25,7 @@ pub(crate) struct Gate {
     novelty: bool,
     repeats: usize,
     stops: usize,
+    coverage: coverage::Coverage,
 }
 
 impl Gate {
@@ -62,6 +65,9 @@ impl Gate {
                 value.hash(&mut hash);
                 self.record(hash.finish());
             }
+            return;
+        }
+        if self.coverage.observe(call, value, &mut self.novelty) {
             return;
         }
         for (key, value) in &call.arguments {
@@ -118,17 +124,34 @@ impl Gate {
         {
             return Ok(());
         }
-        if std::mem::take(&mut self.novelty) {
-            self.repeats = 0;
-            self.stops = 0;
-            self.replanned = false;
-        } else {
-            self.repeats += 1;
+        match self.coverage.step(std::mem::take(&mut self.novelty)) {
+            coverage::Step::Progress => {
+                self.repeats = 0;
+                self.stops = 0;
+                self.replanned = false;
+            }
+            coverage::Step::Incidental => (),
+            coverage::Step::Stalled => self.repeats += 1,
         }
         if self.repeats >= 8 || self.stops >= 4 {
+            if self.coverage.repeating() {
+                tracing::warn!(
+                    event = "completion_gate",
+                    decision = "pause",
+                    reason = "repeated_source_coverage"
+                );
+            }
             return Err("no progress after a change-of-approach request");
         }
-        if !self.replanned && (self.repeats >= 4 || self.stops >= 2) {
+        if !self.replanned && self.repeats >= 4 && self.coverage.repeating() {
+            self.replanned = true;
+            session.set_control_notice(Some("You repeatedly inspected the same unchanged lines. Stop varying ranges or using shell to reread them. Use your latest snapshot to make a concrete change, resolve pending work via team_board, run a targeted check, or identify the precise blocker. The task will pause if repeated reads continue.".into()));
+            tracing::info!(
+                event = "completion_gate",
+                decision = "replan",
+                reason = "repeated_source_coverage"
+            );
+        } else if !self.replanned && (self.repeats >= 4 || self.stops >= 2) {
             self.replanned = true;
             session.set_control_notice(Some("Repeated observations or incomplete reports without progress. Do not repeat the same action. Choose an independent check or a materially different approach; report a concrete blocker only if no authorized action remains.".into()));
             tracing::info!(event = "completion_gate", decision = "replan");
@@ -244,6 +267,50 @@ mod tests {
             );
             assert_eq!(gate.before_model(&mut session).is_err(), i == 7);
         }
+    }
+
+    #[test]
+    fn shifting_ranges_with_interleaved_searches_still_pause() {
+        let (mut gate, mut session) = fixture();
+        for i in 0..=8 {
+            let lines: Vec<_> = (539 + i..=610)
+                .map(|n| json!({"number":n,"text":format!("line {n}")}))
+                .collect();
+            observe(
+                &mut gate,
+                "read",
+                json!({"path":"coding.rs","start_line":539+i}),
+                json!({"lines":lines}),
+            );
+            assert_eq!(gate.before_model(&mut session).is_err(), i == 8);
+            if i < 8 {
+                observe(
+                    &mut gate,
+                    "shell",
+                    json!({"script":format!("sed -n '{i},610p' coding.rs")}),
+                    json!({"exit_code":0,"stdout":{"text":format!("a\nb\nc\nd\ne\nf\ng\n{i}")}}),
+                );
+                gate.before_model(&mut session).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn sliding_windows_can_keep_discovering_one_line_at_a_time() {
+        let (mut gate, mut session) = fixture();
+        for i in 0..100 {
+            let text = (i..i + 90)
+                .map(|n| format!("line {n}\n"))
+                .collect::<String>();
+            observe(
+                &mut gate,
+                "read",
+                json!({"path":"large.rs","start_line":i+1}),
+                json!({"text":text}),
+            );
+            gate.before_model(&mut session).unwrap();
+        }
+        assert!(!gate.replanned);
     }
 
     #[test]

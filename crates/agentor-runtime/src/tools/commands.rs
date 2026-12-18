@@ -152,6 +152,7 @@ impl Processes {
         &mut self,
         call: &ToolCall,
         root: &Path,
+        mailbox: Option<&crate::agents::AgentMailbox>,
         policy: PermissionPolicy,
         permissions: &PermissionRequests,
         cancellation: CancellationToken,
@@ -203,9 +204,18 @@ impl Processes {
         let kind = command.action_kind();
         let scope = self.external_actions.clone();
         let tool_call_id = call.id.clone();
+        let check_root = root.to_owned();
+        let mailbox = mailbox.cloned();
         let begin = move || {
             scope
-                .map(|scope| scope.begin(kind, execution, Some(tool_call_id)))
+                .map(|scope| {
+                    let versions = crate::coordination::integration_versions(
+                        &scope,
+                        &check_root,
+                        mailbox.as_ref(),
+                    );
+                    scope.begin_checked(kind, execution, Some(tool_call_id), versions)
+                })
                 .transpose()
         };
         let prepared = permissions.prepare_command(root.to_owned(), policy, command, execution)?;

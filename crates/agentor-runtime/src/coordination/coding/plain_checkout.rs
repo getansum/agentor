@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use super::{OwnedCheckout, Result, SnapshotPath, WorkspaceRoot};
 
 const PREFIX: &str = "agentor-copy-";
-const MAX_BYTES: usize = 1024 * 1024;
+use crate::snapshot_preview::MANAGED_RECORD_BYTES as MAX_BYTES;
 
 #[derive(PartialEq, Eq, Deserialize, Serialize)]
 pub(super) struct PlainCheckout {

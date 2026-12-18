@@ -67,7 +67,7 @@ impl CapturedStartupSource {
     ) -> Result<Self, GitStartupCheckError> {
         let source = SnapshotPlan::capture(source_root, paths.iter().cloned(), MAX_SNAPSHOT_BYTES)
             .map_err(GitStartupCheckError::SourceCapture)?;
-        let commit = capture_commit(repository, commit, &source)?;
+        let commit = capture_commit(repository, commit, &source, MAX_SNAPSHOT_BYTES)?;
         Ok(Self { commit, source })
     }
 
@@ -222,10 +222,11 @@ fn require_absolute_checkout(checkout: &Path) -> Result<(), GitStartupCheckError
     Ok(())
 }
 
-fn capture_commit(
+pub(crate) fn capture_commit(
     repository: &Repository,
     commit: &CommitOid,
     source: &SnapshotPlan,
+    mut remaining: usize,
 ) -> Result<SnapshotPlan, GitStartupCheckError> {
     let reader =
         repository
@@ -233,7 +234,6 @@ fn capture_commit(
             .map_err(|error| GitStartupCheckError::CommitOpen {
                 diagnostic: commit_diagnostic(error),
             })?;
-    let mut remaining = MAX_SNAPSHOT_BYTES;
     let mut entries = Vec::with_capacity(source.entries().len());
     for SnapshotEntry { path, .. } in source.entries() {
         let git_path = RepositoryPath::new(path.as_str()).map_err(|source| {

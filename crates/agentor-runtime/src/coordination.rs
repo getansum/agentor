@@ -26,6 +26,7 @@ use crate::{
 };
 
 mod coding;
+pub(crate) use coding::{integration_versions, worker_diff};
 
 #[derive(Default)]
 pub(crate) struct CoordinationState {
@@ -76,18 +77,16 @@ impl TrackedTurn {
                     })
                 );
                 if ready && let Some(freeze) = &freeze {
-                    freeze
-                        .save(
-                            attempt
-                                .as_ref()
-                                .ok_or_else(|| {
-                                    Arc::new(RuntimeError::Persistence(
-                                        "missing coding attempt".into(),
-                                    ))
-                                })?
-                                .id(),
-                        )
-                        .map_err(|error| Arc::new(RuntimeError::Persistence(error.to_string())))?;
+                    let attempt_id=attempt.as_ref().ok_or_else(||Arc::new(RuntimeError::Persistence("missing coding attempt".into())))?.id();
+                    if let Err(error)=freeze.save(attempt_id) {
+                        // No publication took place. Leave the checkout available
+                        // for inspection and the assignment eligible for rework.
+                        if let Some(attempt)=attempt {
+                            attempt.finish(ExternalActionStatus::Failed).map_err(|e|Arc::new(RuntimeError::Persistence(e.to_string())))?;
+                        }
+                        tracing::warn!(event="worker_snapshot_failed",attempt_id);
+                        return Err(Arc::new(RuntimeError::Persistence(format!("cannot freeze worker result: {error}; inspect the checkout and use team_rework"))));
+                    }
                 }
                 if let Some(attempt) = attempt {
                     use crate::CommandResult;
@@ -544,7 +543,7 @@ impl Coordination {
                     (session, Some(database)),
                     setup,
                     policy,
-                    true,
+                    Some(workspace.root()),
                 )?;
                 Ok(ManagedAgent {
                     handle,
@@ -865,6 +864,13 @@ impl ModelDelegation {
             if profile.is_some_and(|profile| Some(profile) != settings.profile.as_deref()) {
                 return Err(CoordinationError::ProfileOverride);
             }
+            let prompt = if item.is_some() {
+                format!(
+                    "Initial file scope: {paths:?}. Report any additional files to the coordinator for publication review. Do not commit changes.\n\n{prompt}"
+                )
+            } else {
+                prompt
+            };
             let coding = item
                 .map(|item| {
                     let (scope, _) = journal.ok_or_else(|| {
@@ -917,7 +923,13 @@ impl ModelDelegation {
                     .map_err(RuntimeError::from)?;
                     let journal = worker_journal(journal.map(|(scope, _)| scope), &member, id)?;
                     AgentHandle::open_prepared(
-                        runtime, team, member, journal, setup, policy, is_coding,
+                        runtime,
+                        team,
+                        member,
+                        journal,
+                        setup,
+                        policy,
+                        is_coding.then_some(root),
                     )
                 },
             )?;

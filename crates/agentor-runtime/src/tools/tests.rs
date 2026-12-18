@@ -518,6 +518,26 @@ async fn tool_list_pages_do_not_select_schemas() {
 }
 
 #[tokio::test]
+async fn conditional_read_requires_a_live_identical_page_and_whole_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    fs::write(root.join("file"), "one\ntwo\n").unwrap();
+    let workspace = Workspace::new(root).unwrap();
+    let mut dispatcher = Dispatcher::new(&workspace, policy(PermissionMode::ReadWrite));
+    let mut args = json!({"path":"file","for_edit":true,"end_line":1});
+    let first = invoke(&mut dispatcher, "read", args.clone()).await.unwrap();
+    args["if_unchanged"] = first["snapshot_id"].clone();
+    let same = invoke(&mut dispatcher, "read", args.clone()).await.unwrap();
+    assert_eq!(same["unchanged"], true);
+    assert!(same.get("text").is_none());
+    assert_eq!(same["snapshot_id"], first["snapshot_id"]);
+    fs::write(root.join("file"), "one\nchanged\n").unwrap();
+    let fresh = invoke(&mut dispatcher, "read", args).await.unwrap();
+    assert_eq!(fresh["text"], "one\n");
+    assert_ne!(fresh["snapshot_id"], first["snapshot_id"]);
+}
+
+#[tokio::test]
 async fn patch_checks_all_members_and_write_requires_all_pages() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();

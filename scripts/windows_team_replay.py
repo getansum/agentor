@@ -126,7 +126,7 @@ def coordinator(root):
         added = yield 'team_add', dict(id=item, expected_result=PROMPTS[role], dependencies=['research'])
         assert added['requirement'] == 'implementation', added
         yield 'agent_start', dict(id=role, prompt=PROMPTS[role], item=item,
-                                  paths=[f'{role}.ps1', '.agentor/memory/double-triple-factors.md'])
+                                  paths=[f'{role}.ps1'])
     for role in FACTORS:
         replies[role] = yield from wait_for(role)
         assert (root / f'{role}.ps1').read_text() == source(role, 0)

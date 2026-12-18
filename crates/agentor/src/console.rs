@@ -26,6 +26,7 @@ mod goal;
 mod help;
 mod memory;
 mod mode;
+mod pending_input;
 mod permission_prompt;
 mod question;
 mod recap;
@@ -173,6 +174,7 @@ async fn run_loop(
     });
     let mut instance = session.snapshot().instance_id;
     let mut announce_wait = interactive && status.is_none();
+    let mut redirect = None;
     loop {
         if let Some(status) = &status {
             let mode = match session.permission_policy() {
@@ -190,6 +192,11 @@ async fn run_loop(
             }
         }
         let phase = session.phase();
+        let pending = session.pending_input();
+        input.select_chat(agents.sessions.as_ref().map_or(0, |s| s.current().number));
+        if let Some(status) = &status {
+            pending_input::display(pending, status)?;
+        }
         let detached_question = turns.owns_question(instance, &phase);
         let turn_owner = (
             instance,
@@ -198,8 +205,21 @@ async fn run_loop(
                 .as_ref()
                 .map(|manager| manager.current().number),
         );
-        let command = match phase {
-            SessionPhase::WaitingForAnswer(question) if !detached_question => {
+        let next = if let Some(text) = redirect.take() {
+            Some(text)
+        } else if matches!(phase, SessionPhase::Idle) && !turns.running(instance) {
+            pending.take_next()?.map(|message| message.text)
+        } else {
+            None
+        };
+        let command = match (next, phase) {
+            (Some(message), _) => {
+                if let Some(status) = &status {
+                    status.restore_prompt(&message)?;
+                }
+                SessionCommand::Send(message)
+            }
+            (_, SessionPhase::WaitingForAnswer(question)) if !detached_question => {
                 if let Some(status) = &status {
                     status.activity(TerminalState::WaitingForAnswer, None)?;
                 }
@@ -211,7 +231,7 @@ async fn run_loop(
                     answer,
                 })
             }
-            SessionPhase::AnswerRecorded(_) => SessionCommand::Resume,
+            (_, SessionPhase::AnswerRecorded(_)) => SessionCommand::Resume,
             _ => {
                 if let Some(status) = &status {
                     status.activity(TerminalState::Ready, None)?;
@@ -233,6 +253,15 @@ async fn run_loop(
                     .unwrap_or((command_line, ""));
                 if command == "/turn" {
                     turns.handle(argument, &session, turn_owner, &mut input, &mut output)?;
+                    continue;
+                }
+                if command == "/queue" {
+                    pending_input::manage(
+                        argument,
+                        pending,
+                        &mut input,
+                        &mut TerminalRenderer::new(&mut output),
+                    )?;
                     continue;
                 }
                 if matches!(
@@ -442,6 +471,10 @@ async fn run_loop(
                 } else {
                     line.trim_end_matches(['\r', '\n'])
                 };
+                if interactive && turns.running(instance) {
+                    pending.push(agentor_runtime::InputKind::Steer, message.to_owned())?;
+                    continue;
+                }
                 SessionCommand::Send(message.to_owned())
             }
         };
@@ -469,11 +502,28 @@ async fn run_loop(
                     turns.detach(&session, turn_owner, receipt, &mut renderer)?;
                     continue;
                 }
+                foreground_turn::Outcome::Redirect(text) => {
+                    redirect = Some(text);
+                    if let Some(status) = &status {
+                        status.finish_markdown()?;
+                    }
+                    continue;
+                }
             };
         if let Some(status) = &status {
             status.finish_markdown()?;
         }
         announce_wait = interactive && status.is_none();
+        if !matches!(
+            outcome,
+            Ok(CommandResult::Completed {
+                finish_reason: FinishReason::Stop,
+                ..
+            } | CommandResult::WaitingForAnswer(_))
+        ) && !pending.snapshot().1.is_empty()
+        {
+            pending.pause(true);
+        }
         match outcome {
             Ok(CommandResult::Completed { finish_reason, .. }) => {
                 if finish_reason != FinishReason::Stop {

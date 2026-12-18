@@ -2,6 +2,8 @@
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Progress<'a> {
+    /// User guidance admitted at a complete tool boundary.
+    Steering(&'a str),
     TextDelta(&'a str),
     ModelStepEnded,
     ToolStarted {

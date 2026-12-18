@@ -264,7 +264,7 @@ fn retain_mission(out: &mut Vec<Message>, messages: &[Message]) {
     let mut questions = Vec::new();
     for message in messages {
         match message {
-            Message::User { .. } => out.push(message.clone()),
+            Message::User { .. } | Message::Steering { .. } => out.push(message.clone()),
             Message::Assistant(a) => {
                 questions = a
                     .tool_calls

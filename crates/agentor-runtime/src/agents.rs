@@ -164,11 +164,11 @@ impl AgentHandle {
         journal: (SessionId, Option<std::path::PathBuf>),
         setup: crate::Setup,
         policy: crate::PermissionPolicy,
-        coding: bool,
+        coding_project: Option<&std::path::Path>,
     ) -> Result<Self, AgentError> {
         let dispatcher = Dispatcher::new(&setup.workspace, policy).with_editing(setup.editing);
-        let dispatcher = if coding {
-            dispatcher.for_coding_worker()
+        let dispatcher = if let Some(project) = coding_project {
+            dispatcher.for_coding_worker(project)
         } else {
             dispatcher
         };

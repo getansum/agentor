@@ -26,7 +26,22 @@ pub(super) async fn invoke(
                 json!({"id":id.0,"status":"started","work":delegation.coordination()?.worker_work(&id)}),
             )
         }
-        Request::Publish(id) => {
+        Request::Diff { id, path, offset } => {
+            let (scope, _) = journal.ok_or("review requires a saved conversation")?;
+            crate::coordination::worker_diff(
+                &AgentInstanceId(id),
+                workspace,
+                policy,
+                scope,
+                &path,
+                offset,
+            )
+        }
+        Request::Publish {
+            id,
+            additional_paths,
+            resolutions,
+        } => {
             let owner = delegation.coordination()?;
             let id = AgentInstanceId(id);
             let (scope, _) = journal.ok_or("publication requires a saved conversation")?;
@@ -38,7 +53,14 @@ pub(super) async fn invoke(
                 Err(error) => return Err(error.into()),
             }
             use agentor_core::{PermissionAction, PermissionDecision};
-            let transfer = owner.prepare_worker_publication(&id, workspace, policy, scope)?;
+            let transfer = owner.prepare_worker_publication(
+                &id,
+                workspace,
+                policy,
+                scope,
+                additional_paths,
+                resolutions,
+            )?;
             for path in transfer.deletions() {
                 match policy.evaluate(PermissionAction::DeleteProject) {
                     PermissionDecision::Allow => (),
@@ -61,11 +83,20 @@ pub(super) async fn invoke(
             }
             owner.publish_worker(&id, workspace, policy, cancellation, scope, transfer)
         }
-        Request::Accept(id) => {
+        Request::Accept {
+            id,
+            additional_paths,
+            reviewed_revision,
+        } => {
             let (scope, _) = journal.ok_or("acceptance requires a saved conversation")?;
-            delegation
-                .coordination()?
-                .accept_worker(&AgentInstanceId(id), policy, scope, workspace)
+            delegation.coordination()?.accept_worker(
+                &AgentInstanceId(id),
+                policy,
+                scope,
+                workspace,
+                reviewed_revision.as_deref(),
+                additional_paths,
+            )
         }
         Request::Cleanup(id) => {
             let (scope, _) = journal.ok_or("cleanup requires a saved conversation")?;
@@ -140,9 +171,11 @@ pub(super) async fn invoke(
             };
             let mut result = result_output(&id.0, output, journal)?;
             let owner = delegation.coordination()?;
-            result["work"] = json!(owner.worker_work(&id).or_else(|| {
-                journal.and_then(|(scope, _)| owner.saved_worker(&id, workspace, scope, policy))
-            }));
+            result["work"] = json!(
+                journal
+                    .and_then(|(scope, _)| owner.saved_worker(&id, workspace, scope, policy))
+                    .or_else(|| owner.worker_work(&id))
+            );
             Ok(result)
         }
         Request::Wait(ids) => {
@@ -163,7 +196,12 @@ pub(super) async fn invoke(
             let id = status.member.instance_id.0;
             let mut result =
                 result_output(&id, Some(status_output(&id, status.snapshot)), journal)?;
-            result["work"] = json!(coordination.worker_work(&AgentInstanceId(id)));
+            let id = AgentInstanceId(id);
+            result["work"] = json!(
+                journal
+                    .and_then(|(scope, _)| coordination.saved_worker(&id, workspace, scope, policy))
+                    .or_else(|| coordination.worker_work(&id))
+            );
             Ok(result)
         }
     }

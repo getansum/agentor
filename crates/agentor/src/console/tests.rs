@@ -24,6 +24,109 @@ use crate::{journal::Journal, tools};
 pub(super) struct NoModel;
 
 #[tokio::test]
+async fn busy_input_steers_after_tools_then_runs_independent_work() {
+    use agentor_tui::TurnAction;
+    struct Provider {
+        ready: Arc<tokio::sync::Notify>,
+        step: AtomicUsize,
+    }
+    impl ModelProvider for Provider {
+        fn stream(&self, request: ModelRequest, _: CancellationToken) -> ModelStream {
+            let step = self.step.fetch_add(1, Ordering::Relaxed);
+            let ready = self.ready.clone();
+            Box::pin(stream::once(async move {
+                let mut calls = Vec::new();
+                match step {
+                    0 => {
+                        ready.notified().await;
+                        calls.push(ToolCall {
+                            id: "read".into(),
+                            name: "read".into(),
+                            arguments: serde_json::from_value(json!({"path":"missing.txt"}))
+                                .unwrap(),
+                        });
+                    }
+                    1 => assert!(
+                        matches!(request.messages.as_slice(), [Message::User {content}, Message::Assistant(_), Message::Tool(_), Message::Steering {content: a}, Message::Steering {content: b}] if content == "start" && a == "first" && b == "second")
+                    ),
+                    2 => assert!(
+                        matches!(request.messages.last(), Some(Message::User{content}) if content == "later")
+                    ),
+                    _ => panic!("duplicate request"),
+                }
+                Ok(ModelEvent::Completed(ModelResponse {
+                    message: AssistantMessage {
+                        content: calls.is_empty().then(|| "done".into()),
+                        tool_calls: calls,
+                    },
+                    finish_reason: if step == 0 {
+                        FinishReason::ToolCalls
+                    } else {
+                        FinishReason::Stop
+                    },
+                    usage: None,
+                }))
+            }))
+        }
+    }
+    struct Keys(Arc<Provider>, usize, bool);
+    impl PromptInput for Keys {
+        fn is_interactive(&self) -> bool {
+            true
+        }
+        fn read_prompt(&mut self, _: &mut impl Write, _: &str, _: bool) -> io::Result<PromptLine> {
+            if std::mem::replace(&mut self.2, true) {
+                Ok(PromptLine::Eof)
+            } else {
+                Ok(PromptLine::Submitted("start\n".into()))
+            }
+        }
+        fn poll_turn_action(&mut self) -> io::Result<Option<TurnAction>> {
+            if self.0.step.load(Ordering::Relaxed) != 1 {
+                return Ok(None);
+            }
+            self.1 += 1;
+            Ok(match self.1 {
+                1 => Some(TurnAction::Queue("later".into())),
+                2 => Some(TurnAction::Submit("first".into())),
+                3 => Some(TurnAction::Submit("second".into())),
+                _ => {
+                    self.0.ready.notify_one();
+                    None
+                }
+            })
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = Workspace::new(dir.path()).unwrap();
+    let provider = Arc::new(Provider {
+        ready: Arc::default(),
+        step: AtomicUsize::new(0),
+    });
+    let session = handle_fixture(
+        Session::new("fixture".into(), String::new(), vec![]),
+        provider.clone(),
+        &workspace,
+    );
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        run_session(
+            session.clone(),
+            &workspace,
+            "fixture",
+            Keys(provider.clone(), 0, false),
+            io::sink(),
+            None,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(provider.step.load(Ordering::Relaxed), 3);
+    assert!(session.pending_input().snapshot().1.is_empty());
+}
+
+#[tokio::test]
 async fn interactive_restart_shows_recent_dialogue_and_last_edit_without_replaying_it() {
     struct Terminal;
     impl PromptInput for Terminal {

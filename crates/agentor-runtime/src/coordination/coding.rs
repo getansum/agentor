@@ -15,13 +15,15 @@ use super::{AgentInstanceId, Coordination, ExternalActions};
 use crate::{
     CancellationToken, PermissionMode, PermissionPolicy, SnapshotPath, WorkspaceRoot,
     WorkspaceTrust,
-    git_startup_apply::prepare_worktree,
     isolated::IsolatedWorkItemRun,
     snapshot_preview::{FrozenSnapshot, SnapshotBaseline},
     team::{Team, WorkItemId, WorkRequirement},
 };
 
+mod changes;
+mod integration;
 mod plain_checkout;
+pub(crate) use integration::integration_versions;
 use plain_checkout::PlainCheckout;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -72,24 +74,25 @@ impl CodingWork {
             .into_iter()
             .map(SnapshotPath::new)
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        if selected.is_empty() || selected.len() > 64 {
-            return Err("select 1–64 project files".into());
+        if selected.is_empty() {
+            return Err("select at least one project file".into());
         }
         for path in &selected {
             workspace.check_snapshot_path(path)?;
         }
-        let owned = match Repository::discover(root.as_path())? {
+        let (owned, initial) = match Repository::discover(root.as_path())? {
             Some(repository) => prepare_git_checkout(&root, workspace, &repository, &selected)?,
-            None => PlainCheckout::prepare(&root, &selected)?,
+            None => (PlainCheckout::prepare(&root, &selected)?, selected.clone()),
         };
         save_record(&ownership, &owned)?;
         let checkout = owned.checkout;
-        let baseline = SnapshotBaseline::capture(&checkout, &selected)
+        let baseline = SnapshotBaseline::managed(&checkout, &initial)
             .map_err(|error| format!("worktree retained at {}: {error}", checkout.display()))?;
         let (session, _) = dispatch.worker_journal(&id.0)?;
         save_record(
             &record_path(&root, dispatch, id, "baseline")?,
             &SavedBaseline {
+                selected: selected.iter().map(|p| p.as_str().to_owned()).collect(),
                 item: item.clone(),
                 goal: dispatch.goal_reference(),
                 session: session.as_str().to_owned(),
@@ -193,6 +196,8 @@ impl CodingWork {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SavedBaseline {
+    #[serde(default)]
+    selected: Vec<String>,
     item: WorkItemId,
     goal: Option<(agentor_core::GoalId, agentor_core::GoalRevision)>,
     session: String,
@@ -204,7 +209,7 @@ fn prepare_git_checkout(
     workspace: &Workspace,
     repository: &Repository,
     selected: &[SnapshotPath],
-) -> Result<OwnedCheckout> {
+) -> Result<(OwnedCheckout, Vec<SnapshotPath>)> {
     if WorkspaceRoot::new(repository.root())? != *root {
         return Err("coding delegation needs the Git worktree root as its workspace".into());
     }
@@ -218,50 +223,48 @@ fn prepare_git_checkout(
         })
         .ok_or("coding delegation requires a Git commit")?
         .parse()?;
-    let mut startup = selected.to_vec();
+    let mut startup = selected
+        .iter()
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>();
     for entry in repository.status()?.entries() {
         let path = entry.path();
         if path.starts_with(".agentor/local") {
             continue;
         }
-        let path = SnapshotPath::new(path)?;
-        if !startup.contains(&path) {
-            startup.push(path);
-        }
+        startup.insert(SnapshotPath::new(path)?);
         if let agentor_git::StatusEntry::RenamedOrCopied { original_path, .. } = entry {
-            let path = SnapshotPath::new(original_path)?;
-            if !startup.contains(&path) {
-                startup.push(path);
-            }
+            startup.insert(SnapshotPath::new(original_path)?);
         }
         if matches!(entry, agentor_git::StatusEntry::Unmerged { .. }) {
             return Err("resolve Git index conflicts before delegating writes".into());
         }
     }
-    if startup.len() > 128 {
-        return Err("too many dirty paths for a bounded worktree snapshot".into());
-    }
+    let startup = Vec::from_iter(startup);
     for path in &startup {
-        workspace.check_snapshot_path(path)?;
+        workspace.check_snapshot_source(path)?;
     }
     let parent = tempfile::Builder::new()
         .prefix("agentor-work-")
         .tempdir_in(root.as_path().parent().ok_or("workspace has no parent")?)?;
     let destination = parent.keep().join("checkout");
-    let (checkout, _) = prepare_worktree(repository, &commit, &destination, &startup)?;
+    let checkout = changes::seed(repository, &commit, &destination, &startup)?;
     let checkout = repository.check_detached_worktree(&commit, &checkout)?;
     let git_dir = Repository::discover(&checkout)?
         .ok_or("missing worker repository")?
         .git_dir()
         .to_owned();
-    Ok(OwnedCheckout {
-        checkout,
-        git: Some(GitCheckout {
-            git_dir,
-            commit: commit.as_str().into(),
-        }),
-        plain: None,
-    })
+    Ok((
+        OwnedCheckout {
+            checkout,
+            git: Some(GitCheckout {
+                git_dir,
+                commit: commit.as_str().into(),
+            }),
+            plain: None,
+        },
+        startup,
+    ))
 }
 
 impl CodingWork {
@@ -312,6 +315,21 @@ fn authorize(policy: PermissionPolicy) -> Result<()> {
         return Err("coding delegation requires write access. Ask the user to review /mode read-write before retrying, or use read-only research.".into());
     }
     Ok(())
+}
+
+pub(crate) fn worker_diff(
+    id: &AgentInstanceId,
+    workspace: &Workspace,
+    policy: PermissionPolicy,
+    scope: &ExternalActions,
+    path: &str,
+    offset: usize,
+) -> Result<Value> {
+    authorize(policy)?;
+    let root = WorkspaceRoot::new(workspace.root())?;
+    SavedWork::load(&root, scope, id)?
+        .snapshot
+        .review_page(workspace, path, offset)
 }
 
 impl Coordination {
@@ -437,6 +455,14 @@ impl Coordination {
             .and_then(|a| a.publication.as_ref())
             .map(|p| p.change_set.as_str());
         let mut details = work.details(change_set);
+        if let Ok(team) = self.team().shared_team()
+            && let Ok(item) = team.work_item(&work.item)
+        {
+            let accepted = item.status == crate::team::WorkStatus::Completed(id.clone());
+            details["accepted"] = json!(accepted);
+            details["manual_integration"] =
+                json!(accepted && item.artifacts.iter().any(|s| s.starts_with("manual:")));
+        }
         details["publication_status"] = json!(action.map(|a| &a.status));
         if let Some(action) = action.filter(|a| {
             matches!(
@@ -474,12 +500,22 @@ impl Coordination {
         workspace: &Workspace,
         policy: PermissionPolicy,
         scope: &ExternalActions,
+        additional: Vec<String>,
+        resolutions: Vec<agentor_tools::builtin::delegation::Resolution>,
     ) -> Result<crate::snapshot_preview::PreparedSnapshotTransfer> {
         authorize(policy)?;
         let root = WorkspaceRoot::new(workspace.root())?;
         let work = SavedWork::load(&root, scope, id)?;
         work.ensure_submitted(self.team().shared_team()?.as_ref(), id)?;
-        work.snapshot.prepare(workspace)
+        work.check_scope(additional)?;
+        if work.snapshot.paths().next().is_none() {
+            return Err("no changes to publish; use team_rework and assign a fresh worker".into());
+        }
+        let plan = work.snapshot.prepare(workspace, resolutions)?;
+        if plan.paths().len() == 0 {
+            return Err("all changes already present; check integration and use agent_accept for reviewed manual integration".into());
+        }
+        Ok(plan)
     }
 
     pub(crate) fn publish_worker(
@@ -542,6 +578,8 @@ impl Coordination {
         policy: PermissionPolicy,
         scope: &ExternalActions,
         workspace: &Workspace,
+        reviewed_revision: Option<&str>,
+        additional: Vec<String>,
     ) -> Result<Value> {
         authorize(policy)?;
         let root = WorkspaceRoot::new(workspace.root())?;
@@ -551,11 +589,6 @@ impl Coordination {
             || goal.is_some_and(|goal| goal.status != agentor_core::GoalStatus::Active)
         {
             return Err("coordinator goal changed".into());
-        }
-        if work.snapshot.prepare(workspace)?.paths().len() != 0 {
-            return Err(
-                "published changes are no longer present in the coordinator workspace".into(),
-            );
         }
         let actions = scope.actions()?;
         let publication = actions.iter().rev().find(|action| {
@@ -567,14 +600,18 @@ impl Coordination {
                     .is_some_and(|p| p.work_item == work.item.0)
                 && action.status == crate::journal::ExternalActionStatus::Completed
         });
-        let publication =
-            publication.ok_or("acceptance requires a recorded nonempty publication")?;
-        let after = publication.id;
-        let change_set = &publication
-            .publication
-            .as_ref()
-            .ok_or("missing publication metadata")?
-            .change_set;
+        let after = publication.map_or(work.attempt, |p| p.id);
+        let change_set = publication
+            .and_then(|p| p.publication.as_ref())
+            .map(|p| p.change_set.as_str());
+        let _manual_lock = if change_set.is_none() {
+            work.check_scope(additional)?;
+            Some(IsolatedWorkItemRun::lock_unpublished(
+                &root, scope, &work.item,
+            )?)
+        } else {
+            None
+        };
         let last_check = actions.iter().rev().find(|action| {
             action.id > after
                 && action.goal == scope.goal_reference()
@@ -594,17 +631,52 @@ impl Coordination {
             )
         }) {
             return Err(
-                "run a successful integration check in the coordinator after publication".into(),
+                "run a successful integration check in the coordinator after integration".into(),
             );
         }
+        let current = integration::revision(&root, &work)?;
+        let checked = last_check
+            .and_then(|check| check.checked_publications.get(&work.attempt.to_string()))
+            .ok_or("run a fresh integration check after publication; missing file versions")?;
+        if checked != &current {
+            return Err(
+                "published files changed since the integration check; rerun it before acceptance"
+                    .into(),
+            );
+        }
+        let review = work.snapshot.review_paths(workspace)?;
         let team = self.team().shared_team()?;
+        if let Some(change_set) = change_set {
+            integration::validate_publication(&root, change_set)?;
+        } else {
+            if !review.is_empty() || work.snapshot.prepare(workspace, vec![])?.paths().len() != 0 {
+                return Err("manual integration must already contain all changes; use agent_diff and agent_publish or team_rework".into());
+            }
+            if reviewed_revision != Some(current.as_str()) {
+                return Err(format!("No publication. Inspect all manually integrated changes using agent_diff and confirm reviewed_revision={current}").into());
+            }
+        }
+        if !review.is_empty() && reviewed_revision != Some(current.as_str()) {
+            tracing::info!(event = "integration_review_required", files = review.len());
+            return Err(format!("Published lines changed during integration in {review:?}. Inspect the merged files and confirm the worker result is preserved with reviewed_revision={current}. Never reapply the old snapshot.").into());
+        }
+        if integration::revision(&root, &work)? != current {
+            return Err("integration changed during review; recheck".into());
+        }
         work.ensure_submitted(&team, id)?;
-        team.accept_publication(team.coordinator(), &work.item, id, change_set.clone())?;
-        Ok(work.details(Some(change_set)))
+        let evidence = change_set.map_or_else(
+            || format!("manual:{}:{current}", work.attempt),
+            str::to_owned,
+        );
+        team.accept_publication(team.coordinator(), &work.item, id, evidence)?;
+        let mut details = work.details(change_set);
+        details["accepted"] = json!(true);
+        details["manual_integration"] = json!(change_set.is_none());
+        Ok(details)
     }
 }
 
-const MAX_SAVED_BYTES: u64 = 9 * 1024 * 1024;
+const MAX_SAVED_BYTES: u64 = crate::snapshot_preview::MANAGED_RECORD_BYTES as u64;
 
 pub(super) struct FreezeResult {
     team: Arc<Team>,
@@ -618,6 +690,8 @@ pub(super) struct FreezeResult {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SavedWork {
+    #[serde(default)]
+    additional: Vec<String>,
     version: u8,
     attempt: i64,
     item: WorkItemId,
@@ -647,13 +721,40 @@ impl FreezeResult {
 
     pub(super) fn save(&self, attempt: i64) -> Result<()> {
         let path = record_path(&self.root, &self.dispatch, &self.id, "result")?;
+        let saved: SavedBaseline = load_record(&record_path(
+            &self.root,
+            &self.dispatch,
+            &self.id,
+            "baseline",
+        )?)?;
+        let owned: OwnedCheckout = load_record(&record_path(
+            &self.root,
+            &self.dispatch,
+            &self.id,
+            "checkout",
+        )?)?;
+        if owned.checkout != self.checkout {
+            return Err("worker checkout changed".into());
+        }
+        let snapshot = changes::freeze(&self.root, &owned, &self.baseline)?;
+        let additional = snapshot
+            .paths()
+            .filter(|path| !saved.selected.iter().any(|p| p == path))
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        tracing::info!(
+            event = "worker_change_scope",
+            changed = snapshot.paths().count(),
+            additional = additional.len()
+        );
         let data = SavedWork {
             version: 1,
             attempt,
             item: self.item.clone(),
             checkout: self.checkout.clone(),
             goal: self.dispatch.goal_reference(),
-            snapshot: self.baseline.freeze()?,
+            snapshot,
+            additional,
         };
         save_record(&path, &data)
     }
@@ -676,6 +777,20 @@ fn save_record(path: &Path, data: &impl serde::Serialize) -> Result<()> {
 }
 
 impl SavedWork {
+    fn check_scope(&self, mut additional: Vec<String>) -> Result<()> {
+        additional.sort();
+        let mut expected = self.additional.clone();
+        expected.sort();
+        if additional != expected {
+            tracing::info!(event = "publication_scope_review", count = expected.len());
+            return Err(format!(
+                "Review worker scope. Retry with additional_paths={} or use team_rework",
+                serde_json::to_string(&expected)?
+            )
+            .into());
+        }
+        Ok(())
+    }
     // A crash or upgrade may leave the completed journal entry ahead of the
     // board. Only a result verified by load() can finish this transition.
     fn ensure_submitted(&self, team: &Team, id: &AgentInstanceId) -> Result<()> {
@@ -709,7 +824,7 @@ impl SavedWork {
     }
 
     fn details(&self, change_set: Option<&str>) -> Value {
-        json!({"item":self.item.0,"checkout":self.checkout,"ready":true,"published":change_set.is_some(),"change_set":change_set})
+        json!({"item":self.item.0,"checkout":self.checkout,"ready":true,"published":change_set.is_some(),"change_set":change_set,"changed_paths":self.snapshot.paths().collect::<Vec<_>>(),"additional_paths":self.additional})
     }
 }
 

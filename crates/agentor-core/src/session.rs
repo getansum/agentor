@@ -54,6 +54,7 @@ pub struct Session {
     scoped_instructions: Option<Box<ScopedInstructions>>,
     control_notice: Option<String>,
     unread_messages: usize,
+    pending_work: (usize, usize),
 }
 
 #[derive(Debug, Error)]
@@ -129,6 +130,7 @@ impl Session {
             scoped_instructions: None,
             control_notice: None,
             unread_messages: 0,
+            pending_work: (0, 0),
         }
     }
 
@@ -255,7 +257,10 @@ impl Session {
     /// A newly admitted prompt is safe to journal before any provider I/O.
     pub fn history_for_save(&self) -> Result<&[Message], SessionError> {
         if self.abort_boundary.is_some()
-            && matches!(self.request.messages.last(), Some(Message::User { .. }))
+            && matches!(
+                self.request.messages.last(),
+                Some(Message::User { .. } | Message::Steering { .. })
+            )
         {
             return Ok(&self.request.messages);
         }
@@ -271,6 +276,20 @@ impl Session {
         self.control_notice = None;
         self.selected_tools.clear();
         self.request.messages.push(Message::User { content });
+        Ok(())
+    }
+
+    /// Append user guidance only between complete tool batches. Like a completed
+    /// batch, admitted guidance survives interruption of the next model step.
+    pub fn steer(&mut self, content: String) -> Result<(), SessionError> {
+        if self.abort_boundary.is_none() {
+            return Err(SessionError::NoTurn);
+        }
+        if !self.pending.is_empty() {
+            return Err(SessionError::PendingTools);
+        }
+        self.request.messages.push(Message::Steering { content });
+        self.abort_boundary = Some(self.request.messages.len());
         Ok(())
     }
 
@@ -290,7 +309,7 @@ impl Session {
                     .next()
                     .filter(|call| call.id == result.tool_call_id)
                     .map(|call| (call.name.as_str(), result.content.as_str())),
-                Message::User { .. } | Message::System { .. } => {
+                Message::User { .. } | Message::Steering { .. } | Message::System { .. } => {
                     calls = [].iter();
                     None
                 }
@@ -304,7 +323,7 @@ impl Session {
             .iter()
             .rev()
             .find_map(|message| match message {
-                Message::User { content } => Some(content.as_str()),
+                Message::User { content } | Message::Steering { content } => Some(content.as_str()),
                 _ => None,
             })
     }
@@ -317,6 +336,11 @@ impl Session {
     /// Fresh request-only metadata. Message bodies remain untrusted tool results.
     pub fn set_unread_messages(&mut self, count: usize) {
         self.unread_messages = count;
+    }
+
+    /// Coordinator-only board counts. Never interpolate worker-authored text here.
+    pub fn set_pending_work(&mut self, open: usize, submitted: usize) {
+        self.pending_work = (open, submitted);
     }
 
     /// Reopen a consistent model-stop boundary of the same live turn. This does
@@ -419,6 +443,12 @@ impl Session {
                 )
             };
             let mut full = Cow::Borrowed(&self.request);
+            if self.request.messages[last_turn_start(&self.request.messages)..]
+                .iter()
+                .any(|m| matches!(m, Message::Steering { .. }))
+            {
+                full.to_mut().instructions.get_or_insert_with(String::new).push_str("\n\nThe user sent guidance during this task. Apply the latest guidance, preserve compatible requirements and completed work, and briefly explain significant changes of direction. Answer questions and continue unless asked to stop.");
+            }
             if let Some(source) = &self.scoped_instructions {
                 let current = &self.request.messages[last_turn_start(&self.request.messages)..];
                 let scoped = source(current).map_err(SessionError::ScopedInstructions)?;
@@ -429,6 +459,10 @@ impl Session {
                     }
                     instructions.push_str(&scoped);
                 }
+            }
+            if self.pending_work != (0, 0) {
+                let (open, submitted) = self.pending_work;
+                full.to_mut().instructions.get_or_insert_with(String::new).push_str(&format!("\n\nTeam board: {open} open, {submitted} submitted. Inspect team_board when resolving these items; publish, check and accept or return unpublished work via team_rework. Use fresh worker IDs for reassignment."));
             }
             if self.unread_messages > 0 {
                 let instructions = full.to_mut().instructions.get_or_insert_with(String::new);

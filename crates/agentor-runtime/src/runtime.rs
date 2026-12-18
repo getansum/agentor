@@ -386,6 +386,11 @@ impl SessionLocalCommand {
 }
 
 impl SessionHandle {
+    /// Editable user input is independent of the lock held by a running turn.
+    pub fn pending_input(&self) -> &crate::PendingInput {
+        &self.inner.view.input
+    }
+
     /// Coordinates agents with this session as the owner of their operation records.
     pub fn coordination(&self) -> crate::coordination::Coordination {
         self.runtime()
@@ -1519,6 +1524,7 @@ impl LiveSession {
             }
         }
         self.execution.set_external_actions(actions);
+        self.execution.input = view.input.clone();
         self.execution.set_context_observer(view.context.clone());
         let goal_view = view.clone();
         self.execution
@@ -1620,6 +1626,7 @@ impl LiveSession {
 
 #[derive(Clone)]
 struct View {
+    input: crate::PendingInput,
     command_id: Option<CommandId>,
     snapshot: watch::Sender<SessionSnapshot>,
     events: broadcast::Sender<SessionEvent>,
@@ -1639,6 +1646,7 @@ impl View {
             goal: watch::channel(goal).0,
             process_labels: Arc::default(),
             command_id: None,
+            input: crate::PendingInput::default(),
         }
     }
 
@@ -1736,7 +1744,9 @@ fn dialogue(messages: &[Message]) -> Vec<DialogueMessage> {
     messages
         .iter()
         .filter_map(|message| match message {
-            Message::User { content } => Some(DialogueMessage::User(content.clone())),
+            Message::User { content } | Message::Steering { content } => {
+                Some(DialogueMessage::User(content.clone()))
+            }
             Message::Assistant(message) => message
                 .content
                 .as_ref()

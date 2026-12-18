@@ -400,6 +400,10 @@ impl Workspace {
 }
 
 impl EditFile {
+    pub(crate) fn same_version(&self, other: &Self) -> bool {
+        self.root == other.root && self.path == other.path && self.digest == other.digest
+    }
+
     /// Loads the base only when conflict resolution needs an in-memory snapshot.
     pub fn load_for_merge(&mut self, max_bytes: usize) -> io::Result<FileSnapshot> {
         let bytes = self.bytes.metadata()?.len();

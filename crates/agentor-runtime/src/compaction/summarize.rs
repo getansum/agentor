@@ -135,7 +135,9 @@ fn encode_history(
                 group
                     .iter()
                     .filter_map(|message| match message {
-                        Message::User { content } => Some(serde_json::json!({"user":content})),
+                        Message::User { content } | Message::Steering { content } => {
+                            Some(serde_json::json!({"user":content}))
+                        }
                         Message::Assistant(a) => {
                             questions = &a.tool_calls;
                             let calls: Vec<_> = a

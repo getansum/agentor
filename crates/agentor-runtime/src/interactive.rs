@@ -360,6 +360,9 @@ impl InteractiveSessions {
             model: model.clone(),
         });
         let view = runtime.open_prepared(setup, None, policy, services, true, delegation)?;
+        view.session
+            .pending_input()
+            .restore(&self.catalog.database, entry.id.clone())?;
         let mut commit = || -> Result<()> {
             let c = &mut self.catalog;
             let settings = choices.encode(c.mode_key.as_ref(), entry.id.as_str())?;

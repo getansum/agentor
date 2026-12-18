@@ -68,7 +68,7 @@ pub fn read_only_policy() -> PermissionPolicy {
 /// Per-turn dispatcher. Snapshot IDs are valid only in this instance.
 pub struct Dispatcher {
     local_only: bool,
-    coding_worker: bool,
+    coding_project: Option<std::path::PathBuf>,
     workspace: Workspace,
     symbols: WorkspaceSymbols,
     policy: PermissionPolicy,
@@ -98,6 +98,30 @@ impl Dispatcher {
 
     pub(crate) fn unread(&self) -> Result<usize, agentor_agents::TeamError> {
         self.mailbox.as_ref().map_or(Ok(0), AgentMailbox::unread)
+    }
+
+    pub(crate) fn pending_work(
+        &self,
+        session: &Session,
+    ) -> Result<(usize, usize), agentor_agents::TeamError> {
+        use agentor_agents::WorkStatus;
+        let mut counts = (0, 0);
+        if !self.local_only
+            && let Some(mailbox) = &self.mailbox
+        {
+            let current = session.goal().map(|goal| (goal.id().0, goal.revision().0));
+            for item in mailbox.work_items()? {
+                if item.goal.map(|g| (g.id, g.revision)) != current {
+                    continue;
+                }
+                match item.status {
+                    WorkStatus::Open => counts.0 += 1,
+                    WorkStatus::Submitted(_) => counts.1 += 1,
+                    _ => (),
+                }
+            }
+        }
+        Ok(counts)
     }
 
     pub(crate) fn settle_mail(&self, session: &Session) -> Result<(), crate::RuntimeError> {
@@ -187,7 +211,7 @@ impl Dispatcher {
     ) -> Self {
         Self {
             local_only: false,
-            coding_worker: false,
+            coding_project: None,
             workspace: workspace.clone(),
             symbols,
             policy,
@@ -215,14 +239,14 @@ impl Dispatcher {
 
     pub(crate) fn local_only(mut self) -> Self {
         self.local_only = true;
-        if !self.coding_worker {
+        if self.coding_project.is_none() {
             self.policy = self.policy.with_mode(PermissionMode::ReadOnly);
         }
         self
     }
 
-    pub(crate) fn for_coding_worker(mut self) -> Self {
-        self.coding_worker = true;
+    pub(crate) fn for_coding_worker(mut self, project: &std::path::Path) -> Self {
+        self.coding_project = Some(project.to_owned());
         self
     }
 
@@ -234,7 +258,7 @@ impl Dispatcher {
     pub(crate) fn report_workspace(&self) -> Option<&Workspace> {
         (self.local_only
             && self.mailbox.is_some()
-            && !self.coding_worker
+            && self.coding_project.is_none()
             && self.policy.mode() == PermissionMode::ReadOnly)
             .then_some(&self.workspace)
     }
@@ -253,10 +277,15 @@ impl Dispatcher {
                 ..self.extensions()
             },
         )?;
-        // Anonymous workers get shared notes from their own workspace only.
+        // Isolated workers read shared Markdown from the dispatching project.
+        // A limited copy need not contain those files. Never attach private SQLite.
         // Named workers and interactive coordinators already have scoped recall.
         if self.local_only && self.memory.is_none() {
-            crate::project_memory::attach(session, self.workspace.root().to_owned(), None);
+            let project = self
+                .coding_project
+                .as_deref()
+                .unwrap_or(self.workspace.root());
+            crate::project_memory::attach(session, project.to_owned(), None);
         }
         self.mailbox = Some(mailbox);
         Ok(())
@@ -755,7 +784,7 @@ impl Dispatcher {
         if let Some(permissions) = &self.permissions
             && matches!(call.name.as_str(), "exec" | "shell")
         {
-            if self.coding_worker
+            if self.coding_project.is_some()
                 && ["background", "pty"]
                     .iter()
                     .any(|key| call.arguments.get(*key).and_then(Value::as_bool) == Some(true))
@@ -768,6 +797,7 @@ impl Dispatcher {
             let data = Box::pin(self.processes.invoke(
                 call,
                 self.workspace.root(),
+                self.mailbox.as_ref().filter(|_| !self.local_only),
                 self.policy,
                 permissions,
                 self.cancellation.clone(),
@@ -775,7 +805,7 @@ impl Dispatcher {
             .await?;
             return Ok(Dispatched::Output(ToolOutput::Data(data)));
         }
-        if self.coding_worker
+        if self.coding_project.is_some()
             && matches!(
                 call.name.as_str(),
                 "team_claim" | "team_finish" | "team_submit"
@@ -919,8 +949,8 @@ pub(crate) fn result_effect(call: &ToolCall) -> ResultEffect {
         }
         name if git::handles(name) => Preserves,
         "file_history" | "symbols" | "project_map" | "semantic_search" | "memory_search"
-        | "agent_status" | "agent_wait" | "team_board" | "team_members" | "process_status"
-        | "process_output" | "process_wait" | "mcp_servers" => Preserves,
+        | "agent_status" | "agent_wait" | "agent_diff" | "team_board" | "team_members"
+        | "process_status" | "process_output" | "process_wait" | "mcp_servers" => Preserves,
         _ => MayChange,
     }
 }

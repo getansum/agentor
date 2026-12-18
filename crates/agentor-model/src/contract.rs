@@ -8,8 +8,16 @@ use tokio_util::sync::CancellationToken;
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "role", rename_all = "snake_case")]
 pub enum Message {
-    System { content: String },
-    User { content: String },
+    System {
+        content: String,
+    },
+    User {
+        content: String,
+    },
+    /// New user input within a turn, not a new history group.
+    Steering {
+        content: String,
+    },
     Assistant(AssistantMessage),
     Tool(ToolResult),
 }

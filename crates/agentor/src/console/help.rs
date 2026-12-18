@@ -20,6 +20,8 @@ Agent
 Activity
   /agents    /tasks    /wait <id>    /stop <id>
   /turn list    /turn show <id>
+  /queue [add <text> | remove <id> | edit [id] | clear | pause | resume]
+  While working: Enter steer · Ctrl+Q queue · Ctrl+Enter or Ctrl+S interrupt and send · ↑ edit pending
   /turn answer <id>    /turn permission <request-id>    /turn cancel <id>
 
 Esc or Ctrl+C stops the current reply. Ctrl+B sends it to the background.

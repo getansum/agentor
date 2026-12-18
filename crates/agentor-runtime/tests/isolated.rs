@@ -180,6 +180,214 @@ async fn interactive_delegation_publishes_without_a_git_repository() -> Result<(
     verify_interactive_delegation(false).await
 }
 
+#[tokio::test]
+async fn extra_files_require_review_and_integrated_versions_require_fresh_checks()
+-> Result<(), Box<dyn Error>> {
+    use agentor_runtime::{application::SessionServices, interactive::InteractiveSessions};
+    let fixture = Fixture::with_repository(true).await?;
+    fs::create_dir(fixture.source().join("extra"))?;
+    for n in 0..135 {
+        fs::write(
+            fixture.source().join(format!("extra/input-{n}")),
+            "x".repeat(8192),
+        )?;
+    }
+    fs::write(fixture.source().join("extra/seed.rs"), "seed\n")?;
+    fs::write(fixture.source().join("untracked.rs"), "coordinator\n")?;
+    let (_interactive, view) = InteractiveSessions::open(
+        fixture.options()?.source,
+        SessionServices::default(),
+        Some(PermissionMode::Bypass),
+    )?;
+    timeout(Duration::from_secs(30), async {
+        let run = view.session.send_message("Integrate worker".into())?;
+        let listener = &fixture.listener;
+        let (stream, _) = accept(listener).await?;
+        tool(
+            stream,
+            "team_add",
+            json!({"id":"integration","expected_result":"integrate"}),
+        )
+        .await?;
+        let (stream, _) = accept(listener).await?;
+        tool(
+            stream,
+            "agent_start",
+            json!({"id":"editor","item":"integration","prompt":"Implement","paths":["file"]}),
+        )
+        .await?;
+        let (owner, worker) = started(listener).await?;
+        let result = tool_result(&owner.1)?;
+        let checkout =
+            std::path::Path::new(result["work"]["checkout"].as_str().ok_or("no checkout")?);
+        assert_eq!(
+            fs::read_to_string(checkout.join("untracked.rs"))?,
+            "coordinator\n"
+        );
+        fs::write(checkout.join("untracked.rs"), "worker\n")?;
+        assert_eq!(fs::metadata(checkout.join("extra/input-134"))?.len(),8192);
+        assert_eq!(fs::read_to_string(checkout.join("extra/seed.rs"))?,"seed\n");
+        fs::write(checkout.join("new.rs"), "new\n")?;
+        tool(owner.0, "agent_wait", json!({"id":"editor"})).await?;
+        complete(worker.0, "stop").await?;
+        let (stream, reply) = accept(listener).await?;
+        let paths = tool_result(&reply)?["work"]["additional_paths"].clone();
+        assert_eq!(paths, json!(["new.rs", "untracked.rs"]));
+        tool(stream, "agent_publish", json!({"id":"editor"})).await?;
+        let (stream, reply) = accept(listener).await?;
+        assert!(tool_result(&reply)?["error"].is_string());
+        assert!(!fixture.source().join("new.rs").exists());
+        let current=fixture.source().join("untracked.rs");
+        fs::write(&current,"IDE\n")?;
+        let diff=json!({"id":"editor","path":"untracked.rs"});
+        tool(stream,"agent_diff",diff.clone()).await?;
+        let (stream,reply)=accept(listener).await?;
+        let preview=tool_result(&reply)?;
+        assert_eq!(preview["base"],"coordinator\n");
+        assert_eq!(preview["proposed"],"worker\n");
+        assert_eq!(preview["current"],"IDE\n");
+        let merge=|version:&Value|json!({"id":"editor","additional_paths":paths,"resolutions":[{"path":"untracked.rs","revision":version,"merged":"worker + IDE 2\n"}]});
+        fs::write(&current,"IDE 2\n")?;
+        tool(stream,"agent_publish",merge(&preview["revision"])).await?;
+        let (stream,reply)=accept(listener).await?;
+        assert!(tool_result(&reply)?["error"].as_str().is_some_and(|s|s.contains("stale conflict")));
+        assert!(!fixture.source().join("new.rs").exists());
+        assert_eq!(fs::read_to_string(&current)?,"IDE 2\n");
+        tool(stream,"agent_diff",diff).await?;
+        let (stream,reply)=accept(listener).await?;
+        tool(
+            stream,
+            "agent_publish",
+            merge(&tool_result(&reply)?["revision"]),
+        )
+        .await?;
+        let (stream, reply) = accept(listener).await?;
+        assert_eq!(tool_result(&reply)?["work"]["published"], true);
+        assert_eq!(fs::read_to_string(&current)?,"worker + IDE 2\n");
+        tool(stream, "shell", json!({"script":"exit 0"})).await?;
+        let (stream, _) = accept(listener).await?;
+        fs::write(fixture.source().join("untracked.rs"), "worker integrated + IDE 2\n")?;
+        tool(stream, "agent_accept", json!({"id":"editor"})).await?;
+        let (stream, reply) = accept(listener).await?;
+        assert!(
+            tool_result(&reply)?["error"]
+                .as_str()
+                .is_some_and(|s| s.contains("changed since"))
+        );
+        tool(stream, "shell", json!({"script":"exit 0"})).await?;
+        let (stream, _) = accept(listener).await?;
+        tool(stream, "agent_accept", json!({"id":"editor"})).await?;
+        let (stream, reply) = accept(listener).await?;
+        let result = tool_result(&reply)?;
+        let hash = result["error"]
+            .as_str()
+            .and_then(|s| s.split_once("reviewed_revision="))
+            .map(|(_, s)| &s[..64])
+            .ok_or("expected explicit integration review")?;
+        tool(
+            stream,
+            "agent_accept",
+            json!({"id":"editor","reviewed_revision":hash}),
+        )
+        .await?;
+        let (stream, reply) = accept(listener).await?;
+        assert_eq!(tool_result(&reply)?["published"], true);
+        complete(stream, "stop").await?;
+        run.wait().await?;
+        assert_eq!(
+            fs::read(fixture.source().join(".git/index"))?,
+            fixture.index
+        );
+        Ok::<_, Box<dyn Error>>(())
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn manually_integrated_rename_requires_both_paths_and_a_checked_revision()
+-> Result<(), Box<dyn Error>> {
+    use agentor_runtime::{application::SessionServices, interactive::InteractiveSessions};
+    let fixture = Fixture::with_repository(true).await?;
+    let root = fixture.source();
+    fs::remove_file(root.join("file"))?;
+    fs::write(root.join("old.rs"), "original\n")?;
+    let (_interactive, view) = InteractiveSessions::open(
+        fixture.options()?.source,
+        SessionServices::default(),
+        Some(PermissionMode::Bypass),
+    )?;
+    timeout(Duration::from_secs(30), async {
+        let run = view.session.send_message("Integrate a rename".into())?;
+        let listener = &fixture.listener;
+        let (stream, _) = accept(listener).await?;
+        tool(
+            stream,
+            "team_add",
+            json!({"id":"rename","expected_result":"rename file"}),
+        )
+        .await?;
+        let (stream, _) = accept(listener).await?;
+        tool(
+            stream,
+            "agent_start",
+            json!({"id":"editor","item":"rename","prompt":"Rename","paths":["old.rs"]}),
+        )
+        .await?;
+        let (owner, worker) = started(listener).await?;
+        let result = tool_result(&owner.1)?;
+        let checkout = Path::new(result["work"]["checkout"].as_str().ok_or("no checkout")?);
+        assert!(!checkout.join("file").exists());
+        fs::rename(checkout.join("old.rs"), checkout.join("new.rs"))?;
+        tool(owner.0, "agent_wait", json!({"id":"editor"})).await?;
+        complete(worker.0, "stop").await?;
+        let (stream, reply) = accept(listener).await?;
+        assert_eq!(
+            tool_result(&reply)?["work"]["changed_paths"],
+            json!(["new.rs", "old.rs"])
+        );
+        fs::copy(root.join("old.rs"), root.join("new.rs"))?;
+        let mut args = json!({"id":"editor","additional_paths":["new.rs"]});
+        tool(stream, "shell", json!({"script":"exit 0"})).await?;
+        let (stream, _) = accept(listener).await?;
+        tool(stream, "agent_accept", args.clone()).await?;
+        let (stream, reply) = accept(listener).await?;
+        assert!(
+            tool_result(&reply)?["error"]
+                .as_str()
+                .is_some_and(|s| s.contains("presence"))
+        );
+        fs::remove_file(root.join("old.rs"))?;
+        tool(stream, "shell", json!({"script":"exit 0"})).await?;
+        let (stream, _) = accept(listener).await?;
+        tool(stream, "agent_accept", args.clone()).await?;
+        let (stream, reply) = accept(listener).await?;
+        let result = tool_result(&reply)?;
+        let (_, hash) = result["error"]
+            .as_str()
+            .and_then(|s| s.split_once("reviewed_revision="))
+            .ok_or("missing manual review")?;
+        args["reviewed_revision"] = json!(hash);
+        tool(stream, "agent_accept", args).await?;
+        let (stream, reply) = accept(listener).await?;
+        assert_eq!(tool_result(&reply)?["manual_integration"], true);
+        tool(
+            stream,
+            "agent_publish",
+            json!({"id":"editor","additional_paths":["new.rs"]}),
+        )
+        .await?;
+        let (stream, reply) = accept(listener).await?;
+        assert!(tool_result(&reply)?["error"].is_string());
+        complete(stream, "stop").await?;
+        run.wait().await?;
+        assert_eq!(fs::read(root.join(".git/index"))?, fixture.index);
+        Ok::<_, Box<dyn Error>>(())
+    })
+    .await??;
+    Ok(())
+}
+
 async fn verify_interactive_delegation(in_git: bool) -> Result<(), Box<dyn Error>> {
     use agentor_runtime::{application::SessionServices, interactive::InteractiveSessions};
     let fixture = Fixture::with_repository(in_git).await?;

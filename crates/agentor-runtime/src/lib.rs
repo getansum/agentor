@@ -23,6 +23,8 @@ mod bootstrap;
 pub mod compaction;
 pub mod coordination;
 mod execution;
+mod pending_input;
+pub use pending_input::{InputKind, PendingInput, PendingMessage};
 pub mod file_history;
 pub mod file_operations;
 pub mod git_startup_apply;
