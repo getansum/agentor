@@ -23,6 +23,8 @@ def observation(report):
                pauses=m['pause_reasons'], issues=m['issues'], steps=m.get('steps', []),
                gates=m.get('gate_decisions'), unkeyed=m.get('unkeyed_step_events'),
                duplicates=m.get('duplicate_step_events'))
+    if 'omitted_searches_final' in m:
+        row['omitted_searches_final'] = m['omitted_searches_final']
     measurements = dict(m['provider'], required_json_bytes=m['context_bytes']['required_json_bytes'])
     row['samples'] = {key: v['samples'] for key, v in measurements.items()}
     for key, v in measurements.items():
@@ -51,7 +53,7 @@ def summarize(pairs):
     return dict(successes=successes, comparable=comparable, metrics=metrics)
 
 
-def compare(binaries, live):
+def compare(binaries, live, repeats=False):
     hashes = {s: binary_sha256(path) for s, path in binaries.items()}
     if hashes['before'] == hashes['after']:
         raise ValueError('Expected two different binaries')
@@ -60,7 +62,7 @@ def compare(binaries, live):
         pair = {}
         for side in (SIDES if i % 2 == 0 else reversed(SIDES)):
             print(f'Pair {i+1}: {side}', file=sys.stderr, flush=True)
-            report = run(binaries[side], live)
+            report = run(binaries[side], live, repeats)
             pair[side] = observation(report)
         pairs.append(pair)
     return dict(scenario=report['scenario'], live=live, sha256=hashes, pairs=pairs, summary=summarize(pairs))
@@ -70,9 +72,11 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     for name in SIDES:
         parser.add_argument(name, type=Path)
-    parser.add_argument('--live', action='store_true', help='Six configured provider runs; may incur charges')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--repeats', action='store_true', help='Offline search batches before and after writing')
+    mode.add_argument('--live', action='store_true', help='Six configured provider runs; may incur charges')
     args = parser.parse_args()
-    result = compare({s: getattr(args, s).resolve() for s in SIDES}, args.live)
+    result = compare({s: getattr(args, s).resolve() for s in SIDES}, args.live, args.repeats)
     print(json.dumps(result, indent=2))
     if not result['summary']['comparable'] or min(result['summary']['successes'].values()) < len(result['pairs']):
         raise SystemExit(1)

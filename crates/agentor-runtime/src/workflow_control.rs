@@ -24,6 +24,7 @@ use crate::{
     workflow_check::{WorkflowCheckError, load_workflow},
 };
 
+mod extensions;
 mod inspection;
 pub mod profiles;
 
@@ -85,6 +86,18 @@ pub enum WorkflowStepRunError {
     InspectionToolDenied,
     #[error("workflow inspection turn failed")]
     InspectionFailed,
+    #[error("workflow extension requires a graph run and explicit permission")]
+    ExtensionDenied,
+    #[error("invalid workflow MCP configuration, arguments or disabled tool")]
+    InvalidMcp,
+    #[error(
+        "workflow MCP call failed or returned an invalid result; check external effects before retrying"
+    )]
+    McpFailed,
+    #[error(
+        "workflow MCP intent already exists; inspect effects and resume from the published checkpoint"
+    )]
+    McpAlreadyAttempted,
     #[error(transparent)]
     Generation(TextGenerationError),
 }
@@ -162,12 +175,22 @@ pub struct WorkflowRunJournal<'a> {
     pub session_id: &'a str,
 }
 
+/// A caller-approved MCP configuration and an independent trust database.
+pub struct WorkflowMcp<'a> {
+    pub config: &'a Path,
+    pub trust_database: &'a Path,
+}
+
 /// Opt-ins for a graph run. A step can inspect the workspace only when both
 /// `read_only_tools` here and the step's `read_only_tools` declaration are set.
 #[derive(Default)]
 pub struct WorkflowGraphOptions<'a> {
     pub checkpoints: bool,
     pub read_only_tools: bool,
+    /// Permit explicit tool-free helper profiles in this snapshot.
+    pub delegate: bool,
+    /// Caller confirmed the static MCP calls and this exact executable configuration.
+    pub mcp: Option<WorkflowMcp<'a>>,
     pub journal: Option<WorkflowRunJournal<'a>>,
 }
 
@@ -316,6 +339,7 @@ async fn run_graph_inner(
     let mut snapshot = load_for_update(source)?;
     workspace.check_create_path(output)?;
     let config = Config::load(config_path)?;
+    let mut extensions = extensions::GraphActions::default();
     for step in &snapshot.run().workflow().spec().steps {
         match snapshot.run().status(&step.id) {
             Some(StepStatus::Running) => return Err(WorkflowStepRunError::InterruptedSnapshot),
@@ -328,6 +352,9 @@ async fn run_graph_inner(
                 if config.agent_profile(&step.agent).is_none() =>
             {
                 return Err(WorkflowStepRunError::MissingProfile);
+            }
+            Some(StepStatus::Pending | StepStatus::Ready) => {
+                extensions.validate(step, options, workspace, &config)?
             }
             _ => {}
         }
@@ -372,15 +399,17 @@ async fn run_graph_inner(
                 Ok((ready, attempt))
             })
             .collect::<Result<Vec<_>, ExternalActionError>>()?;
+        let actions = &extensions;
         let batch = join_all(intents.into_iter().map(|(ready, attempt)| async move {
-            let result = run_configured(
-                ready.step,
-                &ready.dependency_results,
-                config,
-                ready.step.read_only_tools.then_some(workspace),
-                cancellation,
-            )
-            .await;
+            let result = actions
+                .run(
+                    ready.step,
+                    &ready.dependency_results,
+                    config,
+                    workspace,
+                    cancellation,
+                )
+                .await;
             (ready.step.id.clone(), result, attempt)
         }))
         .await;
@@ -474,6 +503,9 @@ async fn run_step(
 ) -> Result<String, WorkflowStepRunError> {
     if cancellation.is_cancelled() {
         return Err(WorkflowStepRunError::Cancelled);
+    }
+    if step.delegate.is_some() || step.mcp.is_some() {
+        return Err(WorkflowStepRunError::ExtensionDenied);
     }
     if step.read_only_tools {
         return Err(WorkflowStepRunError::ReadOnlyToolsRequired);

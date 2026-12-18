@@ -1315,7 +1315,7 @@ impl PendingMcp {
     }
 }
 
-fn mcp_available(policy: PermissionPolicy) -> bool {
+pub(crate) fn mcp_available(policy: PermissionPolicy) -> bool {
     policy.mode() != PermissionMode::ReadOnly
         && allows(policy, PermissionAction::ActivateExecutableSettings)
 }

@@ -3,7 +3,33 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from pilot import first_request_costs, measure
+from pilot import DEFAULTS, EXPECTED, RepeatedRepair, first_request_costs, measure, run
+
+
+class RepeatTests(unittest.TestCase):
+    def test_offline_only(self):
+        with self.assertRaises(ValueError):
+            run(None, live=True, repeats=True)
+
+    def test_references_must_keep_both_versions(self):
+        def result(values):
+            return dict(truncated=False, lines=[dict(path=name, text=json.dumps(data)) for name, data in
+                        [('defaults.json', DEFAULTS), ('active.json', values)]])
+
+        with RepeatedRepair(Path('.')) as server:
+            server.searches = 2
+            messages = [dict(role='tool', tool_call_id=f'call_{i}', content=json.dumps(data))
+                        for i, data in [(2, dict(output_omitted=True, same_output_as_later_call='call_3')),
+                                        (3, result(DEFAULTS)), (6, result(EXPECTED)), (7, result(EXPECTED))]]
+            server.check_searches(dict(messages=messages), 8)
+            self.assertEqual(server.omitted, 1)
+            messages[0]['content'] = json.dumps(dict(output_omitted=True, same_output_as_later_call='call_7'))
+            with self.assertRaises(ValueError):
+                server.check_searches(dict(messages=messages), 8)
+            messages[0]['content'] = json.dumps(result(DEFAULTS))
+            messages[-1]['content'] = json.dumps(result(DEFAULTS))
+            with self.assertRaises(ValueError):
+                server.check_searches(dict(messages=messages), 8)
 
 
 class TraceTests(unittest.TestCase):

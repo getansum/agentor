@@ -179,6 +179,8 @@ async fn run(
             output,
             checkpoints,
             read_only_tools,
+            delegate,
+            mcp,
             journal,
         } => {
             use agentor_runtime::workflow_control::{
@@ -195,6 +197,13 @@ async fn run(
                 WorkflowGraphOptions {
                     checkpoints,
                     read_only_tools,
+                    delegate,
+                    mcp: mcp
+                        .as_ref()
+                        .map(|(config, trust)| workflow_control::WorkflowMcp {
+                            config,
+                            trust_database: trust,
+                        }),
                     journal: journal.as_ref().map(|journal| WorkflowRunJournal {
                         database: &journal.database,
                         session_id: &journal.id,

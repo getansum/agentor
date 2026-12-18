@@ -1,3 +1,5 @@
+mod background;
+
 use rusqlite::{Connection, TransactionBehavior, params};
 
 use super::{MemoryStore, delete_entry, read_entry, scope_key};

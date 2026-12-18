@@ -414,7 +414,23 @@ impl LocalMemory {
                         );
                     }
                 }
-                Ok(None) => break,
+                Ok(None) => {
+                    match self.connection().and_then(|store| {
+                        Ok(store.consolidate_history_page(&self.scope, || {
+                            cancellation.is_cancelled()
+                        })?)
+                    }) {
+                        Ok(retired) => tracing::debug!(
+                            event = "memory_consolidation",
+                            retired,
+                            scope = self.scope_kind()
+                        ),
+                        Err(_) => {
+                            tracing::warn!(event = "memory_capture_failed", stage = "consolidation")
+                        }
+                    }
+                    break;
+                }
                 Err(_) => {
                     tracing::warn!(event = "memory_capture_failed", stage = "resume");
                     break;

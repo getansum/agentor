@@ -69,13 +69,28 @@ def first_request_costs(request, sections):
 
 
 class Repair(Provider):
+    searches = 0
+    plan = (0, 1, 2, 3, 4, 5)
+
     def respond(self, request):
         step = len(self.calls)
         if step == 0:
             self.costs = first_request_costs(request, self.sections)
         self.calls[step] = True
-        if step == 5:
-            return {'content': 'Verified.'}, 'stop'
+        if self.searches:
+            self.check_searches(request, step)
+        phase = self.plan[step]
+        if phase == 'grep':
+            name, args = 'grep', {'pattern': 'retries', 'include': '*.json'}
+        else:
+            if phase == 5:
+                return {'content': 'Verified.'}, 'stop'
+            name, args = self.repair(request, phase)
+        fn = dict(name=name, arguments=json.dumps(args))
+        return {'tool_calls': [dict(index=0, id=f'call_{step}', type='function', function=fn)]}, 'tool_calls'
+
+    @staticmethod
+    def repair(request, step):
         name = 'read'
         args = {'path': 'active.json'}
         if step < 2:
@@ -86,8 +101,39 @@ class Repair(Provider):
             name = 'write'
             snapshot = json.loads(request['messages'][-1]['content'])['snapshot_id']
             args.update(snapshot_id=snapshot, text=json.dumps(EXPECTED))
-        fn = dict(name=name, arguments=json.dumps(args))
-        return {'tool_calls': [dict(index=0, id=f'call_{step}', type='function', function=fn)]}, 'tool_calls'
+        return name, args
+
+
+class RepeatedRepair(Repair):
+    searches = 8
+    batch = ('grep',) * searches
+    plan = (0, 1, *batch, 2, 3, *batch, 4, 5)
+
+    @staticmethod
+    def repair(request, step):
+        name, args = Repair.repair(request, step)
+        if name == 'write':
+            args['text'] = args['text'].replace(': ', ':' + ' ' * 80)
+        return name, args
+
+    omitted = 0
+
+    def check_searches(self, request, step):
+        results = {m['tool_call_id']: json.loads(m['content']) for m in request['messages'] if m['role'] == 'tool'}
+        omitted = 0
+        for start, expected in [(2, DEFAULTS), (4 + self.searches, EXPECTED)]:
+            end = min(start + self.searches, step)
+            for index in range(start, end):
+                data = results[f'call_{index}']
+                if data.get('output_omitted'):
+                    if data.get('same_output_as_later_call') != f'call_{end - 1}' or index == end - 1:
+                        raise ValueError('Missing or cross-version search reference')
+                    omitted += 1
+                    continue
+                files = {line['path']: json.loads(line['text']) for line in data['lines']}
+                if data['truncated'] or files != {'active.json': expected, 'defaults.json': DEFAULTS}:
+                    raise ValueError('Unexpected search result')
+        self.omitted = omitted
 
 
 def measure(logs):
@@ -139,7 +185,9 @@ def execute(binary, home, root, config=None):
                 elapsed_seconds=elapsed, files_valid=valid(root), metrics=measure(logs))
 
 
-def run(binary, live):
+def run(binary, live, repeats=False):
+    if repeats and live:
+        raise ValueError('The repeat fixture is offline only')
     with tempfile.TemporaryDirectory() as directory:
         home = Path(directory).resolve()
         root = home / 'project'
@@ -147,7 +195,11 @@ def run(binary, live):
         seed(root)
         if live:
             return execute(binary, home, root)
-        with Repair(root) as server:
+        if repeats:
+            # Preserve JSON values but take complete search results above the 512-byte threshold.
+            (root / 'active.json').write_bytes(json.dumps(DEFAULTS).replace(': ', ':' + ' ' * 80).encode())
+        fixture = RepeatedRepair if repeats else Repair
+        with fixture(root) as server:
             config = home / 'fixture.toml'
             config.write_text(f'''[defaults]
 model='fixture/default'
@@ -168,8 +220,11 @@ context_window=128000
                 report = execute(binary, home, root, config)
             finally:
                 server.shutdown()
-            if server.errors or len(server.calls) != 6:
+            if server.errors or len(server.calls) != 6 + 2 * server.searches:
                 raise RuntimeError('Unexpected fixture request sequence')
+            if repeats:
+                report['scenario'] = 'regional-repeats-v1'
+                report['metrics']['omitted_searches_final'] = server.omitted
             report['metrics']['first_request_bytes'] = server.costs
             return report
 
