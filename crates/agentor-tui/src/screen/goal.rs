@@ -112,10 +112,11 @@ impl GoalLine {
             } else {
                 ""
             };
-            row.push_str(&muted(&format!(
-                " {}{hint}",
-                "─".repeat(room - 1 - hint.width())
-            )));
+            row.push_str(&muted(&format!(" {}", "─".repeat(room - 1 - hint.width()))));
+            if !hint.is_empty() {
+                row.push_str(&accent(" Ctrl+G ", Color::Cyan));
+                row.push_str(&muted("──"));
+            }
         }
         row
     }

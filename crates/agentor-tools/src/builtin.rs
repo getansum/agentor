@@ -25,7 +25,6 @@ use std::{error::Error, io, path::PathBuf};
 use agentor_config::{EditConflictStrategy, EditFormat};
 use agentor_index::LanguageServer;
 use agentor_model::{EmbeddingProvider, ToolDefinition};
-use agentor_protocol::Question;
 use agentor_storage::EmbeddingCache;
 use serde_json::{Map, Value, json};
 
@@ -33,7 +32,7 @@ use crate::Workspace;
 
 pub use catalog::{Access, Catalog, Tool};
 pub use files::{FileMutation, Versions};
-pub use question::{ParseAnswerError, parse_answer};
+pub use question::{ParseAnswerError, QuestionRequest, parse_answer};
 
 /// Edit syntax advertised to the model and conflict handling for checked edits.
 #[derive(Clone, Copy, Default)]
@@ -45,7 +44,7 @@ pub struct Editing {
 /// Tool output before the host records history or asks the user a question.
 pub enum Outcome {
     Data(Value),
-    Question(Question),
+    Question(QuestionRequest),
     Mutation(FileMutation),
     Batch(Vec<FileMutation>, Value),
     SelectedTools { data: Value, names: Vec<String> },

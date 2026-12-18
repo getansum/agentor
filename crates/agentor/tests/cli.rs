@@ -1688,8 +1688,7 @@ fn respond_to_fixture(
     all(target_os = "linux", target_env = "gnu")
 ))]
 #[tokio::test]
-async fn native_console_detaches_and_switches_dialogues() -> Result<(), Box<dyn std::error::Error>>
-{
+async fn native_console_switches_live_dialogues() -> Result<(), Box<dyn std::error::Error>> {
     use agentor_process::{CancellationToken, ExecTermination, Terminal};
 
     async fn visible(terminal: &Terminal, marker: &str) -> io::Result<()> {
@@ -1752,18 +1751,12 @@ async fn native_console_detaches_and_switches_dialogues() -> Result<(), Box<dyn 
             visible(&terminal, "Ready").await?;
             enter(&terminal, "First dialogue prompt").await?;
             let first = accept(&listener).await?;
-            // ConPTY's Win32-input sequence carries the virtual key and Ctrl state.
-            let detach = if cfg!(windows) {
-                "\x1b[66;48;98;1;8;1_"
-            } else {
-                "\u{2}"
-            };
-            terminal.write(detach).await?;
-            visible(&terminal, "detached").await?;
             enter(&terminal, "/new Second").await?;
             visible(&terminal, "Created session #2 · Second").await?;
             enter(&terminal, "Second dialogue prompt").await?;
             let second = accept(&listener).await?;
+            enter(&terminal, "/resume 1").await?;
+            visible(&terminal, "Resumed #1 · Default").await?;
             let second =
                 tokio::task::spawn_blocking(move || answer(second, "Second dialogue result"))
                     .await??;
@@ -1783,12 +1776,8 @@ async fn native_console_detaches_and_switches_dialogues() -> Result<(), Box<dyn 
                     .into());
                 }
             }
-            visible(&terminal, "Second dialogue result").await?;
-            visible(&terminal, "Turn #1 · session #1 · completed").await?;
-            enter(&terminal, "/turn show 1").await?;
+            visible(&terminal, "Session #2 · finished").await?;
             visible(&terminal, "First dialogue result").await?;
-            enter(&terminal, "/session switch 1").await?;
-            visible(&terminal, "Resumed #1 · Default").await?;
             enter(&terminal, "First dialogue follow-up").await?;
             let follow_up = accept(&listener).await?;
             let follow_up =
@@ -1804,6 +1793,8 @@ async fn native_console_detaches_and_switches_dialogues() -> Result<(), Box<dyn 
                 .into());
             }
             visible(&terminal, "Follow-up result").await?;
+            enter(&terminal, "/resume 2").await?;
+            visible(&terminal, "Second dialogue result").await?;
             enter(&terminal, "/exit").await?;
             Ok::<_, Box<dyn std::error::Error>>(())
         };

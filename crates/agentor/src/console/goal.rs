@@ -42,7 +42,7 @@ const NO_GOAL: &str = "No goal set. Use /goal <outcome> to set one.";
 
 pub(super) use goal::GoalTransition as Transition;
 
-pub(super) fn show(session: &SessionHandle, output: &mut impl Write) -> Result<(), Box<dyn Error>> {
+pub(super) fn show(session: &SessionHandle, output: &mut impl Write) -> std::io::Result<()> {
     let snapshot = session.subscribe_goal().borrow().clone();
     let summary = match &snapshot {
         Some(goal) => format!(

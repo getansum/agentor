@@ -17,10 +17,13 @@ mod activity;
 mod agent_commands;
 mod background_prompt;
 mod background_turn;
+mod catalog;
 mod commands;
 mod compaction;
 mod compaction_commands;
+mod completion;
 mod context;
+mod conversations;
 mod foreground_turn;
 mod goal;
 mod help;
@@ -175,11 +178,24 @@ async fn run_loop(
     let mut instance = session.snapshot().instance_id;
     let mut announce_wait = interactive && status.is_none();
     let mut redirect = None;
+    let mut recent = Vec::new();
+    let mut live: Option<foreground_turn::Live> = None;
+    let mut parked = conversations::Conversations::default();
+    let mut local = None;
+    let mut changes = std::collections::HashMap::<i64, Vec<catalog::Change>>::new();
+    let mut policies = std::collections::HashMap::new();
+    let mut dismissed = None;
     loop {
+        let number = agents.sessions.as_ref().map_or(0, |s| s.current().number);
         if let Some(status) = &status {
             let mode = match session.permission_policy() {
-                Ok(policy) => mode::name(policy.mode()),
-                Err(RuntimeError::Busy) => "session busy",
+                Ok(policy) => {
+                    policies.insert(instance.0, policy);
+                    mode::name(policy.mode())
+                }
+                Err(RuntimeError::Busy) => policies
+                    .get(&instance.0)
+                    .map_or("busy", |p| mode::name(p.mode())),
                 Err(error) => return Err(error.into()),
             };
             status.configure(&model, mode)?;
@@ -195,6 +211,13 @@ async fn run_loop(
         let pending = session.pending_input();
         input.select_chat(agents.sessions.as_ref().map_or(0, |s| s.current().number));
         if let Some(status) = &status {
+            pending.enable_deferred_questions();
+            input.suggestions(completion::provider(
+                &session,
+                agents.sessions.as_ref(),
+                turns,
+                &recent,
+            ));
             pending_input::display(pending, status)?;
         }
         let detached_question = turns.owns_question(instance, &phase);
@@ -205,7 +228,18 @@ async fn run_loop(
                 .as_ref()
                 .map(|manager| manager.current().number),
         );
-        let next = if let Some(text) = redirect.take() {
+        if local.is_none()
+            && live.is_none()
+            && matches!(phase, SessionPhase::Idle)
+            && !turns.running(instance)
+            && let Some(list) = changes.get_mut(&number)
+            && !list.is_empty()
+        {
+            local = Some(list.remove(0).line());
+        }
+        let next = if live.is_some() || local.is_some() {
+            None
+        } else if let Some(text) = redirect.take() {
             Some(text)
         } else if matches!(phase, SessionPhase::Idle) && !turns.running(instance) {
             pending.take_next()?.map(|message| message.text)
@@ -213,35 +247,59 @@ async fn run_loop(
             None
         };
         let command = match (next, phase) {
+            _ if live.is_some() && local.is_none() => None,
             (Some(message), _) => {
                 if let Some(status) = &status {
                     status.restore_prompt(&message)?;
                 }
-                SessionCommand::Send(message)
+                Some(SessionCommand::Send(message))
             }
-            (_, SessionPhase::WaitingForAnswer(question)) if !detached_question => {
+            (_, SessionPhase::WaitingForAnswer(question))
+                if !detached_question
+                    && local.is_none()
+                    && dismissed != Some((instance, question.id)) =>
+            {
                 if let Some(status) = &status {
                     status.activity(TerminalState::WaitingForAnswer, None)?;
                 }
-                let Some(answer) = question::ask(&question, &mut input, &mut output, false)? else {
+                let Some(answer) =
+                    question::ask(&question, &mut input, &mut output, status.is_some())?
+                else {
+                    if status.is_some() {
+                        dismissed = Some((instance, question.id));
+                        TerminalRenderer::new(&mut output).render(TerminalEvent::Result(
+                            "Question pending · /question to reply",
+                        ))?;
+                        continue;
+                    }
                     return Ok(());
                 };
-                SessionCommand::Answer(AnswerQuestion {
+                Some(SessionCommand::Answer(AnswerQuestion {
                     question_id: question.id,
                     answer,
-                })
+                }))
             }
-            (_, SessionPhase::AnswerRecorded(_)) => SessionCommand::Resume,
+            (_, SessionPhase::AnswerRecorded(_)) if local.is_none() => Some(SessionCommand::Resume),
             _ => {
-                if let Some(status) = &status {
+                if live.is_none()
+                    && let Some(status) = &status
+                {
                     status.activity(TerminalState::Ready, None)?;
                 }
-                let line = match read_prompt(&mut input, &mut output, "> ", true)? {
-                    PromptLine::Submitted(line) => line,
-                    PromptLine::Interrupted => continue,
-                    PromptLine::Eof => return Ok(()),
+                let line = if let Some(line) = local.take() {
+                    line
+                } else {
+                    match read_prompt(&mut input, &mut output, "> ", true)? {
+                        PromptLine::Submitted(line) => line,
+                        PromptLine::Interrupted => continue,
+                        PromptLine::Eof => return Ok(()),
+                    }
                 };
                 if line.trim() == "/exit" {
+                    if let Some(active) = live.take() {
+                        active.receipt.cancel();
+                        let _ = active.receipt.wait().await;
+                    }
                     return Ok(());
                 }
                 if line.trim().is_empty() {
@@ -251,8 +309,173 @@ async fn run_loop(
                 let (command, argument) = command_line
                     .split_once(char::is_whitespace)
                     .unwrap_or((command_line, ""));
+                if let Some(spec) = catalog::COMMANDS.iter().find(|spec| spec.name == command) {
+                    recent.retain(|name| *name != command);
+                    recent.insert(0, spec.name);
+                    recent.truncate(4);
+                    if live.is_some() || turns.running(instance) {
+                        let mut renderer = TerminalRenderer::new(&mut output);
+                        match spec.during_turn(argument.trim()) {
+                            catalog::Availability::Choose if live.is_some() => {
+                                let Some(change) = catalog::Change::parse(
+                                    command,
+                                    argument.trim(),
+                                    agents.sessions.as_ref(),
+                                ) else {
+                                    renderer.render(TerminalEvent::Error(
+                                        "Unknown selection. Choose a configured value.",
+                                    ))?;
+                                    continue;
+                                };
+                                renderer.render(TerminalEvent::Result(&format!(
+                                    "When should I apply {}?",
+                                    change.line()
+                                )))?;
+                                match choose(
+                                    &mut input,
+                                    renderer.output_mut(),
+                                    "Apply > ",
+                                    vec![
+                                        "After the current task".into(),
+                                        "Stop the task and apply now".into(),
+                                        "Cancel".into(),
+                                    ],
+                                )? {
+                                    Some(0) => {
+                                        let list = changes.entry(number).or_default();
+                                        list.retain(|c| {
+                                            std::mem::discriminant(c)
+                                                != std::mem::discriminant(&change)
+                                        });
+                                        list.push(change);
+                                        renderer.render(TerminalEvent::Result(
+                                            "Scheduled before the next task.",
+                                        ))?;
+                                    }
+                                    Some(1) => {
+                                        if let Some(active) = &mut live {
+                                            active.interrupt(None);
+                                        }
+                                        changes.insert(number, vec![change]);
+                                    }
+                                    _ => (),
+                                }
+                                continue;
+                            }
+                            catalog::Availability::Now => (),
+                            _ => {
+                                renderer.render(TerminalEvent::Result(
+                                    "Available after this task. Use /cancel to stop it.",
+                                ))?;
+                                continue;
+                            }
+                        }
+                        if matches!(command, "/mode" | "/trust") {
+                            if let Some(policy) = policies.get(&instance.0) {
+                                renderer.render(TerminalEvent::Result(&format!(
+                                    "Mode: {} · workspace trust: {:?}",
+                                    mode::name(policy.mode()),
+                                    policy.workspace_trust()
+                                )))?;
+                            }
+                            continue;
+                        }
+                        if command == "/context" {
+                            let report = *session.subscribe_context().borrow();
+                            context::show(report.as_ref(), renderer.output_mut())?;
+                            context::team(session.runtime_usage(), renderer.output_mut())?;
+                            continue;
+                        }
+                    }
+                }
+                if command == "/cancel" || command == "/now" {
+                    if command == "/now" && argument.trim().is_empty()
+                        || command == "/cancel" && !argument.trim().is_empty()
+                    {
+                        TerminalRenderer::new(&mut output)
+                            .render(TerminalEvent::Error("Usage: /cancel or /now <message>"))?;
+                        continue;
+                    }
+                    if let Some(active) = &mut live {
+                        active.interrupt((command == "/now").then(|| argument.trim().to_owned()));
+                    } else if command == "/now" {
+                        if turns.running(instance)
+                            || matches!(session.phase(), SessionPhase::WaitingForAnswer(_))
+                        {
+                            input.restore_draft(command_line.to_owned());
+                            TerminalRenderer::new(&mut output).render(TerminalEvent::Error(
+                                "Resolve the pending question or stop the background task first.",
+                            ))?;
+                        } else {
+                            redirect = Some(argument.trim().to_owned());
+                        }
+                    } else if !turns.cancel_current(instance) {
+                        TerminalRenderer::new(&mut output)
+                            .render(TerminalEvent::Result("No active task."))?;
+                    }
+                    continue;
+                }
+                if command == "/next" {
+                    if argument.trim().is_empty() {
+                        input.restore_draft("/next ".into());
+                    } else {
+                        pending_input::enqueue(
+                            pending,
+                            agentor_runtime::InputKind::Next,
+                            argument.trim().into(),
+                            &mut input,
+                            &mut TerminalRenderer::new(&mut output),
+                        )?;
+                    }
+                    continue;
+                }
                 if command == "/turn" {
                     turns.handle(argument, &session, turn_owner, &mut input, &mut output)?;
+                    continue;
+                }
+                if command == "/question" {
+                    let others = agents
+                        .sessions
+                        .as_ref()
+                        .map_or_else(Vec::new, |s| s.background_sessions());
+                    if let Some(reply) =
+                        question::open(argument, &session, others, turns, &mut input, &mut output)?
+                    {
+                        let target = reply.owner.snapshot().instance_id;
+                        // The phase can reach WaitingForAnswer just before the observer sees completion.
+                        let previous = if target == instance {
+                            live.take()
+                        } else {
+                            parked.resume(target).await?
+                        };
+                        if let Some(active) = previous
+                            && let Err(error) = active.receipt.wait().await
+                        {
+                            TerminalRenderer::new(&mut output)
+                                .render(TerminalEvent::Error(&error.to_string()))?;
+                            continue;
+                        }
+                        match foreground_turn::Live::start(
+                            &reply.owner,
+                            SessionCommand::Answer(reply.answer),
+                        ) {
+                            Ok(active) if target == instance => {
+                                live = Some(active);
+                                dismissed = None;
+                            }
+                            Ok(active) => parked.park(
+                                reply.owner,
+                                reply.number,
+                                active,
+                                notices.clone(),
+                                changes
+                                    .get(&reply.number)
+                                    .is_some_and(|list| !list.is_empty()),
+                            ),
+                            Err(error) => TerminalRenderer::new(&mut output)
+                                .render(TerminalEvent::Error(&error.to_string()))?,
+                        }
+                    }
                     continue;
                 }
                 if command == "/queue" {
@@ -290,6 +513,21 @@ async fn run_loop(
                                 activity.stop().await;
                             }
                             let changed = instance != view.session.snapshot().instance_id;
+                            if changed {
+                                if let Some(status) = &status {
+                                    status.finish_markdown()?;
+                                }
+                                if let Some(active) = live.take() {
+                                    parked.park(
+                                        session.clone(),
+                                        number,
+                                        active,
+                                        notices.clone(),
+                                        changes.get(&number).is_some_and(|list| !list.is_empty()),
+                                    );
+                                }
+                                live = parked.resume(view.session.snapshot().instance_id).await?;
+                            }
                             session = view.session;
                             instance = session.snapshot().instance_id;
                             let coordination = session.coordination();
@@ -314,7 +552,9 @@ async fn run_loop(
                             }
                             sessions::show(manager, command, argument, &mut output)?;
                             if interactive && changed && !matches!(command, "/model" | "/profile") {
-                                trust::show(&session, Some(manager), &mut output)?;
+                                if live.is_none() {
+                                    trust::show(&session, Some(manager), &mut output)?;
+                                }
                                 recap::show(&session, &mut output, status.as_ref())?;
                             }
                         }
@@ -324,18 +564,12 @@ async fn run_loop(
                     }
                     continue;
                 }
-                if command != "/help"
-                    && turns.has_owner(instance)
-                    && matches!(session.permission_policy(), Err(RuntimeError::Busy))
+                if matches!(session.phase(), SessionPhase::WaitingForAnswer(_))
+                    && !command.starts_with('/')
                 {
+                    input.restore_draft(command_line.to_owned());
                     TerminalRenderer::new(&mut output).render(TerminalEvent::Error(
-                        "Session is busy. Use /turn list, /turn start <prompt>, /new or /resume <number>.",
-                    ))?;
-                    continue;
-                }
-                if turns.owns_question(instance, &session.phase()) && !command.starts_with('/') {
-                    TerminalRenderer::new(&mut output).render(TerminalEvent::Error(
-                        "A background turn needs an answer. Use /turn list to find the turn ID.",
+                        "A question is waiting. Use /question to reply.",
                     ))?;
                     continue;
                 }
@@ -455,12 +689,10 @@ async fn run_loop(
                 if commands::handle(command_line, &session, memory.as_deref(), &mut output)? {
                     continue;
                 }
-                if command.strip_prefix('/').is_some_and(|name| {
-                    !name.is_empty()
-                        && name
-                            .chars()
-                            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
-                }) {
+                if catalog::is_command(command_line) {
+                    if interactive {
+                        input.restore_draft(command_line.to_owned());
+                    }
                     TerminalRenderer::new(&mut output).render(TerminalEvent::Error(&format!(
                         "Unknown command {command}. Use /help."
                     )))?;
@@ -475,10 +707,10 @@ async fn run_loop(
                     pending.push(agentor_runtime::InputKind::Steer, message.to_owned())?;
                     continue;
                 }
-                SessionCommand::Send(message.to_owned())
+                Some(SessionCommand::Send(message.to_owned()))
             }
         };
-        if announce_wait {
+        if announce_wait && command.is_some() {
             TerminalRenderer::new(&mut output)
                 .render(TerminalEvent::Result("Waiting for model (Ctrl+C to stop)…"))?;
         }
@@ -490,26 +722,43 @@ async fn run_loop(
                 std::future::pending().await
             }
         };
-        let (outcome, interrupted) =
-            match foreground_turn::drive(&session, command, &mut input, &mut renderer, signal)
-                .await?
-            {
-                foreground_turn::Outcome::Finished {
-                    result,
-                    interrupted,
-                } => (result, interrupted),
-                foreground_turn::Outcome::Detached(receipt) => {
-                    turns.detach(&session, turn_owner, receipt, &mut renderer)?;
-                    continue;
+        let started = command
+            .map(|command| foreground_turn::Live::start(&session, command))
+            .transpose();
+        let result = match started {
+            Err(error) => foreground_turn::Outcome::Finished {
+                result: Err(error),
+                interrupted: false,
+            },
+            Ok(started) => {
+                if started.is_some() {
+                    live = started;
                 }
-                foreground_turn::Outcome::Redirect(text) => {
-                    redirect = Some(text);
-                    if let Some(status) = &status {
-                        status.finish_markdown()?;
-                    }
-                    continue;
+                foreground_turn::drive(&session, &mut live, &mut input, &mut renderer, signal)
+                    .await?
+            }
+        };
+        let (outcome, interrupted) = match result {
+            foreground_turn::Outcome::Command(line) => {
+                local = Some(line);
+                continue;
+            }
+            foreground_turn::Outcome::Finished {
+                result,
+                interrupted,
+            } => (result, interrupted),
+            foreground_turn::Outcome::Detached(receipt) => {
+                turns.detach(&session, turn_owner, receipt, &mut renderer)?;
+                continue;
+            }
+            foreground_turn::Outcome::Redirect(text) => {
+                redirect = Some(text);
+                if let Some(status) = &status {
+                    status.finish_markdown()?;
                 }
-            };
+                continue;
+            }
+        };
         if let Some(status) = &status {
             status.finish_markdown()?;
         }
@@ -552,6 +801,31 @@ async fn run_loop(
             Err(error) => return Err(error.into()),
         }
     }
+}
+
+fn choose(
+    input: &mut impl PromptInput,
+    output: &mut impl Write,
+    prompt: &str,
+    options: Vec<String>,
+) -> io::Result<Option<usize>> {
+    let count = options.len();
+    if input.status().is_some() {
+        input.answer_choices(options);
+    } else {
+        for (i, label) in options.iter().enumerate() {
+            writeln!(output, "{}. {label}", i + 1)?;
+        }
+    }
+    let PromptLine::Submitted(line) = read_prompt(input, output, prompt, false)? else {
+        return Ok(None);
+    };
+    Ok(line
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .and_then(|i| i.checked_sub(1))
+        .filter(|&i| i < count))
 }
 
 fn confirm(

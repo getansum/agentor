@@ -44,35 +44,7 @@ pub(super) async fn handle_across(
                 )))?;
             }
         }
-        "/tasks" => {
-            let mut empty = true;
-            for (number, owner) in
-                std::iter::once((None, session)).chain(others.iter().map(|(n, s)| (Some(n), s)))
-            {
-                let prefix = number.map_or_else(String::new, |n| format!("session #{n} · "));
-                for attempt in owner.unresolved_attempts_at_open() {
-                    empty = false;
-                    renderer.render(TerminalEvent::Result(&format!(
-                        "{prefix}Journal #{} · {:?} · outcome unknown at open (not replayed)",
-                        attempt.id, attempt.kind
-                    )))?;
-                }
-                for snapshot in owner.list_tasks()? {
-                    empty = false;
-                    let name = owner
-                        .process_label(snapshot.key.identity())
-                        .unwrap_or_else(|| snapshot.info.initiator.escape_debug().to_string());
-                    renderer.render(TerminalEvent::Result(&format!(
-                        "{prefix}{} · {name} · {:?}",
-                        label(snapshot.key),
-                        snapshot.status,
-                    )))?;
-                }
-            }
-            if empty {
-                renderer.render(TerminalEvent::Result("No background tasks."))?;
-            }
-        }
+        "/tasks" => show(session, others, &mut renderer)?,
         "/wait" | "/stop" if argument.trim().starts_with("process ") => {
             let id = argument.trim()["process ".len()..]
                 .trim()
@@ -242,7 +214,46 @@ fn cancel_label(outcome: CancelOutcome) -> &'static str {
     }
 }
 
-fn label(key: TaskKey) -> String {
+pub(super) fn show(
+    session: &SessionHandle,
+    others: &[(i64, SessionHandle)],
+    renderer: &mut TerminalRenderer<impl Write>,
+) -> io::Result<()> {
+    let mut empty = true;
+    for (number, owner) in
+        std::iter::once((None, session)).chain(others.iter().map(|(n, s)| (Some(n), s)))
+    {
+        let prefix = number.map_or_else(String::new, |n| format!("session #{n} · "));
+        for attempt in owner.unresolved_attempts_at_open() {
+            empty = false;
+            renderer.render(TerminalEvent::Result(&format!(
+                "{prefix}Journal #{} · {:?} · outcome unknown at open (not replayed)",
+                attempt.id, attempt.kind
+            )))?;
+        }
+        let tasks = match owner.list_tasks() {
+            Ok(tasks) => tasks,
+            Err(error) => return renderer.render(TerminalEvent::Error(&error.to_string())),
+        };
+        for snapshot in tasks {
+            empty = false;
+            let name = owner
+                .process_label(snapshot.key.identity())
+                .unwrap_or_else(|| snapshot.info.initiator.escape_debug().to_string());
+            renderer.render(TerminalEvent::Result(&format!(
+                "{prefix}{} · {name} · {:?}",
+                label(snapshot.key),
+                snapshot.status
+            )))?;
+        }
+    }
+    if empty {
+        renderer.render(TerminalEvent::Result("No background tasks."))?;
+    }
+    Ok(())
+}
+
+pub(super) fn label(key: TaskKey) -> String {
     let category = match key.task_type() {
         TaskType::Process => "process",
         TaskType::Prompt => "prompt",

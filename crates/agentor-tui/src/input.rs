@@ -23,8 +23,6 @@ pub enum TurnAction {
     Cancel,
     Detach,
     Submit(String),
-    Queue(String),
-    Urgent(String),
     Recall,
 }
 
@@ -37,7 +35,7 @@ pub trait PromptInput {
         remember: bool,
     ) -> io::Result<PromptLine>;
 
-    /// `None` means Ctrl+B detached the turn without deciding this request.
+    /// `None` allows a host to detach without deciding this request.
     fn read_turn_confirmation(
         &mut self,
         output: &mut impl Write,
@@ -64,6 +62,12 @@ pub trait PromptInput {
 
     fn restore_draft(&mut self, _text: String) {}
     fn select_chat(&mut self, _id: i64) {}
+    fn suggestions(&mut self, _provider: crate::Suggest) {}
+    /// Options for the next non-chat prompt only. Never affect transaction confirmations.
+    fn answer_choices(&mut self, _options: Vec<String>) {}
+    fn prefill_prompt(&mut self, _text: String) {}
+    /// Close the next temporary prompt if its owner withdraws the question.
+    fn while_pending(&mut self, _pending: Box<dyn Fn() -> bool + Send>) {}
 }
 
 impl<R: BufRead> PromptInput for R {
@@ -87,6 +91,9 @@ impl<R: BufRead> PromptInput for R {
 /// Uses the main terminal buffer when stdin and stdout are terminals.
 /// Redirected input and output use the original line-oriented protocol.
 pub struct TerminalInput {
+    prefill: String,
+    pending_question: Option<Box<dyn Fn() -> bool + Send>>,
+    options: Vec<String>,
     status: Option<TerminalStatus>,
     history: Vec<String>,
     draft: Input,
@@ -104,6 +111,9 @@ impl TerminalInput {
         let output = TerminalOutput::new(status.clone());
         (
             Self {
+                options: Vec::new(),
+                prefill: String::new(),
+                pending_question: None,
                 status,
                 history: Vec::new(),
                 draft: Input::default(),
@@ -117,6 +127,18 @@ impl TerminalInput {
 }
 
 impl PromptInput for TerminalInput {
+    fn prefill_prompt(&mut self, text: String) {
+        self.prefill = text;
+    }
+    fn while_pending(&mut self, pending: Box<dyn Fn() -> bool + Send>) {
+        self.pending_question = Some(pending);
+    }
+    fn answer_choices(&mut self, options: Vec<String>) {
+        self.options = options;
+    }
+    fn suggestions(&mut self, provider: crate::Suggest) {
+        self.editing.completion = crate::completion::Completion::new(provider);
+    }
     fn read_prompt(
         &mut self,
         output: &mut impl Write,
@@ -136,9 +158,16 @@ impl PromptInput for TerminalInput {
         let mut editor = if remember {
             std::mem::take(&mut self.draft)
         } else {
-            Input::default()
+            Input::from(std::mem::take(&mut self.prefill))
         };
-        let mut separate = EditState::default();
+        let mut separate = EditState {
+            pending_question: self.pending_question.take(),
+            ..Default::default()
+        };
+        if !remember && !self.options.is_empty() {
+            separate.completion =
+                crate::completion::Completion::answers(std::mem::take(&mut self.options));
+        }
         let result = edit_line(
             status,
             prompt,
@@ -157,23 +186,6 @@ impl PromptInput for TerminalInput {
         );
         if remember {
             self.editing.reset();
-        }
-        if matches!(&result, Ok(EditResult::TurnCommand)) {
-            self.draft = editor;
-            status.finish_edit(false)?;
-            let command = edit_line(
-                status,
-                "/turn ",
-                &[],
-                &mut Input::default(),
-                Shortcut::None,
-                &mut EditState::default(),
-            );
-            status.finish_edit(matches!(&command, Ok(EditResult::Submitted(_))))?;
-            return Ok(match command? {
-                EditResult::Submitted(command) => PromptLine::Submitted(format!("/turn {command}")),
-                _ => PromptLine::Interrupted,
-            });
         }
         let result = result.map(|line| match line {
             EditResult::Submitted(line) => PromptLine::Submitted(line),
@@ -208,12 +220,11 @@ impl PromptInput for TerminalInput {
             "Confirm > ",
             &[],
             &mut Input::default(),
-            Shortcut::Detach,
+            Shortcut::None,
             &mut EditState::default(),
         );
         status.finish_edit(matches!(&result, Ok(EditResult::Submitted(_))))?;
         Ok(match result? {
-            EditResult::Detach => None,
             EditResult::Submitted(line) => Some(PromptLine::Submitted(line)),
             EditResult::Eof => Some(PromptLine::Eof),
             _ => Some(PromptLine::Interrupted),
@@ -244,10 +255,8 @@ impl PromptInput for TerminalInput {
         let action = match result {
             EditResult::Idle => return Ok(None),
             EditResult::Interrupted | EditResult::Eof => TurnAction::Cancel,
-            EditResult::Detach => TurnAction::Detach,
             EditResult::Recall => TurnAction::Recall,
-            EditResult::TurnCommand => return Ok(None),
-            EditResult::Submitted(_) | EditResult::Queue | EditResult::Urgent => {
+            EditResult::Submitted(_) => {
                 let text = std::mem::take(&mut self.draft).value().to_owned();
                 if text.trim().is_empty() {
                     return Ok(None);
@@ -256,11 +265,7 @@ impl PromptInput for TerminalInput {
                     self.history.push(text.clone());
                 }
                 status.edit("> ", "", 0)?;
-                match result {
-                    EditResult::Queue => TurnAction::Queue(text),
-                    EditResult::Urgent => TurnAction::Urgent(text),
-                    _ => TurnAction::Submit(text),
-                }
+                TurnAction::Submit(text)
             }
         };
         self.editing.reset();
@@ -313,6 +318,8 @@ impl Drop for RawInput {
 
 #[derive(Default)]
 struct EditState {
+    pending_question: Option<Box<dyn Fn() -> bool + Send>>,
+    completion: crate::completion::Completion,
     index: Option<usize>,
     draft: Input,
     pending: Option<Event>,
@@ -322,23 +329,21 @@ struct EditState {
 
 impl EditState {
     fn reset(&mut self) {
+        let provider = self.completion.provider.take();
         *self = Self {
             pending: self.pending.take(),
             ..Self::default()
         };
+        self.completion.provider = provider;
     }
 }
 
 enum EditResult {
     Idle,
-    Queue,
     Recall,
-    Urgent,
     Submitted(String),
     Interrupted,
     Eof,
-    TurnCommand,
-    Detach,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -346,7 +351,6 @@ enum Shortcut {
     None,
     Chat,
     Running,
-    Detach,
 }
 
 fn edit_line(
@@ -367,13 +371,27 @@ fn edit_line(
     let mut last_text = state.last_text;
     let mut pasting = state.pasting;
     loop {
+        state.completion.update(editor, running);
         if pending.is_none() && (last_text.is_none() || !event::poll(Duration::ZERO)?) {
-            status.edit(prompt, editor.value(), editor.cursor())?;
+            status.edit_menu(
+                prompt,
+                editor.value(),
+                editor.cursor(),
+                state.completion.menu.clone(),
+            )?;
             if running && !event::poll(Duration::ZERO)? {
                 state.index = Some(history_index);
                 state.last_text = last_text;
                 state.pasting = pasting;
                 return Ok(EditResult::Idle);
+            }
+        }
+        if let Some(still_pending) = &state.pending_question {
+            if !still_pending() {
+                return Ok(EditResult::Interrupted);
+            }
+            if pending.is_none() && !event::poll(Duration::from_millis(100))? {
+                continue;
             }
         }
         let event = match pending.take() {
@@ -383,6 +401,13 @@ fn edit_line(
         let recent = last_text.is_some_and(|last| last.elapsed() < BURST);
         pasting &= recent;
         match event {
+            Event::Key(key)
+                if key.kind != KeyEventKind::Release
+                    && key.code != KeyCode::Enter
+                    && state.completion.handle(key, editor) =>
+            {
+                last_text = None;
+            }
             Event::Key(key) if key.kind != KeyEventKind::Release => match (key.code, key.modifiers)
             {
                 (KeyCode::Enter, KeyModifiers::NONE) => {
@@ -406,6 +431,10 @@ fn edit_line(
                         last_text = Some(Instant::now());
                         continue;
                     }
+                    if state.completion.handle(key, editor) && !state.completion.answer {
+                        last_text = None;
+                        continue;
+                    }
                     status.edit(prompt, editor.value(), editor.cursor())?;
                     state.pending = pending;
                     return Ok(EditResult::Submitted(format!("{}\n", editor.value())));
@@ -416,26 +445,12 @@ fn edit_line(
                 {
                     status.toggle_goal()?
                 }
-                (KeyCode::Char('q' | 'й'), KeyModifiers::CONTROL) if running => {
-                    return Ok(EditResult::Queue);
-                }
-                (KeyCode::Enter | KeyCode::Char('s' | 'ы'), KeyModifiers::CONTROL) if running => {
-                    return Ok(EditResult::Urgent);
-                }
                 (KeyCode::Up, KeyModifiers::NONE)
                     if editor.value().is_empty()
                         && matches!(shortcut, Shortcut::Chat | Shortcut::Running)
                         && status.has_pending()? =>
                 {
                     return Ok(EditResult::Recall);
-                }
-                (KeyCode::Char('t' | 'е'), KeyModifiers::CONTROL) if shortcut == Shortcut::Chat => {
-                    return Ok(EditResult::TurnCommand);
-                }
-                (KeyCode::Char('b' | 'и'), KeyModifiers::CONTROL)
-                    if running || shortcut == Shortcut::Detach =>
-                {
-                    return Ok(EditResult::Detach);
                 }
                 (KeyCode::Enter, KeyModifiers::ALT | KeyModifiers::SHIFT) => {
                     editor.handle(InputRequest::InsertChar('\n'));

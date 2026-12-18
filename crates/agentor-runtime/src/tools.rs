@@ -16,7 +16,6 @@ use agentor_core::{
     Session, WorkspaceTrust,
 };
 use agentor_model::ToolCall;
-use agentor_protocol::Question;
 use agentor_tools::Workspace;
 use agentor_tools::builtin::rust_source::WorkspaceSymbols;
 use agentor_tools::builtin::{self, Access, FileMutation, Outcome, State, Tool, git, mcp, symbols};
@@ -37,7 +36,7 @@ pub use history::{HistoryDispatchError, HistoryRecording};
 /// A model-facing tool result or a question that needs a host response.
 pub enum ToolOutput {
     Data(Value),
-    Question(Question),
+    Question(builtin::QuestionRequest),
 }
 
 enum Dispatched {

@@ -87,9 +87,11 @@ async fn busy_input_steers_after_tools_then_runs_independent_work() {
             }
             self.1 += 1;
             Ok(match self.1 {
-                1 => Some(TurnAction::Queue("later".into())),
-                2 => Some(TurnAction::Submit("first".into())),
-                3 => Some(TurnAction::Submit("second".into())),
+                1 => Some(TurnAction::Submit("/next later".into())),
+                2 => Some(TurnAction::Submit("/tasks".into())),
+                3 => Some(TurnAction::Submit("first".into())),
+                4 => Some(TurnAction::Submit("/context".into())),
+                5 => Some(TurnAction::Submit("second".into())),
                 _ => {
                     self.0.ready.notify_one();
                     None
@@ -752,7 +754,10 @@ async fn interrupt_cancels_the_model_and_leaves_the_console_session_reusable() {
     );
     let outcome = foreground_turn::drive(
         &session,
-        SessionCommand::Send("Interrupt".into()),
+        &mut Some(
+            foreground_turn::Live::start(&session, SessionCommand::Send("Interrupt".into()))
+                .unwrap(),
+        ),
         &mut io::empty(),
         &mut TerminalRenderer::new(io::sink()),
         async {

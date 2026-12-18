@@ -2,10 +2,12 @@
 
 use std::io::{self, Write};
 
+mod completion;
 mod input;
 mod markdown;
 mod screen;
 
+pub use completion::{Candidate, Completions, Suggest};
 pub use input::{PromptInput, PromptLine, RawInput, TerminalInput, TurnAction};
 pub use screen::goal::{GoalLine, Mark};
 pub use screen::{TerminalOutput, TerminalState, TerminalStatus};

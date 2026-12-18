@@ -1,0 +1,372 @@
+//! Slash command grammar shared by interactive completion and compact help.
+#[derive(Clone, Copy)]
+pub(super) enum Source {
+    Text,
+    Choices(&'static [Spec]),
+    Models,
+    Profiles,
+    Sessions,
+    Queue,
+    Tasks,
+    Agents,
+    Turns,
+}
+use Source::*;
+
+pub(super) struct Spec {
+    pub name: &'static str,
+    pub args: &'static str,
+    pub description: &'static str,
+    pub source: Source,
+}
+
+impl Spec {
+    pub fn usage(&self) -> String {
+        format!("{} {}", self.name, self.args).trim_end().into()
+    }
+
+    pub fn during_turn(&self, argument: &str) -> Availability {
+        use Availability::*;
+        match self.name {
+            "/model" | "/profile" | "/goal" | "/mode" | "/trust" if argument.is_empty() => Now,
+            "/trust" if argument == "status" => Now,
+            "/session"
+                if matches!(
+                    argument.split_whitespace().next(),
+                    Some("model" | "profile" | "fork")
+                ) =>
+            {
+                Idle
+            }
+            "/new" | "/resume" | "/session" | "/sessions" | "/question" | "/queue" | "/next"
+            | "/cancel" | "/now" | "/help" | "/context" | "/tasks" | "/agents" | "/turn"
+            | "/stop" | "/exit" => Now,
+            "/model" | "/profile" | "/goal" => Choose,
+            _ => Idle,
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) enum Availability {
+    Now,
+    Choose,
+    Idle,
+}
+
+pub(super) enum Change {
+    Model(String),
+    Profile(String),
+    Goal(String),
+}
+
+impl Change {
+    pub fn parse(
+        command: &str,
+        value: &str,
+        sessions: Option<&agentor_runtime::interactive::InteractiveSessions>,
+    ) -> Option<Self> {
+        match command {
+            "/model"
+                if sessions
+                    .is_some_and(|s| value == "default" || s.models().any(|m| m == value)) =>
+            {
+                Some(Self::Model(value.into()))
+            }
+            "/profile"
+                if sessions
+                    .is_some_and(|s| value == "default" || s.profiles().any(|p| p == value)) =>
+            {
+                Some(Self::Profile(value.into()))
+            }
+            "/goal" => Some(Self::Goal(value.into())),
+            _ => None,
+        }
+    }
+    pub fn line(&self) -> String {
+        match self {
+            Self::Model(v) => format!("/model {v}"),
+            Self::Profile(v) => format!("/profile {v}"),
+            Self::Goal(v) => format!("/goal {v}"),
+        }
+    }
+}
+
+pub(super) fn is_command(line: &str) -> bool {
+    line.split_whitespace()
+        .next()
+        .and_then(|name| name.strip_prefix('/'))
+        .is_some_and(|name| {
+            !name.is_empty()
+                && name
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+        })
+}
+
+const fn spec(
+    name: &'static str,
+    args: &'static str,
+    description: &'static str,
+    source: Source,
+) -> Spec {
+    Spec {
+        name,
+        args,
+        description,
+        source,
+    }
+}
+const fn action(name: &'static str, description: &'static str) -> Spec {
+    spec(name, "", description, Text)
+}
+
+pub(super) static COMMANDS: &[Spec] = &[
+    spec(
+        "/model",
+        "[provider/alias|default]",
+        "Show or change the model",
+        Models,
+    ),
+    spec(
+        "/mode",
+        "[read-only|read-write|bypass]",
+        "Show or change permission mode",
+        Choices(&[
+            action("read-only", "Read without changing files"),
+            action("read-write", "Allow workspace changes"),
+            action("bypass", "Skip permission prompts"),
+        ]),
+    ),
+    spec(
+        "/trust",
+        "[status|session]",
+        "Show or confirm workspace trust",
+        Choices(&[
+            action("status", "Show workspace trust and worker access"),
+            action(
+                "session",
+                "Trust this conversation until exit · requires confirmation",
+            ),
+        ]),
+    ),
+    action("/context", "Show context and token usage"),
+    spec(
+        "/goal",
+        "[outcome]",
+        "Show or update the current goal",
+        Text,
+    ),
+    action("/agents", "Show team members"),
+    action("/tasks", "Show background tasks"),
+    spec("/next", "<message>", "Queue a separate task", Text),
+    action("/cancel", "Stop the current task"),
+    spec(
+        "/now",
+        "<message>",
+        "Stop the current task and send immediately",
+        Text,
+    ),
+    spec(
+        "/question",
+        "[skip]",
+        "View and answer pending questions",
+        Choices(&[action("skip", "Select a question to skip")]),
+    ),
+    action("/sessions", "List conversations"),
+    spec("/resume", "<number>", "Reopen a conversation", Sessions),
+    spec("/new", "[name]", "Start a conversation", Text),
+    spec("/fork", "[name]", "Copy this conversation", Text),
+    spec(
+        "/profile",
+        "[name|default]",
+        "Show or switch agent profile",
+        Profiles,
+    ),
+    spec(
+        "/session",
+        "[action]",
+        "Manage conversations",
+        Choices(&[
+            action("list", "List conversations"),
+            spec("new", "[name]", "Start a conversation", Text),
+            spec("fork", "[name]", "Copy this conversation", Text),
+            spec("switch", "<number>", "Reopen a conversation", Sessions),
+            spec("rename", "<name>", "Rename this conversation", Text),
+            spec(
+                "delete",
+                "<number>",
+                "Delete a conversation · requires confirmation",
+                Sessions,
+            ),
+        ]),
+    ),
+    spec(
+        "/queue",
+        "[action]",
+        "Manage queued messages",
+        Choices(&[
+            action("list", "Show pending messages"),
+            spec("add", "<text>", "Queue a separate task", Text),
+            spec("edit", "[id]", "Return a message to the editor", Queue),
+            spec("remove", "<id>", "Remove a queued message", Queue),
+            action("clear", "Remove all pending messages"),
+            action("pause", "Pause automatic delivery"),
+            action("resume", "Resume delivery"),
+        ]),
+    ),
+    spec(
+        "/turn",
+        "[action]",
+        "Manage background turns",
+        Choices(&[
+            action("list", "List background turns"),
+            spec("start", "<prompt>", "Start a background turn", Text),
+            spec("show", "<id>", "Show turn result", Turns),
+            spec(
+                "permission",
+                "<request-id>",
+                "Review a permission request",
+                Turns,
+            ),
+            spec("cancel", "<id>", "Cancel a turn", Turns),
+        ]),
+    ),
+    spec("/wait", "<id>", "Wait for a task", Tasks),
+    spec("/stop", "<id>", "Stop a running task", Tasks),
+    spec("/wait-any", "<id> [id ...]", "Wait for any task", Tasks),
+    spec("/wait-all", "<id> [id ...]", "Wait for all tasks", Tasks),
+    action("/goal-complete", "Mark the goal complete"),
+    action("/goal-cancel", "Cancel the goal"),
+    action("/help", "Show interactive commands"),
+    action("/exit", "Leave Agentor"),
+    spec(
+        "/agent",
+        "[action]",
+        "Manage background agents",
+        Choices(&[
+            action("list", "Show open agents"),
+            spec(
+                "open",
+                "<id> [profile] [--identity <name>]",
+                "Open an agent",
+                Text,
+            ),
+            spec("start", "<id> <prompt>", "Send a task", Agents),
+            spec("status", "<id>", "Inspect an agent", Agents),
+            spec("resume", "<id>", "Resume an agent", Agents),
+            spec("cancel", "<id>", "Cancel agent work", Agents),
+            spec("close", "<id>", "Close an agent", Agents),
+        ]),
+    ),
+    spec(
+        "/team",
+        "[action]",
+        "Manage the team board",
+        Choices(&[
+            action("show", "Show board"),
+            action("ready", "Show ready items"),
+            spec("create", "<goal>", "Create a team", Text),
+            spec("item", "<id>", "Inspect an item", Text),
+            spec("add", "<id> <result>", "Add an item", Text),
+            spec(
+                "add-after",
+                "<id> --dep <id> ... -- <result>",
+                "Add a dependent item",
+                Text,
+            ),
+            spec("claim", "<id>", "Claim an item", Text),
+            spec("assign", "<id> <member>", "Assign an item", Text),
+            spec("unassign", "<id>", "Remove assignment", Text),
+            spec("complete", "<id> <result>", "Complete an item", Text),
+            spec("fail", "<id> <reason>", "Record failure", Text),
+            spec("retry", "<id>", "Retry an item", Text),
+            spec(
+                "complete-as",
+                "<member> <id> <result>",
+                "Complete for a member",
+                Text,
+            ),
+            spec(
+                "fail-as",
+                "<member> <id> <reason>",
+                "Record member failure",
+                Text,
+            ),
+            spec("add-member", "<name>", "Add a member", Text),
+            spec("send", "<from> <to> <message>", "Send a message", Text),
+            spec("receive", "<name>", "Read inbox", Text),
+            spec("peek", "<name>", "Preview inbox", Text),
+        ]),
+    ),
+    spec("/workflow-check", "<path>", "Validate a workflow", Text),
+    spec(
+        "/workflow-run",
+        "[action]",
+        "Manage a workflow run",
+        Choices(&[
+            spec("open", "<path>", "Open a workflow", Text),
+            action("show", "Show run"),
+            action("ready", "Show ready steps"),
+            spec("step", "<id>", "Inspect a step", Text),
+            spec("start", "<id>", "Start a step", Text),
+            spec("success", "<id> <result>", "Record success", Text),
+            spec("failure", "<id> <reason>", "Record failure", Text),
+            spec(
+                "close",
+                "[--discard]",
+                "Close run",
+                Choices(&[action("--discard", "Discard changes")]),
+            ),
+            spec("save", "<path>", "Save run", Text),
+            spec("load", "<path>", "Load run", Text),
+        ]),
+    ),
+    spec("/memory", "[query]", "Search memory", Text),
+    spec(
+        "/memory-auto",
+        "[on|off]",
+        "Automatic memory capture",
+        Choices(&[
+            action("on", "Enable capture"),
+            action("off", "Disable capture"),
+        ]),
+    ),
+    spec("/memory-add", "<id> <text>", "Add a memory", Text),
+    spec("/memory-edit", "<id> <text>", "Edit a memory", Text),
+    spec("/memory-delete", "<id>", "Delete a memory", Text),
+    spec(
+        "/memory-consolidate",
+        "<keep-id> <retire-id>",
+        "Merge memories",
+        Text,
+    ),
+    spec(
+        "/compact",
+        "<turns> <summary>",
+        "Install a manual summary",
+        Text,
+    ),
+    action("/compact-clear", "Remove summary"),
+    spec("/compact-generate", "<turns>", "Generate a summary", Text),
+    spec(
+        "/compact-start",
+        "<turns>",
+        "Start background summary",
+        Text,
+    ),
+    action("/compact-status", "Show summary progress"),
+    spec("/compact-install", "<id>", "Apply generated summary", Text),
+    spec("/compact-cancel", "<id>", "Cancel summary", Text),
+    spec("/compact-wait", "<id>", "Wait for summary", Text),
+    spec("/ask-start", "<prompt>", "Start a background prompt", Text),
+    action("/ask-status", "Show prompt status"),
+    spec("/ask-cancel", "<id>", "Cancel background prompt", Text),
+    spec("/ask-wait", "<id>", "Wait for background prompt", Text),
+    spec(
+        "/tool-output",
+        "<call-id> [byte-offset]",
+        "Read recorded tool output",
+        Text,
+    ),
+];

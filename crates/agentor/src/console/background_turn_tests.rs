@@ -209,7 +209,13 @@ async fn check_question_and_result_routing(detach: bool, detach_at_confirmation:
             let mut renderer = TerminalRenderer::new(&mut output);
             let outcome = foreground_turn::drive(
                 &owner,
-                SessionCommand::Send("Background work".into()),
+                &mut Some(
+                    foreground_turn::Live::start(
+                        &owner,
+                        SessionCommand::Send("Background work".into()),
+                    )
+                    .unwrap(),
+                ),
                 &mut DetachWhenRunning(
                     directory.path().join("process-started"),
                     detach_at_confirmation,
@@ -295,17 +301,17 @@ async fn check_question_and_result_routing(detach: bool, detach_at_confirmation:
         assert!(!turns.owns_question(other_id, &other.phase()));
         let [notice]: [String; 1] = notices.drain().try_into().unwrap();
         assert!(notice.starts_with("Turn #1 · session #7 · question #"));
-        assert!(notice.ends_with("/turn answer 1"));
+        assert!(notice.ends_with("/question"));
 
-        turns
-            .handle(
-                "answer 1",
-                &other,
-                (other_id, Some(8)),
-                &mut Cursor::new("1\n"),
-                &mut output,
-            )
-            .unwrap();
+        super::question::open(
+            "",
+            &other,
+            vec![],
+            &mut turns,
+            &mut Cursor::new("1\n"),
+            &mut output,
+        )
+        .unwrap();
         (&mut turns.entries[0].observer).await.unwrap();
         assert_eq!(
             notices.drain(),

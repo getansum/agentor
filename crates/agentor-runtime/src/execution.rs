@@ -410,13 +410,28 @@ where
         )
         .await
         {
-            Ok(ToolOutput::Question(question)) => {
-                tracing::info!(
-                    event = "tool_finished",
-                    status = "needs_input",
-                    elapsed_ms = started.elapsed().as_millis() as u64
-                );
-                return Ok(ToolOutcome::Question(question));
+            Ok(ToolOutput::Question(request)) => {
+                use agentor_tools::builtin::QuestionRequest;
+                match request {
+                    QuestionRequest::Withdraw(id) => match self.input.withdraw(id) {
+                        Ok(()) => json!({"status":"withdrawn","question_id":id}),
+                        Err(err) => json!({"error":err.to_string()}),
+                    },
+                    QuestionRequest::Defer(ref question) if self.input.deferred_enabled() => {
+                        match self.input.defer(question) {
+                            Ok(id) => json!({"status":"pending","question_id":id}),
+                            Err(err) => json!({"error":err.to_string()}),
+                        }
+                    }
+                    QuestionRequest::Ask(question) | QuestionRequest::Defer(question) => {
+                        tracing::info!(
+                            event = "tool_finished",
+                            status = "needs_input",
+                            elapsed_ms = started.elapsed().as_millis() as u64
+                        );
+                        return Ok(ToolOutcome::Question(question));
+                    }
+                }
             }
             Ok(ToolOutput::Data(data)) => data,
             Err(HistoryDispatchError::BeforePublication(error)) => {

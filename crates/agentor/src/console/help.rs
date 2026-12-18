@@ -2,35 +2,57 @@ use std::io::{self, Write};
 
 use agentor_tui::{TerminalEvent, TerminalRenderer};
 
-const HELP: &str = "Interactive commands:
+fn help() -> String {
+    let usage = |name: &str| {
+        super::catalog::COMMANDS
+            .iter()
+            .find(|spec| spec.name == name)
+            .map_or_else(|| name.to_owned(), super::catalog::Spec::usage)
+    };
+    format!(
+        "Interactive commands:
 
 Sessions
   /sessions           List saved conversations
-  /new [name]         Start a new conversation
-  /resume <number>    Reopen a conversation
-  /fork [name]        Copy this conversation
+  {:18}  Start a new conversation
+  {:18}  Reopen a conversation
+  {:18}  Copy this conversation
   /session rename <name>    /session delete <number>
 
 Agent
-  /model [provider/alias|default]    /profile [name|default]
-  /mode [read-only|read-write|bypass]
-  /trust [session]    Show worker access or confirm trust for this conversation
-  /context    /goal [outcome]    /goal-complete    /goal-cancel
+  {}    {}
+  {}
+  {}    Show worker access or confirm trust for this conversation
+  /context    {}    /goal-complete    /goal-cancel
 
 Activity
-  /agents    /tasks    /wait <id>    /stop <id>
+  /agents    /tasks    {}    {}
   /turn list    /turn show <id>
   /queue [add <text> | remove <id> | edit [id] | clear | pause | resume]
-  While working: Enter steer · Ctrl+Q queue · Ctrl+Enter or Ctrl+S interrupt and send · ↑ edit pending
-  /turn answer <id>    /turn permission <request-id>    /turn cancel <id>
+  /next <task>    /now <message>    /cancel
+  /question [skip]    /turn permission <request-id>    /turn cancel <id>
 
-Esc or Ctrl+C stops the current reply. Ctrl+B sends it to the background.
+While working, Enter adds guidance. /new and /resume keep other tasks running.
 Enter a task in plain language. Use /exit to leave.
-";
+",
+        usage("/new"),
+        usage("/resume"),
+        usage("/fork"),
+        usage("/model"),
+        usage("/profile"),
+        usage("/mode"),
+        usage("/trust"),
+        usage("/goal"),
+        usage("/wait"),
+        usage("/stop"),
+    )
+}
 
 pub(super) fn handle(argument: &str, output: &mut impl Write) -> io::Result<()> {
+    let text;
     let event = if argument.trim().is_empty() {
-        TerminalEvent::TextDelta(HELP)
+        text = help();
+        TerminalEvent::TextDelta(&text)
     } else {
         TerminalEvent::Error("Usage: /help")
     };

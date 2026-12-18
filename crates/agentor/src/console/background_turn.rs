@@ -70,6 +70,14 @@ impl BackgroundTurns {
         self.entries.iter().any(|turn| turn.instance == instance)
     }
 
+    pub(super) fn cancel_current(&self, instance: SessionInstanceId) -> bool {
+        self.entries.iter().any(|turn| {
+            turn.instance == instance
+                && turn.outcome().is_none()
+                && turn.owner.cancel_command(turn.command())
+        })
+    }
+
     pub(super) fn running(&self, instance: SessionInstanceId) -> bool {
         self.entries
             .iter()
@@ -237,6 +245,85 @@ impl BackgroundTurns {
         Ok(())
     }
 
+    pub(super) fn questions(&self) -> Vec<(usize, String, agentor_protocol::Question)> {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| {
+                let outcome = t.outcome();
+                let Some(Ok(CommandResult::WaitingForAnswer(q))) = outcome.as_ref() else {
+                    return None;
+                };
+                Some((i + 1, t.label.clone(), q.clone()))
+            })
+            .collect()
+    }
+
+    pub(super) fn reply(
+        &mut self,
+        id: usize,
+        question_id: agentor_protocol::QuestionId,
+        answer: agentor_protocol::QuestionAnswer,
+        output: &mut impl Write,
+    ) -> io::Result<()> {
+        self.entries[id - 1].reply(id, self.notices.clone(), question_id, answer, output)
+    }
+
+    pub(super) fn choices(&self) -> impl Fn(&str) -> Vec<agentor_tui::Candidate> + Send + 'static {
+        use agentor_tui::Candidate;
+        let entries: Vec<_> = self
+            .entries
+            .iter()
+            .map(|turn| {
+                (
+                    turn.label.clone(),
+                    turn.outcome.clone(),
+                    turn.owner.clone(),
+                    turn.command.clone(),
+                )
+            })
+            .collect();
+        move |action| {
+            let mut choices = Vec::new();
+            for (index, (label, slot, owner, command)) in entries.iter().enumerate() {
+                let id = index + 1;
+                if action == "permission" {
+                    let key = (
+                        owner.snapshot().instance_id,
+                        CommandId(command.load(Ordering::Acquire)),
+                    );
+                    choices.extend(
+                        owner
+                            .permissions()
+                            .subscribe()
+                            .snapshot()
+                            .into_iter()
+                            .filter(|r| r.owner == Some(key))
+                            .map(|r| Candidate::new(r.id.0.to_string(), label)),
+                    );
+                    continue;
+                }
+                let outcome = slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if action == "show"
+                    || action == "cancel" && outcome.is_none()
+                    || action == "answer"
+                        && matches!(
+                            outcome.as_ref(),
+                            Some(Ok(CommandResult::WaitingForAnswer(_)))
+                        )
+                {
+                    choices.push(Candidate::new(
+                        id.to_string(),
+                        summary(label, id, outcome.as_ref()),
+                    ));
+                }
+            }
+            choices
+        }
+    }
+
     fn pending_permissions(
         &self,
     ) -> impl Iterator<Item = (&Turn, agentor_protocol::PermissionRequest)> {
@@ -400,8 +487,19 @@ impl Turn {
         let Some(answer) = question::ask(&question, input, output, true)? else {
             return Ok(());
         };
+        self.reply(id, notices, question.id, answer, output)
+    }
+
+    fn reply(
+        &mut self,
+        id: usize,
+        notices: Notices,
+        question_id: agentor_protocol::QuestionId,
+        answer: agentor_protocol::QuestionAnswer,
+        output: &mut impl Write,
+    ) -> io::Result<()> {
         match self.owner.submit(SessionCommand::Answer(AnswerQuestion {
-            question_id: question.id,
+            question_id,
             answer,
         })) {
             Ok(receipt) => {
@@ -426,7 +524,15 @@ fn summary(label: &str, id: usize, outcome: Option<&TurnOutcome>) -> String {
     let state = match outcome {
         None => "queued or running".to_owned(),
         Some(Ok(CommandResult::WaitingForAnswer(question))) => {
-            format!("question #{} · /turn answer {id}", question.id.0)
+            format!(
+                "question #{} · {} · /question",
+                question.id.0,
+                question
+                    .text
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
         }
         Some(Ok(CommandResult::Completed { finish_reason, .. })) => match finish_reason {
             FinishReason::Stop => format!("completed · /turn show {id}"),

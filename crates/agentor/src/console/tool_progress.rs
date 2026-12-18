@@ -110,6 +110,29 @@ impl ToolProgress {
         Ok(())
     }
 
+    /// Retain active tools while the conversation has no terminal attached.
+    pub(super) fn observe(&mut self, event: Update) {
+        match event {
+            Update::ToolStarted {
+                id,
+                name,
+                arguments,
+            } => self.active.push(ActiveTool {
+                id,
+                label: tool_label(&name, &arguments),
+                name,
+                outcome: None,
+            }),
+            Update::ToolFinished { id, .. } => self.active.retain(|tool| tool.id != id),
+            Update::ToolSummary { id, outcome, .. } => {
+                if let Some(tool) = self.active.iter_mut().find(|tool| tool.id == id) {
+                    tool.outcome = outcome;
+                }
+            }
+            _ => (),
+        }
+    }
+
     pub(super) fn render(
         &mut self,
         renderer: &mut TerminalRenderer<impl Write>,
@@ -129,21 +152,8 @@ impl ToolProgress {
                 status.finish_markdown()?;
                 status.activity(TerminalState::Working, None)
             }
-            (
-                Update::ToolStarted {
-                    id,
-                    name,
-                    arguments,
-                },
-                Some(status),
-            ) => {
-                let label = tool_label(&name, &arguments);
-                self.active.push(ActiveTool {
-                    id,
-                    name,
-                    label,
-                    outcome: None,
-                });
+            (event @ Update::ToolStarted { .. }, Some(status)) => {
+                self.observe(event);
                 self.show_tools(status)
             }
             (Update::ToolFinished { id, ok }, Some(status)) => {
@@ -452,6 +462,7 @@ fn tool_label(name: &str, arguments: &str) -> String {
         "team_finish" => target("Finish task", id()),
         "team_send" => target("Send message to", list("to")),
         "team_receive" => "Receive team messages".into(),
+        "question" if fields.contains_key("withdraw_id") => "Withdraw question".into(),
         "question" => "Ask a question".into(),
         "mcp_servers" => "MCP servers".into(),
         "mcp_tools" => target("MCP tools ·", list("server")),

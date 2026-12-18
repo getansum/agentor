@@ -1,5 +1,6 @@
 //! Editable input owned by a conversation. The worker claims guidance at a
 //! model boundary; the driver claims follow-ups only after successful completion.
+use agentor_protocol::{Question, QuestionId};
 use agentor_storage::{SessionId, SessionStore};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -23,6 +24,8 @@ pub struct PendingMessage {
 
 #[derive(Default, Clone, Serialize, Deserialize)]
 struct Entries {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    question: Option<Question>,
     next: u64,
     messages: Vec<PendingMessage>,
 }
@@ -35,6 +38,7 @@ struct Journal {
 
 #[derive(Default)]
 struct State {
+    interactive: bool,
     changed: tokio::sync::watch::Sender<()>,
     entries: Entries,
     paused: bool,
@@ -60,12 +64,80 @@ impl PendingInput {
             .transpose()?
             .unwrap_or_default();
         *self.lock() = State {
+            interactive: false,
             changed: tokio::sync::watch::channel(()).0,
             paused: !entries.messages.is_empty(),
             entries,
             journal: Some(Journal { store, id, prior }),
         };
         Ok(())
+    }
+
+    /// Enable nonblocking questions only for hosts with an interactive answer route.
+    pub fn enable_deferred_questions(&self) {
+        self.lock().interactive = true;
+    }
+
+    pub fn question(&self) -> Option<Question> {
+        self.lock().entries.question.clone()
+    }
+
+    /// A single outstanding question per conversation. Noninteractive hosts pause as usual.
+    pub(crate) fn deferred_enabled(&self) -> bool {
+        self.lock().interactive
+    }
+
+    pub(crate) fn defer(&self, question: &Question) -> io::Result<QuestionId> {
+        let mut state = self.lock();
+        if let Some(q) = &state.entries.question {
+            return Err(io::Error::other(format!(
+                "Question {} still pending; withdraw it only if obsolete",
+                q.id.0
+            )));
+        }
+        let mut entries = state.entries.clone();
+        entries.next += 1;
+        let id = QuestionId(entries.next);
+        entries.question = Some(Question {
+            id,
+            ..question.clone()
+        });
+        state.save(entries)?;
+        Ok(id)
+    }
+
+    pub(crate) fn withdraw(&self, id: QuestionId) -> io::Result<()> {
+        let mut state = self.lock();
+        let mut entries = state.entries.clone();
+        if entries.question.take().is_none_or(|q| q.id != id) {
+            return Err(io::Error::other(
+                "Question no longer pending or ID mismatch",
+            ));
+        }
+        state.save(entries)
+    }
+
+    /// Answer and withdrawal compete under the same lock and durable queue CAS.
+    pub fn answer(&self, id: QuestionId, text: &str) -> io::Result<()> {
+        let mut state = self.lock();
+        let mut entries = state.entries.clone();
+        let q = entries
+            .question
+            .take()
+            .filter(|q| q.id == id)
+            .ok_or_else(|| io::Error::other("Question no longer pending or ID mismatch"))?;
+        let answer = crate::parse_answer(&q, text).map_err(io::Error::other)?;
+        entries.next += 1;
+        entries.messages.push(PendingMessage {
+            id: entries.next,
+            kind: InputKind::Steer,
+            text: format!(
+                "Answer to deferred question #{}: {}",
+                id.0,
+                serde_json::to_string(&answer)?
+            ),
+        });
+        state.save(entries)
     }
 
     pub fn snapshot(&self) -> (bool, Vec<PendingMessage>) {
@@ -97,13 +169,23 @@ impl PendingInput {
         self.lock().take(|item| item.id == id)
     }
 
+    /// Replace in place without changing priority or reviving an already delivered message.
+    pub fn edit(&self, id: u64, text: String) -> io::Result<bool> {
+        let mut state = self.lock();
+        let mut entries = state.entries.clone();
+        let Some(item) = entries.messages.iter_mut().find(|item| item.id == id) else {
+            return Ok(false);
+        };
+        item.text = text;
+        state.save(entries)?;
+        Ok(true)
+    }
+
     pub fn clear(&self) -> io::Result<()> {
         let mut state = self.lock();
-        let next = state.entries.next;
-        state.save(Entries {
-            next,
-            messages: vec![],
-        })?;
+        let mut entries = state.entries.clone();
+        entries.messages.clear();
+        state.save(entries)?;
         state.paused = false;
         Ok(())
     }
@@ -206,6 +288,68 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deferred_answer_and_withdraw_are_exclusive_across_restarts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("sessions.db");
+        let key = SessionStore::open(&path)?
+            .register_session("project", None)?
+            .id;
+        let queue = PendingInput::default();
+        queue.restore(&path, key.clone())?;
+        queue.enable_deferred_questions();
+        let question = Question {
+            id: QuestionId(0),
+            text: "Which format?".into(),
+            multiple: false,
+            options: vec![agentor_protocol::QuestionOption {
+                id: "json".into(),
+                label: "JSON".into(),
+            }],
+        };
+        let id = queue.defer(&question)?;
+        assert!(queue.defer(&question).is_err());
+        assert!(queue.answer(id, "2").is_err());
+        queue.clear()?;
+        let other = PendingInput::default();
+        other.restore(&path, key.clone())?;
+        assert_eq!(other.question().unwrap().id, id);
+        queue.answer(id, "1")?;
+        assert!(other.withdraw(id).is_err());
+        assert!(queue.withdraw(id).is_err());
+        let next = queue.defer(&question)?;
+        assert!(queue.withdraw(id).is_err());
+        queue.withdraw(next)?;
+        assert!(queue.answer(next, "late").is_err());
+        other.restore(&path, key)?;
+        assert!(other.question().is_none());
+        other.pause(false);
+        let replies = other.guidance()?;
+        assert_eq!(replies.len(), 1);
+        assert!(replies[0].text.contains("json"));
+        Ok(())
+    }
+
+    #[test]
+    fn edits_keep_order_and_cannot_resurrect_delivered_guidance() -> io::Result<()> {
+        let queue = PendingInput::default();
+        let first = queue.push(InputKind::Steer, "old".into())?;
+        queue.push(InputKind::Steer, "second".into())?;
+        assert!(queue.edit(first, "new".into())?);
+        let delivered = queue.guidance()?;
+        assert_eq!(
+            delivered
+                .iter()
+                .map(|m| m.text.as_str())
+                .collect::<Vec<_>>(),
+            ["new", "second"]
+        );
+        assert!(!queue.edit(first, "late".into())?);
+        assert!(queue.take_next()?.is_none());
+        Ok(())
+    }
 
     #[test]
     fn urgent_redirect_preserves_order_and_respects_pause() -> io::Result<()> {

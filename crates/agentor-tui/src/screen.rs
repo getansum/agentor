@@ -13,8 +13,10 @@ use crossterm::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use crate::completion::Menu;
 use crate::markdown;
 pub(crate) mod goal;
+mod suggestions;
 use goal::GoalLine;
 
 /// Shared handle for updating the visible terminal without touching the editor.
@@ -290,16 +292,27 @@ impl TerminalStatus {
     }
 
     pub(crate) fn edit(&self, prompt: &str, value: &str, cursor: usize) -> io::Result<()> {
+        self.edit_menu(prompt, value, cursor, None)
+    }
+
+    pub(crate) fn edit_menu(
+        &self,
+        prompt: &str,
+        value: &str,
+        cursor: usize,
+        menu: Option<Menu>,
+    ) -> io::Result<()> {
         let mut screen = self.screen()?;
-        if screen
-            .editor
-            .as_ref()
-            .is_some_and(|(current_prompt, current_value, current_cursor)| {
-                current_prompt == prompt && current_value == value && *current_cursor == cursor
-            })
+        if screen.menu == menu
+            && screen.editor.as_ref().is_some_and(
+                |(current_prompt, current_value, current_cursor)| {
+                    current_prompt == prompt && current_value == value && *current_cursor == cursor
+                },
+            )
         {
             return Ok(());
         }
+        screen.menu = menu;
         screen.editor = Some((prompt.to_owned(), value.to_owned(), cursor));
         screen.draw("")
     }
@@ -307,6 +320,7 @@ impl TerminalStatus {
     pub(crate) fn finish_edit(&self, submitted: bool) -> io::Result<()> {
         let mut screen = self.screen()?;
         let (prompt, value, _) = screen.editor.take().unwrap_or_default();
+        screen.menu = None;
         if submitted {
             if prompt == "> " && !value.trim().is_empty() {
                 let (columns, _) = terminal::size()?;
@@ -457,6 +471,7 @@ struct Screen {
     partial: String,
     markdown: MarkdownPreview,
     editor: Option<(String, String, usize)>,
+    menu: Option<Menu>,
     frame: Frame,
     closed: bool,
 }
@@ -527,9 +542,13 @@ impl Screen {
         let prompt_rows = draft.as_ref().map_or(0, |(rows, _, _)| rows.len() as u16);
         // Leave one transcript row on screen when a long preview fills the terminal.
         let body_rows = usize::from(height.saturating_sub(1 + footer_height + prompt_rows));
+        let suggestions = self.menu.as_ref().map_or_else(Vec::new, |menu| {
+            menu.rows(width, body_rows.min(usize::from(height) / 2))
+        });
+        let body_rows = body_rows.saturating_sub(suggestions.len());
         let spinner = self.spinner();
         let goal_rows = goal.map_or_else(Vec::new, |goal| {
-            let available = if self.goal_expanded {
+            let available = if self.goal_expanded && self.menu.is_none() {
                 body_rows.saturating_sub(2).min(usize::from(height) / 2)
             } else {
                 0
@@ -537,10 +556,20 @@ impl Screen {
             goal.rows(width, available, spinner)
         });
         let body_rows = body_rows.saturating_sub(goal_rows.len().saturating_sub(1));
-        let hint = (self.state.is_busy() && self.editor.is_some()).then_some(if self.has_pending {
-            "  ↑ edit · Enter steer · Ctrl+Q queue · Ctrl+S send now · Esc stop"
-        } else {
-            "  Enter steer · Ctrl+Q queue · Ctrl+S send now · Esc stop"
+        let hint = self.editor.as_ref().and_then(|(prompt, _, _)| match () {
+            _ if self.menu.is_some() && prompt == "> " => {
+                Some("  ↑↓ select · Tab complete · Enter accept · Esc close")
+            }
+            _ if self.menu.is_some() => Some("  ↑↓ select · Enter accept · Esc back"),
+            _ if prompt == "Edit > " => Some("  Enter save · Esc cancel"),
+            _ if prompt == "Confirm > " => Some("  yes approve · Esc deny"),
+            _ if prompt != "> " => None,
+            _ if self.state.is_busy() && self.has_pending => {
+                Some("  Enter steer · / commands · ↑ edit · Esc stop")
+            }
+            _ if self.state.is_busy() => Some("  Enter steer · / commands · Esc stop"),
+            _ if self.has_pending => Some("  Enter send · / commands · ↑ edit"),
+            _ => Some("  Enter send · / commands"),
         });
         let pending = self
             .pending_input
@@ -565,16 +594,47 @@ impl Screen {
         );
         rows.extend(response.iter().map(|line| fit(line, width)));
         rows.extend(activity.map(|line| activity_row(line, width, spinner)));
-        rows.extend(pending.map(|line| accent(&fit(line, width), Color::DarkGrey)));
+        rows.extend(pending.map(|line| {
+            if Some(line) == hint {
+                return fit(line, width)
+                    .split_inclusive(' ')
+                    .map(|word| {
+                        accent(
+                            word,
+                            match word.trim() {
+                                "↑↓" | "↑" | "Enter" | "Tab" | "Esc" | "/" => Color::Cyan,
+                                _ => Color::DarkGrey,
+                            },
+                        )
+                    })
+                    .collect();
+            }
+            accent(
+                &fit(line, width),
+                if line.starts_with("  ? ") {
+                    Color::Yellow
+                } else {
+                    Color::DarkGrey
+                },
+            )
+        }));
         rows.extend(goal_rows);
         let mut cursor_row = rows.len() as u16;
-        let cursor_column = if let Some((draft, row, column)) = draft {
+        let cursor_column = if let Some((mut draft, row, column)) = draft {
+            if let Some(menu) = &self.menu
+                && menu.selected == Some(0)
+                && !menu.ghost.is_empty()
+            {
+                let remaining = width.saturating_sub(draft[row].width());
+                draft[row].push_str(&accent(&fit(&menu.ghost, remaining), Color::DarkGrey));
+            }
             cursor_row += row as u16;
             rows.extend(draft);
             column
         } else {
             0
         };
+        rows.extend(suggestions);
         rows.push(self.footer(width, spinner.filter(|_| self.state.is_busy())));
         let frame = Frame {
             size: (columns, height),

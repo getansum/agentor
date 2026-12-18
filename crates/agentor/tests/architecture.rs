@@ -56,6 +56,7 @@ fn allowed(from: &str, dependency: &Dependency, packages: &[Package]) -> bool {
             &["agentor-protocol"],
             &[
                 "crossterm",
+                "nucleo-matcher",
                 "pulldown-cmark",
                 "tui-input",
                 "unicode-segmentation",

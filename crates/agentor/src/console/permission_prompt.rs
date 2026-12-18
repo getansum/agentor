@@ -51,11 +51,6 @@ pub(super) fn confirm_pending_request(
         status.activity(TerminalState::WaitingForApproval, None)?;
     }
     renderer.render(TerminalEvent::Result(instruction))?;
-    if input.is_interactive() {
-        renderer.render(TerminalEvent::Result(
-            "Ctrl+B leaves the request pending in the background.",
-        ))?;
-    }
     let mut read = || input.read_turn_confirmation(renderer.output_mut());
     let answer = if tokio::runtime::Handle::current().runtime_flavor()
         == tokio::runtime::RuntimeFlavor::MultiThread

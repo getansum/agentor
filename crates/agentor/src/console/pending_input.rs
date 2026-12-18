@@ -1,31 +1,7 @@
 //! Presentation and commands for the active conversation's editable input.
 use agentor_runtime::{InputKind, PendingInput};
-use agentor_tui::{PromptInput, TerminalEvent, TerminalRenderer};
+use agentor_tui::{PromptInput, PromptLine, TerminalEvent, TerminalRenderer};
 use std::io::{self, Write};
-
-pub(super) fn submit(
-    text: String,
-    queue: &PendingInput,
-    input: &mut impl PromptInput,
-    renderer: &mut TerminalRenderer<impl Write>,
-) -> io::Result<()> {
-    let trimmed = text.trim_start();
-    let (command, argument) = trimmed
-        .split_once(char::is_whitespace)
-        .unwrap_or((trimmed, ""));
-    if command == "/queue" {
-        return manage(argument, queue, input, renderer);
-    }
-    if command.strip_prefix('/').is_some_and(|name| {
-        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-    }) {
-        input.restore_draft(text);
-        return renderer.render(TerminalEvent::Error(
-            "Use /queue while working, or Ctrl+B for other commands.",
-        ));
-    }
-    enqueue(queue, InputKind::Steer, text, input, renderer)
-}
 
 pub(super) fn enqueue(
     queue: &PendingInput,
@@ -47,6 +23,20 @@ pub(super) fn display(
 ) -> io::Result<()> {
     let (paused, messages) = queue.snapshot();
     let mut rows = Vec::new();
+    if let Some(q) = queue.question() {
+        rows.push(format!("  ? /question · {}", q.text));
+        if !q.options.is_empty() {
+            rows.push(format!(
+                "    {}",
+                q.options
+                    .iter()
+                    .enumerate()
+                    .map(|(i, o)| format!("{}. {}", i + 1, o.label))
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            ));
+        }
+    }
     if paused {
         rows.push("  Paused · /queue resume".into());
     }
@@ -81,6 +71,40 @@ pub(super) fn manage(
         .unwrap_or((argument.trim(), ""));
     let value = value.trim();
     match action {
+        "" if input.status().is_some() => {
+            let (paused, messages) = queue.snapshot();
+            let mut options: Vec<_> = messages
+                .iter()
+                .map(|m| format!("{:?} · {}", m.kind, m.text))
+                .collect();
+            options.extend([
+                "Add next task".into(),
+                if paused { "Resume" } else { "Pause" }.into(),
+                "Clear queue".into(),
+            ]);
+            let Some(index) = super::choose(input, renderer.output_mut(), "Queue > ", options)?
+            else {
+                return Ok(());
+            };
+            if let Some(item) = messages.get(index) {
+                let action = match super::choose(
+                    input,
+                    renderer.output_mut(),
+                    "Message > ",
+                    vec!["Edit".into(), "Remove".into()],
+                )? {
+                    Some(0) => "edit",
+                    Some(1) => "remove",
+                    _ => return Ok(()),
+                };
+                return manage(&format!("{action} {}", item.id), queue, input, renderer);
+            }
+            match index - messages.len() {
+                0 => input.restore_draft("/next ".into()),
+                1 => queue.pause(!paused),
+                _ => return manage("clear", queue, input, renderer),
+            }
+        }
         "" | "list" => {
             let (paused, messages) = queue.snapshot();
             renderer.render(TerminalEvent::Result(&format!(
@@ -100,7 +124,17 @@ pub(super) fn manage(
         }
         "pause" if value.is_empty() => queue.pause(true),
         "resume" if value.is_empty() => queue.pause(false),
-        "clear" if value.is_empty() => queue.clear()?,
+        "clear" if value.is_empty() => {
+            if input.status().is_none()
+                || super::confirm(
+                    input,
+                    renderer.output_mut(),
+                    "Clear all pending messages? Type yes to clear.",
+                )?
+            {
+                queue.clear()?;
+            }
+        }
         "edit" if !input.is_interactive() => {
             renderer.render(TerminalEvent::Error("Editing requires a terminal."))?
         }
@@ -110,17 +144,27 @@ pub(super) fn manage(
             } else {
                 value.trim_start_matches('#').parse().ok()
             };
-            if let Some(id) = id
-                && let Some(item) = queue.remove(id)?
-            {
-                if action == "edit" {
-                    input.restore_draft(item.text);
+            if let Some(id) = id {
+                if action == "remove" {
+                    if queue.remove(id)?.is_some() {
+                        return Ok(());
+                    }
+                } else if let Some(item) = queue.snapshot().1.into_iter().find(|m| m.id == id) {
+                    input.prefill_prompt(item.text);
+                    let PromptLine::Submitted(line) =
+                        super::read_prompt(input, renderer.output_mut(), "Edit > ", false)?
+                    else {
+                        return Ok(());
+                    };
+                    let text = line.trim_end_matches(['\r', '\n']);
+                    if text.trim().is_empty() || queue.edit(id, text.into())? {
+                        return Ok(());
+                    }
                 }
-            } else {
-                renderer.render(TerminalEvent::Error(
-                    "Message no longer pending. See /queue.",
-                ))?;
             }
+            renderer.render(TerminalEvent::Error(
+                "Message no longer pending. See /queue.",
+            ))?;
         }
         _ => renderer.render(TerminalEvent::Error(
             "/queue [add <text> | edit [id] | remove <id> | pause | resume | clear]",

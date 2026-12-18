@@ -227,8 +227,8 @@ fn agent_rows(
             let name = agent.member.instance_id.0.escape_debug();
             match agent.phase {
                 SessionPhase::WaitingForAnswer(question) => Some(format!(
-                    "  ? {prefix}{name} · waiting for answer #{}",
-                    question.id.0
+                    "  ? {prefix}/question · {name} · {}",
+                    question.text
                 )),
                 SessionPhase::Running | SessionPhase::AnswerRecorded(_) => {
                     Some(format!("  • {prefix}{name} · working"))
