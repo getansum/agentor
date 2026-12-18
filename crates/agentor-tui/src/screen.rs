@@ -181,7 +181,7 @@ impl TerminalStatus {
         let mut response = std::mem::take(&mut screen.markdown);
         let (columns, _) = terminal::size()?;
         response.update(usize::from(columns.saturating_sub(1)));
-        screen.draw_rows("", &response.rows)
+        screen.draw_rows("", &response.preview.rows[response.sent..])
     }
 
     pub fn configure(&self, model: &str, mode: &str) -> io::Result<()> {
@@ -442,7 +442,7 @@ impl Drop for TerminalOutput {
         {
             screen.closed = true;
             let mut stdout = self.stdout.lock();
-            let _ = screen.clear(&mut stdout);
+            let _ = screen.frame.clear(&mut stdout);
             if screen.cursor_hidden {
                 let _ = queue!(stdout, Show);
             }
@@ -479,7 +479,9 @@ struct Screen {
 #[derive(Default)]
 struct MarkdownPreview {
     source: String,
-    rows: Vec<String>,
+    preview: markdown::Preview,
+    committed: usize,
+    sent: usize,
     width: usize,
     dirty: bool,
 }
@@ -487,23 +489,39 @@ struct MarkdownPreview {
 impl MarkdownPreview {
     fn update(&mut self, width: usize) {
         if self.dirty || self.width != width {
-            self.rows = markdown::render(&self.source, width);
+            self.preview = markdown::preview(&self.source, width, self.committed);
+            self.sent = 0;
             self.width = width;
             self.dirty = false;
         }
     }
+
+    fn split(&mut self, available: usize) -> (&[String], &[String]) {
+        let start = self.sent;
+        if let Some((byte, rows)) = self.preview.overflow(available)
+            && rows > self.sent
+        {
+            self.committed = byte;
+            self.sent = rows;
+        }
+        let rows = &self.preview.rows;
+        let visible = self.sent.max(rows.len().saturating_sub(available));
+        (&rows[start..self.sent], &rows[visible..])
+    }
 }
 
-impl Screen {
+impl Frame {
     fn clear(&mut self, output: &mut impl Write) -> io::Result<()> {
-        if !self.frame.rows.is_empty() {
-            move_row(output, self.frame.cursor.0, 0)?;
+        if !self.rows.is_empty() {
+            move_row(output, self.cursor.0, 0)?;
             queue!(output, MoveToColumn(0), Clear(ClearType::FromCursorDown))?;
-            self.frame = Frame::default();
+            *self = Frame::default();
         }
         Ok(())
     }
+}
 
+impl Screen {
     fn draw(&mut self, transcript: &str) -> io::Result<()> {
         self.draw_rows(transcript, &[])
     }
@@ -519,7 +537,7 @@ impl Screen {
             // A terminal can clamp the cursor when the viewport shrinks.
             // Do not move it farther than the new viewport when clearing the old tail.
             self.frame.cursor.0 = self.frame.cursor.0.min(height.saturating_sub(1));
-            self.clear(&mut output)?;
+            self.frame.clear(&mut output)?;
             for line in transcript.split_terminator('\n') {
                 queue!(output, Print(line.trim_end_matches('\r')), Print("\r\n"))?;
             }
@@ -584,8 +602,11 @@ impl Screen {
             .chain(&self.background)
             .take(body_rows.min(4));
         let response_rows = body_rows.saturating_sub(activity.clone().count());
+        let footer = self.footer(width, spinner.filter(|_| self.state.is_busy()));
         self.markdown.update(width);
-        let preview = &self.markdown.rows[self.markdown.rows.len().saturating_sub(response_rows)..];
+        let (overflow, preview) = self.markdown.split(response_rows);
+        let count = committed.len() + overflow.len();
+        let committed = committed.iter().chain(overflow);
         let mut rows = preview.to_vec();
         let response = wrap_tail(
             &self.partial,
@@ -635,26 +656,25 @@ impl Screen {
             0
         };
         rows.extend(suggestions);
-        rows.push(self.footer(width, spinner.filter(|_| self.state.is_busy())));
+        rows.push(footer);
         let frame = Frame {
             size: (columns, height),
             rows,
             cursor: (cursor_row, cursor_column),
         };
-        if committed.is_empty() {
+        if count == 0 {
             frame.paint(&self.frame, &mut output)?;
-        } else if committed.len() + frame.rows.len() <= usize::from(height) {
+        } else if count + frame.rows.len() <= usize::from(height) {
             // Keep the preview in place when it becomes part of the transcript.
-            let mut rows = committed.to_vec();
-            rows.extend_from_slice(&frame.rows);
+            let rows = committed.chain(&frame.rows).cloned().collect();
             Frame {
                 rows,
-                cursor: (frame.cursor.0 + committed.len() as u16, frame.cursor.1),
+                cursor: (frame.cursor.0 + count as u16, frame.cursor.1),
                 ..Frame::default()
             }
             .paint(&self.frame, &mut output)?;
         } else {
-            self.clear(&mut output)?;
+            self.frame.clear(&mut output)?;
             for line in committed {
                 queue!(output, Print(line), Print("\r\n"))?;
             }
@@ -994,6 +1014,71 @@ fn editor_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_scrolls_before_finish_and_commits_each_row_once() {
+        let mut response = MarkdownPreview::default();
+        let mut history = Vec::new();
+        for chunk in [
+            "# Heading\n\n",
+            "First paragraph with enough words to span several rows and more.\n\n",
+            "- first\n- second\n- third\n- fourth\n",
+            "\n```rust\n",
+            "one\ntwo\nthree\nfour\n",
+            "five\nsix\n```\n\n",
+            "End of the answer.",
+        ] {
+            response.source.push_str(chunk);
+            response.dirty = true;
+            response.update(16);
+            let (overflow, visible) = response.split(3);
+            history.extend_from_slice(overflow);
+            let mut display = history.clone();
+            display.extend_from_slice(visible);
+            assert_eq!(display, markdown::render(&response.source, 16));
+            assert!(response.split(3).0.is_empty());
+        }
+        assert!(history.len() > 10);
+        history.extend_from_slice(&response.preview.rows[response.sent..]);
+        assert_eq!(history, markdown::render(&response.source, 16));
+    }
+
+    #[test]
+    fn short_deltas_preserve_all_lines_in_lists_code_and_tables() {
+        for source in [
+            "- one\n- two\n- three\n- four\n- five\n- six\n",
+            "```rust\none\ntwo\nthree\nfour\nfive\nsix\n```\n",
+            "| n | value |\n| --- | --- |\n| 1 | a |\n| 2 | b |\n| 3 | c |\n| 4 | d |\n",
+            "Первый абзац текста.\n\nВторой абзац текста.\n\nПоследний абзац.",
+        ] {
+            let mut response = MarkdownPreview::default();
+            let mut history = Vec::new();
+            for ch in source.chars() {
+                response.source.push(ch);
+                response.dirty = true;
+                response.update(16);
+                history.extend_from_slice(response.split(2).0);
+            }
+            assert!(!history.is_empty());
+            history.extend_from_slice(&response.preview.rows[response.sent..]);
+            assert_eq!(history, markdown::render(source, 16));
+        }
+    }
+
+    #[test]
+    fn resize_reflows_only_uncommitted_text() {
+        let mut response = MarkdownPreview {
+            source: "абвгдежзиклмнопрстуфхцчш".into(),
+            ..MarkdownPreview::default()
+        };
+        let mut history = String::new();
+        for width in [5, 3, 12] {
+            response.update(width);
+            let (overflow, visible) = response.split(2);
+            history.push_str(&overflow.concat());
+            assert_eq!(format!("{history}{}", visible.concat()), response.source);
+        }
+    }
 
     #[test]
     fn streaming_update_rewrites_only_the_changed_row() -> io::Result<()> {

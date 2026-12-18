@@ -8,21 +8,121 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 pub(crate) fn render(source: &str, width: usize) -> Vec<String> {
+    preview(source, width, 0).rows
+}
+
+#[derive(Default)]
+pub(crate) struct Preview {
+    pub rows: Vec<String>,
+    // Source byte offsets survive reflow when the terminal width changes.
+    breaks: Vec<(usize, usize)>,
+}
+
+impl Preview {
+    pub fn overflow(&self, available: usize) -> Option<(usize, usize)> {
+        let excess = self.rows.len().saturating_sub(available);
+        if excess == 0 {
+            return None;
+        }
+        self.breaks
+            .iter()
+            .copied()
+            .find(|&(_, rows)| rows >= excess)
+            .or_else(|| self.breaks.last().copied())
+    }
+}
+
+pub(crate) fn preview(source: &str, width: usize, committed: usize) -> Preview {
     let mut layout = Layout {
         width: width.max(1),
         ..Layout::default()
     };
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-    for event in Parser::new_ext(source, options) {
+    let mut table = false;
+    // Replay the prefix for Markdown context (nested lists, fences, styles),
+    // but start a fresh terminal line at the scrollback boundary.
+    let mut skip = (committed == 0).then_some(0);
+    for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
+        if !table && !matches!(event, Event::End(_)) {
+            if skip.is_none() && range.start >= committed {
+                layout.flush_line();
+                skip = Some(layout.lines.len());
+            } else if range.start > committed && layout.line.is_empty() {
+                layout.breaks.push((range.start, layout.lines.len()));
+            }
+        }
+        let table_end = matches!(event, Event::End(TagEnd::Table));
+        if matches!(event, Event::Start(Tag::Table(_))) {
+            table = true;
+        } else if matches!(event, Event::Start(Tag::TableRow)) {
+            layout.table.offsets.push(range.start);
+        } else if table_end {
+            table = false;
+        }
+        let raw = &source[range.clone()];
+        let mapped = match &event {
+            Event::Text(text) if raw == text.as_ref() => Some((text.as_ref(), range.start, false)),
+            Event::Code(text) => raw
+                .find(text.as_ref())
+                .map(|start| (text.as_ref(), range.start + start, true)),
+            _ => None,
+        };
+        if !table && let Some((text, start, inline)) = mapped {
+            if inline {
+                layout.styles.push(Attribute::Reverse);
+            }
+            let write = if inline {
+                Layout::write_text
+            } else {
+                Layout::text
+            };
+            if skip.is_none() && (start..start + text.len()).contains(&committed) {
+                let (before, after) = text.split_at(committed - start);
+                write(&mut layout, before);
+                layout.flush_line();
+                skip = Some(layout.lines.len());
+                layout.source_offset = Some(committed);
+                write(&mut layout, after);
+            } else {
+                layout.source_offset = Some(start);
+                write(&mut layout, text);
+            }
+            layout.source_offset = None;
+            if inline {
+                layout.styles.pop();
+            }
+            continue;
+        }
         layout.event(event);
+        if table_end && skip.is_none() {
+            skip = layout
+                .breaks
+                .iter()
+                .find(|&&(offset, _)| offset == committed)
+                .map(|&(_, row)| row);
+        }
     }
     layout.flush_line();
-    layout.lines
+    let total = layout.lines.len();
+    let skip = skip.unwrap_or(total);
+    layout.breaks.retain_mut(|(byte, rows)| {
+        if *byte <= committed || *rows <= skip || *rows >= total {
+            return false;
+        }
+        *rows -= skip;
+        true
+    });
+    Preview {
+        rows: layout.lines.split_off(skip),
+        breaks: layout.breaks,
+    }
 }
 
 #[derive(Default)]
 struct Layout<'a> {
+    source_offset: Option<usize>,
+    breaks: Vec<(usize, usize)>,
     width: usize,
     lines: Vec<String>,
     line: String,
@@ -38,6 +138,13 @@ struct Layout<'a> {
 }
 
 impl<'a> Layout<'a> {
+    fn wrap(&mut self) {
+        self.flush_line();
+        if let Some(byte) = self.source_offset {
+            self.breaks.push((byte, self.lines.len()));
+        }
+    }
+
     fn event(&mut self, event: Event<'a>) {
         match event {
             Event::Start(tag) => self.start(tag),
@@ -221,7 +328,7 @@ impl<'a> Layout<'a> {
                 && width < self.width
                 && self.columns + width > self.width
             {
-                self.flush_line();
+                self.wrap();
             }
             self.write_text(chunk);
         }
@@ -236,7 +343,10 @@ impl<'a> Layout<'a> {
                 if self.code && self.line.is_empty() {
                     self.lines.push(String::new());
                 }
-                self.flush_line();
+                if let Some(offset) = &mut self.source_offset {
+                    *offset += grapheme.len();
+                }
+                self.wrap();
                 continue;
             }
             let safe = if grapheme == "\t" {
@@ -258,7 +368,7 @@ impl<'a> Layout<'a> {
             if self.columns + width > self.width && self.columns > 0 {
                 self.push_run(&run);
                 run.clear();
-                self.flush_line();
+                self.wrap();
             }
             if self.columns == 0 {
                 self.prefix(if width > self.width { 1 } else { width });
@@ -270,6 +380,9 @@ impl<'a> Layout<'a> {
             } else {
                 run.push_str(&safe);
                 self.columns += width;
+            }
+            if let Some(offset) = &mut self.source_offset {
+                *offset += grapheme.len();
             }
         }
         self.push_run(&run);
@@ -305,7 +418,11 @@ impl<'a> Layout<'a> {
             }
         }
         if widths.iter().sum::<usize>() + widths.len().saturating_sub(1) * 3 <= self.width {
-            for row in table.rows {
+            for (index, row) in table.rows.into_iter().enumerate() {
+                if index > 0 {
+                    self.breaks
+                        .push((table.offsets[index - 1], self.lines.len()));
+                }
                 let mut line = String::new();
                 for (index, (cell, size)) in row.into_iter().enumerate() {
                     if index > 0 {
@@ -321,6 +438,8 @@ impl<'a> Layout<'a> {
         } else {
             for (index, row) in table.rows.into_iter().enumerate() {
                 if index > 0 {
+                    self.breaks
+                        .push((table.offsets[index - 1], self.lines.len()));
                     self.lines.push(String::new());
                 }
                 for (cell, _) in row {
@@ -347,6 +466,7 @@ impl<'a> Layout<'a> {
 
 #[derive(Default)]
 struct Table {
+    offsets: Vec<usize>,
     cell_start: usize,
     row: Vec<(String, usize)>,
     rows: Vec<Vec<(String, usize)>>,
