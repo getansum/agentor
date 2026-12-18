@@ -292,7 +292,7 @@ impl Board {
         Ok(())
     }
 
-    fn item_mut(&mut self, item: &WorkItemId) -> Result<&mut WorkItem, TeamError> {
+    pub(crate) fn item_mut(&mut self, item: &WorkItemId) -> Result<&mut WorkItem, TeamError> {
         self.items
             .get_mut(item)
             .ok_or_else(|| TeamError::UnknownWorkItem(item.clone()))

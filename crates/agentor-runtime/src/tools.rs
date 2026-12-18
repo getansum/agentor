@@ -5,6 +5,7 @@ mod history;
 mod mcp_host;
 mod mcp_results;
 mod memory;
+pub(crate) mod session_actions;
 mod wait;
 use mcp_results::McpResults;
 
@@ -903,6 +904,14 @@ impl Dispatcher {
                 Value::Object(call.arguments.clone()),
             ))
             .await?;
+            return Ok(Dispatched::Output(ToolOutput::Data(data)));
+        }
+        if call.name == session_actions::NAME {
+            if !session_actions::available(self.policy, self.local_only) {
+                return Err("session actions require a trusted coordinator".into());
+            }
+            let scope = self.external_actions.as_ref().ok_or("no session journal")?;
+            let data = session_actions::read(scope, Value::Object(call.arguments.clone()))?;
             return Ok(Dispatched::Output(ToolOutput::Data(data)));
         }
         if call.name == crate::process::DIAGNOSTIC_TOOL {

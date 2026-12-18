@@ -129,7 +129,7 @@ pub(crate) fn project_check(
             return Err("integration checks must run in the owning coordinator workspace".into());
         }
         let id = crate::team::AgentInstanceId(worker.into());
-        let work = super::SavedWork::load(&root, scope, &id)?;
+        let work = super::SavedWork::load_for_review(&root, scope, &id)?;
         let checkable = mailbox
             .ok_or("no coordinator work board")?
             .work_items()?
@@ -233,15 +233,41 @@ pub(super) fn acceptance_checks(
     let mut latest = BTreeMap::new();
     for action in actions {
         if action.id > after
-            && action.goal == goal
             && let Some(check) = &action.project_check
             && check.worker_attempt == Some(work.attempt)
         {
             latest.insert(check.name.as_str(), action);
         }
     }
+    if work.goal != goal && latest.is_empty() {
+        // No named profile: require a new successful coordinator command plus
+        // explicit file review. Do not invent a project check ID.
+        use crate::journal::{ExternalActionExecution, ExternalActionKind};
+        let command = actions.iter().rev().find(|a| {
+            a.id > after
+                && a.goal == goal
+                && a.executor.is_none()
+                && a.execution == ExternalActionExecution::Foreground
+                && matches!(a.kind, ExternalActionKind::Exec | ExternalActionKind::Shell)
+                && a.project_check
+                    .as_ref()
+                    .is_none_or(|c| c.worker_attempt.is_none())
+        });
+        if !matches!(
+            command.map(|a| a.status),
+            Some(ExternalActionStatus::Exited {
+                success: true,
+                exit_code: Some(0)
+            })
+        ) {
+            return Err("Run a successful foreground shell or exec integration test under the current goal revision before confirming agent_accept".into());
+        }
+    }
     let mut checks = Vec::new();
-    for action in latest.into_values() {
+    for (name, action) in latest {
+        if action.goal != goal {
+            return Err(format!("Rerun linked check {name:?} with check_worker under the current goal revision before accepting").into());
+        }
         action.validate_project_check(scope)?;
         if !matches!(
             action.status,

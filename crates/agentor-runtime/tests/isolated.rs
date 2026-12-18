@@ -1577,9 +1577,27 @@ async fn resumes_saved_worker_question_with_original_baseline() -> Result<(), Bo
             tool(stream,"shell",json!({"script":script,"check":"body","check_worker":"editor"})).await?;
             let (stream, reply) = accept(&fixture.listener).await?;
             assert_eq!(tool_result(&reply)?["exit_code"], 0, "{reply}");
+            tool(stream,"session_goal",json!({"action":"revise","id":goal.id,"revision":goal.revision,"outcome":"Verify the published body again","constraints":[]})).await?;
+            let (stream, reply) = accept(&fixture.listener).await?;
+            let revised = tool_result(&reply)?;
+            assert_eq!(revised["goal"]["revision"], 2, "{revised}");
+            let mut goal = goal.clone();
+            goal.revision.0 = 2;
             tool(stream,"agent_accept",json!({"id":"editor"})).await?;
             let (stream, reply) = accept(&fixture.listener).await?;
-            assert_eq!(tool_result(&reply)?["published"], true, "{reply}");
+            let result = tool_result(&reply)?;
+            let token = result["error"].as_str().and_then(|s|s.split_once("reviewed_revision="))
+                .and_then(|(_,s)|s.get(..64)).ok_or_else(||format!("missing revision review: {result}"))?;
+            let confirm = json!({"id":"editor","reviewed_revision":token});
+            tool(stream,"agent_accept",confirm.clone()).await?;
+            let (stream, reply) = accept(&fixture.listener).await?;
+            assert!(tool_result(&reply)?["error"].as_str().is_some_and(|s|s.contains("Rerun linked check")));
+            tool(stream,"shell",json!({"script":script,"check":"body","check_worker":"editor"})).await?;
+            let (stream, reply) = accept(&fixture.listener).await?;
+            assert_eq!(tool_result(&reply)?["exit_code"], 0, "{}",tool_result(&reply)?);
+            tool(stream,"agent_accept",confirm).await?;
+            let (stream, reply) = accept(&fixture.listener).await?;
+            assert_eq!(tool_result(&reply)?["accepted"], true, "{}",tool_result(&reply)?);
             fs::write(fixture.source().join("file"), format!("{EDITED}late edit\n"))?;
             tool(stream,"shell",json!({"script":script,"check":"body"})).await?;
             let (stream, reply) = accept(&fixture.listener).await?;

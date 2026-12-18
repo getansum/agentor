@@ -118,6 +118,9 @@ pub(super) fn session_definitions(
         Tool::from_name(&definition.name)
             .is_none_or(|tool| builtin_available(tool, extensions.local_only))
     });
+    if super::session_actions::available(policy, extensions.local_only) {
+        definitions.push(super::session_actions::definition()?);
+    }
     if extensions.mailbox {
         definitions.extend(AgentMailbox::tool_definitions());
     }

@@ -178,6 +178,17 @@ where
     }
 
     fn event(&mut self, event: TurnEvent<'_>) -> io::Result<()> {
+        if let Some(scope) = self.dispatcher.external_actions() {
+            match &event {
+                TurnEvent::ToolStarted(call) => {
+                    crate::tools::session_actions::record(scope, call, None)
+                }
+                TurnEvent::ToolFinished { call, ok } => {
+                    crate::tools::session_actions::record(scope, call, Some(*ok))
+                }
+                _ => (),
+            }
+        }
         (self.progress)(match event {
             TurnEvent::TextDelta(text) => Progress::TextDelta(text),
             TurnEvent::ModelStepEnded => Progress::ModelStepEnded,

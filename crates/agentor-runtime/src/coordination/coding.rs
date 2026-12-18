@@ -663,8 +663,12 @@ impl Coordination {
     ) -> Result<Value> {
         authorize(policy)?;
         let root = WorkspaceRoot::new(workspace.root())?;
-        let work = SavedWork::load(&root, scope, id)?;
+        let work = SavedWork::load_for_review(&root, scope, id)?;
         let goal = scope.owner_goal(&root)?;
+        let revised = work
+            .goal
+            .zip(scope.goal_reference())
+            .filter(|(a, b)| a != b);
         if goal.as_ref().map(|goal| (goal.id, goal.revision)) != scope.goal_reference()
             || goal.is_some_and(|goal| goal.status != agentor_core::GoalStatus::Active)
         {
@@ -695,6 +699,9 @@ impl Coordination {
         let change_set = publication
             .and_then(|p| p.publication.as_ref())
             .map(|p| p.change_set.as_str());
+        if revised.is_some() && change_set.is_none() {
+            return Err("only published work can be reviewed after a goal revision".into());
+        }
         let _manual_lock = if change_set.is_none() {
             work.check_scope(additional)?;
             Some(IsolatedWorkItemRun::lock_unpublished(
@@ -716,6 +723,14 @@ impl Coordination {
                 return Err(format!("No publication. Inspect all manually integrated changes using agent_diff and confirm reviewed_revision={current}").into());
             }
         }
+        if let Some(((goal_id, old), (_, new))) = revised {
+            let token =
+                blake3::hash(format!("{}:{}:{current}", goal_id.0, new.0).as_bytes()).to_hex();
+            if reviewed_revision != Some(token.as_str()) {
+                let paths: Vec<_> = work.snapshot.paths().collect();
+                return Err(format!("Goal {} changed from revision {} to {}. Inspect {paths:?} against the new requirements, rerun tests (repeat linked checks with check_worker={}), then confirm reviewed_revision={token}. Do not republish.",goal_id.0,old.0,new.0,id.0).into());
+            }
+        }
         let check_ids = integration::acceptance_checks(
             scope,
             &scope.actions()?,
@@ -723,7 +738,7 @@ impl Coordination {
             after,
             &work,
         )?;
-        if !review.is_empty() && reviewed_revision != Some(current.as_str()) {
+        if revised.is_none() && !review.is_empty() && reviewed_revision != Some(current.as_str()) {
             tracing::info!(event = "integration_review_required", files = review.len());
             return Err(format!("Published lines changed during integration in {review:?}. Inspect the merged files and confirm the worker result is preserved with reviewed_revision={current}. Never reapply the old snapshot.").into());
         }
@@ -745,13 +760,28 @@ impl Coordination {
         if latest_checks != check_ids {
             return Err("checks changed during acceptance; review the latest results".into());
         }
-        team.accept_checked_publication(
-            team.coordinator(),
-            &work.item,
-            id,
-            evidence,
-            check_ids.clone(),
-        )?;
+        if let Some(((goal, old), (_, new))) = revised {
+            let at = |revision| agentor_agents::WorkGoal {
+                id: goal.0,
+                revision,
+            };
+            team.accept_rechecked_publication(
+                team.coordinator(),
+                &work.item,
+                id,
+                evidence,
+                check_ids.clone(),
+                (at(old.0), at(new.0)),
+            )?;
+        } else {
+            team.accept_checked_publication(
+                team.coordinator(),
+                &work.item,
+                id,
+                evidence,
+                check_ids.clone(),
+            )?;
+        }
         let mut details = work.details(change_set);
         details["check_ids"] = json!(check_ids);
         details["accepted"] = json!(true);
@@ -899,10 +929,40 @@ impl SavedWork {
     }
 
     fn load(root: &WorkspaceRoot, scope: &ExternalActions, id: &AgentInstanceId) -> Result<Self> {
+        let work = Self::load_for_review(root, scope, id)?;
+        if work.goal != scope.goal_reference() {
+            return Err("goal revision changed; review the existing publication with agent_accept instead of republishing".into());
+        }
+        Ok(work)
+    }
+
+    fn load_for_review(
+        root: &WorkspaceRoot,
+        scope: &ExternalActions,
+        id: &AgentInstanceId,
+    ) -> Result<Self> {
         let path = record_path(root, scope, id, "result")?;
         let mut result: Self = load_record(&path)?;
-        if result.version != 1 || result.goal != scope.goal_reference() {
-            return Err("saved coding result belongs to a different goal or format".into());
+        if result.version != 1 {
+            return Err(format!("unsupported coding result format {}", result.version).into());
+        }
+        let current = scope.goal_reference();
+        if result.goal != current {
+            if !matches!((result.goal,current), (Some((a,old)),Some((b,new))) if a==b && old.0 < new.0)
+            {
+                return Err(format!("saved coding result belongs to a different goal: saved={:?}, current={current:?}; create a new work item", result.goal).into());
+            }
+            if !scope.actions()?.iter().any(|a| {
+                a.goal == result.goal
+                    && a.id > result.attempt
+                    && a.executor.as_deref() == Some(id.0.as_str())
+                    && a.publication
+                        .as_ref()
+                        .is_some_and(|p| p.work_item == result.item.0)
+                    && a.status == crate::journal::ExternalActionStatus::Completed
+            }) {
+                return Err(format!("goal revision changed: saved={:?}, current={current:?}; only completed publications can be reviewed. Create a new work item",result.goal).into());
+            }
         }
         let owned: OwnedCheckout = load_record(&record_path(root, scope, id, "checkout")?)?;
         let baseline: SavedBaseline = load_record(&record_path(root, scope, id, "baseline")?)?;

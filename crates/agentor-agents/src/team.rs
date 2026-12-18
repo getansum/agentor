@@ -490,6 +490,35 @@ impl Team {
         })
     }
 
+    /// Accept an already published implementation after the host rechecked it
+    /// against a newer revision. Never retarget a different goal or manual work.
+    pub fn accept_rechecked_publication(
+        &self,
+        coordinator: &AgentInstanceId,
+        item: &WorkItemId,
+        member: &AgentInstanceId,
+        change_set: String,
+        check_ids: Vec<i64>,
+        revisions: (WorkGoal, WorkGoal),
+    ) -> Result<(), TeamError> {
+        self.require_coordinator(coordinator)?;
+        let (old, current) = revisions;
+        self.update(|state| {
+            if self.current_goal()? != Some(current)
+                || old.id != current.id
+                || old.revision >= current.revision
+                || change_set.starts_with("manual:")
+            {
+                return Err(TeamError::StaleWorkItem(item.clone()));
+            }
+            state
+                .board
+                .accept(item, member, Some(old), Some((change_set, check_ids)))?;
+            state.board.item_mut(item)?.goal = Some(current);
+            Ok(())
+        })
+    }
+
     /// Координатор атомарно возвращает пункт из `Failed` в `Open` и очищает ссылки
     /// на артефакты попытки. Спецификация сохраняется; зависимые пункты ждут `Completed`.
     /// Возвращает `NotCoordinator`, `UnknownWorkItem` или `WorkItemUnavailable`, если
