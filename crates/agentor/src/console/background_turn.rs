@@ -170,11 +170,7 @@ impl BackgroundTurns {
                     &request,
                     false,
                 )?;
-                let response = if accepted == Some(true) {
-                    PermissionResponse::Approve
-                } else {
-                    PermissionResponse::Deny
-                };
+                let response = accepted.unwrap_or(PermissionResponse::Deny);
                 match turn.owner.permissions().resolve(request.id, response) {
                     Ok(()) => {
                         renderer.render(TerminalEvent::Result("Permission decision submitted."))?

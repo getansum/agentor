@@ -27,6 +27,7 @@ impl TextRequest {
     pub fn prepare(self) -> PreparedTextRequest {
         PreparedTextRequest {
             request: ModelRequest {
+                images: Default::default(),
                 model: self.model,
                 instructions: self.instructions,
                 messages: vec![Message::User {

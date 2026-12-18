@@ -123,8 +123,46 @@ const fn action(name: &'static str, description: &'static str) -> Spec {
 
 pub(super) static COMMANDS: &[Spec] = &[
     spec(
+        "/connect",
+        "[provider]",
+        "Connect a model provider",
+        Choices(&[
+            action("openai", "ChatGPT or API key"),
+            action("opencodex", "Your opencodex server"),
+            action("openai-compatible", "Custom endpoint"),
+        ]),
+    ),
+    spec(
+        "/disconnect",
+        "<provider> [account]",
+        "Sign out of a saved account",
+        Text,
+    ),
+    action("/providers", "List model connections"),
+    spec(
+        "/attach",
+        "PATH",
+        "Attach an image to the next message",
+        Text,
+    ),
+    action("/paste", "Attach clipboard image · Ctrl+V"),
+    action("/images", "List pending images"),
+    spec(
+        "/detach",
+        "[NUMBER|all]",
+        "Remove last or selected image",
+        Text,
+    ),
+    spec(
+        "/mcp",
+        "[list|connect|disconnect|reconnect|enable|disable|tools|auth|logout|allow|deny] [server] [tool]",
+        "Manage MCP servers and session tool permissions",
+        Text,
+    ),
+    spec("/models", "[provider/id]", "List or choose models", Models),
+    spec(
         "/model",
-        "[provider/alias|default]",
+        "[provider/id|default|info|refresh]",
         "Show or change the model",
         Models,
     ),
@@ -140,10 +178,14 @@ pub(super) static COMMANDS: &[Spec] = &[
     ),
     spec(
         "/trust",
-        "[status|session]",
+        "[status|session|workspace]",
         "Show or confirm workspace trust",
         Choices(&[
             action("status", "Show workspace trust and worker access"),
+            action(
+                "workspace",
+                "Remember trust for this project across launches · requires confirmation",
+            ),
             action(
                 "session",
                 "Trust this conversation until exit · requires confirmation",

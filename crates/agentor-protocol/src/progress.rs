@@ -6,6 +6,7 @@ pub enum Progress<'a> {
     Steering(&'a str),
     TextDelta(&'a str),
     ModelStepEnded,
+    McpProgress(&'a str),
     ToolStarted {
         id: &'a str,
         name: &'a str,

@@ -448,7 +448,15 @@ impl Coordination {
                         return Err(RuntimeError::Persistence(error.to_string()).into());
                     }
                 };
-                match handle.start(SessionCommand::Send(kickoff.text)) {
+                let command = if kickoff.images.is_empty() {
+                    SessionCommand::Send(kickoff.text)
+                } else {
+                    SessionCommand::SendImages {
+                        text: kickoff.text,
+                        images: kickoff.images,
+                    }
+                };
+                match handle.start(command) {
                     Ok(turn) => {
                         let journaled = attempt.is_some();
                         let freeze = coding.as_ref().map(|work| work.freeze_result(&id));
@@ -648,7 +656,12 @@ impl Coordination {
         id: &AgentInstanceId,
         input: SessionCommand,
     ) -> Result<(), CoordinationError> {
-        if agent.coding.is_some() && matches!(input, SessionCommand::Send(_)) {
+        if agent.coding.is_some()
+            && matches!(
+                input,
+                SessionCommand::Send(_) | SessionCommand::SendImages { .. }
+            )
+        {
             return Err(RuntimeError::Persistence(
                 "start a new work item for coding follow-up".into(),
             )
@@ -660,7 +673,7 @@ impl Coordination {
                 SessionPhase::AnswerRecorded(question) => Some(question.id),
                 _ => return Err(CoordinationError::NotWaiting(id.clone())),
             },
-            SessionCommand::Send(_) => None,
+            SessionCommand::Send(_) | SessionCommand::SendImages { .. } => None,
         };
         let attempt = self
             .1
@@ -828,6 +841,7 @@ pub(crate) struct ModelDelegation {
 }
 
 struct DelegatedPrompt<'a> {
+    images: Vec<agentor_model::ImageRef>,
     text: String,
     coding: Option<coding::CodingWork>,
     journal: Option<(&'a ExternalActions, &'a str)>,
@@ -897,6 +911,8 @@ impl ModelDelegation {
     ) -> Result<(), CoordinationError> {
         let root = workspace.root();
         let agentor_tools::builtin::delegation::Start {
+            images,
+            include_images: _,
             id,
             prompt,
             profile,
@@ -989,6 +1005,7 @@ impl ModelDelegation {
                 .as_ref()
                 .map_or_else(|| root.to_owned(), |work| work.checkout().to_owned());
             let kickoff = DelegatedPrompt {
+                images,
                 text: prompt,
                 coding,
                 journal,
@@ -1024,6 +1041,7 @@ impl ModelDelegation {
             let policy = policy.with_mode(PermissionMode::ReadOnly);
             let profile = profile.or(self.profile.as_deref());
             let kickoff = DelegatedPrompt {
+                images,
                 text: prompt,
                 coding: None,
                 journal,

@@ -182,6 +182,8 @@ impl Runtime {
             dispatcher
                 .attach_mcp(&mut state, mcp_check::check(&path)?.into_config())
                 .map_err(RuntimeError::from)?;
+        } else {
+            dispatcher.configure_default_mcp(&mut state, home)?;
         }
         if let Some(path) = services.lsp {
             dispatcher

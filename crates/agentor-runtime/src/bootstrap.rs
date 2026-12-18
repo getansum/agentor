@@ -44,6 +44,8 @@ pub enum SetupError {
     UnknownProfile(String),
     #[error("unknown model {0:?}; use provider/alias")]
     UnknownModel(String),
+    #[error("Choose defaults.model or an agent profile. Available models: {0}")]
+    ModelRequired(String),
     #[error(transparent)]
     Provider(#[from] provider_setup::ProviderSetupError),
     #[error(transparent)]
@@ -54,26 +56,51 @@ pub enum SetupError {
     ToolCatalog(#[from] tools::SetPermissionModeError),
 }
 
-/// Resolves configuration and prepares a session without sending a provider request.
+/// Resolves configuration and discovers models without sending a chat request.
 /// A configured API key environment variable is read during provider construction.
 pub fn bootstrap(options: BootstrapOptions<'_>) -> Result<Setup, SetupError> {
+    let (config, project) = startup(&options)?;
+    let catalog = crate::model_catalog::Catalog::open(config, options.home);
+    prepare_catalog(options, catalog, &project)
+}
+
+type StartupConfig = (Config, Vec<(PathBuf, String)>);
+fn startup(options: &BootstrapOptions<'_>) -> Result<StartupConfig, SetupError> {
     tracing::info!(event = "setup_started", workspace = %options.directory.display(), config = ?options.config_path, profile = options.profile, mode = ?options.policy.mode());
     let config = load_config(options.directory, options.home, options.config_path)?;
     let project = load_project(&config, options.directory)?;
+    select_profile(&config, options.profile)?;
+    Ok((config, project))
+}
+
+pub(super) async fn bootstrap_async(options: BootstrapOptions<'_>) -> Result<Setup, SetupError> {
+    let (config, project) = startup(&options)?;
+    let catalog = crate::model_catalog::Catalog::standalone(config, options.home).await;
+    prepare_catalog(options, catalog, &project)
+}
+
+fn prepare_catalog(
+    options: BootstrapOptions<'_>,
+    catalog: crate::model_catalog::Catalog,
+    project: &[(PathBuf, String)],
+) -> Result<Setup, SetupError> {
+    let config = catalog.config();
     let mut setup = prepare(
         options.directory,
         &config,
         options.profile,
         options.policy,
         None,
-        &project,
+        project,
     )?;
+    let (model, _) = select_model(&config, select_profile(&config, options.profile)?, None)?;
+    catalog.observe(&mut setup.session, &model.provider_name);
     if config.agents_md()
         && options.policy.workspace_trust() == agentor_core::WorkspaceTrust::Trusted
     {
         // Standalone startup finds rules from the project marker, which may be
         // above the working directory used as the dispatcher's workspace root.
-        instructions::attach_scoped(&mut setup.session, &setup.workspace, &project, false);
+        instructions::attach_scoped(&mut setup.session, &setup.workspace, project, false);
     }
     Ok(setup)
 }
@@ -142,7 +169,21 @@ fn select_model<'a>(
             .model(key)
             .ok_or_else(|| SetupError::UnknownModel(key.into())),
         (_, Some(profile)) => Ok((profile.model(), profile.edit_format())),
-        (_, None) => Ok((config.default_model(), config.edit_format())),
+        (_, None) => {
+            if let Some(model) = config.default_model() {
+                return Ok((model, config.edit_format()));
+            }
+            let mut models = config.models();
+            if let Some(key) = models.next()
+                && models.next().is_none()
+                && let Some(model) = config.model(key)
+            {
+                return Ok(model);
+            }
+            Err(SetupError::ModelRequired(
+                config.models().collect::<Vec<_>>().join(", "),
+            ))
+        }
     }
 }
 

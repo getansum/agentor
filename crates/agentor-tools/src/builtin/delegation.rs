@@ -8,7 +8,7 @@ pub fn definitions() -> serde_json::Result<Vec<ToolDefinition>> {
     serde_json::from_value(json!([
         {"name":"agent_start","description":"Delegate research or pass a team_add item for isolated implementation. Start independent workers before waiting.","parameters":{
             "type":"object","required":["id","prompt"],"additionalProperties":false,
-            "properties":{"id":{"type":"string"},"prompt":{"type":"string"},"profile":{"type":"string"},"item":{"type":"string"},"paths":{"type":"array","description":"Project files or directories. Optional in Git; otherwise selects what to copy.","items":{"type":"string"}}}
+            "properties":{"id":{"type":"string"},"prompt":{"type":"string"},"include_images":{"type":"boolean","description":"Forward this turn's user and tool images to the worker. Defaults to false."},"profile":{"type":"string"},"item":{"type":"string"},"paths":{"type":"array","description":"Project files or directories. Optional in Git; otherwise selects what to copy.","items":{"type":"string"}}}
         }},
         super::path_definition("agent_status", "Get the agent's latest reply and phase.", &["id"]),
         {"name":"agent_wait","description":"Only when blocked, wait for one agent (id) or the first ready agent among ids. Supply exactly one of id or ids.","parameters":{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string"},"ids":{"type":"array","minItems":1,"items":{"type":"string"}}}}},
@@ -29,6 +29,10 @@ pub fn definitions() -> serde_json::Result<Vec<ToolDefinition>> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Start {
+    #[serde(default)]
+    pub include_images: bool,
+    #[serde(skip)]
+    pub images: Vec<agentor_model::ImageRef>,
     pub id: String,
     pub prompt: String,
     pub profile: Option<String>,

@@ -92,7 +92,7 @@ instructions = "Private instruction for A reviewer"
 model = "example/review"
 instructions = "Private instruction for first"
 [agents.last]
-model = "example/missing"
+model = "missing/review"
 instructions = "Private instruction for last"
 "#,
         )?;

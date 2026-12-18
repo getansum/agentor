@@ -163,6 +163,14 @@ impl PermissionRequests {
         .await
     }
 
+    pub(crate) async fn mcp_response(
+        &self,
+        operation: PermissionOperation,
+        cancellation: &CancellationToken,
+    ) -> Result<PermissionResponse, PermissionError> {
+        self.issue(operation)?.response(cancellation).await
+    }
+
     fn issue(&self, operation: PermissionOperation) -> Result<Approval, PermissionError> {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let id = PermissionRequestId(
@@ -223,15 +231,20 @@ struct Approval {
 }
 
 impl Approval {
-    async fn wait(mut self, cancellation: &CancellationToken) -> Result<(), PermissionError> {
-        let response = tokio::select! {
+    async fn response(
+        mut self,
+        cancellation: &CancellationToken,
+    ) -> Result<PermissionResponse, PermissionError> {
+        tokio::select! {
             biased;
-            () = cancellation.cancelled() => return Err(PermissionError::Cancelled),
-            response = &mut self.receiver => response.map_err(|_| PermissionError::NotPending)?,
-        };
-        match response {
+            () = cancellation.cancelled() => Err(PermissionError::Cancelled),
+            response = &mut self.receiver => response.map_err(|_| PermissionError::NotPending),
+        }
+    }
+    async fn wait(self, cancellation: &CancellationToken) -> Result<(), PermissionError> {
+        match self.response(cancellation).await? {
             PermissionResponse::Approve => Ok(()),
-            PermissionResponse::Deny => Err(PermissionError::Declined),
+            _ => Err(PermissionError::Declined),
         }
     }
 }

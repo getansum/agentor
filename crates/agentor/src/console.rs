@@ -59,6 +59,7 @@ use agentor_runtime::file_operations::FileHistory;
 pub(crate) use memory::MemoryView;
 
 pub(crate) struct AgentSettings<'a> {
+    pub(crate) trust_database: Option<&'a Path>,
     pub(crate) home: Option<&'a Path>,
     pub(crate) config: Option<&'a Path>,
     pub(crate) sessions: Option<agentor_runtime::interactive::InteractiveSessions>,
@@ -81,6 +82,7 @@ pub(crate) async fn run_session(
         output,
         memory,
         AgentSettings {
+            trust_database: None,
             home: None,
             config: None,
             sessions: None,
@@ -176,6 +178,8 @@ async fn run_loop(
         )
     });
     let mut instance = session.snapshot().instance_id;
+    let mut attachments = std::collections::HashMap::<_, Vec<agentor_protocol::ImageRef>>::new();
+    let media = agentor_runtime::media::MediaStore::new(workspace.root());
     let mut announce_wait = interactive && status.is_none();
     let mut redirect = None;
     let mut recent = Vec::new();
@@ -186,10 +190,24 @@ async fn run_loop(
     let mut policies = std::collections::HashMap::new();
     let mut dismissed = None;
     loop {
+        if let Some(manager) = agents.sessions.as_mut() {
+            manager.update_models(false);
+        }
         let number = agents.sessions.as_ref().map_or(0, |s| s.current().number);
         if let Some(status) = &status {
             let mode = match session.permission_policy() {
-                Ok(policy) => {
+                Ok(mut policy) => {
+                    // A conversation may have been busy when another one granted workspace trust.
+                    if policy.workspace_trust() == agentor_runtime::WorkspaceTrust::Undecided
+                        && let Some(manager) = agents.sessions.as_mut()
+                        && manager.workspace_trusted()
+                    {
+                        match manager.trust_session() {
+                            Ok(()) => policy = session.permission_policy()?,
+                            Err(error) => TerminalRenderer::new(&mut output)
+                                .render(TerminalEvent::Error(&error.to_string()))?,
+                        }
+                    }
                     policies.insert(instance.0, policy);
                     mode::name(policy.mode())
                 }
@@ -292,7 +310,13 @@ async fn run_loop(
                 let line = if let Some(line) = local.take() {
                     line
                 } else {
-                    match read_prompt(&mut input, &mut output, "> ", true)? {
+                    let count = attachments.get(&instance).map_or(0, Vec::len);
+                    let prompt = if count == 0 {
+                        "> ".to_owned()
+                    } else {
+                        format!("[{count} images] > ")
+                    };
+                    match read_prompt(&mut input, &mut output, &prompt, true)? {
                         PromptLine::Submitted(line) => line,
                         PromptLine::Interrupted => continue,
                         PromptLine::Eof => return Ok(()),
@@ -312,6 +336,11 @@ async fn run_loop(
                 let (command, argument) = command_line
                     .split_once(char::is_whitespace)
                     .unwrap_or((command_line, ""));
+                let command = if command == "/models" {
+                    "/model"
+                } else {
+                    command
+                };
                 if let Some(spec) = catalog::COMMANDS.iter().find(|spec| spec.name == command) {
                     recent.retain(|name| *name != command);
                     recent.insert(0, spec.name);
@@ -373,14 +402,14 @@ async fn run_loop(
                                 continue;
                             }
                         }
-                        if matches!(command, "/mode" | "/trust") {
-                            if let Some(policy) = policies.get(&instance.0) {
-                                renderer.render(TerminalEvent::Result(&format!(
-                                    "Mode: {} · workspace trust: {:?}",
-                                    mode::name(policy.mode()),
-                                    policy.workspace_trust()
-                                )))?;
-                            }
+                        if matches!(command, "/mode" | "/trust")
+                            && let Some(policy) = policies.get(&instance.0)
+                        {
+                            trust::show_policy(
+                                *policy,
+                                agents.sessions.as_ref(),
+                                renderer.output_mut(),
+                            )?;
                             continue;
                         }
                         if command == "/context" {
@@ -501,6 +530,28 @@ async fn run_loop(
                     }
                     continue;
                 }
+                if matches!(command, "/connect" | "/disconnect" | "/providers") {
+                    let result =
+                        crate::providers::slash(command, argument.trim(), &mut input, &mut output)
+                            .await
+                            .and_then(|connected| {
+                                if command != "/providers"
+                                    && agents.config.is_none()
+                                    && let Some(manager) = agents.sessions.as_mut()
+                                {
+                                    manager.reload_connections()?;
+                                    if connected.is_some() && interactive {
+                                        local = Some("/models".into());
+                                    }
+                                }
+                                Ok(())
+                            });
+                    if let Err(error) = result {
+                        TerminalRenderer::new(&mut output)
+                            .render(TerminalEvent::Error(&error.to_string()))?;
+                    }
+                    continue;
+                }
                 if command == "/queue" {
                     pending_input::manage(
                         argument,
@@ -509,6 +560,21 @@ async fn run_loop(
                         &mut TerminalRenderer::new(&mut output),
                     )?;
                     continue;
+                }
+                if interactive
+                    && command_line.trim() == "/models"
+                    && live.is_none()
+                    && !turns.running(instance)
+                    && let Some(manager) = agents.sessions.as_ref()
+                {
+                    let items: Vec<_> = manager.models().map(str::to_owned).collect();
+                    if !items.is_empty() {
+                        if let Some(i) = choose(&mut input, &mut output, "Model > ", items.clone())?
+                        {
+                            local = Some(format!("/model {}", items[i]));
+                        }
+                        continue;
+                    }
                 }
                 if matches!(
                     command,
@@ -530,7 +596,9 @@ async fn run_loop(
                         manager,
                         &mut input,
                         &mut output,
-                    ) {
+                    )
+                    .await
+                    {
                         Ok(Some(view)) => {
                             if let Some(activity) = activity.take() {
                                 activity.stop().await;
@@ -596,11 +664,50 @@ async fn run_loop(
                     ))?;
                     continue;
                 }
+                if command == "/mcp" {
+                    let result = wait_or_interrupt(session.manage_mcp(argument)).await?;
+                    let mut renderer = TerminalRenderer::new(&mut output);
+                    match result {
+                        None => {
+                            renderer.render(TerminalEvent::Result("MCP operation cancelled."))?
+                        }
+                        Some(Err(e)) => renderer.render(TerminalEvent::Error(&e.to_string()))?,
+                        Some(Ok(data)) => {
+                            for item in data.as_array().into_iter().flatten() {
+                                let server = item["server"].as_str().unwrap_or_default();
+                                let line = if let Some(tool) = item["tool"].as_str() {
+                                    format!(
+                                        "{server}.{tool}  {}",
+                                        item["description"].as_str().unwrap_or_default()
+                                    )
+                                } else {
+                                    let mut line = format!(
+                                        "{server}  {}  {}",
+                                        item["state"].as_str().unwrap_or_default(),
+                                        item["auth"].as_str().unwrap_or_default()
+                                    );
+                                    for key in ["error", "denied", "events"] {
+                                        if !item[key].is_null()
+                                            && item[key] != serde_json::json!([])
+                                            && item[key] != serde_json::json!({})
+                                        {
+                                            line.push_str(&format!("  {key}: {}", item[key]));
+                                        }
+                                    }
+                                    line
+                                };
+                                renderer.render(TerminalEvent::Result(&line))?;
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if command == "/trust" {
                     if let Err(error) = trust::handle(
                         argument.trim(),
                         &session,
                         workspace,
+                        agents.trust_database,
                         agents.sessions.as_mut(),
                         &mut input,
                         &mut output,
@@ -709,6 +816,16 @@ async fn run_loop(
                     )?;
                     continue;
                 }
+                if matches!(command, "/attach" | "/paste" | "/images" | "/detach") {
+                    let images = attachments.entry(instance).or_default();
+                    let result = edit_images(&media, images, command, argument.trim());
+                    let mut renderer = TerminalRenderer::new(&mut output);
+                    match result {
+                        Ok(summary) => renderer.render(TerminalEvent::Result(&summary))?,
+                        Err(error) => renderer.render(TerminalEvent::Error(&error.to_string()))?,
+                    }
+                    continue;
+                }
                 if commands::handle(command_line, &session, memory.as_deref(), &mut output)? {
                     continue;
                 }
@@ -730,7 +847,13 @@ async fn run_loop(
                     pending.push(agentor_runtime::InputKind::Steer, message.to_owned())?;
                     continue;
                 }
-                Some(SessionCommand::Send(message.to_owned()))
+                match attachments.remove(&instance) {
+                    Some(images) if !images.is_empty() => Some(SessionCommand::SendImages {
+                        text: message.into(),
+                        images,
+                    }),
+                    _ => Some(SessionCommand::Send(message.to_owned())),
+                }
             }
         };
         if announce_wait && command.is_some() {
@@ -829,7 +952,7 @@ async fn run_loop(
     }
 }
 
-fn choose(
+pub(crate) fn choose(
     input: &mut impl PromptInput,
     output: &mut impl Write,
     prompt: &str,
@@ -870,6 +993,59 @@ fn confirm(
     };
     Ok(matches!(read_prompt(input, output, prompt, false)?,
         PromptLine::Submitted(answer) if matches!(answer.as_str(), "yes\n" | "yes\r\n")))
+}
+
+fn edit_images(
+    store: &agentor_runtime::media::MediaStore,
+    images: &mut Vec<agentor_protocol::ImageRef>,
+    command: &str,
+    arg: &str,
+) -> io::Result<String> {
+    match command {
+        "/attach" if !arg.is_empty() => {
+            images.push(store.import(std::path::Path::new(arg.trim_matches(['\'', '"'])))?)
+        }
+        "/paste" if arg.is_empty() => {
+            let (width, height, bytes) = agentor_tui::clipboard_image()?;
+            images.push(store.rgba(width, height, bytes)?);
+        }
+        "/detach" if arg == "all" => images.clear(),
+        "/detach" => {
+            let n = if arg.is_empty() {
+                images.len()
+            } else {
+                arg.parse().unwrap_or(0)
+            };
+            if !(1..=images.len()).contains(&n) {
+                return Err(io::Error::other("Choose an image number from /images"));
+            }
+            images.remove(n - 1);
+        }
+        "/images" if arg.is_empty() => {}
+        _ => {
+            return Err(io::Error::other(
+                "Use /attach PATH, /paste, /images or /detach [NUMBER|all]",
+            ));
+        }
+    }
+    if images.is_empty() {
+        return Ok("No images attached".into());
+    }
+    Ok(images
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            format!(
+                "#{} {} {}×{} · {}",
+                i + 1,
+                v.mime,
+                v.width,
+                v.height,
+                &v.digest[..8]
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n"))
 }
 
 fn read_prompt(

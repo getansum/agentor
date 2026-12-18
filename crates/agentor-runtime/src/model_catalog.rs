@@ -1,0 +1,482 @@
+//! Immutable model snapshots. Only discovery workers access HTTP; a running session
+//! and its delegated workers retain the snapshot they were started with.
+use crate::provider_setup;
+use agentor_config::{Config, ModelConfig, ProviderConfig};
+use agentor_model::{ModelList, ModelMetadata};
+use serde::{Serialize, de::DeserializeOwned};
+use std::{
+    collections::BTreeMap,
+    fs,
+    num::NonZeroU32,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+type Index = BTreeMap<String, ModelList>;
+const HOUR: Duration = Duration::from_secs(3600);
+
+fn read<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    let file = fs::File::open(path).ok()?;
+    if file.metadata().ok()?.len() > 64 * 1024 * 1024 {
+        return None;
+    }
+    serde_json::from_reader(std::io::BufReader::new(file)).ok()
+}
+fn fresh(path: &Path, ttl: Duration) -> bool {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < ttl)
+}
+fn save(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
+    let dir = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    fs::create_dir_all(dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    std::io::Write::write_all(&mut file, &serde_json::to_vec(value)?)?;
+    file.persist(path)?;
+    Ok(())
+}
+
+fn cache_path(home: &Path, p: &ProviderConfig) -> Option<PathBuf> {
+    let key = if let agentor_config::ApiKeySource::Stored { id, .. } = &p.api_key {
+        Some(std::borrow::Cow::Owned(format!("account\0{id}")))
+    } else {
+        provider_setup::key(&p.api_key).ok()?
+    };
+    let mut hash = blake3::Hasher::new();
+    hash.update(p.base_url.as_str().as_bytes())
+        .update(&[0])
+        .update(key.as_deref().unwrap_or_default().as_bytes());
+    Some(
+        home.join(".cache/agentor/models")
+            .join(format!("{}.json", hash.finalize().to_hex())),
+    )
+}
+
+pub(super) fn copy_cache(home: &Path, old: &ProviderConfig, new: &ProviderConfig) {
+    if let Some(models) = cache_path(home, old).as_deref().and_then(read::<ModelList>) {
+        seed(home, new, &models);
+    }
+}
+
+pub(super) fn seed(home: &Path, p: &ProviderConfig, models: &ModelList) {
+    if let Some(path) = cache_path(home, p) {
+        let _ = save(&path, models);
+    }
+}
+
+#[derive(Clone, Default)]
+struct Entry {
+    data: ModelMetadata,
+    window_source: &'static str,
+    output_source: &'static str,
+}
+impl Entry {
+    fn inherit(&mut self, data: &ModelMetadata, source: &'static str) {
+        if self.data.window.is_none() && data.window.is_some() {
+            self.window_source = source;
+        }
+        if self.data.output.is_none() && data.output.is_some() {
+            self.output_source = source;
+        }
+        self.data.fill(data);
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Snapshot {
+    entries: BTreeMap<(String, String), Entry>,
+    pub failed: Vec<String>,
+    pub stale: bool,
+}
+
+fn reference<'a>(index: &'a Index, name: &str, id: &str) -> Option<&'a ModelMetadata> {
+    if let Some(row) = index.get(name).and_then(|m| m.get(id)) {
+        return Some(row);
+    }
+    let mut matches = index.values().filter_map(|models| models.get(id));
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
+impl Snapshot {
+    fn entry(&self, m: &ModelConfig) -> Option<&Entry> {
+        self.entries.get(&(m.provider_name.clone(), m.id.clone()))
+    }
+
+    pub fn check_compatible(&self, model: &ModelConfig) -> Result<(), &'static str> {
+        if let Some(e) = self.entry(model)
+            && !compatible(&e.data, model.protocol)
+        {
+            return Err(
+                "The selected model does not support the configured protocol, streaming or tools",
+            );
+        }
+        Ok(())
+    }
+
+    pub fn resolve(&self, base: &Config) -> Config {
+        let ids = self
+            .entries
+            .iter()
+            .filter(|((provider, _), e)| compatible(&e.data, base.providers()[provider].protocol))
+            .map(|(key, _)| key.clone());
+        base.with_catalog(ids, |m| {
+            if let Some(e) = self.entry(m) {
+                m.context_window = m.context_window.or(e.data.window);
+                m.vision = m.vision.or(e.data.vision);
+                m.max_output_tokens = m.max_output_tokens.or(e.data.output);
+            }
+        })
+    }
+
+    pub fn info(&self, base: &Config, key: &str, m: &ModelConfig) -> String {
+        let configured = base.model(key).map(|x| x.0);
+        let fallback = Entry::default();
+        let e = self.entry(m).unwrap_or(&fallback);
+        let display = |value: Option<NonZeroU32>, explicit: bool, source: &str| {
+            value.map_or_else(
+                || "unknown".into(),
+                |v| format!("{v} ({})", if explicit { "config" } else { source }),
+            )
+        };
+        let flag = |v| match v {
+            Some(true) => "yes",
+            Some(false) => "no",
+            None => "unknown",
+        };
+        let window = display(
+            m.context_window,
+            configured.is_some_and(|c| c.context_window.is_some()),
+            e.window_source,
+        );
+        let output = display(
+            m.max_output_tokens,
+            configured.is_some_and(|c| c.max_output_tokens.is_some()),
+            e.output_source,
+        );
+        let d = &e.data;
+        let extended = d
+            .max_window
+            .filter(|n| Some(*n) > m.context_window)
+            .map_or_else(String::new, |n| format!("\nExtended window: {n}"));
+        format!(
+            "{key} → {}\nContext window: {window}{extended}\nMax output: {output}\nTools: {} · Streaming: {} · Vision: {} · Reasoning: {} {}",
+            m.id,
+            flag(d.tools),
+            flag(d.stream),
+            flag(m.vision.or(d.vision)),
+            flag(d.reasoning),
+            d.efforts.join(", ")
+        )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Initial,
+    Update,
+    Force,
+}
+
+fn compatible(data: &ModelMetadata, protocol: agentor_config::Protocol) -> bool {
+    let supported = match protocol {
+        agentor_config::Protocol::Responses => data.responses,
+        agentor_config::Protocol::ChatCompletions => data.chat,
+    };
+    supported != Some(false) && data.stream != Some(false) && data.tools != Some(false)
+}
+
+async fn load(config: &Config, home: Option<&Path>, mode: Mode) -> Snapshot {
+    let mut snapshot = Snapshot::default();
+    let tasks =
+        config
+            .providers()
+            .iter()
+            .filter(|(_, p)| p.discovery)
+            .map(|(name, p)| async move {
+                let path = home.and_then(|h| cache_path(h, p));
+                let cached = path.as_deref().and_then(read::<ModelList>);
+                let expired = !path.as_deref().is_some_and(|path| fresh(path, HOUR));
+                let fetch =
+                    cached.is_none() || mode == Mode::Force || (mode == Mode::Update && expired);
+                let live = if fetch {
+                    match provider_setup::connection(p.base_url.as_str(), &p.api_key, p.protocol) {
+                        Ok(client) => client.list_models().await,
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                };
+                (name, path, cached, live, fetch, expired)
+            });
+    for (name, path, cached, live, fetch, expired) in futures_util::future::join_all(tasks).await {
+        snapshot.stale |= expired && !fetch;
+        if fetch && live.is_none() {
+            snapshot.failed.push(name.clone());
+        }
+        let mut merged = ModelList::new();
+        for (id, row) in live.as_ref().or(cached.as_ref()).into_iter().flatten() {
+            let mut entry = Entry::default();
+            entry.inherit(row, if live.is_some() { "provider" } else { "cache" });
+            if let Some(old) = cached.as_ref().and_then(|c| c.get(id)) {
+                entry.inherit(old, "cache");
+            }
+            merged.insert(id.clone(), entry.data.clone());
+            if let Some(path) = &path
+                && entry.data.window.is_none()
+            {
+                let learned = limit_path(path, id);
+                if fresh(&learned, HOUR * 24)
+                    && let Some(window) = read(&learned)
+                {
+                    entry.inherit(
+                        &ModelMetadata {
+                            window: Some(window),
+                            ..Default::default()
+                        },
+                        "observed",
+                    );
+                }
+            }
+            snapshot.entries.insert((name.clone(), id.clone()), entry);
+        }
+        if live.is_some()
+            && let Some(path) = path.as_ref()
+            && save(path, &merged).is_err()
+        {
+            tracing::warn!(event = "model_cache_write_failed");
+        }
+    }
+    if let Some(home) = home
+        && snapshot
+            .entries
+            .values()
+            .any(|e| e.data.window.is_none() || e.data.output.is_none())
+    {
+        let path = home.join(".cache/agentor/models/reference.json");
+        let mut index = read::<Index>(&path);
+        if index.is_none() || !fresh(&path, HOUR * 24) {
+            if mode == Mode::Initial && index.is_some() {
+                snapshot.stale = true;
+            } else if let Some(data) = agentor_model::load_reference().await {
+                let _ = save(&path, &data);
+                index = Some(data);
+            }
+        }
+        if let Some(index) = index {
+            for ((name, id), entry) in &mut snapshot.entries {
+                if let Some(row) = reference(&index, name, id) {
+                    entry.inherit(row, "models.dev");
+                }
+            }
+        }
+    }
+    snapshot
+}
+
+// Startup is synchronous, including when invoked within a current-thread Tokio runtime.
+fn worker(
+    config: Arc<Config>,
+    home: Option<PathBuf>,
+    mode: Mode,
+) -> std::thread::JoinHandle<Snapshot> {
+    std::thread::spawn(move || {
+        match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt.block_on(load(&config, home.as_deref(), mode)),
+            Err(_) => Snapshot::default(),
+        }
+    })
+}
+
+fn limit_path(path: &Path, id: &str) -> PathBuf {
+    path.with_extension(format!("{}.limit", blake3::hash(id.as_bytes()).to_hex()))
+}
+
+pub(super) struct Catalog {
+    pub base: Arc<Config>,
+    pub snapshot: Snapshot,
+    home: Option<PathBuf>,
+    pending: Option<std::thread::JoinHandle<Snapshot>>,
+    updated: std::time::Instant,
+}
+impl Catalog {
+    pub async fn standalone(config: Config, home: Option<&Path>) -> Self {
+        let snapshot = load(&config, home, Mode::Update).await;
+        Self {
+            base: Arc::new(config),
+            snapshot,
+            home: home.map(Path::to_owned),
+            pending: None,
+            updated: std::time::Instant::now(),
+        }
+    }
+    pub fn open(config: Config, home: Option<&Path>) -> Self {
+        let base = Arc::new(config);
+        let home = home.map(Path::to_owned);
+        let snapshot = worker(base.clone(), home.clone(), Mode::Initial)
+            .join()
+            .unwrap_or_default();
+        let pending = snapshot
+            .stale
+            .then(|| worker(base.clone(), home.clone(), Mode::Update));
+        Self {
+            base,
+            home,
+            snapshot,
+            pending,
+            updated: std::time::Instant::now(),
+        }
+    }
+    pub fn config(&self) -> Config {
+        self.snapshot.resolve(&self.base)
+    }
+    pub fn reload(&mut self, directory: &Path) -> Result<Config, agentor_config::ConfigError> {
+        let config = Config::discover(self.home.as_deref(), directory)?;
+        *self = Self::open(config, self.home.as_deref());
+        Ok(self.config())
+    }
+    pub fn observe(&self, session: &mut agentor_core::Session, name: &str) {
+        let Some(p) = self.base.providers().get(name).filter(|p| p.discovery) else {
+            return;
+        };
+        let Some(path) = self.home.as_deref().and_then(|home| cache_path(home, p)) else {
+            return;
+        };
+        let path = limit_path(&path, session.model());
+        session.on_context_limit(move |window| {
+            let _ = save(&path, &window);
+        });
+    }
+    pub fn update(&mut self, force: bool) -> Option<Config> {
+        if force {
+            if let Some(job) = self.pending.take() {
+                let _ = job.join();
+            }
+            self.pending = Some(worker(self.base.clone(), self.home.clone(), Mode::Force));
+        } else if self.pending.is_none() && self.updated.elapsed() >= HOUR {
+            self.pending = Some(worker(self.base.clone(), self.home.clone(), Mode::Update));
+        }
+        if !force && !self.pending.as_ref()?.is_finished() {
+            return None;
+        }
+        let mut next = self.pending.take()?.join().ok()?;
+        for (key, entry) in &self.snapshot.entries {
+            if next.failed.contains(&key.0) {
+                next.entries
+                    .entry(key.clone())
+                    .or_insert_with(|| entry.clone());
+            }
+        }
+        self.updated = std::time::Instant::now();
+        self.snapshot = next;
+        Some(self.config())
+    }
+}
+
+pub(super) async fn workflow(config: Config) -> Config {
+    let home = std::env::home_dir();
+    load(&config, home.as_deref(), Mode::Update)
+        .await
+        .resolve(&config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    #[test]
+    fn snapshot_combines_aliases_without_changing_server_ids_and_survives_outage() {
+        let home = tempfile::tempdir().unwrap();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let path = home.path().join("config.toml");
+        fs::write(
+            &path,
+            format!(
+                r#"
+            [providers.router]
+            type='openai-compatible'
+            base_url='http://{}/gateway/v1'
+            api_key='private-fixture'
+            [providers.router.models.small]
+            id='org/family/model'
+            context_window=500000
+            edit_format='hashline'
+            [agents.reader]
+            model='router/org/family/model'
+            instructions='Read.'
+        "#,
+                server.local_addr().unwrap()
+            ),
+        )
+        .unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            let mut bytes = [0; 2048];
+            let n = stream.read(&mut bytes).unwrap();
+            assert!(bytes[..n].starts_with(b"GET /gateway/v1/models "));
+            let body = r#"{"data":[{"id":"org/family/model","context_window":872000,"max_output_tokens":128000},{"id":"other","context_length":4096,"max_output_tokens":256},{"id":"small","context_length":512,"max_output_tokens":64}]}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let base = Config::load(&path).unwrap();
+        assert!(base.default_model().is_none());
+        let cache = cache_path(home.path(), &base.providers()["router"]).unwrap();
+        let mut catalog = Catalog::open(base, Some(home.path()));
+        handle.join().unwrap();
+        let config = catalog.config();
+        assert_eq!(config.models().count(), 3);
+        let (alias, format) = config.model("router/small").unwrap();
+        assert_eq!(format, agentor_config::EditFormat::Hashline);
+        assert_eq!(alias.context_window.unwrap().get(), 500000);
+        assert_eq!(alias.max_output_tokens.unwrap().get(), 128000);
+        assert_eq!(
+            config
+                .agent_profile("reader")
+                .unwrap()
+                .model()
+                .context_window
+                .unwrap()
+                .get(),
+            872000
+        );
+        assert!(
+            !fs::read_to_string(&cache)
+                .unwrap()
+                .contains("private-fixture")
+        );
+        let offline = catalog.update(true).unwrap();
+        assert_eq!(catalog.snapshot.failed, ["router"]);
+        assert_eq!(
+            offline
+                .model("router/other")
+                .unwrap()
+                .0
+                .context_window
+                .unwrap()
+                .get(),
+            4096
+        );
+        let mut p = config.providers()["router"].clone();
+        p.api_key = agentor_config::ApiKeySource::Inline("other-account".into());
+        assert_ne!(cache_path(home.path(), &p).unwrap(), cache);
+    }
+
+    #[test]
+    fn ambiguous_reference_is_not_guessed() {
+        let models = ModelList::from([("same".into(), ModelMetadata::default())]);
+        let index = Index::from([("one".into(), models.clone()), ("two".into(), models)]);
+        assert!(reference(&index, "one", "same").is_some());
+        assert!(reference(&index, "custom", "same").is_none());
+    }
+}

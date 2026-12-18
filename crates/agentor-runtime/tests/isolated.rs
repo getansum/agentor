@@ -25,6 +25,234 @@ use tokio::{
 };
 
 #[tokio::test]
+async fn read_project_image_reaches_model_in_read_only_mode() -> Result<(), Box<dyn Error>> {
+    use agentor_runtime::{application::SessionServices, interactive::InteractiveSessions};
+    use base64::Engine;
+    let fixture = Fixture::with_repository(false).await?;
+    let path = fixture.source.join("drawing.png");
+    image::RgbaImage::new(7, 4).save(&path)?;
+    let (_manager, view) = InteractiveSessions::open(
+        fixture.options()?.source,
+        SessionServices::default(),
+        Some(PermissionMode::ReadOnly),
+    )?;
+    let turn = view.session.send_message("Read the drawing".into())?;
+    let (stream, _) = timeout(Duration::from_secs(10), accept(&fixture.listener)).await??;
+    tool(stream, "read", json!({"path":"drawing.png"})).await?;
+    let (stream, request) = timeout(Duration::from_secs(10), accept(&fixture.listener)).await??;
+    let last = request["messages"]
+        .as_array()
+        .and_then(|a| a.last())
+        .ok_or("missing result")?;
+    assert_eq!(
+        last["content"][1]["image_url"]["url"],
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(fs::read(path)?)
+        )
+    );
+    complete(stream, "stop").await?;
+    turn.wait().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn attached_images_survive_reopen_after_source_removal() -> Result<(), Box<dyn Error>> {
+    use agentor_runtime::{
+        application::SessionServices, interactive::InteractiveSessions, media::MediaStore,
+    };
+    let fixture = Fixture::with_repository(false).await?;
+    let path = fixture.source.join("source.png");
+    image::RgbaImage::new(12, 8).save(&path)?;
+    let store = MediaStore::new(&fixture.source.canonicalize()?);
+    let original = store.import(&path)?;
+    let second = store.rgba(3, 3, vec![255; 36])?;
+    fs::remove_file(path)?;
+    for index in 0..2 {
+        let (_manager, view) = InteractiveSessions::open(
+            fixture.options()?.source,
+            SessionServices::default(),
+            Some(PermissionMode::ReadOnly),
+        )?;
+        let turn = if index == 0 {
+            view.session
+                .try_submit(agentor_protocol::SessionCommand::SendImages {
+                    text: "compare".into(),
+                    images: vec![original.clone(), second.clone()],
+                })?
+        } else {
+            view.session.send_message("what changed?".into())?
+        };
+        let (stream, request) =
+            timeout(Duration::from_secs(10), accept(&fixture.listener)).await??;
+        let parts = request["messages"]
+            .as_array()
+            .ok_or("messages")?
+            .iter()
+            .find_map(|m| m["content"].as_array())
+            .ok_or("image message")?;
+        assert_eq!(parts[0]["text"], "compare");
+        assert_eq!(parts.len(), 3);
+        for (part, descriptor) in parts[1..].iter().zip([&original, &second]) {
+            use base64::Engine;
+            let data = part["image_url"]["url"]
+                .as_str()
+                .and_then(|s| s.strip_prefix("data:image/png;base64,"))
+                .ok_or("png")?;
+            assert_eq!(
+                base64::engine::general_purpose::STANDARD.decode(data)?,
+                store.load(descriptor)?
+            );
+        }
+        complete(stream, "stop").await?;
+        turn.wait().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_search_and_image_reach_the_model_without_base64_in_history()
+-> Result<(), Box<dyn Error>> {
+    use agentor_runtime::{application::SessionServices, interactive::InteractiveSessions};
+    let fixture = Fixture::with_repository(false).await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let project = fixture.source.join(".agentor");
+    fs::create_dir_all(&project)?;
+    fs::write(
+        project.join("mcp.toml"),
+        format!(
+            "[servers.design]\ntransport='streamable-http'\nurl='http://{}/mcp'",
+            listener.local_addr()?
+        ),
+    )?;
+    let (mut manager, view) = InteractiveSessions::open(
+        fixture.options()?.source,
+        SessionServices::default(),
+        Some(PermissionMode::Bypass),
+    )?;
+    manager.trust_session()?;
+    use base64::Engine;
+    let mut png = io::Cursor::new(Vec::new());
+    image::RgbaImage::new(2, 2).write_to(&mut png, image::ImageFormat::Png)?;
+    png.get_mut().resize(75000, 42);
+    let image = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
+    let server = async {
+        for method in [
+            "initialize",
+            "notifications/initialized",
+            "tools/list",
+            "tools/call",
+        ] {
+            let (mut stream, request) = accept(&listener).await?;
+            assert_eq!(request["method"], method);
+            let result = match method {
+                "initialize" => {
+                    json!({"protocolVersion":request["params"]["protocolVersion"],"capabilities":{"tools":{}},"serverInfo":{"name":"test","version":"1"}})
+                }
+                "notifications/initialized" => {
+                    stream.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
+                    continue;
+                }
+                "tools/list" => {
+                    json!({"tools":[{"name":"screenshot","inputSchema":{"type":"object"}}]})
+                }
+                _ => json!({"content":[{"type":"image","mimeType":"image/png","data":image}]}),
+            };
+            let body = json!({"jsonrpc":"2.0","id":request["id"],"result":result}).to_string();
+            stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await?;
+        }
+        Ok::<_, Box<dyn Error>>(())
+    };
+    let model = async {
+        let run = view.session.send_message("Read the layout".into())?;
+        let (stream, _) = accept(&fixture.listener).await?;
+        tool(stream, "tool_search", json!({"query":"design screenshot"})).await?;
+        let (stream, reply) = accept(&fixture.listener).await?;
+        assert_eq!(tool_result(&reply)?["mcp"][0]["tool"], "screenshot");
+        assert!(
+            reply["tools"]
+                .as_array()
+                .ok_or("tools")?
+                .iter()
+                .any(|t| t["function"]["name"] == "mcp_call")
+        );
+        tool(
+            stream,
+            "mcp_call",
+            json!({"server":"design","tool":"screenshot","arguments":{}}),
+        )
+        .await?;
+        let (stream, reply) = accept(&fixture.listener).await?;
+        let messages = reply["messages"].as_array().ok_or("messages")?;
+        let last = messages.last().ok_or("missing image")?;
+        assert_eq!(
+            last["content"][1]["image_url"]["url"],
+            format!("data:image/png;base64,{image}")
+        );
+        assert!(
+            !messages
+                .iter()
+                .filter(|m| m["role"] == "tool")
+                .any(|m| m.to_string().contains(&image[..64]))
+        );
+        complete(stream, "stop").await?;
+        run.wait().await?;
+        Ok::<_, Box<dyn Error>>(())
+    };
+    timeout(Duration::from_secs(15), async {
+        tokio::try_join!(server, model)
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_layers_activate_only_after_session_trust() -> Result<(), Box<dyn Error>> {
+    use agentor_runtime::{application::SessionServices, interactive::InteractiveSessions};
+    let fixture = Fixture::with_repository(false).await?;
+    let mut options = fixture.options()?.source;
+    options.policy = options
+        .policy
+        .with_workspace_trust(WorkspaceTrust::Undecided);
+    let global = fixture.directory.path().join(".config/agentor");
+    let project = fixture.source.join(".agentor");
+    fs::create_dir_all(&global)?;
+    fs::create_dir_all(project.join("local"))?;
+    fs::write(
+        global.join("mcp.toml"),
+        "[servers.design]\ntransport='stdio'\ncommand='unused'",
+    )?;
+    let shared = project.join("mcp.toml");
+    fs::write(&shared, "invalid")?;
+    let (mut manager, view) = InteractiveSessions::open(
+        options,
+        SessionServices::default(),
+        Some(PermissionMode::ReadWrite),
+    )?;
+    assert!(manager.trust_session().is_err());
+    fs::write(
+        &shared,
+        "[servers.docs]\ntransport='stdio'\ncommand='unused'",
+    )?;
+    fs::write(
+        project.join("local/mcp.toml"),
+        "[servers.docs]\ntransport='streamable-http'\nurl='https://example.org/mcp'",
+    )?;
+    manager.trust_session()?;
+    timeout(Duration::from_secs(10), async {
+        let run = view.session.send_message("List servers".into())?;
+        let (stream, _) = accept(&fixture.listener).await?;
+        tool(stream, "mcp_servers", json!({})).await?;
+        let (stream, reply) = accept(&fixture.listener).await?;
+        assert_eq!(tool_result(&reply)?["servers"], json!(["design", "docs"]));
+        complete(stream, "stop").await?;
+        run.wait().await?;
+        Ok::<_, Box<dyn Error>>(())
+    })
+    .await?
+}
+
+#[tokio::test]
 async fn trust_refusal_allows_explicit_retry_on_same_item_and_worker() -> Result<(), Box<dyn Error>>
 {
     use agentor_runtime::{application::SessionServices, interactive::InteractiveSessions};
@@ -2046,6 +2274,7 @@ model = 'fixture/default'
 [providers.fixture]
 type = 'openai-compatible'
 base_url = 'http://{}/v1'
+discovery = false
 api_key = 'fixture'
 [providers.fixture.models.default]
 id = 'local'

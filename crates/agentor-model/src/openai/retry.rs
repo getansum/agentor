@@ -92,7 +92,11 @@ pub(super) fn stream(
         let mut published = String::new();
         for (attempt, backoff) in delays.enumerate() {
             let mut rejection = Rejection::default();
-            let mut events = super::stream::read(rejection.send(&adapter, &request), token.clone());
+            let response=rejection.send(&adapter,&request);
+            let mut events = match &adapter.responses {
+                Some(state)=>super::responses::read(response,state,token.clone()),
+                None=>super::stream::read(response, token.clone()),
+            };
             let mut offset = 0;
             let mut output = false;
             let mut since = Instant::now();

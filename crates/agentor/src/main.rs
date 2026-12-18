@@ -4,7 +4,9 @@ mod cli;
 mod console;
 mod diagnostics;
 mod headless;
+mod mcp;
 mod profiles_check;
+mod providers;
 mod snapshot_preview;
 mod startup_sessions;
 mod workflow_check;
@@ -25,7 +27,7 @@ use agentor_runtime::{BootstrapOptions, saved_sessions::SavedSessions};
 use agentor_runtime::{
     CancellationToken, DeletionPolicy, PermissionPolicy, SessionId, Workspace, WorkspaceTrust,
     application::{self, ConfiguredSession, SessionServices},
-    hooks_check, mcp_check,
+    hooks_check,
 };
 #[cfg(test)]
 use agentor_runtime::{test_support as journal, test_support as tools};
@@ -79,6 +81,19 @@ async fn run(
     let command = command
         .inspect_err(|_| tracing::warn!(event = "command_parse_failed"))
         .map_err(|error| cli::parse_diagnostic(args, error))?;
+    let global_providers = match &command {
+        Command::Providers(_)
+        | Command::Interactive { config: None, .. }
+        | Command::Headless { config: None, .. }
+        | Command::SessionResume { config: None, .. } => true,
+        Command::GitIsolatedRun(options) => options.config.is_none(),
+        _ => false,
+    };
+    if global_providers && agentor_runtime::auth::secure_inline_keys().await.is_err() {
+        eprintln!(
+            "Could not move provider keys to secure storage. Check the OS keyring and global config permissions. Agentor will retry automatically."
+        );
+    }
     match command {
         Command::Help => {
             if args.len() > 1 {
@@ -225,8 +240,12 @@ async fn run(
             renderer.finish()?;
             Ok(ExitCode::SUCCESS)
         }
-        Command::McpCheck { path } => {
-            println!("{}", mcp_check::check(&path)?);
+        Command::Providers(action) => {
+            providers::run(action).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Mcp(action) => {
+            mcp::run(action).await?;
             Ok(ExitCode::SUCCESS)
         }
         Command::ProfilesList { path } => {
@@ -408,8 +427,13 @@ async fn run(
             };
             let workspace_root =
                 agentor_runtime::project_data::workspace(&directory, journal.is_some())?;
-            let trust = match trust_database {
-                Some(database) => git_trust(GitTrust::Stored(database), workspace_root.as_path())?,
+            let home = user_home();
+            let trust_database = trust_database.or_else(|| {
+                home.as_ref()
+                    .map(|home| home.join(".config/agentor/trust.sqlite3"))
+            });
+            let trust = match trust_database.as_deref() {
+                Some(database) => application::workspace_trust(workspace_root.as_path(), database)?,
                 None => WorkspaceTrust::Undecided,
             };
             let deletion = if confirm_delete {
@@ -419,7 +443,13 @@ async fn run(
             };
             let policy =
                 PermissionPolicy::new(agentor_runtime::PermissionMode::ReadOnly, deletion, trust);
-            let home = user_home();
+            let (mut input, mut output) = TerminalInput::open();
+            if config.is_none()
+                && agentor_tui::PromptInput::is_interactive(&input)
+                && agentor_runtime::auth::needs_setup()?
+            {
+                providers::connect(Default::default(), &mut input, &mut output).await?;
+            }
             let (
                 sessions,
                 ConfiguredSession {
@@ -428,7 +458,7 @@ async fn run(
                     model,
                     memory,
                 },
-            ) = agentor_runtime::interactive::InteractiveSessions::launch(
+            ) = agentor_runtime::interactive::InteractiveSessions::launch_with_picker(
                 BootstrapOptions {
                     directory: &directory,
                     home: home.as_deref(),
@@ -449,9 +479,16 @@ async fn run(
                 mode,
                 delegate.unwrap_or(trust != WorkspaceTrust::Untrusted),
                 selection,
+                |keys| {
+                    Ok(console::choose(
+                        &mut input,
+                        &mut output,
+                        "Choose model > ",
+                        keys.to_vec(),
+                    )?)
+                },
             )?;
             let mut memory = memory.map(console::MemoryView);
-            let (input, output) = TerminalInput::open();
             Box::pin(console::run_configured_session(
                 session,
                 &workspace,
@@ -460,6 +497,7 @@ async fn run(
                 output,
                 memory.as_mut(),
                 console::AgentSettings {
+                    trust_database: trust_database.as_deref(),
                     home: home.as_deref(),
                     config: config.as_deref(),
                     sessions: Some(sessions),
@@ -469,6 +507,7 @@ async fn run(
             Ok(ExitCode::SUCCESS)
         }
         Command::Headless {
+            images,
             config,
             agent,
             format,
@@ -483,7 +522,8 @@ async fn run(
             tracing::info!(event = "mode_selected", mode = "headless");
             let mut output = headless::Output::new(format, session_id, io::stdout());
             let cancellation = CancellationToken::new();
-            let command = headless::Command::Send {
+            let command = headless::Command::SendImages {
+                paths: images,
                 prompt,
                 database: journal.map(|j| j.database),
             };

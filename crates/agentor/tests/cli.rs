@@ -747,6 +747,7 @@ model = "fixture/default"
 [providers.fixture]
 type = "openai-compatible"
 base_url = "http://{address}/v1"
+discovery = false
 api_key_env = "AGENTOR_HEADLESS_FIXTURE_KEY"
 [providers.fixture.models.default]
 id = "fixture"
@@ -954,6 +955,7 @@ system = "system.md"
 [providers.standard]
 type = "openai-compatible"
 base_url = "http://{address}/default"
+discovery = false
 api_key_env = "AGENTOR_FIXTURE_DEFAULT_KEY"
 
 [providers.standard.models.primary]
@@ -964,6 +966,7 @@ max_output_tokens = 64
 [providers.alternate]
 type = "openai-compatible"
 base_url = "http://{address}/profile"
+discovery = false
 api_key_env = "AGENTOR_FIXTURE_PROFILE_KEY"
 
 [providers.alternate.models.primary]
@@ -1219,6 +1222,68 @@ fn selects_an_agent_profile_interactively_and_in_workflow_steps() {
         assert!(stdout.contains("Fixture response"));
         assert!(stdout.contains(&format!("Window: {window} tokens")));
     }
+}
+
+#[test]
+fn provider_only_startup_selects_and_restores_nested_id_from_cache() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    std::fs::write(
+        root.join("config.toml"),
+        format!(
+            "[providers.local]\ntype='openai-compatible'\nbase_url='http://{}/v1'\napi_key='test'\n",
+            listener.local_addr()?
+        ),
+    )?;
+    let home = fixture_home(root)?;
+    let server = thread::spawn(move || -> io::Result<()> {
+        let (mut stream, _) = listener.accept()?;
+        let mut lines = BufReader::new(&mut stream).lines();
+        assert_eq!(
+            lines.next().transpose()?.as_deref(),
+            Some("GET /v1/models HTTP/1.1")
+        );
+        for line in lines {
+            if line?.is_empty() {
+                break;
+            }
+        }
+        let body = r#"{"data":[{"id":"alpha","context_window":32000,"max_output_tokens":4000},{"id":"org/family/model","context_window":872000,"max_output_tokens":128000}]}"#;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+    for (script, source) in [("2\n/model info", "provider"), ("/model info", "cache")] {
+        let mut command = session_fixture_command(root);
+        set_fixture_home(&mut command, &home);
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        writeln!(child.stdin.take().unwrap(), "{script}\n/exit")?;
+        let output = child.wait_with_output()?;
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            text.contains("local/org/family/model") && text.contains(&format!("872000 ({source})")),
+            "{text}"
+        );
+    }
+    server.join().unwrap()?;
+    let mut command = session_fixture_command(root);
+    set_fixture_home(&mut command, &home);
+    let output = command.args(["run", "hello"]).output()?;
+    assert!(!output.status.success());
+    let text = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        text.contains("local/alpha") && text.contains("local/org/family/model"),
+        "{output:?}"
+    );
+    Ok(())
 }
 
 #[test]

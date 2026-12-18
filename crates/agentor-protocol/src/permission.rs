@@ -8,6 +8,14 @@ pub struct PermissionRequestId(pub u64);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PermissionOperation {
+    McpInput {
+        server: String,
+        request: String,
+    },
+    McpSampling {
+        server: String,
+        request: String,
+    },
     McpTool {
         server: String,
         tool: String,
@@ -41,8 +49,9 @@ pub struct PermissionRequest {
     pub owner: Option<(SessionInstanceId, CommandId)>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PermissionResponse {
+    Input(String),
     Approve,
     Deny,
 }

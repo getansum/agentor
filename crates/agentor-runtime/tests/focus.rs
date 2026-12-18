@@ -208,11 +208,11 @@ prompt = 'Inspect'
     assert!(
         matches!(restored.session.workflow_command(WorkflowCommand::Ready)?, WorkflowResponse::Ready(ids) if ids.len()==1)
     );
-    assert!(manager.change_model(None).is_err());
+    assert!(manager.change_model(None).await.is_err());
     restored.session.workflow_command(WorkflowCommand::Close(
         agentor_runtime::workflow::CloseMode::DiscardUnfinished,
     ))?;
-    let replacement = manager.change_model(None)?;
+    let replacement = manager.change_model(None).await?;
     assert!(
         replacement
             .memory

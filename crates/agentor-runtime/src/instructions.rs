@@ -267,6 +267,10 @@ pub(crate) fn guide_tool_discovery(core: &mut [ToolDefinition], deferred: &[Tool
     };
     for (name, guidance) in [
         (
+            "mcp_call",
+            "For external tools, discover mcp_servers, then query 'server-id tool keywords' to load matching schemas and mcp_call. Use mcp_result to page through retained outputs.",
+        ),
+        (
             "github_search_repos",
             "For public GitHub repositories, load github_search_repos.",
         ),

@@ -106,6 +106,13 @@ pub(super) fn model_budget(window: NonZeroU32, max_output_tokens: Option<u32>) -
     }
 }
 
+/// Keep room for a useful completion without pinning the entire advertised
+/// maximum. Standalone requests still validate their exact requested cap.
+pub(super) fn session_budget(window: NonZeroU32, output: Option<u32>) -> ContextBudget {
+    let reserve = output.map(|n| n.min(8192).min(window.get() / 4));
+    model_budget(window, reserve)
+}
+
 pub(super) fn build_request(
     full: &ModelRequest,
     goal: Option<&Goal>,
@@ -177,7 +184,7 @@ pub(super) fn build_request(
     let (projection, _) = counter.fit(&request, tail, available_input_tokens)?;
     let (history, current) = projection.split_at(history.len());
     let history = turns(history)
-        .map(|turn| Ok(HistoryGroup::new(turn, counter.count(turn)?)?))
+        .map(|turn| Ok(HistoryGroup::new(turn, counter.messages(turn)?)?))
         .collect::<Result<Vec<_>, SessionError>>()?;
     // Preserve exact human input from omitted turns only when it fits alongside
     // the current turn. The original prefix remains available to compaction.
@@ -227,17 +234,24 @@ pub(super) fn build_request(
         .iter()
         .try_fold(0u64, |sum, message| {
             counter
-                .count(std::slice::from_ref(message))
+                .messages(std::slice::from_ref(message))
                 .map(|tokens| sum.saturating_add(tokens))
         })?;
     request.messages.extend_from_slice(current);
+    let used = selected.input_tokens + optional_tokens;
+    let remaining = budget
+        .window
+        .saturating_sub(budget.protocol_reserve)
+        .saturating_sub(used);
+    let max_output_tokens = max_output_tokens.map(|limit| u64::from(limit).min(remaining) as u32);
+    request.generation.max_output_tokens = max_output_tokens;
     Ok((
         request,
         ContextReport {
             idle: std::time::Duration::ZERO,
             retry: None,
             usage: Default::default(),
-            estimated_input_tokens: Some(selected.input_tokens + optional_tokens),
+            estimated_input_tokens: Some(used),
             actual_input_tokens: None,
             estimate: Some(ContextInputEstimate {
                 required_json_bytes,
@@ -264,7 +278,9 @@ fn retain_mission(out: &mut Vec<Message>, messages: &[Message]) {
     let mut questions = Vec::new();
     for message in messages {
         match message {
-            Message::User { .. } | Message::Steering { .. } => out.push(message.clone()),
+            Message::User { .. } | Message::UserMedia { .. } | Message::Steering { .. } => {
+                out.push(message.clone())
+            }
             Message::Assistant(a) => {
                 questions = a
                     .tool_calls
@@ -293,7 +309,9 @@ fn include_optional_context(
     goal: Option<&Goal>,
     mut remaining: u64,
 ) -> u64 {
-    let Some((source, Message::User { content })) = source.zip(current.first()) else {
+    let Some((source, Message::User { content } | Message::UserMedia { content, .. })) =
+        source.zip(current.first())
+    else {
         return 0;
     };
     if remaining == 0 {
@@ -355,7 +373,7 @@ pub(super) fn validate_compaction_budget(
         retained_history
             .iter()
             .try_fold(counter.required(&envelope, current)?, |sum, group| {
-                Ok::<_, serde_json::Error>(sum.saturating_add(counter.count(group.messages())?))
+                Ok::<_, serde_json::Error>(sum.saturating_add(counter.messages(group.messages())?))
             })?;
     match budget.select(
         RequiredContext {
@@ -410,6 +428,7 @@ fn request_envelope(
         format!("Current user goal:\n{details}")
     });
     let mut request = ModelRequest {
+        images: Default::default(),
         model: full.model.clone(),
         instructions: full.instructions.clone(),
         messages: current_goal
@@ -451,6 +470,7 @@ mod tests {
     #[test]
     fn optional_turn_context_uses_only_space_left_by_the_goal_and_current_turn() {
         let full = ModelRequest {
+            images: Default::default(),
             model: "fixture".into(),
             instructions: Some("Required instructions".into()),
             messages: vec![Message::User {
@@ -499,6 +519,7 @@ mod tests {
     #[test]
     fn standalone_preflight_matches_session_at_the_input_budget_boundary() {
         let full = ModelRequest {
+            images: Default::default(),
             model: "fixture".into(),
             instructions: Some("test instructions".into()),
             messages: vec![Message::User {
@@ -531,6 +552,7 @@ mod tests {
     #[test]
     fn removes_only_old_turns_without_changing_the_full_request() {
         let full = ModelRequest {
+            images: Default::default(),
             model: "fixture".into(),
             instructions: Some("Keep these instructions".into()),
             messages: vec![

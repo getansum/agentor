@@ -50,7 +50,7 @@ id = "other-model"
         config.edit_conflict_strategy(),
         EditConflictStrategy::Strict
     );
-    let model = config.default_model();
+    let model = config.default_model().unwrap();
     assert_eq!(model.provider_name, "opencodex");
     assert_eq!(model.alias, "primary");
     assert_eq!(model.id, "vendor/example-primary");
@@ -119,7 +119,7 @@ instructions = "prompts/nonexistent.md"
             ("reviewer", "vendor/other-model")
         ]
     );
-    assert_eq!(config.default_model().id, "vendor/example-primary");
+    assert_eq!(config.default_model().unwrap().id, "vendor/example-primary");
     assert_eq!(config.edit_format(), EditFormat::Exact);
     assert!(config.prompt_override().is_none());
     assert!(!format!("{config:?}").contains("Проверь регрессии."));
@@ -130,7 +130,7 @@ instructions = "prompts/nonexistent.md"
 fn rejects_inexact_agent_model_references_during_load() {
     for (reference, message) in [
         (
-            "opencodex/primary/extra",
+            "opencodex/primary//extra",
             "expected a reference of the form provider/model",
         ),
         (
@@ -140,10 +140,6 @@ fn rejects_inexact_agent_model_references_during_load() {
         (
             "OpenCodex/primary",
             "the referenced provider is not configured",
-        ),
-        (
-            "opencodex/Primary",
-            "the referenced model alias is not configured",
         ),
         (
             "vendor/example-primary",
@@ -294,12 +290,17 @@ fn loads_optional_model_token_limits() {
         let (_dir, path) = write_config(&(CONFIG.to_owned() + limits));
         let config = Config::load(path).unwrap();
         assert_eq!(
-            config.default_model().context_window.map(NonZeroU32::get),
+            config
+                .default_model()
+                .unwrap()
+                .context_window
+                .map(NonZeroU32::get),
             context_window
         );
         assert_eq!(
             config
                 .default_model()
+                .unwrap()
                 .max_output_tokens
                 .map(NonZeroU32::get),
             max_output_tokens
@@ -341,7 +342,7 @@ fn reports_invalid_fields_with_the_config_path() {
     for (old, new, expected_field) in [
         ("opencodex/primary", "bad/default/alias", "defaults.model"),
         ("opencodex/primary", "other/primary", "defaults.model"),
-        ("opencodex/primary", "opencodex/missing", "defaults.model"),
+        ("opencodex/primary", "opencodex/", "defaults.model"),
         ("openai-compatible", "other", "providers.opencodex.type"),
         (
             "http://localhost:8000/v1",
@@ -436,7 +437,7 @@ fn inline_key_is_available_but_redacted_in_debug() {
     );
     let (_dir, path) = write_config(&contents);
     let config = Config::load(path).unwrap();
-    let model = config.default_model();
+    let model = config.default_model().unwrap();
     assert!(
         matches!(&model.api_key, ApiKeySource::Inline(key) if key.as_ref() == "inline-fixture-key")
     );
@@ -543,7 +544,7 @@ fn discovers_and_merges_configs_using_the_prompt_origin() {
     fs::write(f.project.with_file_name("shared.md"), "Project prompt").unwrap();
     fs::write(&f.local, "[defaults]\nmodel = 'opencodex/primary'\n[agents.check]\ninstructions = 'Local instructions'\n").unwrap();
     let config = f.load().unwrap();
-    assert_eq!(config.default_model().alias, "primary");
+    assert_eq!(config.default_model().unwrap().alias, "primary");
     assert_eq!(
         config.edit_conflict_strategy(),
         EditConflictStrategy::AutoMerge
@@ -601,7 +602,7 @@ fn discovery_reports_layer_paths_for_io_syntax_schema_and_resolution_errors() {
     assert!(
         matches!(f.load(), Err(ConfigError::InvalidField { path, field, .. }) if path == f.local && field == "defaults.edit_conflict_strategy")
     );
-    fs::write(&f.local, "[defaults]\nmodel = 'opencodex/missing'").unwrap();
+    fs::write(&f.local, "[defaults]\nmodel = 'missing/model'").unwrap();
     assert!(
         matches!(f.load(), Err(ConfigError::InvalidField { path, field, .. }) if path == f.local && field == "defaults.model")
     );
@@ -669,7 +670,7 @@ fn validates_additional_prompts_and_scopes_model_text() {
     assert!(!config.agents_md());
     assert_eq!(
         config
-            .prompt_additions(config.default_model())
+            .prompt_additions(config.default_model().unwrap())
             .collect::<Vec<_>>(),
         ["private-a", "private-b"]
     );

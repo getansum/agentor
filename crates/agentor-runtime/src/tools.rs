@@ -2,7 +2,10 @@ mod catalog;
 mod commands;
 mod delegation;
 mod history;
+mod mcp_host;
+mod mcp_results;
 mod memory;
+use mcp_results::McpResults;
 
 #[cfg(test)]
 mod skill_tests;
@@ -76,6 +79,11 @@ pub struct Dispatcher {
     mailbox: Option<AgentMailbox>,
     memory: Option<crate::memory::LocalMemory>,
     mcp: Option<agentor_mcp::McpClient>,
+    mcp_results: McpResults,
+    pub(crate) delegated_images: Vec<agentor_model::ImageRef>,
+    pub(crate) mcp_progress: tokio::sync::watch::Sender<String>,
+    pub(crate) sampling: Option<(std::sync::Arc<dyn agentor_model::ModelProvider>, String)>,
+    pending_mcp: Option<PendingMcp>,
     lsp: Option<agentor_index::LanguageServer>,
     delegation: Option<crate::coordination::ModelDelegation>,
     embeddings: Option<(
@@ -245,6 +253,13 @@ impl Dispatcher {
         let symbols = WorkspaceSymbols::open(workspace);
         Self::with_symbols(workspace, policy, symbols)
     }
+    pub(crate) fn media_store(&self) -> crate::media::MediaStore {
+        crate::media::MediaStore::new(
+            self.coding_project
+                .as_deref()
+                .unwrap_or(self.workspace.root()),
+        )
+    }
 
     fn with_symbols(
         workspace: &Workspace,
@@ -262,6 +277,11 @@ impl Dispatcher {
             mailbox: None,
             memory: None,
             mcp: None,
+            mcp_results: McpResults::new(workspace.root()),
+            delegated_images: vec![],
+            mcp_progress: tokio::sync::watch::channel(String::new()).0,
+            sampling: None,
+            pending_mcp: None,
             lsp: None,
             delegation: None,
             embeddings: None,
@@ -365,17 +385,34 @@ impl Dispatcher {
         &mut self,
         session: &mut Session,
         project: Option<&[(std::path::PathBuf, String)]>,
+        save: impl FnOnce() -> Result<(), crate::RuntimeError>,
     ) -> Result<(), crate::RuntimeError> {
         if self.local_only {
             return Err(SetPermissionModeError::LocalOnly.into());
         }
         match self.policy.workspace_trust() {
-            WorkspaceTrust::Trusted => return Ok(()),
+            WorkspaceTrust::Trusted => return save(),
             WorkspaceTrust::Untrusted => return Err(crate::RuntimeError::UntrustedWorkspace),
             WorkspaceTrust::Undecided => {}
         }
         let updated = self.policy.with_workspace_trust(WorkspaceTrust::Trusted);
-        install_catalog(session, updated, self.editing.format, self.extensions())?;
+        let pending = self
+            .pending_mcp
+            .as_ref()
+            .map(|source| source.load(self.workspace.root()))
+            .transpose()?
+            .flatten();
+        let mut extensions = self.extensions();
+        extensions.mcp |= pending.is_some();
+        install_catalog(session, updated, self.editing.format, extensions)?;
+        if let Err(error) = save() {
+            install_catalog(session, self.policy, self.editing.format, self.extensions())?;
+            return Err(error);
+        }
+        if let Some(client) = pending {
+            self.mcp = Some(client);
+        }
+        self.pending_mcp = None;
         if let Some(project) = project {
             crate::instructions::attach_scoped(session, &self.workspace, project, true);
         }
@@ -418,6 +455,25 @@ impl Dispatcher {
             },
         )?;
         self.memory = Some(memory);
+        Ok(())
+    }
+
+    pub(crate) fn configure_default_mcp(
+        &mut self,
+        session: &mut Session,
+        home: Option<&std::path::Path>,
+    ) -> Result<(), crate::RuntimeError> {
+        let source = PendingMcp {
+            home: home.map(ToOwned::to_owned),
+        };
+        match self.policy.workspace_trust() {
+            WorkspaceTrust::Trusted => {
+                self.mcp = source.load(self.workspace.root())?;
+                install_catalog(session, self.policy, self.editing.format, self.extensions())?;
+            }
+            WorkspaceTrust::Undecided => self.pending_mcp = Some(source),
+            WorkspaceTrust::Untrusted => {}
+        }
         Ok(())
     }
 
@@ -671,6 +727,14 @@ impl Dispatcher {
                 .for_automatic_delegation()?;
             self.mailbox = Some(AgentMailbox::coordinator(team));
         }
+        if call.name == "view_image" || crate::media::image_read(call) {
+            authorize(self.policy, PermissionAction::ReadProject)?;
+            let workspace = self.workspace.clone();
+            let args = Value::Object(call.arguments.clone());
+            let media = self.media_store();
+            let data = tokio::task::spawn_blocking(move || media.view(&workspace, args)).await??;
+            return Ok(Dispatched::Output(ToolOutput::Data(data)));
+        }
         if let Some(tool) = Tool::from_name(&call.name) {
             return Box::pin(self.dispatch_builtin(tool, call)).await;
         }
@@ -712,16 +776,22 @@ impl Dispatcher {
         if let Some(delegation) = &self.delegation
             && builtin::delegation::handles(&call.name)
         {
+            let mut request = builtin::delegation::Request::parse(
+                &call.name,
+                Value::Object(call.arguments.clone()),
+            )?;
+            if let builtin::delegation::Request::Start(args) = &mut request
+                && args.include_images
+            {
+                args.images = std::mem::take(&mut self.delegated_images);
+            }
             let data = Box::pin(delegation::invoke(
                 delegation,
                 &self.workspace,
                 &self.cancellation,
                 self.policy,
                 self.permissions.as_ref(),
-                builtin::delegation::Request::parse(
-                    &call.name,
-                    Value::Object(call.arguments.clone()),
-                )?,
+                request,
                 self.external_actions
                     .as_ref()
                     .map(|scope| (scope, call.id.as_str())),
@@ -798,39 +868,73 @@ impl Dispatcher {
         if let Some(client) = &mut self.mcp
             && mcp::handles(&call.name)
         {
-            if !mcp_available(self.policy) {
+            if self.local_only || !mcp_available(self.policy) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "MCP requires a trusted workspace and a writable session",
                 )
                 .into());
             }
+            if call.name == "mcp_result" {
+                return Ok(Dispatched::Output(ToolOutput::Data(
+                    self.mcp_results.read(&call.arguments)?,
+                )));
+            }
             let needs_approval = self.policy.mode() == PermissionMode::ReadWrite;
+            client.set_interactive(self.permissions.is_some());
             let permissions = self.permissions.as_ref();
             let cancellation = &self.cancellation;
-            let data = Box::pin(mcp::invoke(
-                client,
-                &call.name,
-                Value::Object(call.arguments.clone()),
-                move |server, tool, arguments| {
-                    let preview = needs_approval.then(|| serde_json::to_string(arguments));
-                    async move {
-                        if let Some(preview) = preview {
-                            let permissions = permissions.ok_or_else(|| {
-                                io::Error::new(
-                                    io::ErrorKind::PermissionDenied,
-                                    "this host cannot approve MCP calls",
-                                )
-                            })?;
-                            permissions
-                                .confirm_mcp_tool(server, tool, preview?, cancellation)
-                                .await?;
+            let mut requests = self.permissions.as_ref().and_then(|_| {
+                call.arguments
+                    .get("server")?
+                    .as_str()
+                    .map(|id| client.requests(id))
+            });
+            let mut operation: futures_util::future::BoxFuture<'_, Result<Value, Box<dyn Error>>> =
+                Box::pin(mcp::invoke(
+                    client,
+                    &call.name,
+                    Value::Object(call.arguments.clone()),
+                    move |server, tool, arguments| {
+                        let preview = needs_approval.then(|| serde_json::to_string(arguments));
+                        async move {
+                            if let Some(preview) = preview {
+                                let permissions = permissions.ok_or_else(|| {
+                                    io::Error::new(
+                                        io::ErrorKind::PermissionDenied,
+                                        "this host cannot approve MCP calls",
+                                    )
+                                })?;
+                                permissions
+                                    .confirm_mcp_tool(server, tool, preview?, cancellation)
+                                    .await?;
+                            }
+                            Ok(())
                         }
-                        Ok(())
+                    },
+                ));
+            let serve: std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>> = Box::pin(async {
+                if let (Some(queue), Some(rx)) = (permissions, requests.as_mut()) {
+                    while let Some(request) = rx.recv().await {
+                        mcp_host::answer(
+                            request,
+                            &self.mcp_progress,
+                            queue,
+                            self.sampling.as_ref(),
+                            cancellation,
+                        )
+                        .await;
                     }
-                },
-            ))
-            .await?;
+                }
+                std::future::pending::<()>().await
+            });
+            let data = tokio::select! {
+                    biased;
+                    _=cancellation.cancelled()=>return Err(io::Error::new(io::ErrorKind::Interrupted,"MCP cancelled; a tool call may have taken effect").into()),
+                    result=&mut operation=>result?,
+                    _=serve=>return Err(io::Error::other("MCP host stopped").into()),
+            };
+            let data = self.mcp_results.retain(data)?;
             return Ok(Dispatched::Output(ToolOutput::Data(data)));
         }
         if let Some(memory) = &self.memory
@@ -1029,6 +1133,20 @@ impl Dispatcher {
                 || session_definitions(policy, editing.format, extensions),
             )
             .await?;
+        let mut outcome = outcome;
+        if let Outcome::SelectedTools { data, names } = &mut outcome
+            && let Some(query) = call.arguments.get("query").and_then(Value::as_str)
+            && mcp_available(policy)
+            && !self.local_only
+            && let Some(client) = self.mcp.as_mut()
+        {
+            client.set_interactive(self.permissions.is_some());
+            tokio::select! {
+                _=self.cancellation.cancelled()=>return Err(io::Error::new(io::ErrorKind::Interrupted,"MCP search cancelled").into()),
+                _=Box::pin(mcp_host::search(client,query,data,names))=>{}
+            }
+            *data = self.mcp_results.retain(data.take())?;
+        }
         Ok(self.accept_outcome(outcome))
     }
 
@@ -1090,6 +1208,20 @@ fn builtin_available(tool: Tool, local_only: bool) -> bool {
 
 fn allows(policy: PermissionPolicy, action: PermissionAction) -> bool {
     policy.evaluate(action) == PermissionDecision::Allow
+}
+
+struct PendingMcp {
+    home: Option<std::path::PathBuf>,
+}
+
+impl PendingMcp {
+    fn load(
+        &self,
+        root: &std::path::Path,
+    ) -> Result<Option<agentor_mcp::McpClient>, crate::mcp_check::McpCheckError> {
+        let config = crate::mcp_check::discover(self.home.as_deref(), root)?.into_config();
+        Ok((!config.server_ids().is_empty()).then(|| agentor_mcp::McpClient::new(root, config)))
+    }
 }
 
 fn mcp_available(policy: PermissionPolicy) -> bool {

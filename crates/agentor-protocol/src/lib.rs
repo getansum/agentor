@@ -14,6 +14,7 @@ pub use progress::{Progress, ToolSummary};
 pub use question::{
     AnswerQuestion, InvalidAnswer, Question, QuestionAnswer, QuestionId, QuestionOption,
 };
+pub use session::ImageRef;
 pub use session::{
     ActiveTool, CommandId, CommandResult, DialogueMessage, FinishReason, QueryResult,
     SessionCommand, SessionEvent, SessionEventKind, SessionInstanceId, SessionPhase, SessionQuery,

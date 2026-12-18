@@ -22,6 +22,7 @@ fn counts_repeat_traffic_and_recalculation_work_on_a_long_sliding_window() {
             }],
         }));
         history.push(Message::Tool(ToolResult {
+            images: vec![],
             tool_call_id: id,
             content: json!({"lines":(start..start+width).map(|n| json!({
                 "number":n,"text":format!("line {n}: {}", "synthetic text ".repeat(6)),"truncated":false

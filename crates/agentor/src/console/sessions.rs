@@ -29,7 +29,7 @@ pub(super) fn show(
     Ok(())
 }
 
-pub(super) fn handle(
+pub(super) async fn handle(
     command: &str,
     argument: &str,
     manager: &mut InteractiveSessions,
@@ -48,6 +48,26 @@ pub(super) fn handle(
     let value = value.trim();
     let mut renderer = TerminalRenderer::new(&mut *output);
     match (action, value) {
+        ("model", "info") => {
+            let info = manager
+                .model_info()
+                .unwrap_or_else(|| "No current model metadata".into());
+            for line in info.lines() {
+                renderer.render(TerminalEvent::Result(line))?;
+            }
+        }
+        ("model", "refresh") => {
+            let failed = manager.update_models(true).join(", ");
+            let note = if failed.is_empty() {
+                String::new()
+            } else {
+                format!(" · Failed: {failed}")
+            };
+            renderer.render(TerminalEvent::Result(&format!(
+                "Available models: {}{note}",
+                manager.models().count()
+            )))?;
+        }
         ("" | "list", "") => {
             let current = manager.current().number;
             for e in manager.list()? {
@@ -68,15 +88,17 @@ pub(super) fn handle(
                 "{label} · {}",
                 current.unwrap_or("default")
             )))?;
-            let options: Vec<_> = if action == "model" {
-                manager.models().collect()
+            if action == "model" {
+                for key in manager.models() {
+                    let detail = manager.model_detail(key).unwrap_or_default();
+                    renderer.render(TerminalEvent::Result(&format!("  {key}  {detail}")))?;
+                }
             } else {
-                manager.profiles().collect()
-            };
-            TerminalRenderer::new(output).render(TerminalEvent::Result(&format!(
-                "Available: default {}",
-                options.join(" ")
-            )))?;
+                renderer.render(TerminalEvent::Result(&format!(
+                    "Available: default {}",
+                    manager.profiles().collect::<Vec<_>>().join(" ")
+                )))?;
+            }
         }
         ("rename", title) if !title.is_empty() => {
             manager.rename(title)?;
@@ -112,8 +134,20 @@ pub(super) fn handle(
                     if value.is_empty() { "Untitled" } else { value },
                     action == "fork",
                 )?,
-                "model" => manager.change_model(selected)?,
-                "profile" => manager.change_profile(selected)?,
+                "model" | "profile" => {
+                    renderer.render(TerminalEvent::Result(
+                        "Checking context and adapting history… Ctrl+C to cancel.",
+                    ))?;
+                    super::wait_or_interrupt(async {
+                        if action == "model" {
+                            manager.change_model(selected).await
+                        } else {
+                            manager.change_profile(selected).await
+                        }
+                    })
+                    .await?
+                    .ok_or("Switch cancelled")??
+                }
                 _ => manager.switch(value.trim_start_matches('#').parse()?)?,
             };
             return Ok(Some(view));

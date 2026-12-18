@@ -1,0 +1,24 @@
+[package]
+name = "agentor-auth"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+keyring = { version = "3.6", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust", "vendored"] }
+blake3 = "1.8"
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "sync", "time", "macros", "net"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "system-proxy"] }
+oauth2 = { version = "5", default-features = false }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+webbrowser = { version = "1.2", features = ["hardened"] }
+uuid = {version="1",features=["v4"]}
+jsonwebtoken = {version="12",default-features=false,features=["aws_lc_rs"]}
+
+[lints]
+workspace = true

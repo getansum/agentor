@@ -35,6 +35,19 @@ pub(super) fn provider(
     };
     if let Some(manager) = manager {
         data.models = choices(manager.models(), manager.model());
+        for item in &mut data.models {
+            if let Some(detail) = manager.model_detail(&item.value) {
+                if !item.detail.is_empty() {
+                    item.detail.push_str(" · ");
+                }
+                item.detail.push_str(&detail);
+                item.search_detail = true;
+            }
+        }
+        data.models
+            .push(Candidate::new("info", "Show model limits and sources"));
+        data.models
+            .push(Candidate::new("refresh", "Reload provider models"));
         data.profiles = choices(manager.profiles(), manager.profile());
         let mut sessions = manager.list().unwrap_or_default();
         sessions.sort_by_key(|entry| std::cmp::Reverse((entry.last_active, entry.number)));

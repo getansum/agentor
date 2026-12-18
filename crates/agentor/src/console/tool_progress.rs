@@ -17,6 +17,7 @@ struct ActiveTool {
 
 /// Display updates cross from the turn worker to the foreground console.
 pub(super) enum Update {
+    McpProgress(String),
     Steering(String),
     TextDelta(String),
     ModelStepEnded,
@@ -40,6 +41,7 @@ pub(super) enum Update {
 impl From<Progress<'_>> for Update {
     fn from(event: Progress<'_>) -> Self {
         match event {
+            Progress::McpProgress(detail) => Self::McpProgress(detail.to_owned()),
             Progress::Steering(text) => Self::Steering(text.to_owned()),
             Progress::TextDelta(text) => Self::TextDelta(text.to_owned()),
             Progress::ModelStepEnded => Self::ModelStepEnded,
@@ -140,6 +142,10 @@ impl ToolProgress {
         status: Option<&TerminalStatus>,
     ) -> io::Result<()> {
         match (event, status) {
+            (Update::McpProgress(detail), Some(status)) => {
+                status.activity(TerminalState::RunningTool, Some(detail))
+            }
+            (Update::McpProgress(detail), None) => renderer.render(TerminalEvent::Result(&detail)),
             (Update::Steering(text), Some(status)) => status.restore_prompt(&text),
             (Update::Steering(text), None) => {
                 renderer.render(TerminalEvent::Result(&format!("You › {text}")))
@@ -343,7 +349,14 @@ fn tool_label(name: &str, arguments: &str) -> String {
         }
         "grep" => format!(
             "Search {} in {}",
-            query("pattern"),
+            if fields
+                .get("pattern")
+                .is_some_and(serde_json::Value::is_array)
+            {
+                list("pattern")
+            } else {
+                query("pattern")
+            },
             get("directory").unwrap_or_else(|| ".".into())
         ),
         "glob" => target("Find", get("pattern").unwrap_or_default()),

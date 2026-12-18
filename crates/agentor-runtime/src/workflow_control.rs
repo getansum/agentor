@@ -333,6 +333,7 @@ async fn run_graph_inner(
         }
     }
 
+    let config = workflow_catalog(config, cancellation).await?;
     let mut batch_number = 0;
     let mut unpublished: Vec<(ExternalActionAttempt, ExternalActionStatus)> = Vec::new();
     while !snapshot.run().is_finished() {
@@ -454,6 +455,17 @@ async fn run_ready(
     .await
 }
 
+async fn workflow_catalog(
+    config: Config,
+    cancellation: &CancellationToken,
+) -> Result<Config, WorkflowStepRunError> {
+    tokio::select! {
+        biased;
+        () = cancellation.cancelled() => Err(WorkflowStepRunError::Cancelled),
+        config = crate::model_catalog::workflow(config) => Ok(config),
+    }
+}
+
 async fn run_step(
     step: &StepSpec,
     dependency_results: &[(&StepId, &String)],
@@ -467,6 +479,10 @@ async fn run_step(
         return Err(WorkflowStepRunError::ReadOnlyToolsRequired);
     }
     let config = Config::load(config_path)?;
+    if config.agent_profile(&step.agent).is_none() {
+        return Err(WorkflowStepRunError::MissingProfile);
+    }
+    let config = workflow_catalog(config, cancellation).await?;
     run_configured(step, dependency_results, &config, None, cancellation).await
 }
 

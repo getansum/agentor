@@ -21,6 +21,72 @@ use crate::{
 const KEY: &str = "fixture-private-key";
 
 #[tokio::test]
+async fn opencodex_windows_do_not_change_availability_or_output() {
+    let url = serve(Router::new().route("/v1/models", axum::routing::get(|uri:axum::http::Uri,headers:HeaderMap|async move {
+        assert_eq!(headers[header::AUTHORIZATION],format!("Bearer {KEY}"));
+        let body = if let Some(query)=uri.query(){
+            assert!(query.starts_with("client_version="));
+            json!({"models":[{"slug":"sol","context_window":500000,"max_context_window":872000},{"slug":"hidden","context_window":10}]})
+        }else{
+            json!({"data":[
+                {"id":"sol","owned_by":"openai","context_window":872000,"max_output_tokens":128000},
+                {"id":"sol--fast","owned_by":"openai","context_window":872000},
+                {"id":"astra","owned_by":"openai","context_window":872000,"pricing":{"overrides":[{"min_prompt_tokens":272000}]}},
+                {"id":"vendor/model","context_window":1000000,"pricing":{"overrides":[{"min_prompt_tokens":42000}]}}
+            ]})
+        };
+        ([("x-opencodex-served-by","fixture")], Json(body))
+    }))).await;
+    let models = OpenAiCompatible::new(&url, Some(KEY))
+        .unwrap()
+        .list_models()
+        .await
+        .unwrap();
+    assert_eq!(models.len(), 4);
+    assert_eq!(models["sol"].output.unwrap().get(), 128000);
+    for id in ["sol", "sol--fast"] {
+        assert_eq!(models[id].window.unwrap().get(), 500000);
+        assert_eq!(models[id].max_window.unwrap().get(), 872000);
+    }
+    assert_eq!(models["astra"].window.unwrap().get(), 272000);
+    assert_eq!(models["vendor/model"].window.unwrap().get(), 1000000);
+}
+
+#[tokio::test]
+async fn models_use_connection_auth_and_keep_partial_metadata() {
+    let url=serve(Router::new().route("/v1/models",axum::routing::get(|headers:HeaderMap|async move{
+        assert_eq!(headers[header::AUTHORIZATION],format!("Bearer {KEY}"));
+        Json(json!({"data":[{"id":"vendor/org/model","context_window":0,"context_length":872000,"capabilities":{"max_output_tokens":128000,"supports_tool_use":true,"input_modalities":["text","image"]},"reasoning_efforts":[{"value":"high"}]},{"id":"minimal"},{"id":"bad\nname"}]}))
+    }))).await;
+    let models = OpenAiCompatible::new(&url, Some(KEY))
+        .unwrap()
+        .list_models()
+        .await
+        .unwrap();
+    assert_eq!(models.len(), 2);
+    let m = &models["vendor/org/model"];
+    assert_eq!(m.window.unwrap().get(), 872000);
+    assert_eq!(m.output.unwrap().get(), 128000);
+    assert_eq!(
+        (m.tools, m.vision, m.stream),
+        (Some(true), Some(true), None)
+    );
+    assert_eq!(m.efforts, ["high"]);
+    assert_eq!(models["minimal"], crate::ModelMetadata::default());
+}
+
+#[tokio::test]
+async fn extracts_the_window_not_requested_tokens() {
+    let url=serve(Router::new().route("/v1/chat/completions",post(||async {
+        (StatusCode::BAD_REQUEST,Json(json!({"error":{"code":"context_length_exceeded","message":"This model's maximum context length is 32,768 tokens. You requested 40123 tokens."}})))
+    }))).await;
+    let client = OpenAiCompatible::new(&url, None).unwrap();
+    assert!(
+        matches!(collect(&client,request()).await.as_slice(),[Err(ModelError::ContextWindow(n))] if n.get()==32768)
+    );
+}
+
+#[tokio::test]
 async fn idle_reconnect_ignores_heartbeats_and_reconciles_visible_output() {
     use std::sync::{Arc, Mutex};
     for (prefix, replacement) in [("", "ok"), ("Пр", "Привет"), ("Пр", "Другой ответ")]
@@ -254,6 +320,7 @@ async fn serve(app: Router) -> String {
 
 fn request() -> ModelRequest {
     ModelRequest {
+        images: Default::default(),
         model: "fixture-model".into(),
         instructions: Some("fixture instructions".into()),
         messages: vec![Message::User {
@@ -301,6 +368,78 @@ fn completed(event: Option<Result<ModelEvent, ModelError>>) -> ModelResponse {
         panic!("expected a completed response")
     };
     response
+}
+
+#[tokio::test]
+async fn responses_images_are_ordered_and_text_only_models_reject_locally() {
+    let url=serve(Router::new().route("/v1/responses",post(|Json(body):Json<Value>|async move{
+        let parts=&body["input"][0]["content"];
+        assert_eq!(parts[0]["text"],"compare");
+        assert_eq!(parts[1],json!({"type":"input_image","image_url":"data:image/png;base64,AQ=="}));
+        assert_eq!(parts[2]["image_url"],"data:image/png;base64,Ag==");
+        fixture_response("data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"content\":[{\"text\":\"OK\"}]}]}}\n\n")
+    }))).await;
+    let provider = OpenAiCompatible::new(&url, None).unwrap().responses();
+    let mut req = request();
+    req.messages[0] = Message::UserMedia {
+        content: "compare".into(),
+        images: vec![],
+    };
+    req.images.insert(
+        0,
+        vec![
+            "data:image/png;base64,AQ==".into(),
+            "data:image/png;base64,Ag==".into(),
+        ],
+    );
+    assert!(matches!(
+        collect(&provider.clone().with_vision(Some(false)), req.clone())
+            .await
+            .as_slice(),
+        [Err(ModelError::VisionUnsupported)]
+    ));
+    assert_eq!(
+        completed(collect(&provider, req).await.pop())
+            .message
+            .content
+            .as_deref(),
+        Some("OK")
+    );
+}
+
+#[tokio::test]
+async fn responses_stream_round_trips_tool_and_encrypted_reasoning() {
+    let url=serve(Router::new().route("/v1/responses",post(|Json(body):Json<Value>|async move{
+        assert_eq!(body["store"],false);
+        assert_eq!(body["tools"][0]["name"],"lookup");
+        let input=body["input"].as_array().unwrap();
+        if input.len()==1 {
+            fixture_response(concat!(
+                "data: {\"type\":\"response.completed\",\"response\":{\"output\":[",
+                "{\"type\":\"reasoning\",\"encrypted_content\":\"opaque\"},",
+                "{\"type\":\"function_call\",\"name\":\"lookup\",\"call_id\":\"c\",\"arguments\":\"{}\"}]}}\n\n"))
+        }else{
+            assert_eq!(input[1]["encrypted_content"],"opaque");
+            assert_eq!(input[2]["call_id"],"c");
+            assert_eq!(input[3],json!({"type":"function_call_output","call_id":"c","output":"ok"}));
+            fixture_response(concat!("data: {\"type\":\"response.output_text.delta\",\"delta\":\"O\"}\n\n",
+              "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"content\":[{\"text\":\"OK\"}]}],\"usage\":{\"input_tokens\":25}}}\n\n"))
+        }
+    }))).await;
+    let provider = OpenAiCompatible::new(&url, None).unwrap().responses();
+    let mut req = request();
+    let first = completed(collect(&provider, req.clone()).await.pop());
+    assert_eq!(first.finish_reason, FinishReason::ToolCalls);
+    req.messages.push(Message::Assistant(first.message));
+    req.messages.push(Message::Tool(ToolResult {
+        images: vec![],
+        tool_call_id: "c".into(),
+        content: "ok".into(),
+    }));
+    let mut events = collect(&provider, req).await;
+    let last = completed(events.pop());
+    assert_eq!(last.message.content.as_deref(), Some("OK"));
+    assert_eq!(last.usage.unwrap().input_tokens, Some(25));
 }
 
 #[tokio::test]
@@ -384,10 +523,12 @@ async fn streams_interleaved_calls_and_replays_saved_history() {
     request.messages.push(Message::Assistant(response.message));
     request.messages.extend([
         Message::Tool(ToolResult {
+            images: vec![],
             tool_call_id: "call_b".into(),
             content: "result B".into(),
         }),
         Message::Tool(ToolResult {
+            images: vec![],
             tool_call_id: "call_a".into(),
             content: "result A".into(),
         }),

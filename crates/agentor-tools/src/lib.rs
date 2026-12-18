@@ -29,7 +29,7 @@ pub use mutation::{
     WriteMode,
 };
 pub use replacement::Replacement;
-pub use search::{GrepLine, GrepOptions, SearchOptions, SearchResult};
+pub use search::{GrepLine, GrepMode, GrepOptions, GrepPage, GrepRow, SearchOptions, SearchResult};
 pub use snapshot_merge::{
     SnapshotAutoMergeEdit, SnapshotAutoMergeError, preflight_auto_merge_transfer,
 };

@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use agentor_protocol::{CommandResult, PermissionResponse, SessionCommand};
+use agentor_protocol::{CommandResult, SessionCommand};
 use agentor_runtime::{
     InputKind, RunningTurn, RuntimeError, SessionHandle, permissions::PermissionError,
 };
@@ -125,10 +125,9 @@ pub(super) async fn drive(
                     progress.render(renderer, update, status.as_ref())?;
                 }
                 for request in pending.into_iter().filter(|request| request.owner == owner) {
-                    let Some(accepted) = permission_prompt::confirm_pending_request(input, renderer, &request, true)? else {
+                    let Some(response) = permission_prompt::confirm_pending_request(input, renderer, &request, true)? else {
                         return Ok(Some(TurnAction::Detach));
                     };
-                    let response = if accepted { PermissionResponse::Approve } else { PermissionResponse::Deny };
                     match session.permissions().resolve(request.id, response) {
                         Ok(()) | Err(PermissionError::NotPending) => (),
                         Err(error) => return Err(io::Error::other(error)),

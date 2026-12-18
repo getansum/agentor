@@ -67,11 +67,17 @@ fn result_count(name: &str, data: &Value) -> Option<(usize, &'static str)> {
         return None;
     }
     if name == "grep" {
+        if let Some(files) = data["paths"]
+            .as_array()
+            .or_else(|| data["counts"].as_array())
+        {
+            return Some((files.len(), "files"));
+        }
         return Some((
             data["lines"]
                 .as_array()?
                 .iter()
-                .filter(|line| line["matched"] == true)
+                .filter(|line| line["matched"] != false)
                 .count(),
             "matches",
         ));
@@ -196,7 +202,8 @@ where
     fn can_batch(&self, call: &ToolCall) -> bool {
         match call.name.as_str() {
             "read" => {
-                !call.arguments.contains_key("for_edit")
+                !crate::media::image_read(call)
+                    && !call.arguments.contains_key("for_edit")
                     && !call.arguments.contains_key("snapshot_id")
             }
             "glob" | "grep" | "symbols" => true,
@@ -264,6 +271,18 @@ where
         call: &ToolCall,
     ) -> io::Result<ToolOutcome> {
         if call.name != goal::tool::NAME {
+            if call.name == "agent_start" {
+                self.dispatcher.delegated_images = if call
+                    .arguments
+                    .get("include_images")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                {
+                    session.turn_images()
+                } else {
+                    vec![]
+                };
+            }
             let effect = crate::tools::result_effect(call);
             if effect != crate::tools::ResultEffect::Preserves {
                 if let Some(goal) = session
@@ -412,24 +431,34 @@ where
         tracing::info!(event = "tool_started");
         let mut changes = None;
         let mut published = false;
-        let data = match file_history::dispatch(
-            self.history.as_deref_mut(),
-            self.dispatcher,
-            call,
-            |files| {
-                published |= files.iter().any(|file| {
-                    !matches!(file.versions, agentor_tools::builtin::Versions::Unchanged)
-                });
-                if matches!(
-                    call.name.as_str(),
-                    "edit" | "write" | "apply_patch" | "apply_rename_symbol"
-                ) {
-                    changes = Some(change_summary(files));
+        let mut updates = self.dispatcher.mcp_progress.subscribe();
+        let result = {
+            let operation = file_history::dispatch(
+                self.history.as_deref_mut(),
+                self.dispatcher,
+                call,
+                |files| {
+                    published |= files.iter().any(|file| {
+                        !matches!(file.versions, agentor_tools::builtin::Versions::Unchanged)
+                    });
+                    if matches!(
+                        call.name.as_str(),
+                        "edit" | "write" | "apply_patch" | "apply_rename_symbol"
+                    ) {
+                        changes = Some(change_summary(files));
+                    }
+                },
+            );
+            tokio::pin!(operation);
+            loop {
+                tokio::select! {
+                    biased;
+                    result=&mut operation=>break result,
+                    Ok(())=updates.changed(),if call.name.starts_with("mcp_")=>{(self.progress)(Progress::McpProgress(&updates.borrow_and_update()))?;}
                 }
-            },
-        )
-        .await
-        {
+            }
+        };
+        let data = match result {
             Ok(ToolOutput::Question(request)) => {
                 use agentor_tools::builtin::QuestionRequest;
                 match request {
@@ -511,6 +540,17 @@ where
             changes,
             started.elapsed().as_millis() as u64,
         ))?;
+        if (call.name == "view_image"
+            || crate::media::image_read(call)
+            || call.name.starts_with("mcp_"))
+            && let Some(refs) = data.get("agentor_images")
+        {
+            return Ok(ToolOutcome::Media {
+                content,
+                ok,
+                images: serde_json::from_value(refs.clone())?,
+            });
+        }
         Ok(ToolOutcome::Result { ok, content })
     }
 }
@@ -918,6 +958,7 @@ impl Execution {
         progress: impl for<'event> FnMut(Progress<'event>) -> io::Result<()> + Send,
     ) -> Result<TurnOutcome, SessionError> {
         dispatcher.set_cancellation(cancellation);
+        let provider = crate::media::WithImages(provider, dispatcher.media_store());
         session.set_summarizer(crate::compaction::before_model);
         dispatcher.set_external_actions(self.external_actions.clone());
         let mut host = Host {
@@ -938,7 +979,7 @@ impl Execution {
                 loop {
                     let outcome = self
                         .turn
-                        .advance(session, provider, &mut host, cancellation)
+                        .advance(session, &provider, &mut host, cancellation)
                         .await?;
                     let TurnOutcome::Finished(reason) = outcome else {
                         return Ok(outcome);
@@ -1042,6 +1083,27 @@ pub enum SaveError {
 }
 
 impl<'a> Checkpoints<'a> {
+    pub(crate) fn commit_model(
+        &mut self,
+        session: &Session,
+        changed: bool,
+        store: &mut agentor_storage::SessionStore,
+        workspace: &str,
+        entry: &mut agentor_storage::SessionEntry,
+    ) -> Result<(), Box<dyn Error>> {
+        let JournalAccess::Owned(journal, expected) = &mut self.storage else {
+            return Err("Missing session journal".into());
+        };
+        let replacement = changed
+            .then(|| journal.switch_payload(session, agentor_protocol::QuestionId(self.last_id)))
+            .transpose()?;
+        store.switch_model(workspace, entry, expected.as_ref(), replacement.as_ref())?;
+        if replacement.is_some() {
+            *expected = replacement;
+        }
+        Ok(())
+    }
+
     fn save_goal(&mut self, goal: &GoalSnapshot) -> Result<(), SaveError> {
         match &mut self.storage {
             JournalAccess::Disabled => (),
@@ -1348,6 +1410,7 @@ pub fn continue_question(
     let answer = checkpoint.answer.as_ref().ok_or(ContinueError::NoAnswer)?;
     check_cancellation(cancellation)?;
     session.submit_result(ToolResult {
+        images: vec![],
         tool_call_id: checkpoint.tool_call_id.clone(),
         content: serde_json::to_string(answer)?,
     })?;
@@ -1359,6 +1422,7 @@ pub fn continue_question(
             tool = call.name
         );
         session.submit_result(ToolResult {
+            images: vec![],
             tool_call_id: call.id.clone(),
             content: json!({"error": "interrupted"}).to_string(),
         })?;
@@ -1431,6 +1495,7 @@ pub enum OneShotError {
 /// running the remaining tools from the restored batch.
 pub enum OneShot<'a> {
     Send {
+        images: Vec<agentor_model::ImageRef>,
         prompt: String,
         journal: Option<&'a mut Journal>,
     },
@@ -1451,14 +1516,18 @@ pub async fn run_once(
     check_cancellation(cancellation)?;
     let continuing = matches!(input, OneShot::Resume(_));
     let (mut checkpoints, checkpoint) = match input {
-        OneShot::Send { prompt, journal } => {
+        OneShot::Send {
+            prompt,
+            journal,
+            images,
+        } => {
             let (checkpoints, pending) =
                 Checkpoints::restore(journal, &mut session).map_err(|_| OneShotError::Restore)?;
             if pending.is_some() {
                 return Err(OneShotError::WaitingForAnswer);
             }
             check_cancellation(cancellation)?;
-            session.start_turn(prompt)?;
+            session.start_with_images(prompt, images)?;
             (checkpoints, None)
         }
         OneShot::Resume(journal) => {

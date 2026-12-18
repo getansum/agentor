@@ -17,6 +17,7 @@ pub use background::{
     CompactionTasks,
 };
 pub use summarize::SummarizeError;
+pub(crate) use summarize::summarize_switch;
 
 #[derive(Debug, Error)]
 pub enum CompactionRequestError {

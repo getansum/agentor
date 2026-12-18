@@ -14,12 +14,26 @@ pub enum Message {
     User {
         content: String,
     },
+    UserMedia {
+        content: String,
+        images: Vec<agentor_protocol::ImageRef>,
+    },
     /// New user input within a turn, not a new history group.
     Steering {
         content: String,
     },
     Assistant(AssistantMessage),
     Tool(ToolResult),
+}
+
+impl Message {
+    pub fn image_refs(&self) -> &[crate::ImageRef] {
+        match self {
+            Self::UserMedia { images, .. } => images,
+            Self::Tool(result) => &result.images,
+            _ => &[],
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -38,6 +52,8 @@ pub struct ToolCall {
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolResult {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<crate::ImageRef>,
     pub tool_call_id: String,
     pub content: String,
 }
@@ -60,6 +76,9 @@ pub struct GenerationOptions {
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelRequest {
+    /// Ephemeral data URLs by projected message index, never serialized into history.
+    #[serde(skip)]
+    pub images: std::collections::BTreeMap<usize, Vec<String>>,
     pub model: String,
     pub instructions: Option<String>,
     pub messages: Vec<Message>,
@@ -145,6 +164,10 @@ impl TokenUsage {
 /// В ошибках нет URL, заголовков, содержимого запроса или ответа провайдера.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum ModelError {
+    #[error("This model does not support images. Choose a Vision model with /model.")]
+    VisionUnsupported,
+    #[error("An attached image is missing or corrupt. Restore the project's media store.")]
+    MissingImage,
     #[error("model request cancelled")]
     Cancelled,
     #[error("model connection failed")]
@@ -155,6 +178,8 @@ pub enum ModelError {
     QuotaExceeded,
     #[error("model context window exceeded")]
     ContextLengthExceeded,
+    #[error("model context window exceeded ({0} tokens)")]
+    ContextWindow(std::num::NonZeroU32),
     #[error("invalid model request")]
     InvalidRequest,
     #[error("model authentication failed")]

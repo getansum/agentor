@@ -25,6 +25,7 @@ pub use agentor_storage::SessionId;
 use agentor_tools::Workspace;
 use tracing::Instrument;
 
+mod model_switch;
 mod queue;
 mod task_updates;
 mod usage;
@@ -87,6 +88,12 @@ impl WeakRuntime {
 
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeError {
+    #[error(transparent)]
+    McpOperation(#[from] agentor_mcp::McpError),
+    #[error("MCP requires configured servers, workspace trust and a writable session")]
+    McpUnavailable,
+    #[error(transparent)]
+    Mcp(#[from] crate::mcp_check::McpCheckError),
     #[error(transparent)]
     Setup(#[from] SetupError),
     #[error(transparent)]
@@ -555,12 +562,14 @@ impl SessionHandle {
         let span = tracing::info_span!("runtime_session", workspace = %workspace.root().display(), session_id = tracing::field::Empty);
         let local_only = dispatcher.is_local_only();
         dispatcher.attach_permissions(runtime.permissions.clone());
+        let provider: Arc<dyn ModelProvider> = Arc::new(usage::Metered {
+            inner: provider,
+            totals: runtime.coordination.usage.clone(),
+        });
+        dispatcher.sampling = Some((provider.clone(), session.model().to_owned()));
         let state = LiveSession {
             session,
-            provider: Arc::new(usage::Metered {
-                inner: provider,
-                totals: runtime.coordination.usage.clone(),
-            }),
+            provider,
             workspace,
             checkpoints,
             pending,
@@ -1013,13 +1022,29 @@ impl SessionHandle {
     pub(crate) fn trust_session(
         &self,
         project: Option<&[(PathBuf, String)]>,
+        save: impl FnOnce() -> Result<(), RuntimeError>,
     ) -> Result<(), RuntimeError> {
         self.with_idle(|state| {
             if self.coordination().has_live_coding_worker() {
                 return Err(RuntimeError::Busy);
             }
-            state.dispatcher.trust_session(&mut state.session, project)
+            state
+                .dispatcher
+                .trust_session(&mut state.session, project, save)
         })
+    }
+
+    pub async fn manage_mcp(&self, command: &str) -> Result<serde_json::Value, RuntimeError> {
+        let mut guard = self
+            .inner
+            .state
+            .try_lock()
+            .map_err(|_| RuntimeError::Busy)?;
+        let state = Self::idle_state(&mut guard)?;
+        let operation: std::pin::Pin<
+            Box<dyn Future<Output = Result<serde_json::Value, RuntimeError>> + Send + '_>,
+        > = Box::pin(state.dispatcher.manage_mcp(command));
+        operation.await
     }
 
     pub fn set_permission_mode(&self, mode: PermissionMode) -> Result<(), RuntimeError> {
@@ -1347,7 +1372,9 @@ impl LiveSession {
             return Err(RuntimeError::ReopenRequired);
         }
         match (command, &self.pending) {
-            (SessionCommand::Send(_), Some(_)) => Err(RuntimeError::WaitingForAnswer),
+            (SessionCommand::Send(_) | SessionCommand::SendImages { .. }, Some(_)) => {
+                Err(RuntimeError::WaitingForAnswer)
+            }
             (SessionCommand::Answer(answer), Some(checkpoint)) if checkpoint.answer.is_none() => {
                 Ok(checkpoint.question.validate_answer(answer)?)
             }
@@ -1355,7 +1382,7 @@ impl LiveSession {
             (SessionCommand::Answer(_) | SessionCommand::Resume, _) => {
                 Err(RuntimeError::NoRecordedAnswer)
             }
-            (SessionCommand::Send(_), None) => Ok(()),
+            (SessionCommand::Send(_) | SessionCommand::SendImages { .. }, None) => Ok(()),
         }
     }
 
@@ -1378,7 +1405,10 @@ impl LiveSession {
             view.snapshot.borrow().agent_id.as_deref(),
             view.command_id,
         );
-        let question = if matches!(command, SessionCommand::Send(_)) {
+        let question = if matches!(
+            command,
+            SessionCommand::Send(_) | SessionCommand::SendImages { .. }
+        ) {
             None
         } else {
             self.pending
@@ -1489,8 +1519,17 @@ impl LiveSession {
         mut progress: impl for<'event> FnMut(Progress<'event>) -> io::Result<()> + Send,
     ) -> Result<CommandResult, RuntimeError> {
         match command {
-            SessionCommand::Send(message) => {
-                self.session.start_turn(message.clone())?;
+            SessionCommand::Send(ref message)
+            | SessionCommand::SendImages {
+                text: ref message, ..
+            } => {
+                let message = message.clone();
+                let images = if let SessionCommand::SendImages { images, .. } = command {
+                    images
+                } else {
+                    vec![]
+                };
+                self.session.start_with_images(message.clone(), images)?;
                 let guidance =
                     handoff.map_or_else(Vec::new, |id| view.input.replacement_guidance(id));
                 for item in &guidance {
@@ -1769,9 +1808,9 @@ fn dialogue(messages: &[Message]) -> Vec<DialogueMessage> {
     messages
         .iter()
         .filter_map(|message| match message {
-            Message::User { content } | Message::Steering { content } => {
-                Some(DialogueMessage::User(content.clone()))
-            }
+            Message::User { content }
+            | Message::UserMedia { content, .. }
+            | Message::Steering { content } => Some(DialogueMessage::User(content.clone())),
             Message::Assistant(message) => message
                 .content
                 .as_ref()

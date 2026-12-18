@@ -177,9 +177,43 @@ impl SessionStore {
         entry: &mut SessionEntry,
         select: bool,
     ) -> Result<(), StorageError> {
+        self.update_entry(workspace, entry, select, None)
+    }
+
+    /// Commit model selection and optional adapted history against the same snapshot.
+    /// A concurrent turn or catalog change invalidates the entire switch.
+    pub fn switch_model(
+        &mut self,
+        workspace: &str,
+        entry: &mut SessionEntry,
+        expected: Option<&SessionPayload>,
+        replacement: Option<&SessionPayload>,
+    ) -> Result<(), StorageError> {
+        self.update_entry(workspace, entry, false, Some((expected, replacement)))
+    }
+
+    fn update_entry(
+        &mut self,
+        workspace: &str,
+        entry: &mut SessionEntry,
+        select: bool,
+        snapshot: Option<(Option<&SessionPayload>, Option<&SessionPayload>)>,
+    ) -> Result<(), StorageError> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some((expected, replacement)) = snapshot {
+            let valid = match (expected, replacement) {
+                (Some(old), Some(new)) => {
+                    crate::sqlite::replace_snapshot(&tx, &entry.id, old, new)? == 1
+                }
+                (_, None) => crate::sqlite::load_snapshot(&tx, &entry.id)?.as_ref() == expected,
+                (None, Some(_)) => false,
+            };
+            if !valid {
+                return Err(StorageError::SessionUnavailable);
+            }
+        }
         if select {
             tx.execute(
                 "UPDATE session_catalog SET active=0 WHERE workspace=? AND active=1",

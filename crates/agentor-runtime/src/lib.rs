@@ -18,11 +18,13 @@
 
 pub mod agents;
 pub mod application;
+pub mod auth;
 pub mod background;
 mod bootstrap;
 pub mod compaction;
 pub mod coordination;
 mod execution;
+mod model_catalog;
 mod pending_input;
 pub use pending_input::{InputKind, PendingInput, PendingMessage};
 pub mod file_history;
@@ -39,6 +41,7 @@ pub mod isolated;
 mod journal;
 mod local_toml;
 pub mod mcp_check;
+pub mod media;
 pub mod memory;
 mod memory_capture;
 pub mod permissions;

@@ -2,7 +2,7 @@
 
 use std::io::{self, Write};
 
-use agentor_protocol::PermissionRequest;
+use agentor_protocol::{PermissionRequest, PermissionResponse};
 use agentor_runtime::PermissionOperation;
 use agentor_tui::{PromptInput, TerminalEvent, TerminalRenderer, TerminalState};
 
@@ -13,6 +13,12 @@ fn confirm_request(
     operation: &PermissionOperation,
 ) -> io::Result<()> {
     let description = match operation {
+        PermissionOperation::McpInput { server, request } => {
+            format!("MCP input requested by {server:?}: {request}")
+        }
+        PermissionOperation::McpSampling { server, request } => {
+            format!("Allow {server:?} to use the current model and receive its answer? {request}")
+        }
         PermissionOperation::LocalCommand {
             directory,
             program,
@@ -37,15 +43,26 @@ pub(super) fn confirm_pending_request(
     renderer: &mut TerminalRenderer<impl Write>,
     request: &PermissionRequest,
     foreground: bool,
-) -> io::Result<Option<bool>> {
+) -> io::Result<Option<PermissionResponse>> {
     renderer.render(TerminalEvent::Result(&format!(
         "Runtime permission request #{}",
         request.id.0
     )))?;
     confirm_request(renderer, &request.operation)?;
-    let instruction = "Type yes to approve this operation. Any other response cancels.";
-    if !foreground {
-        return confirm(input, renderer.output_mut(), instruction).map(Some);
+    let form = matches!(&request.operation,PermissionOperation::McpInput{request,..} if !serde_json::from_str::<serde_json::Value>(request).is_ok_and(|v|v["mode"]=="url"));
+    let instruction = if form {
+        "Enter a JSON object to send to this server, or leave blank to decline. Do not enter secrets."
+    } else {
+        "Type yes to approve this operation. Any other response cancels."
+    };
+    if !foreground && !form {
+        return confirm(input, renderer.output_mut(), instruction).map(|yes| {
+            Some(if yes {
+                PermissionResponse::Approve
+            } else {
+                PermissionResponse::Deny
+            })
+        });
     }
     if let Some(status) = input.status() {
         status.activity(TerminalState::WaitingForApproval, None)?;
@@ -59,5 +76,15 @@ pub(super) fn confirm_pending_request(
     } else {
         read()?
     };
-    Ok(answer.map(|line| matches!(line, agentor_tui::PromptLine::Submitted(answer) if matches!(answer.as_str(), "yes\n" | "yes\r\n"))))
+    Ok(answer.map(|line| match line {
+        agentor_tui::PromptLine::Submitted(answer) if form && !answer.trim().is_empty() => {
+            PermissionResponse::Input(answer)
+        }
+        agentor_tui::PromptLine::Submitted(answer)
+            if !form && matches!(answer.as_str(), "yes\n" | "yes\r\n") =>
+        {
+            PermissionResponse::Approve
+        }
+        _ => PermissionResponse::Deny,
+    }))
 }

@@ -61,6 +61,7 @@ fn history(question: String) -> Vec<Message> {
             tool_calls: vec![tool_call()],
         }),
         Message::Tool(ToolResult {
+            images: vec![],
             tool_call_id: "fixture-call".into(),
             content: "Historical tool output".into(),
         }),
@@ -312,10 +313,10 @@ async fn oversized_tool_log_keeps_the_task_and_conclusion() {
     tool.content = "tool log".repeat(MAX_HISTORY_BYTES);
     let candidate = candidate(messages);
     assert!(matches!(
-        encode_history(&candidate, false),
+        encode_history(&candidate, false, MAX_HISTORY_BYTES),
         Err(SummarizeError::HistoryTooLarge)
     ));
-    let encoded = encode_history(&candidate, true).unwrap();
+    let encoded = encode_history(&candidate, true, MAX_HISTORY_BYTES).unwrap();
     let digest: serde_json::Value = serde_json::from_str(&encoded).unwrap();
     assert_eq!(digest["new_turns"][0][0]["user"], "original task");
     assert_eq!(

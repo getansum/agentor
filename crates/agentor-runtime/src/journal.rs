@@ -628,6 +628,14 @@ impl Journal {
         Ok(saved.then_some(replacement))
     }
 
+    pub(crate) fn switch_payload(
+        &self,
+        session: &Session,
+        last: QuestionId,
+    ) -> Result<SessionPayload, Box<dyn Error>> {
+        Self::snapshot_payload(binding(&self.path, &self.root), session, None, last)
+    }
+
     fn snapshot_payload(
         root: &Path,
         session: &Session,

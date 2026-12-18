@@ -18,7 +18,7 @@ use crate::headless::Format;
 use crate::snapshot_preview::SnapshotTransferMode;
 
 pub(crate) const USAGE: &str =
-    "    agentor run [--config PATH] [--agent NAME] [--format text|json|jsonl] [--session-db PATH --session ID] [--] PROMPT
+    "    agentor run [--config PATH] [--agent NAME] [--format text|json|jsonl] [--session-db PATH --session ID] [--image PATH]... [--] PROMPT
         agentor run resume [--config PATH] [--agent NAME] --format json|jsonl --session-db PATH --session ID
        agentor session list --session-db PATH
        agentor session question --session-db PATH --session ID
@@ -40,7 +40,24 @@ pub(crate) const USAGE: &str =
        agentor workflow snapshot-ready PATH
        agentor workflow snapshot-step PATH ID
        agentor workflow snapshot-init --confirm WORKFLOW_PATH OUTPUT_PATH
+       agentor auth login [opencodex|openai|openai-compatible] [--name NAME] [--url URL] [--account NAME] [--method key|chatgpt|env|none] [--env VAR] [--protocol chat-completions|responses]
+       agentor auth list [--json]
+       agentor auth status [--json]
+       agentor auth switch PROVIDER ACCOUNT
+       agentor auth logout PROVIDER [ACCOUNT]
+       agentor models list [PROVIDER] [--refresh] [--json]
+       agentor models use [PROVIDER/MODEL]
+       agentor models refresh [PROVIDER] [--json]
+       agentor models [PROVIDER] [--refresh] [--json]
+       agentor models default PROVIDER/MODEL
        agentor mcp check PATH
+       agentor mcp list
+       agentor mcp add SERVER --url URL [--global|--local] [--oauth]
+       agentor mcp remove SERVER [--global|--local]
+       agentor mcp auth SERVER [--global]
+       agentor mcp logout SERVER [--global]
+       agentor mcp tools SERVER (--trust-workspace|--trust-db PATH) [--cursor CURSOR]
+       agentor mcp call SERVER TOOL (--trust-workspace|--trust-db PATH) [--arguments JSON]
        agentor hooks check PATH
        agentor hooks preview CONFIG before-write|after-write PROJECT_PATH
        agentor hooks preview CONFIG task-finished
@@ -87,6 +104,7 @@ pub(crate) enum Command {
         write_hooks: Option<PathBuf>,
     },
     Headless {
+        images: Vec<PathBuf>,
         config: Option<PathBuf>,
         agent: Option<String>,
         format: Format,
@@ -168,9 +186,8 @@ pub(crate) enum Command {
         config: PathBuf,
         id: String,
     },
-    McpCheck {
-        path: PathBuf,
-    },
+    Mcp(crate::mcp::Action),
+    Providers(crate::providers::Action),
     ProfilesList {
         path: PathBuf,
     },
@@ -628,9 +645,9 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> io::Result<Comm
                 id: id.to_str().ok_or_else(invalid)?.to_owned(),
             })
         }
-        [kind, check, path]
-            if (kind == "workflow" || kind == "hooks" || kind == "mcp") && check == "check" =>
-        {
+        [kind, ..] if kind == "auth" || kind == "models" => crate::providers::parse(&args),
+        [kind, ..] if kind == "mcp" => crate::mcp::parse(&args),
+        [kind, check, path] if (kind == "workflow" || kind == "hooks") && check == "check" => {
             if path == "--help" {
                 return Ok(Command::Help);
             }
@@ -639,7 +656,6 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> io::Result<Comm
             }
             Ok(match kind.to_str() {
                 Some("hooks") => Command::HooksCheck { path: path.into() },
-                Some("mcp") => Command::McpCheck { path: path.into() },
                 _ => Command::WorkflowCheck { path: path.into() },
             })
         }
@@ -661,7 +677,15 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> io::Result<Comm
                 _ => (Format::Text, rest),
             };
             let (prompt, options) = rest.split_last().ok_or_else(invalid)?;
-            let (journal, remaining) = journal_options(options)?;
+            let (journal, mut remaining) = journal_options(options)?;
+            let mut images = Vec::new();
+            while let [flag, path, tail @ ..] = remaining
+                && flag == "--image"
+                && !path.is_empty()
+            {
+                images.push(path.into());
+                remaining = tail;
+            }
             if !(remaining.is_empty() || remaining == ["--"]) || prompt == "--" {
                 return Err(invalid());
             }
@@ -671,6 +695,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> io::Result<Comm
                 return Err(invalid());
             }
             Ok(Command::Headless {
+                images,
                 config,
                 agent,
                 format,
@@ -958,6 +983,7 @@ mod tests {
             assert_eq!(
                 parse_run("json", &[prompt])?,
                 Command::Headless {
+                    images: vec![],
                     config: Some("config.toml".into()),
                     agent: None,
                     format: Format::Json,
@@ -983,6 +1009,7 @@ mod tests {
                 ],
             )?,
             Command::Headless {
+                images: vec![],
                 config: Some("config.toml".into()),
                 agent: None,
                 format: Format::Jsonl,
@@ -1015,6 +1042,7 @@ mod tests {
                 .map(Into::into),
             )?,
             Command::Headless {
+                images: vec![],
                 config: Some("config.toml".into()),
                 agent: Some(agent.into()),
                 format: Format::Jsonl,

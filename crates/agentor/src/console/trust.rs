@@ -20,8 +20,20 @@ pub(super) fn show(
         }
         result => result?,
     };
+    show_policy(policy, manager, output)?;
+    Ok(())
+}
+
+pub(super) fn show_policy(
+    policy: agentor_runtime::PermissionPolicy,
+    manager: Option<&InteractiveSessions>,
+    output: &mut impl Write,
+) -> std::io::Result<()> {
     let trust = match policy.workspace_trust() {
-        WorkspaceTrust::Trusted => "trusted",
+        WorkspaceTrust::Trusted if manager.is_some_and(InteractiveSessions::workspace_trusted) => {
+            "trusted (workspace)"
+        }
+        WorkspaceTrust::Trusted => "trusted (session)",
         WorkspaceTrust::Undecided => "undecided",
         WorkspaceTrust::Untrusted => "untrusted",
     };
@@ -37,9 +49,9 @@ pub(super) fn show(
                     }
                     (WorkspaceTrust::Trusted, _) => "research and coding",
                     (_, PermissionMode::ReadOnly) => {
-                        "research only (coding needs /trust session and /mode read-write)"
+                        "research only (coding needs /trust workspace and /mode read-write)"
                     }
-                    _ => "research only (coding needs /trust session)",
+                    _ => "research only (coding needs /trust workspace)",
                 }
             }
         }
@@ -56,39 +68,66 @@ pub(super) fn handle(
     argument: &str,
     session: &SessionHandle,
     workspace: &Workspace,
+    database: Option<&std::path::Path>,
     manager: Option<&mut InteractiveSessions>,
     input: &mut impl PromptInput,
     output: &mut impl Write,
 ) -> Result<(), Box<dyn Error>> {
-    match argument {
+    let persistent = match argument {
         "" | "status" => return show(session, manager.as_deref(), output),
-        "session" => {}
-        _ => return Err("Usage: /trust [status|session]".into()),
-    }
+        "session" => false,
+        "workspace" => true,
+        _ => return Err("Usage: /trust [status|session|workspace]".into()),
+    };
     match session.permission_policy()?.workspace_trust() {
         WorkspaceTrust::Untrusted => return Err(RuntimeError::UntrustedWorkspace.into()),
-        WorkspaceTrust::Trusted => return show(session, manager.as_deref(), output),
-        WorkspaceTrust::Undecided => {}
+        WorkspaceTrust::Trusted
+            if !persistent
+                || manager
+                    .as_deref()
+                    .is_some_and(InteractiveSessions::workspace_trusted) =>
+        {
+            return show(session, manager.as_deref(), output);
+        }
+        _ => {}
     }
     let manager = manager.ok_or("Trust requires an interactive session")?;
     if !input.is_interactive() {
         return Err("Trust requires confirmation in an interactive terminal".into());
     }
+    let database = if persistent {
+        Some(database.ok_or("No user home available. Specify --trust-db PATH.")?)
+    } else {
+        None
+    };
+    let scope = if let Some(path) = database {
+        format!(
+            "for all conversations and future launches (saved in {})",
+            path.display()
+        )
+    } else {
+        format!("for session #{} until exit", manager.current().number)
+    };
     let prompt = format!(
-        "Trust {:?} for session #{} until exit? Git filters, configured services and coding workers may execute project code. Mode stays {}. Type yes to trust.",
+        "Trust {:?} {scope}? Git filters, configured services and coding workers may execute project code. Mode stays {}. Type yes to trust.",
         workspace.root(),
-        manager.current().number,
         super::mode::name(session.permission_policy()?.mode())
     );
     if !super::confirm(input, output, &prompt)? {
         TerminalRenderer::new(output).render(TerminalEvent::Result("Trust unchanged."))?;
         return Ok(());
     }
-    manager.trust_session()?;
+    if let Some(path) = database {
+        manager.trust_workspace(path)?;
+    } else {
+        manager.trust_session()?;
+    }
     show(session, Some(manager), output)?;
-    TerminalRenderer::new(output).render(TerminalEvent::Result(
-        "Session only. Send a new message to retry; no previous action was replayed.",
-    ))?;
+    TerminalRenderer::new(output).render(TerminalEvent::Result(if persistent {
+        "Workspace trust saved. No previous action was replayed."
+    } else {
+        "Session only. Send a new message to retry; no previous action was replayed."
+    }))?;
     Ok(())
 }
 
@@ -117,13 +156,93 @@ mod tests {
         }
     }
 
-    #[test]
-    fn trust_requires_operator_and_stays_with_live_conversation() -> Result<(), Box<dyn Error>> {
+    fn fixture() -> io::Result<tempfile::TempDir> {
         let dir = tempfile::tempdir()?;
         std::fs::write(
             dir.path().join("config.toml"),
             "[defaults]\nmodel='fixture/default'\n[providers.fixture]\ntype='openai-compatible'\nbase_url='http://127.0.0.1:1/v1'\napi_key='fixture'\n[providers.fixture.models.default]\nid='local'",
         )?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn workspace_grant_promotes_session_and_respects_concurrent_refusal()
+    -> Result<(), Box<dyn Error>> {
+        use agentor_runtime::application::{
+            WorkspaceTrustDecision, set_workspace_trust, workspace_trust,
+        };
+        let dir = fixture()?;
+        let home = tempfile::tempdir()?;
+        let db = home.path().join(".config/agentor/trust.sqlite3");
+        let (mut manager, view) = InteractiveSessions::open(
+            BootstrapOptions {
+                directory: dir.path(),
+                home: Some(home.path()),
+                config_path: Some(Path::new("config.toml")),
+                profile: None,
+                policy: read_only_policy(),
+            },
+            SessionServices::default(),
+            None,
+        )?;
+        let first = manager.current().number;
+        let other = manager.create("other", false)?;
+        let second = manager.current().number;
+        manager.switch(first)?;
+        let grant = |manager: &mut InteractiveSessions, answer: &str| {
+            handle(
+                "workspace",
+                &view.session,
+                &view.workspace,
+                Some(&db),
+                Some(manager),
+                &mut Terminal(Some(PromptLine::Submitted(answer.into()))),
+                &mut io::sink(),
+            )
+        };
+        grant(&mut manager, "no\n")?;
+        assert!(!db.exists());
+        assert!(manager.trust_workspace(home.path()).is_err());
+        assert_eq!(view.session.permission_policy()?, read_only_policy());
+        manager.trust_session()?;
+        grant(&mut manager, "yes\n")?;
+        assert_eq!(workspace_trust(dir.path(), &db)?, WorkspaceTrust::Trusted);
+        assert_eq!(
+            workspace_trust(home.path(), &db)?,
+            WorkspaceTrust::Undecided
+        );
+        let trusted = read_only_policy().with_workspace_trust(WorkspaceTrust::Trusted);
+        assert_eq!(
+            manager.switch(second)?.session.permission_policy()?,
+            trusted
+        );
+        assert_eq!(
+            manager.create("new", false)?.session.permission_policy()?,
+            trusted
+        );
+        drop((manager, other, view));
+        let (mut manager, view) = InteractiveSessions::open(
+            BootstrapOptions {
+                directory: dir.path(),
+                home: Some(home.path()),
+                config_path: Some(Path::new("config.toml")),
+                profile: None,
+                policy: read_only_policy(),
+            },
+            SessionServices::default(),
+            None,
+        )?;
+        set_workspace_trust(dir.path(), &db, WorkspaceTrustDecision::Untrusted)?;
+        assert!(manager.trust_workspace(&db).is_err());
+        assert_eq!(workspace_trust(dir.path(), &db)?, WorkspaceTrust::Untrusted);
+        assert_eq!(view.session.permission_policy()?, read_only_policy());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn trust_requires_operator_and_stays_with_live_conversation() -> Result<(), Box<dyn Error>>
+    {
+        let dir = fixture()?;
         let open = |trust| {
             InteractiveSessions::open(
                 BootstrapOptions {
@@ -146,6 +265,7 @@ mod tests {
                     "session",
                     &view.session,
                     &view.workspace,
+                    None,
                     Some(manager),
                     input,
                     output,
@@ -156,6 +276,7 @@ mod tests {
                 "session",
                 &view.session,
                 &view.workspace,
+                None,
                 Some(&mut manager),
                 &mut io::Cursor::new("yes\n"),
                 &mut out
@@ -185,7 +306,11 @@ mod tests {
             trusted
         );
         assert_eq!(
-            manager.change_model(None)?.session.permission_policy()?,
+            manager
+                .change_model(None)
+                .await?
+                .session
+                .permission_policy()?,
             trusted
         );
         drop((manager, fork, view));

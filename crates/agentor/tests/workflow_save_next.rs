@@ -641,6 +641,7 @@ model = "fixture/default"
 [providers.fixture]
 type = "openai-compatible"
 base_url = "http://{address}/v1"
+discovery = false
 api_key = "fixture-key"
 [providers.fixture.models.default]
 id = "fixture-model"

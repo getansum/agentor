@@ -241,7 +241,7 @@ fn grep_supports_patterns_filters_and_merged_context() {
         .grep(
             "a.b",
             GrepOptions {
-                include: Some("**/*.txt".into()),
+                include: vec!["**/*.txt".into()],
                 literal: true,
                 case_insensitive: true,
                 context: 1,

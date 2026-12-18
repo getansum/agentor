@@ -66,8 +66,26 @@ impl WorkspaceTrustStore {
         root: &WorkspaceRoot,
         decision: WorkspaceTrustDecision,
     ) -> Result<(), WorkspaceTrustError> {
+        Self::write(path.as_ref(), root, decision, true).map(|_| ())
+    }
+
+    /// Grant trust only if no refusal exists, including one recorded during confirmation.
+    /// Returns false if the workspace was explicitly marked untrusted.
+    pub fn grant(
+        path: impl AsRef<Path>,
+        root: &WorkspaceRoot,
+    ) -> Result<bool, WorkspaceTrustError> {
+        Self::write(path.as_ref(), root, WorkspaceTrustDecision::Trusted, false)
+    }
+
+    fn write(
+        path: &Path,
+        root: &WorkspaceRoot,
+        decision: WorkspaceTrustDecision,
+        replace: bool,
+    ) -> Result<bool, WorkspaceTrustError> {
         let mut connection = connect(
-            path.as_ref(),
+            path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
         )?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -76,13 +94,14 @@ impl WorkspaceTrustStore {
             WorkspaceTrustDecision::Untrusted => 0,
             WorkspaceTrustDecision::Trusted => 1,
         };
-        transaction.execute(
+        let changed = transaction.execute(
             "INSERT INTO workspace_trust (root, decision) VALUES (?1, ?2)
-             ON CONFLICT (root) DO UPDATE SET decision = excluded.decision",
-            params![root_key(root), value],
+             ON CONFLICT (root) DO UPDATE SET decision = excluded.decision
+             WHERE ?3 OR workspace_trust.decision = 1",
+            params![root_key(root), value, replace],
         )?;
         transaction.commit()?;
-        Ok(())
+        Ok(changed == 1)
     }
 }
 

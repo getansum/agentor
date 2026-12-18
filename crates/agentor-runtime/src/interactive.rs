@@ -92,8 +92,10 @@ pub struct InteractiveSessions {
     // Changing focus must not drop the task service or the manual workflow.
     open: HashMap<i64, (ConfiguredSession, CachedSettings)>,
     directory: PathBuf,
+    home: Option<PathBuf>,
     project_instructions: Arc<[(PathBuf, String)]>,
     config: Arc<Config>,
+    models: crate::model_catalog::Catalog,
     services: SessionServices,
     policy: PermissionPolicy,
     catalog: Catalog,
@@ -105,10 +107,19 @@ pub struct InteractiveSessions {
 #[derive(Clone)]
 struct CachedSettings {
     encoded: String,
+    model_info: String,
     mode: PermissionMode,
 }
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+struct Prepared {
+    entry: SessionEntry,
+    choices: Choices,
+    revision: Option<u64>,
+    view: ConfiguredSession,
+    model_info: String,
+}
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum LaunchSession {
@@ -146,10 +157,21 @@ impl InteractiveSessions {
 
     pub fn launch(
         options: BootstrapOptions<'_>,
+        services: SessionServices,
+        mode: Option<PermissionMode>,
+        delegation: bool,
+        selection: LaunchSession,
+    ) -> Result<(Self, ConfiguredSession)> {
+        Self::launch_with_picker(options, services, mode, delegation, selection, |_| Ok(None))
+    }
+
+    pub fn launch_with_picker(
+        options: BootstrapOptions<'_>,
         mut services: SessionServices,
         mode: Option<PermissionMode>,
         delegation: bool,
         selection: LaunchSession,
+        pick: impl FnOnce(&[String]) -> Result<Option<usize>>,
     ) -> Result<(Self, ConfiguredSession)> {
         if selection != LaunchSession::Default && services.journal.is_some() {
             return Err(
@@ -245,6 +267,8 @@ impl InteractiveSessions {
             LaunchSession::Resume(number) => (Some(lookup(number)?), None),
             LaunchSession::Fork { number, title } => (Some(lookup(number)?), Some(title)),
         };
+        let models = crate::model_catalog::Catalog::open(config, options.home);
+        let config = models.config();
         let mut choices = match &entry {
             Some(entry) => Choices::restore(&config, entry, catalog.mode_key.as_ref())?,
             None => Choices {
@@ -260,6 +284,33 @@ impl InteractiveSessions {
         if let Some(name) = options.profile {
             choices.profile = Some(name.into());
             choices.model = None;
+        }
+        if choices.model.is_none() && choices.profile.is_none() && config.default_model().is_none()
+        {
+            let recent = catalog
+                .store
+                .catalog(&catalog.key)?
+                .into_iter()
+                .filter_map(|e| {
+                    let model = serde_json::from_str::<Choices>(&e.settings).ok()?.model?;
+                    config
+                        .model(&model)
+                        .map(|_| ((e.last_active, e.number), model))
+                })
+                .max_by_key(|(order, _)| *order)
+                .map(|(_, key)| key);
+            let keys: Vec<_> = config.models().map(str::to_owned).collect();
+            choices.model = Some(match (recent, keys.as_slice()) {
+                (Some(key), _) => key,
+                (_, []) => {
+                    let failed = models.snapshot.failed.join(", ");
+                    return Err(format!("No available models. Check GET /models or configure an alias. Failed providers: {failed}").into());
+                }
+                (_, [only]) => only.clone(),
+                _ => pick(&keys)?
+                    .and_then(|i| keys.get(i).cloned())
+                    .ok_or_else(|| crate::SetupError::ModelRequired(keys.join(", ")))?,
+            });
         }
         let created = title.is_some();
         let entry = if let Some(title) = title {
@@ -278,8 +329,10 @@ impl InteractiveSessions {
             runtime: Runtime::default(),
             open: HashMap::new(),
             directory: root.as_path().to_owned(),
+            home: options.home.map(ToOwned::to_owned),
             project_instructions: project_instructions.into(),
             config: Arc::new(config),
+            models,
             services,
             policy: options.policy,
             catalog,
@@ -304,10 +357,15 @@ impl InteractiveSessions {
 
     fn activate(
         &mut self,
-        mut entry: SessionEntry,
-        mut choices: Choices,
+        entry: SessionEntry,
+        choices: Choices,
         select: bool,
     ) -> Result<ConfiguredSession> {
+        let prepared = self.prepare(entry, choices)?;
+        self.publish(prepared, select, None)
+    }
+
+    fn prepare(&mut self, entry: SessionEntry, mut choices: Choices) -> Result<Prepared> {
         let number = entry.number;
         // A cloned handle can complete a turn while we restore the replacement.
         let revision = self
@@ -326,9 +384,23 @@ impl InteractiveSessions {
             }
             _ => self.policy,
         };
-        let policy = base.with_mode(choices.mode);
+        let policy = if self.workspace_trusted() {
+            self.policy
+        } else {
+            base
+        }
+        .with_mode(choices.mode);
         let profile = choices.profile.as_deref();
-        let setup = bootstrap_configured(
+        if choices.model.is_none() && profile.is_none() && self.config.default_model().is_none() {
+            choices.model = self.choices.model.clone().or_else(|| {
+                self.config
+                    .models()
+                    .next()
+                    .filter(|_| self.config.models().count() == 1)
+                    .map(str::to_owned)
+            });
+        }
+        let mut setup = bootstrap_configured(
             &self.directory,
             &self.config,
             profile,
@@ -336,12 +408,25 @@ impl InteractiveSessions {
             choices.model.as_deref(),
             &self.project_instructions,
         )?;
-        let model = choices.model.get_or_insert_with(|| {
+        if choices.model.is_none() {
             let model = profile
                 .and_then(|name| self.config.agent_profile(name))
-                .map_or(self.config.default_model(), |p| p.model());
-            format!("{}/{}", model.provider_name, model.alias)
-        });
+                .map(|p| p.model())
+                .or_else(|| self.config.default_model())
+                .ok_or("No default model")?;
+            choices.model = Some(format!("{}/{}", model.provider_name, model.alias));
+        }
+        let model = choices.model.as_ref().ok_or("No selected model")?;
+        let (selected, format) = self.config.model(model).ok_or("Unknown selected model")?;
+        let model_info = format!(
+            "{}\nEdit format: {format:?}",
+            self.models
+                .snapshot
+                .info(&self.models.base, model, selected)
+        );
+        if let Some((name, _)) = model.split_once('/') {
+            self.models.observe(&mut setup.session, name);
+        }
         let mut services = self.services.clone();
         services.journal = Some(JournalOptions {
             database: self.catalog.database.clone(),
@@ -359,14 +444,48 @@ impl InteractiveSessions {
             profile: choices.profile.clone(),
             model: model.clone(),
         });
-        let view = runtime.open_prepared(setup, None, policy, services, true, delegation)?;
+        let view = runtime.open_prepared(
+            setup,
+            self.home.as_deref(),
+            policy,
+            services,
+            true,
+            delegation,
+        )?;
         view.session
             .pending_input()
             .restore(&self.catalog.database, entry.id.clone())?;
+        Ok(Prepared {
+            entry,
+            choices,
+            revision,
+            view,
+            model_info,
+        })
+    }
+
+    fn publish(
+        &mut self,
+        prepared: Prepared,
+        select: bool,
+        adapted: Option<bool>,
+    ) -> Result<ConfiguredSession> {
+        let Prepared {
+            mut entry,
+            choices,
+            revision,
+            view,
+            model_info,
+        } = prepared;
+        let number = entry.number;
         let mut commit = || -> Result<()> {
             let c = &mut self.catalog;
             let settings = choices.encode(c.mode_key.as_ref(), entry.id.as_str())?;
-            if select || entry.settings != settings {
+            if let Some(changed) = adapted {
+                entry.settings = settings;
+                view.session
+                    .commit_model(changed, &mut c.store, &c.key, &mut entry)?;
+            } else if select || entry.settings != settings {
                 entry.settings = settings;
                 c.store.update_session(&c.key, &mut entry, select)?;
             }
@@ -394,6 +513,7 @@ impl InteractiveSessions {
             (
                 view.clone(),
                 CachedSettings {
+                    model_info,
                     encoded: entry.settings.clone(),
                     mode: choices.mode,
                 },
@@ -411,7 +531,44 @@ impl InteractiveSessions {
         self.choices.model.as_deref()
     }
     pub fn models(&self) -> impl Iterator<Item = &str> {
-        self.config.models()
+        self.models.base.models().chain(
+            self.config
+                .models()
+                .filter(|key| self.models.base.model(key).is_none()),
+        )
+    }
+    pub fn model_detail(&self, key: &str) -> Option<String> {
+        let (m, _) = self.config.model(key)?;
+        let id = if m.id == m.alias {
+            String::new()
+        } else {
+            format!(" → {}", m.id)
+        };
+        Some(format!(
+            "{}{}",
+            m.context_window
+                .map_or_else(|| "?".into(), |w| w.to_string()),
+            id
+        ))
+    }
+    pub fn model_info(&self) -> Option<String> {
+        let (view, settings) = self.open.get(&self.current.number)?;
+        let mut info = settings.model_info.clone();
+        if let Ok((Some(window), _)) = view.session.context_status() {
+            info.push_str(&format!("\nActive window: {window}"));
+        }
+        Some(info)
+    }
+    pub fn update_models(&mut self, force: bool) -> &[String] {
+        if let Some(config) = self.models.update(force) {
+            self.config = Arc::new(config);
+        }
+        &self.models.snapshot.failed
+    }
+    /// Refresh globally managed connections between turns; existing sessions stay pinned.
+    pub fn reload_connections(&mut self) -> Result<()> {
+        self.config = Arc::new(self.models.reload(&self.directory)?);
+        Ok(())
     }
     pub fn profiles(&self) -> impl Iterator<Item = &str> {
         self.config.agent_profiles().map(|(name, _)| name)
@@ -438,26 +595,43 @@ impl InteractiveSessions {
             .collect()
     }
 
-    pub fn change_model(&mut self, model: Option<&str>) -> Result<ConfiguredSession> {
-        self.activate(
-            self.current.clone(),
-            Choices {
-                model: model.map(str::to_owned),
-                ..self.choices.clone()
-            },
-            false,
-        )
+    async fn reconfigure(&mut self, choices: Choices) -> Result<ConfiguredSession> {
+        let prepared = self.prepare(self.current.clone(), choices)?;
+        let previous = &self
+            .open
+            .get(&self.current.number)
+            .ok_or(crate::RuntimeError::Closed)?
+            .0;
+        let name = prepared
+            .choices
+            .model
+            .as_deref()
+            .ok_or("No selected model")?;
+        let (model, _) = self.config.model(name).ok_or("Unknown selected model")?;
+        self.models.snapshot.check_compatible(model)?;
+        let changed = prepared
+            .view
+            .session
+            .adapt_model(&previous.session, model.vision)
+            .await?;
+        self.publish(prepared, false, Some(changed))
     }
-    pub fn change_profile(&mut self, profile: Option<&str>) -> Result<ConfiguredSession> {
-        self.activate(
-            self.current.clone(),
-            Choices {
-                profile: profile.map(str::to_owned),
-                model: None,
-                ..self.choices.clone()
-            },
-            false,
-        )
+
+    /// Stage and validate the conversation before committing. Dropping cancels the switch.
+    pub async fn change_model(&mut self, model: Option<&str>) -> Result<ConfiguredSession> {
+        self.reconfigure(Choices {
+            model: model.map(str::to_owned),
+            ..self.choices.clone()
+        })
+        .await
+    }
+    pub async fn change_profile(&mut self, profile: Option<&str>) -> Result<ConfiguredSession> {
+        self.reconfigure(Choices {
+            profile: profile.map(str::to_owned),
+            model: None,
+            ..self.choices.clone()
+        })
+        .await
     }
     /// Grant trust after explicit operator confirmation for this live conversation only.
     /// A stored refusal cannot be overridden. Never persist this in session settings.
@@ -470,7 +644,46 @@ impl InteractiveSessions {
             self.config
                 .agents_md()
                 .then_some(&self.project_instructions),
+            || Ok(()),
         )?;
+        Ok(())
+    }
+
+    /// True when trust applies to the project rather than just the selected conversation.
+    pub fn workspace_trusted(&self) -> bool {
+        self.policy.workspace_trust() == crate::WorkspaceTrust::Trusted
+    }
+
+    /// Persist a confirmed grant in the launcher's trust store under the idle session lock.
+    pub fn trust_workspace(&mut self, database: &std::path::Path) -> Result<()> {
+        let root = crate::WorkspaceRoot::new(&self.directory)?;
+        if root.as_path() != self.directory {
+            return Err("Workspace root changed; reopen the project.".into());
+        }
+        let (view, _) = self
+            .open
+            .get(&self.current.number)
+            .ok_or(crate::RuntimeError::Closed)?;
+        view.session.trust_session(
+            self.config
+                .agents_md()
+                .then_some(&self.project_instructions),
+            || {
+                if let Some(parent) = database.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| crate::RuntimeError::Persistence(e.to_string()))?;
+                }
+                if !agentor_storage::WorkspaceTrustStore::grant(database, &root)
+                    .map_err(|e| crate::RuntimeError::Persistence(e.to_string()))?
+                {
+                    return Err(crate::RuntimeError::UntrustedWorkspace);
+                }
+                Ok(())
+            },
+        )?;
+        self.policy = self
+            .policy
+            .with_workspace_trust(crate::WorkspaceTrust::Trusted);
         Ok(())
     }
 
@@ -542,6 +755,19 @@ impl InteractiveSessions {
             && settings.mode == choices.mode
             && view.session.snapshot().session_id.as_deref() == Some(e.id.as_str())
         {
+            if self.workspace_trusted()
+                && view
+                    .session
+                    .permission_policy()
+                    .is_ok_and(|p| p.workspace_trust() == crate::WorkspaceTrust::Undecided)
+            {
+                view.session.trust_session(
+                    self.config
+                        .agents_md()
+                        .then_some(&self.project_instructions),
+                    || Ok(()),
+                )?;
+            }
             let catalog = &mut self.catalog;
             catalog.store.update_session(&catalog.key, &mut e, true)?;
             self.current = e;

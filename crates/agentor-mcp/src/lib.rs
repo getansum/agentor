@@ -2,6 +2,9 @@
 
 mod client;
 mod config;
+mod oauth;
+mod vault;
 
-pub use client::{Catalog, McpClient, McpError};
+pub use client::{Catalog, Host, McpClient, McpError};
 pub use config::{McpConfig, McpConfigError, McpServerId};
+pub use oauth::OAuthError;

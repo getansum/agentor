@@ -62,7 +62,7 @@ pub(super) async fn summarize(
         for message in group {
             check_cancellation(cancellation)?;
             let record = Record::Message { turn, message };
-            let mut size = BoundedHistory(Vec::new());
+            let mut size = BoundedHistory(Vec::new(), MAX_HISTORY_BYTES);
             let encoded = serde_json::to_writer(&mut size, &record).map_err(encoding_error);
             match encoded {
                 Ok(()) => {
@@ -136,9 +136,10 @@ impl Fold<'_> {
                 let content = text.to_owned();
                 let temporary = match message {
                     Message::System { .. } => Message::System { content },
-                    Message::User { .. } => Message::User { content },
+                    Message::User { .. } | Message::UserMedia { .. } => Message::User { content },
                     Message::Steering { .. } => Message::Steering { content },
                     Message::Tool(result) => Message::Tool(agentor_model::ToolResult {
+                        images: vec![],
                         tool_call_id: result.tool_call_id.clone(),
                         content,
                     }),
@@ -222,7 +223,7 @@ impl Fold<'_> {
         previous_summary: Option<&str>,
         new_turns: &[Record<'_>],
     ) -> Result<Option<text_generation::PreparedTextRequest>, SummarizeError> {
-        let mut history = BoundedHistory(Vec::new());
+        let mut history = BoundedHistory(Vec::new(), MAX_HISTORY_BYTES);
         match serde_json::to_writer(
             &mut history,
             &Chunk {

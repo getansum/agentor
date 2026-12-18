@@ -38,9 +38,9 @@ pub(super) fn read_definition(can_edit: bool, format: EditFormat) -> Value {
             "Read UTF-8 lines (1-based, inclusive) or list a directory (next_after → after). If editing, use for_edit:true on the first read for {contents} and a snapshot_id for this turn. Edit pages hold up to {VIEW_LINES} lines or {VIEW_BYTES} text bytes. Continue with next_line as start_line, or for a truncated first line keep start_line and pass next_byte as start_byte."
         ));
         definition["parameters"]["properties"]["for_edit"] = json!({"type":"boolean"});
-        definition["parameters"]["properties"]["start_byte"] = json!({"type":"integer","minimum":0,"description":"Zero-based UTF-8 byte offset in start_line; only with for_edit."});
-        definition["parameters"]["properties"]["snapshot_id"] = json!({"type":"string","pattern":"^[0-9a-f]{32}$","description":"Continue the same read-for-edit snapshot at next_line/next_byte; only with for_edit."});
-        definition["parameters"]["properties"]["if_unchanged"] = json!({"type":"string","pattern":"^[0-9a-f]{32}$","description":"With for_edit, pass a prior snapshot ID and the same range to get unchanged:true instead of repeating identical text. Otherwise returns a fresh page. Not for continuation."});
+        definition["parameters"]["properties"]["start_byte"] = json!({"type":"integer","minimum":0,"description":"for_edit: byte offset in start_line."});
+        definition["parameters"]["properties"]["snapshot_id"] = json!({"type":"string","pattern":"^[0-9a-f]{32}$","description":"Continue a for_edit snapshot."});
+        definition["parameters"]["properties"]["if_unchanged"] = json!({"type":"string","pattern":"^[0-9a-f]{32}$","description":"Recheck same for_edit range by snapshot ID: unchanged:true or fresh page. Not for continuation."});
     }
     definition
 }
@@ -48,7 +48,7 @@ pub(super) fn read_definition(can_edit: bool, format: EditFormat) -> Value {
 pub(super) fn read_batch_definition() -> Value {
     json!({
         "name":Tool::ReadBatch.name(),
-        "description":"Read several UTF-8 files in one call with the same optional inclusive 1-based range. Each path returns a result or error in order. Continue only unfinished files from their next_line. For different ranges or edit snapshots send separate read calls together.",
+        "description":"Read UTF-8 files in order, same 1-based inclusive range. Resume via next_line. Use parallel read calls for edits or different ranges.",
         "parameters":{
             "type":"object", "required":["paths"], "additionalProperties":false,
             "properties":{

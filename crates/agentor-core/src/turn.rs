@@ -22,7 +22,15 @@ pub enum TurnEvent<'a> {
 }
 
 pub enum ToolOutcome {
-    Result { content: String, ok: bool },
+    Media {
+        content: String,
+        ok: bool,
+        images: Vec<agentor_model::ImageRef>,
+    },
+    Result {
+        content: String,
+        ok: bool,
+    },
     Question(Question),
 }
 
@@ -134,6 +142,7 @@ impl Turn {
                         };
                         host.event(TurnEvent::ToolFinished { call, ok })?;
                         session.submit_result(ToolResult {
+                            images: vec![],
                             tool_call_id: call.id.clone(),
                             content,
                         })?;
@@ -152,24 +161,29 @@ impl Turn {
                     outcome = host.invoke_with_session(session, &call).instrument(batch.clone()) => outcome?,
                 };
                 check_cancellation(cancellation)?;
-                match outcome {
+                let (content, ok, images) = match outcome {
                     ToolOutcome::Question(question) => {
                         return Ok(TurnOutcome::NeedsInput {
                             call_id: call.id.clone(),
                             question,
                         });
                     }
-                    ToolOutcome::Result { content, ok } => {
-                        host.event(TurnEvent::ToolFinished { call: &call, ok })?;
-                        check_cancellation(cancellation)?;
-                        session.submit_result(ToolResult {
-                            tool_call_id: call.id.clone(),
-                            content,
-                        })?;
-                        if let Some(selected) = host.tool_selection() {
-                            session.select_tools(selected);
-                        }
-                    }
+                    ToolOutcome::Media {
+                        content,
+                        ok,
+                        images,
+                    } => (content, ok, images),
+                    ToolOutcome::Result { content, ok } => (content, ok, vec![]),
+                };
+                host.event(TurnEvent::ToolFinished { call: &call, ok })?;
+                check_cancellation(cancellation)?;
+                session.submit_result(ToolResult {
+                    images,
+                    tool_call_id: call.id.clone(),
+                    content,
+                })?;
+                if let Some(selected) = host.tool_selection() {
+                    session.select_tools(selected);
                 }
             }
 

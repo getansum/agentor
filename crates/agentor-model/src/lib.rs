@@ -1,11 +1,14 @@
 //! Переносимый контракт моделей и адаптер OpenAI Chat Completions.
 
+mod catalog;
 mod contract;
+pub use catalog::{ModelList, ModelMetadata, load_reference};
 mod embeddings;
 mod openai;
 #[cfg(test)]
 mod tests;
 
+pub use agentor_protocol::ImageRef;
 pub use contract::{
     AssistantMessage, FinishReason, GenerationOptions, Message, ModelError, ModelEvent,
     ModelProvider, ModelRequest, ModelResponse, ModelStream, TokenUsage, ToolCall, ToolCallDelta,

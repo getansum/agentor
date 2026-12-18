@@ -14,8 +14,40 @@ pub struct CommandId(pub u64);
 #[serde(rename_all = "snake_case")]
 pub enum SessionCommand {
     Send(String),
+    SendImages { text: String, images: Vec<ImageRef> },
     Answer(AnswerQuestion),
     Resume,
+}
+
+/// Portable image descriptor. The project store resolves the digest, never a path from history.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageRef {
+    /// Request-only longest edge. Never changes the stored original or its identity.
+    #[serde(skip)]
+    pub render_edge: Option<u32>,
+    pub digest: String,
+    pub mime: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl ImageRef {
+    pub fn dimensions(&self) -> (u32, u32) {
+        let longest = self.width.max(self.height);
+        let Some(edge) = self.render_edge.filter(|e| *e < longest) else {
+            return (self.width, self.height);
+        };
+        let scale = |v| {
+            ((u64::from(v) * u64::from(edge) + u64::from(longest) / 2) / u64::from(longest)).max(1)
+                as u32
+        };
+        (scale(self.width), scale(self.height))
+    }
+    /// Estimate only: model-specific patch multipliers and resizing vary by provider.
+    pub fn estimated_tokens(&self) -> u64 {
+        let (w, h) = self.dimensions();
+        u64::from(w.div_ceil(32)) * u64::from(h.div_ceil(32))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

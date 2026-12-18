@@ -48,6 +48,7 @@ async fn mid_turn_displacement_preserves_questions_even_when_summary_fails() {
         );
         session
             .submit_result(ToolResult {
+                images: vec![],
                 tool_call_id: "new".into(),
                 content: "y".repeat(1100),
             })
@@ -87,6 +88,7 @@ async fn long_tool_turn_keeps_original_history_and_recent_results() {
             .unwrap();
         session
             .submit_result(ToolResult {
+                images: vec![],
                 tool_call_id: id.into(),
                 content: content.clone(),
             })
@@ -102,6 +104,47 @@ async fn long_tool_turn_keeps_original_history_and_recent_results() {
         matches!(&requests[2].messages[..], [Message::User{..},Message::Assistant(_),Message::Tool(a),Message::Assistant(_),Message::Tool(b)] if a.content.contains("output_omitted") && a.tool_call_id == "a" && b.content == recent)
     );
     assert!(matches!(&session.history().unwrap()[2], Message::Tool(r) if r.content == large));
+}
+
+#[tokio::test]
+async fn unknown_window_is_learned_and_large_output_cap_shrinks_without_losing_history() {
+    struct Limited(Mutex<Vec<ModelRequest>>);
+    impl ModelProvider for Limited {
+        fn stream(&self, request: ModelRequest, _: CancellationToken) -> ModelStream {
+            let mut requests = self.0.lock().unwrap();
+            requests.push(request);
+            let event = if requests.len() == 1 {
+                Err(ModelError::ContextWindow(NonZeroU32::new(32000).unwrap()))
+            } else {
+                Ok(ModelEvent::Completed(done_response()))
+            };
+            Box::pin(stream::iter([event]))
+        }
+    }
+    let provider = Limited(Mutex::default());
+    let mut session = Session::new("model".into(), String::new(), vec![])
+        .with_model_limits(None, NonZeroU32::new(24000));
+    for text in ["hello".into(), "x".repeat(18000)] {
+        session.start_turn(text).unwrap();
+        session
+            .step(&provider, CancellationToken::new(), |_| Ok(()))
+            .await
+            .unwrap();
+    }
+    assert_eq!(session.context_window_tokens(), Some(32000));
+    let requests = provider.0.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[1].generation.max_output_tokens, Some(24000));
+    let report = session.last_context_report().unwrap();
+    assert_eq!(report.omitted_history_turns, 0);
+    let cap = requests[2].generation.max_output_tokens.unwrap();
+    assert!((8000..24000).contains(&cap));
+    assert_eq!(
+        report.estimated_input_tokens.unwrap()
+            + u64::from(cap)
+            + report.budget.unwrap().protocol_reserve_tokens,
+        32000
+    );
 }
 
 #[tokio::test]
@@ -130,6 +173,7 @@ async fn pre_stream_overflow_retries_once_without_reexecuting_a_command() {
         .unwrap();
     session
         .submit_result(ToolResult {
+            images: vec![],
             tool_call_id: "run".into(),
             content: serde_json::json!({"exit_code":7,"success":false,"stdout":"x".repeat(4096)})
                 .to_string(),
@@ -406,6 +450,7 @@ async fn tool_result_links_to_the_original_call_before_the_next_request() {
     ));
     assert!(matches!(
         session.submit_result(ToolResult {
+            images: vec![],
             tool_call_id: "wrong".into(),
             content: "answer".into()
         }),
@@ -413,6 +458,7 @@ async fn tool_result_links_to_the_original_call_before_the_next_request() {
     ));
     session
         .submit_result(ToolResult {
+            images: vec![],
             tool_call_id: "call-1".into(),
             content: "answer".into(),
         })
@@ -714,6 +760,7 @@ fn tool_response(calls: &[(&str, &str)]) -> ModelResponse {
 
 fn tool_result(id: &str) -> ToolResult {
     ToolResult {
+        images: vec![],
         tool_call_id: id.into(),
         content: "result".into(),
     }

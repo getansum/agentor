@@ -21,13 +21,44 @@ pub(super) struct Request<'a> {
 
 impl<'a> From<&'a ModelRequest> for Request<'a> {
     fn from(request: &'a ModelRequest) -> Self {
-        let messages = request
+        let mut messages: Vec<_> = request
             .instructions
             .as_deref()
             .map(|content| ChatMessage::System { content })
             .into_iter()
-            .chain(request.messages.iter().map(ChatMessage::from))
             .collect();
+        let mut images = Vec::new();
+        for (index, message) in request.messages.iter().enumerate() {
+            if !matches!(message, Message::Tool(_)) && !images.is_empty() {
+                messages.push(ChatMessage::Images {
+                    content: std::mem::take(&mut images),
+                });
+            }
+            if let Message::UserMedia { content, .. } = message
+                && let Some(urls) = request.images.get(&index)
+            {
+                let mut parts = vec![serde_json::json!({"type":"text","text":content})];
+                parts
+                    .extend(urls.iter().map(
+                        |url| serde_json::json!({"type":"image_url","image_url":{"url":url}}),
+                    ));
+                messages.push(ChatMessage::Images { content: parts });
+                continue;
+            }
+            messages.push(ChatMessage::from(message));
+            if let Message::Tool(t) = message
+                && let Some(urls) = request.images.get(&index)
+            {
+                images.push(serde_json::json!({"type":"text","text":format!("Image output of tool call {}",t.tool_call_id)}));
+                images
+                    .extend(urls.iter().map(
+                        |url| serde_json::json!({"type":"image_url","image_url":{"url":url}}),
+                    ));
+            }
+        }
+        if !images.is_empty() {
+            messages.push(ChatMessage::Images { content: images });
+        }
         Self {
             model: &request.model,
             stream: true,
@@ -65,6 +96,10 @@ struct FunctionTool<'a> {
 #[derive(Serialize)]
 #[serde(tag = "role", rename_all = "snake_case")]
 enum ChatMessage<'a> {
+    #[serde(rename = "user")]
+    Images {
+        content: Vec<Value>,
+    },
     System {
         content: &'a str,
     },
@@ -86,7 +121,9 @@ impl<'a> From<&'a Message> for ChatMessage<'a> {
     fn from(message: &'a Message) -> Self {
         match message {
             Message::System { content } => Self::System { content },
-            Message::User { content } | Message::Steering { content } => Self::User { content },
+            Message::User { content }
+            | Message::UserMedia { content, .. }
+            | Message::Steering { content } => Self::User { content },
             Message::Assistant(message) => Self::Assistant {
                 content: message.content.as_deref(),
                 tool_calls: message.tool_calls.iter().map(ChatToolCall::from).collect(),
@@ -222,12 +259,44 @@ impl From<Usage> for TokenUsage {
 
 #[derive(Deserialize)]
 pub(super) struct ProviderError {
+    message: Option<Value>,
+    max_context_length: Option<Value>,
+    context_window: Option<Value>,
     code: Option<Value>,
     #[serde(rename = "type")]
     kind: Option<String>,
 }
 
 impl ProviderError {
+    fn window(&self) -> Option<std::num::NonZeroU32> {
+        for v in [&self.max_context_length, &self.context_window]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(n) = v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .and_then(std::num::NonZeroU32::new)
+            {
+                return Some(n);
+            }
+        }
+        let text = self.message.as_ref()?.as_str()?.to_ascii_lowercase();
+        [
+            "maximum context length is ",
+            "maximum context length of ",
+            "maximum context length: ",
+            "context window is ",
+        ]
+        .iter()
+        .find_map(|prefix| {
+            let tail = text.split_once(prefix)?.1;
+            let (number, unit) = tail.split_once(' ')?;
+            unit.starts_with("token")
+                .then(|| number.replace(',', "").parse().ok())
+                .flatten()
+        })
+    }
     pub(super) fn kind(&self) -> ModelError {
         for code in [
             self.code.as_ref().and_then(Value::as_str),
@@ -237,16 +306,25 @@ impl ProviderError {
         .flatten()
         {
             match code {
-                "context_length_exceeded" => return ModelError::ContextLengthExceeded,
+                "context_length_exceeded" => {
+                    return self
+                        .window()
+                        .map_or(ModelError::ContextLengthExceeded, ModelError::ContextWindow);
+                }
                 "rate_limit_exceeded" => return ModelError::RateLimited,
                 "insufficient_quota" | "billing_hard_limit_reached" => {
                     return ModelError::QuotaExceeded;
                 }
                 "invalid_api_key" | "authentication_error" => return ModelError::Authentication,
-                "invalid_request_error" => return ModelError::InvalidRequest,
+                "invalid_request_error" => {
+                    return self
+                        .window()
+                        .map_or(ModelError::InvalidRequest, ModelError::ContextWindow);
+                }
                 _ => {}
             }
         }
-        ModelError::Provider
+        self.window()
+            .map_or(ModelError::Provider, ModelError::ContextWindow)
     }
 }

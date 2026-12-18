@@ -55,6 +55,7 @@ pub struct Session {
     control_notice: Option<String>,
     unread_messages: usize,
     pending_work: (usize, usize),
+    context_limit_observer: Option<Box<dyn Fn(NonZeroU32) + Send + Sync>>,
 }
 
 #[derive(Debug, Error)]
@@ -110,6 +111,7 @@ impl Session {
     pub fn new(model: String, instructions: String, tools: Vec<ToolDefinition>) -> Self {
         Self {
             request: ModelRequest {
+                images: Default::default(),
                 model,
                 instructions: Some(instructions),
                 messages: Vec::new(),
@@ -131,6 +133,7 @@ impl Session {
             control_notice: None,
             unread_messages: 0,
             pending_work: (0, 0),
+            context_limit_observer: None,
         }
     }
 
@@ -198,6 +201,11 @@ impl Session {
         self.context_budget.map(|budget| budget.window)
     }
 
+    /// Report only explicit provider limits learned before any output was published.
+    pub fn on_context_limit(&mut self, observer: impl Fn(NonZeroU32) + Send + Sync + 'static) {
+        self.context_limit_observer = Some(Box::new(observer));
+    }
+
     /// Sets model limits. Without a known window, no history is trimmed by the budget.
     pub fn with_model_limits(
         mut self,
@@ -207,8 +215,9 @@ impl Session {
         let output_limit = max_output_tokens
             .or_else(|| window.and_then(|window| NonZeroU32::new(window.get() / 4)));
         self.request.generation.max_output_tokens = output_limit.map(NonZeroU32::get);
-        self.context_budget = window
-            .map(|window| context::model_budget(window, self.request.generation.max_output_tokens));
+        self.context_budget = window.map(|window| {
+            context::session_budget(window, self.request.generation.max_output_tokens)
+        });
         self
     }
 
@@ -266,7 +275,7 @@ impl Session {
         if self.abort_boundary.is_some()
             && matches!(
                 self.request.messages.last(),
-                Some(Message::User { .. } | Message::Steering { .. })
+                Some(Message::User { .. } | Message::UserMedia { .. } | Message::Steering { .. })
             )
         {
             return Ok(&self.request.messages);
@@ -275,6 +284,14 @@ impl Session {
     }
 
     pub fn start_turn(&mut self, content: String) -> Result<(), SessionError> {
+        self.start_with_images(content, Vec::new())
+    }
+
+    pub fn start_with_images(
+        &mut self,
+        content: String,
+        images: Vec<agentor_model::ImageRef>,
+    ) -> Result<(), SessionError> {
         if self.abort_boundary.is_some() {
             return Err(SessionError::TurnActive);
         }
@@ -282,7 +299,11 @@ impl Session {
         self.attempted_prefix = 0;
         self.control_notice = None;
         self.selected_tools.clear();
-        self.request.messages.push(Message::User { content });
+        self.request.messages.push(if images.is_empty() {
+            Message::User { content }
+        } else {
+            Message::UserMedia { content, images }
+        });
         Ok(())
     }
 
@@ -316,7 +337,10 @@ impl Session {
                     .next()
                     .filter(|call| call.id == result.tool_call_id)
                     .map(|call| (call.name.as_str(), result.content.as_str())),
-                Message::User { .. } | Message::Steering { .. } | Message::System { .. } => {
+                Message::User { .. }
+                | Message::UserMedia { .. }
+                | Message::Steering { .. }
+                | Message::System { .. } => {
                     calls = [].iter();
                     None
                 }
@@ -330,7 +354,9 @@ impl Session {
             .iter()
             .rev()
             .find_map(|message| match message {
-                Message::User { content } | Message::Steering { content } => Some(content.as_str()),
+                Message::User { content }
+                | Message::UserMedia { content, .. }
+                | Message::Steering { content } => Some(content.as_str()),
                 _ => None,
             })
     }
@@ -568,7 +594,30 @@ impl Session {
             };
             // Only retry a pre-stream rejection. Never replay deltas or tool execution.
             if !retried
-                && matches!(first, Some(Err(ModelError::ContextLengthExceeded)))
+                && let Some(Err(ModelError::ContextWindow(window))) = first
+                && budget.is_none_or(|limit| u64::from(window.get()) < limit.window)
+                && !cancellation.is_cancelled()
+            {
+                let output = self
+                    .request
+                    .generation
+                    .max_output_tokens
+                    .get_or_insert((window.get() / 4).max(1));
+                budget = Some(context::session_budget(window, Some(*output)));
+                self.context_budget = budget;
+                if let Some(observe) = &self.context_limit_observer {
+                    observe(window);
+                }
+                retried = true;
+                continue;
+            }
+            if !retried
+                && matches!(
+                    first,
+                    Some(Err(
+                        ModelError::ContextLengthExceeded | ModelError::ContextWindow(_)
+                    ))
+                )
                 && let (Some(limit), Some(estimate)) = (&mut budget, report.estimated_input_tokens)
                 && !cancellation.is_cancelled()
             {
@@ -658,6 +707,16 @@ impl Session {
         self.pending.iter()
     }
 
+    /// Only the active assignment's images are eligible for explicit delegation.
+    pub fn turn_images(&self) -> Vec<agentor_model::ImageRef> {
+        let messages = &self.request.messages;
+        messages[last_turn_start(messages)..]
+            .iter()
+            .flat_map(Message::image_refs)
+            .cloned()
+            .collect()
+    }
+
     pub fn submit_result(&mut self, result: ToolResult) -> Result<(), SessionError> {
         if self
             .pending
@@ -678,7 +737,7 @@ impl Session {
 fn last_turn_start(messages: &[Message]) -> usize {
     messages
         .iter()
-        .rposition(|message| matches!(message, Message::User { .. }))
+        .rposition(|message| matches!(message, Message::User { .. } | Message::UserMedia { .. }))
         .unwrap_or(0)
 }
 
@@ -687,7 +746,7 @@ fn turns(mut messages: &[Message]) -> impl Iterator<Item = &[Message]> {
         let (_, rest) = messages.split_first()?;
         let end = rest
             .iter()
-            .position(|message| matches!(message, Message::User { .. }))
+            .position(|message| matches!(message, Message::User { .. } | Message::UserMedia { .. }))
             .map_or(messages.len(), |index| index + 1);
         let (turn, rest) = messages.split_at(end);
         messages = rest;

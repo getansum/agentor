@@ -36,7 +36,10 @@ impl Session {
         let Some((Message::Assistant(assistant), results)) = batch.split_first() else {
             return Err(SessionError::InvalidQuestionCheckpoint);
         };
-        if !matches!(prefix.first(), Some(Message::User { .. })) {
+        if !matches!(
+            prefix.first(),
+            Some(Message::User { .. } | Message::UserMedia { .. })
+        ) {
             return Err(SessionError::InvalidQuestionCheckpoint);
         }
         HistoryGroup::new(prefix, 0)?;
@@ -57,7 +60,10 @@ impl Session {
             .filter(|calls| matches!(calls.first(), Some(call) if call.name == "question" && call.id == tool_call_id))
             .ok_or(SessionError::InvalidQuestionCheckpoint)?;
         // A bare user message preceding the first batch is still part of the interrupted turn.
-        let boundary = if matches!(prefix.last(), Some(Message::User { .. })) {
+        let boundary = if matches!(
+            prefix.last(),
+            Some(Message::User { .. } | Message::UserMedia { .. })
+        ) {
             prefix.len() - 1
         } else {
             prefix.len()

@@ -25,12 +25,29 @@ impl Counter {
         Ok(self.0.map_or(json.len(), |bpe| bpe.count_ordinary(&json)) as u64)
     }
 
+    pub(super) fn messages(&self, messages: &[Message]) -> serde_json::Result<u64> {
+        let mut cost = self.count(messages)?;
+        for message in messages {
+            for image in message.image_refs().iter() {
+                cost = cost.saturating_add(image.estimated_tokens());
+            }
+        }
+        Ok(cost)
+    }
     pub(super) fn required(
         &self,
         envelope: &ModelRequest,
         current: &[Message],
     ) -> serde_json::Result<u64> {
-        Ok(self.count(envelope)?.saturating_add(self.count(current)?))
+        let mut cost = self
+            .count(envelope)?
+            .saturating_add(self.messages(current)?);
+        for message in &envelope.messages {
+            for image in message.image_refs().iter() {
+                cost = cost.saturating_add(image.estimated_tokens());
+            }
+        }
+        Ok(cost)
     }
 
     /// Only reduce the outgoing projection. Keep the user, tool calls, answers
@@ -64,7 +81,7 @@ impl Counter {
                 tool.content = replacement;
             }
         }
-        let mut cost = base.saturating_add(self.count(projected.as_ref())?);
+        let mut cost = base.saturating_add(self.messages(projected.as_ref())?);
         if cost <= available - available / 3 || base >= available {
             return Ok((projected, cost));
         }
@@ -75,7 +92,7 @@ impl Counter {
         let recent = recent_batches(current, active, 8);
         for (index, message) in current.iter().enumerate() {
             if (index == last_batch || index == recent) && reduced > 0 {
-                cost = base.saturating_add(self.count(projected.as_ref())?);
+                cost = base.saturating_add(self.messages(projected.as_ref())?);
                 saved = 0;
             }
             if index >= recent && cost <= available {
@@ -138,7 +155,7 @@ impl Counter {
             reduced += 1;
             saved += gain;
             if cost.saturating_sub(saved) <= target {
-                cost = base.saturating_add(self.count(projected.as_ref())?);
+                cost = base.saturating_add(self.messages(projected.as_ref())?);
                 saved = 0;
                 if cost <= target {
                     break;
@@ -146,7 +163,7 @@ impl Counter {
             }
         }
         if saved != 0 {
-            cost = base.saturating_add(self.count(projected.as_ref())?);
+            cost = base.saturating_add(self.messages(projected.as_ref())?);
         }
         if reduced > 0 {
             tracing::info!(
@@ -156,8 +173,82 @@ impl Counter {
                 available
             );
         }
+        // History can be dropped by the planner. Only resize if the active turn
+        // itself would overflow, and only in this request's projection.
+        if cost > available
+            && projected[active..]
+                .iter()
+                .any(|m| !m.image_refs().is_empty())
+            && self.required(envelope, &projected[active..])? > available
+        {
+            let text = self
+                .count(envelope)?
+                .saturating_add(self.count(&projected[active..])?);
+            fit_images(
+                &mut projected.to_mut()[active..],
+                available.saturating_sub(text),
+            );
+            cost = base.saturating_add(self.messages(projected.as_ref())?);
+        }
         Ok((projected, cost))
     }
+}
+
+/// Find the largest common edge fitting the patch budget; small images stay intact.
+fn fit_images(messages: &mut [Message], budget: u64) {
+    let mut refs = Vec::new();
+    for message in messages {
+        match message {
+            Message::UserMedia { images, .. } => refs.extend(images.iter_mut()),
+            Message::Tool(tool) => refs.extend(tool.images.iter_mut()),
+            _ => {}
+        }
+    }
+    let mut high = refs
+        .iter()
+        .map(|i| i.width.max(i.height))
+        .max()
+        .unwrap_or(1);
+    let mut low = 1;
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        let mut cost = 0u64;
+        for image in &mut refs {
+            image.render_edge = Some(mid);
+            cost = cost.saturating_add(image.estimated_tokens());
+        }
+        if cost > budget {
+            high = mid - 1
+        } else {
+            low = mid
+        }
+    }
+    for image in refs {
+        image.render_edge = (low < image.width.max(image.height)).then_some(low);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn image_budget_preserves_small_images_and_journal() -> Result<(), serde_json::Error> {
+    let image = |width, height| agentor_model::ImageRef {
+        width,
+        height,
+        mime: "image/png".into(),
+        digest: "test".into(),
+        render_edge: None,
+    };
+    let mut messages = [Message::UserMedia {
+        content: "compare".into(),
+        images: vec![image(6400, 3200), image(20, 20)],
+    }];
+    let journal = serde_json::to_string(&messages)?;
+    fit_images(&mut messages, 201);
+    let refs = messages[0].image_refs();
+    assert_eq!(refs[0].dimensions(), (640, 320));
+    assert_eq!(refs[1].render_edge, None);
+    assert_eq!(serde_json::to_string(&messages)?, journal);
+    Ok(())
 }
 
 fn recent_batches(messages: &[Message], active: usize, count: usize) -> usize {

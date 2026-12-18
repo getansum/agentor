@@ -15,6 +15,7 @@ impl McpServerId {
 }
 
 /// Validated declarations. Debug output deliberately omits launch fields.
+#[derive(Default)]
 pub struct McpConfig {
     server_ids: Vec<McpServerId>,
     servers: BTreeMap<String, Server>,
@@ -51,6 +52,8 @@ pub enum McpConfigError {
     InvalidHttpUrl,
     #[error("MCP bearer token needs an environment variable name and an HTTPS endpoint")]
     InvalidTokenConfiguration,
+    #[error("MCP OAuth requires HTTPS and cannot be combined with bearer_token_env")]
+    InvalidOAuth,
 }
 
 #[derive(Deserialize)]
@@ -69,13 +72,26 @@ pub(crate) enum Server {
         #[serde(default)]
         env: BTreeMap<String, String>,
     },
+    Sse {
+        url: String,
+        bearer_token_env: Option<String>,
+    },
     StreamableHttp {
         url: String,
         bearer_token_env: Option<String>,
+        #[serde(default)]
+        oauth: bool,
+        client_id: Option<String>,
     },
 }
 
 impl McpConfig {
+    /// Replace matching servers in full, never inheriting credentials or launch arguments.
+    pub fn overlay(&mut self, layer: Self) {
+        self.servers.extend(layer.servers);
+        self.server_ids = self.servers.keys().cloned().map(McpServerId).collect();
+    }
+
     /// Parses an explicitly supplied TOML document with a `servers` table:
     ///
     /// ```toml
@@ -119,7 +135,7 @@ impl McpConfig {
     pub fn has_http_servers(&self) -> bool {
         self.servers
             .values()
-            .any(|server| matches!(server, Server::StreamableHttp { .. }))
+            .any(|server| !matches!(server, Server::Stdio { .. }))
     }
 
     pub(crate) fn server(&self, id: &str) -> Option<&Server> {
@@ -130,11 +146,30 @@ impl McpConfig {
 impl Server {
     fn validate(&self) -> Result<(), McpConfigError> {
         let (command, args, env) = match self {
+            Self::Sse {
+                url,
+                bearer_token_env,
+            } => {
+                return Self::StreamableHttp {
+                    url: url.clone(),
+                    bearer_token_env: bearer_token_env.clone(),
+                    oauth: false,
+                    client_id: None,
+                }
+                .validate();
+            }
             Self::Stdio { command, args, env } => (command, args, env),
             Self::StreamableHttp {
                 url,
                 bearer_token_env,
+                oauth,
+                client_id,
             } => {
+                if client_id.as_ref().is_some_and(|id| {
+                    !*oauth || id.trim().is_empty() || id.contains(char::is_control)
+                }) {
+                    return Err(McpConfigError::InvalidOAuth);
+                }
                 let parsed = url::Url::parse(url).map_err(|_| McpConfigError::InvalidHttpUrl)?;
                 if !matches!(parsed.scheme(), "http" | "https")
                     || parsed.host().is_none()
@@ -143,6 +178,9 @@ impl Server {
                     || parsed.fragment().is_some()
                 {
                     return Err(McpConfigError::InvalidHttpUrl);
+                }
+                if *oauth && (!url.starts_with("https://") || bearer_token_env.is_some()) {
+                    return Err(McpConfigError::InvalidOAuth);
                 }
                 if bearer_token_env.as_ref().is_some_and(|name| {
                     parsed.scheme() != "https"

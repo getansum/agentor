@@ -36,7 +36,9 @@ pub(crate) fn user_text(
         .enumerate()
         .filter_map(move |(index, message)| {
             let text = match message {
-                Message::User { content } | Message::Steering { content } => {
+                Message::User { content }
+                | Message::UserMedia { content, .. }
+                | Message::Steering { content } => {
                     questions.clear();
                     Cow::Borrowed(content.as_str())
                 }
@@ -229,6 +231,7 @@ mod tests {
                     }],
                 }),
                 Message::Tool(ToolResult {
+                    images: vec![],
                     tool_call_id: result_id.into(),
                     content: r#"{"status":"answered","text":"не сохраняй"}"#.into(),
                 }),

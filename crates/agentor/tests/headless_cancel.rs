@@ -50,7 +50,7 @@ fn check_interruption(format: &str, abrupt: bool) -> Result<(), Box<dyn Error>> 
         directory.path().join("config.toml"),
         format!(
             "[defaults]\nmodel = 'fixture/default'\n\
-             [providers.fixture]\ntype = 'openai-compatible'\nbase_url = 'http://{address}/v1'\n\
+             [providers.fixture]\ntype = 'openai-compatible'\ndiscovery=false\nbase_url = 'http://{address}/v1'\n\
              api_key_env = 'AGENTOR_HEADLESS_CANCEL_FIXTURE_KEY'\n\
              [providers.fixture.models.default]\nid = 'fixture'\n"
         ),

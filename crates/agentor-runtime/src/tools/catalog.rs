@@ -47,6 +47,21 @@ pub fn definitions_for(
     if allows(policy, PermissionAction::ReadProject) {
         let can_edit = allows(policy, PermissionAction::WriteProject);
         definitions.extend(Catalog::inspection(can_edit, format));
+        if let Some(read) = definitions.iter_mut().find(|tool| tool["name"] == "read")
+            && let Value::String(description) = &mut read["description"]
+        {
+            description
+                .push_str(" For PNG, JPEG, GIF or WebP pass path alone; use view_image for crops.");
+        }
+        definitions.push(serde_json::json!({
+            "name":"view_image",
+            "description":"Inspect a project PNG, JPEG, GIF or WebP. Optional crop [x,y,width,height] in original pixels, then downscale preserving aspect ratio.",
+            "parameters":{"type":"object","properties":{
+                "path":{"type":"string"},
+                "crop":{"type":"array","items":{"type":"integer","minimum":0},"minItems":4,"maxItems":4},
+                "max_edge":{"type":"integer","minimum":1}
+            },"required":["path"],"additionalProperties":false}
+        }));
         definitions.extend(symbols::definitions());
         definitions.extend(Catalog::read_extras(can_edit));
     }
@@ -90,7 +105,7 @@ pub(super) fn session_definitions(
     if extensions.memory {
         definitions.extend(memory::definitions()?);
     }
-    if extensions.mcp && mcp_available(policy) {
+    if extensions.mcp && !extensions.local_only && mcp_available(policy) {
         definitions.extend(mcp::definitions()?);
     }
     if extensions.lsp && allows(policy, PermissionAction::ActivateExecutableSettings) {

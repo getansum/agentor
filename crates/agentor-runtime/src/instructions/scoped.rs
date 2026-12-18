@@ -114,8 +114,13 @@ fn collect_search_scopes(
     data: &Value,
     directories: &mut BTreeSet<PathBuf>,
 ) {
-    let is_glob = call.name == "glob";
-    let field = if is_glob { "paths" } else { "lines" };
+    let field = if call.name == "glob" || data["paths"].is_array() {
+        "paths"
+    } else if data["counts"].is_array() {
+        "counts"
+    } else {
+        "lines"
+    };
     let Some(rows) = data.get(field).and_then(Value::as_array) else {
         return;
     };
@@ -132,7 +137,11 @@ fn collect_search_scopes(
     let paths: BTreeSet<_> = rows
         .iter()
         .filter_map(|row| {
-            let path = if is_glob { row } else { row.get("path")? };
+            let path = if field == "paths" {
+                row
+            } else {
+                row.get("path")?
+            };
             // Search displays paths lossily. An ambiguous display string must
             // not resolve to a different file whose rules were never in scope.
             path.as_str()

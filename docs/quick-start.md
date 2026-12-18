@@ -12,19 +12,13 @@ agentor --help
 Создайте `~/.config/agentor/config.toml`. Символ `~` обозначает домашний каталог пользователя, в том числе на Windows. Подойдёт сервер с API, совместимым с OpenAI Chat Completions, и модель с поддержкой потоковых ответов и вызова инструментов.
 
 ```toml
-[defaults]
-model = "local/coder"
-
 [providers.local]
 type = "openai-compatible"
 base_url = "http://localhost:8000/v1"
 api_key_env = "AGENTOR_MODEL_KEY"
-
-[providers.local.models.coder]
-id = "your-model-id"
 ```
 
-Замените `base_url` и `id` на адрес API и идентификатор вашей модели. Если сервер требует ключ, задайте переменную окружения `AGENTOR_MODEL_KEY`.
+Укажите адрес API в `base_url`. Если сервер требует ключ, задайте переменную окружения `AGENTOR_MODEL_KEY`. Agentor получит модели с `/models` и предложит выбор при первом запуске. Для автоматизации с несколькими моделями укажите `model = "local/your-model-id"` в `[defaults]` или выберите профиль. Если сервер не публикует список, [задайте псевдоним](configuration.md#каталог-моделей).
 
 ## Первый запуск
 

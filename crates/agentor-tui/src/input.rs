@@ -189,6 +189,10 @@ impl PromptInput for TerminalInput {
         }
         let result = result.map(|line| match line {
             EditResult::Submitted(line) => PromptLine::Submitted(line),
+            EditResult::PasteImage => {
+                self.draft = editor;
+                PromptLine::Submitted("/paste\n".into())
+            }
             EditResult::Eof => PromptLine::Eof,
             EditResult::Recall => PromptLine::Submitted("/queue edit\n".into()),
             _ => PromptLine::Interrupted,
@@ -255,7 +259,7 @@ impl PromptInput for TerminalInput {
         let action = match result {
             EditResult::Idle => return Ok(None),
             EditResult::Interrupted | EditResult::Eof => TurnAction::Cancel,
-            EditResult::Recall => TurnAction::Recall,
+            EditResult::Recall | EditResult::PasteImage => TurnAction::Recall,
             EditResult::Submitted(_) => {
                 let text = std::mem::take(&mut self.draft).value().to_owned();
                 if text.trim().is_empty() {
@@ -339,6 +343,7 @@ impl EditState {
 }
 
 enum EditResult {
+    PasteImage,
     Idle,
     Recall,
     Submitted(String),
@@ -440,6 +445,15 @@ fn edit_line(
                     return Ok(EditResult::Submitted(format!("{}\n", editor.value())));
                 }
                 // Windows reports the character in the active keyboard layout.
+                (KeyCode::Char('v' | 'м'), KeyModifiers::CONTROL)
+                    if shortcut == Shortcut::Chat && key.kind == KeyEventKind::Press =>
+                {
+                    if let Ok(text) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+                        insert_paste(editor, &text);
+                    } else {
+                        return Ok(EditResult::PasteImage);
+                    }
+                }
                 (KeyCode::Char('g' | 'п'), KeyModifiers::CONTROL)
                     if key.kind == KeyEventKind::Press =>
                 {
@@ -501,6 +515,19 @@ fn edit_line(
             _ => {}
         }
     }
+}
+
+/// Read an owned RGBA snapshot so the clipboard can be released before encoding.
+pub fn clipboard_image() -> io::Result<(u32, u32, Vec<u8>)> {
+    let image = arboard::Clipboard::new()
+        .and_then(|mut clipboard| clipboard.get_image())
+        .map_err(|_| io::Error::other("No image available on clipboard"))?;
+    let dimension = |value| u32::try_from(value).map_err(io::Error::other);
+    Ok((
+        dimension(image.width)?,
+        dimension(image.height)?,
+        image.bytes.into_owned(),
+    ))
 }
 
 fn insert_paste(editor: &mut Input, text: &str) {

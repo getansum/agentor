@@ -177,14 +177,59 @@ impl Session {
         if newly_omitted == 0 {
             return Ok(None);
         }
+        Ok(Some((
+            self.prepare_summary_extension(newly_omitted)?,
+            window,
+        )))
+    }
+
+    /// Capture the next completed turns after the installed summary, for incremental compaction.
+    pub fn prepare_summary_extension(
+        &self,
+        count: usize,
+    ) -> Result<CompactionCandidate, SessionError> {
         let groups = self.completed_history_groups()?;
-        let candidate = CompactionCandidate {
+        let covered = self
+            .compaction
+            .summary
+            .as_ref()
+            .map_or(0, |s| s.snapshot.covered_turns);
+        Ok(CompactionCandidate {
             goal: self.goal().map(crate::Goal::snapshot),
             revision: Arc::clone(&self.compaction.revision),
             previous_summary: self.compaction_snapshot(),
-            prefix: CompactionPrefix::capture(&groups[covered..], newly_omitted)?,
-        };
-        Ok(Some((candidate, window)))
+            prefix: CompactionPrefix::capture(&groups[covered..], count)?,
+        })
+    }
+
+    /// Estimate the next request between turns, without running context sources or
+    /// recording a model step. A placeholder keeps the last completed turn optional.
+    /// Returns the report and whether the selected messages require vision.
+    pub fn preview_next_turn(
+        &mut self,
+        use_summary: bool,
+    ) -> Result<(super::ContextReport, bool), SessionError> {
+        self.history()?;
+        self.request.messages.push(Message::User {
+            content: "Continue".into(),
+        });
+        let result = context::build_request(
+            &self.request,
+            self.goal(),
+            self.context_budget,
+            if use_summary {
+                self.compaction.summary.as_ref()
+            } else {
+                None
+            },
+            None,
+        );
+        self.request.messages.pop();
+        let (request, report) = result?;
+        Ok((
+            report,
+            request.messages.iter().any(|m| !m.image_refs().is_empty()),
+        ))
     }
 
     /// Installs a nonblank summary of `candidate` in subsequent model requests.

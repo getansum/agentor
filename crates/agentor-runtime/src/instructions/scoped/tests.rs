@@ -29,6 +29,8 @@ impl ModelProvider for Model {
                 }},
                 {"id":"glob", "name":"glob", "arguments":{"pattern":"**/glob.txt"}},
                 {"id":"grep", "name":"grep", "arguments":{"pattern":"needle", "include":"**/*.txt"}},
+                {"id":"paths", "name":"grep", "arguments":{"pattern":["alpha","beta"],"include":"**/*.log","mode":"files","limit":1}},
+                {"id":"counts", "name":"grep", "arguments":{"pattern":"gamma","include":"**/*.log","mode":"count"}},
                 {"id":"empty", "name":"grep", "arguments":{"pattern":"no match", "directory":"empty/sub"}},
                 {"id":"failed", "name":"glob", "arguments":{"pattern":"[", "directory":"failed"}},
                 {"id":"private", "name":"glob", "arguments":{"pattern":"**/*", "directory":".agentor/local"}}
@@ -74,6 +76,12 @@ async fn scoped_instructions_follow_successful_reads_and_searches_and_stay_out_o
         ("glob/child/glob.txt", "glob source"),
         ("grep/AGENTS.md", "grep fixture"),
         ("grep/source.txt", "needle first\nneedle second"),
+        ("alpha/source.log", "alpha"),
+        ("alpha/AGENTS.md", "paths fixture"),
+        ("beta/source.log", "beta"),
+        ("beta/AGENTS.md", "off-page fixture"),
+        ("gamma/source.log", "gamma\ngamma"),
+        ("gamma/AGENTS.md", "counts fixture"),
         ("empty/sub/AGENTS.md", "empty search fixture"),
         ("failed/AGENTS.md", "failed search fixture"),
         ("ignored/AGENTS.md", "ignored search fixture"),
@@ -179,6 +187,8 @@ agents_md = {enabled}
         assert_eq!(grep["lines"].as_array().unwrap().len(), 2);
         assert_eq!(grep["lines"][0]["text"], "needle first");
         assert_eq!(grep["lines"][1]["text"], "needle second");
+        assert_eq!(result("paths")["next_offset"], 1);
+        assert_eq!(result("counts")["counts"][0]["count"], 2);
         assert_eq!(result("empty"), json!({"lines":[], "truncated":false}));
         assert!(result("failed")["error"].is_string());
         assert!(result("private")["error"].is_string());
@@ -211,6 +221,8 @@ agents_md = {enabled}
                 "glob parent fixture",
                 "glob child fixture",
                 "grep fixture",
+                "paths fixture",
+                "counts fixture",
                 "empty search fixture",
             ] {
                 assert_eq!(after_tools.matches(text).count(), 1, "{text}");
@@ -221,6 +233,7 @@ agents_md = {enabled}
             );
             for text in [
                 "unread fixture",
+                "off-page fixture",
                 "private fixture",
                 "failed search fixture",
                 "ignored search fixture",

@@ -56,7 +56,7 @@ pub(crate) struct ProjectData {
     pub catalog_key: String,
 }
 
-fn ensure_directory(path: &Path) -> io::Result<()> {
+pub(crate) fn ensure_directory(path: &Path) -> io::Result<()> {
     let builder = &mut fs::DirBuilder::new();
     #[cfg(unix)]
     {

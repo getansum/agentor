@@ -102,6 +102,7 @@ async fn embeds_a_turn_and_resumes_the_tool_batch_after_an_answer() {
 
     session
         .submit_result(ToolResult {
+            images: vec![],
             tool_call_id: call_id,
             content: "yes".into(),
         })

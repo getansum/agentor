@@ -55,6 +55,7 @@ async fn overlapping_read_batch_covers_earlier_rows_without_hiding_changes_or_sn
             .unwrap();
         session
             .submit_result(ToolResult {
+                images: vec![],
                 tool_call_id: id.into(),
                 content: value.to_string(),
             })

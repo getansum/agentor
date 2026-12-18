@@ -14,6 +14,9 @@ Usage: agentor [OPTIONS] | agentor <COMMAND> [ARGS]
   agentor resume [ID]        Choose or reopen a session (--last skips the picker)
   agentor fork <ID>          Copy a session into a new conversation
   agentor run <PROMPT>       Run without the interactive client
+  agentor auth login         Connect OpenAI, opencodex or a custom endpoint
+  agentor models list        Show models from all connections
+  agentor models use         Choose the default model
 
 Launch options: --config PATH, --agent NAME, --mode MODE
 
@@ -31,6 +34,8 @@ pub(crate) fn parse(args: &[OsString]) -> io::Result<Option<Command>> {
     }
     const GROUPS: &[&str] = &[
         "run",
+        "auth",
+        "models",
         "session",
         "workspace",
         "git",
@@ -103,6 +108,12 @@ fn command_key(args: &[OsString]) -> Option<String> {
 fn command_help(command: &str) -> Option<String> {
     let mut help = reference(command)?;
     let note = match command {
+        "models" | "models list" => {
+            "Run 'agentor models list' for all connections or 'agentor models list office' for one. 'agentor models' is shorthand for the full list."
+        }
+        "models use" => {
+            "Omit the model to choose interactively, or pass a full name from 'agentor models list'."
+        }
         "session answer" => "Pass one argument after --. An empty argument skips the question.",
         "prompt" => {
             "Run 'agentor --prompt-licenses' to see sources and licenses for built-in prompts."
@@ -112,6 +123,9 @@ fn command_help(command: &str) -> Option<String> {
         }
         "run resume" => "Continue a saved turn after answering or skipping its question.",
         "workspace" => "Read or record trust for the current working tree.",
+        "mcp" => {
+            "Add or remove a project server by default. Use --global for all projects or --local for this machine's project settings. Use auth to sign in with OAuth."
+        }
         "git" => {
             "Run from the trusted worktree root. --trust-workspace applies to this run; --trust-db PATH uses a saved decision."
         }

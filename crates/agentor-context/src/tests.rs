@@ -41,6 +41,7 @@ fn calls(ids: &[&str]) -> Message {
 
 fn result(id: &str) -> Message {
     Message::Tool(ToolResult {
+        images: vec![],
         tool_call_id: id.into(),
         content: "done".into(),
     })
@@ -212,6 +213,7 @@ fn rejects_changed_shortened_and_regrouped_prefixes() -> Result<(), Box<dyn std:
 
     let mut changed = second.clone();
     changed[2] = Message::Tool(ToolResult {
+        images: vec![],
         tool_call_id: "a".into(),
         content: "different result".into(),
     });

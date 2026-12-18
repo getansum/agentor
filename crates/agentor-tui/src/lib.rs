@@ -8,7 +8,8 @@ mod markdown;
 mod screen;
 
 pub use completion::{Candidate, Completions, Suggest};
-pub use input::{PromptInput, PromptLine, RawInput, TerminalInput, TurnAction};
+pub use input::{PromptInput, PromptLine, RawInput, TerminalInput, TurnAction, clipboard_image};
+pub use rpassword::prompt_password as prompt_secret;
 pub use screen::goal::{GoalLine, Mark};
 pub use screen::{TerminalOutput, TerminalState, TerminalStatus};
 

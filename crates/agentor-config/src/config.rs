@@ -6,14 +6,30 @@ use url::Url;
 use crate::{ConfigError, PromptOverride, input, layers};
 
 /// Проверенная конфигурация с разрешёнными ссылками на модели.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Config {
+    providers: BTreeMap<String, ProviderConfig>,
     models: BTreeMap<String, (ModelConfig, EditFormat)>,
-    default_model: ModelConfig,
-    prompts: crate::prompt::Prompts,
+    default_model: Option<String>,
+    prompts: Arc<crate::prompt::Prompts>,
     edit_conflict_strategy: EditConflictStrategy,
-    edit_format: EditFormat,
     agent_profiles: BTreeMap<String, AgentProfile>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProviderConfig {
+    pub protocol: Protocol,
+    pub discovery: bool,
+    pub base_url: Url,
+    pub api_key: ApiKeySource,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Protocol {
+    #[default]
+    ChatCompletions,
+    Responses,
 }
 
 /// Настроенная стратегия при изменении основы редактирования.
@@ -39,11 +55,13 @@ pub enum EditFormat {
 }
 
 /// Модель и параметры её OpenAI-совместимого подключения.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ModelConfig {
+    pub vision: Option<bool>,
+    pub protocol: Protocol,
     /// Имя подключения в `[providers]`.
     pub provider_name: String,
-    /// Псевдоним модели в таблице `models` подключения.
+    /// Локальное имя: псевдоним или полный ID сервера.
     pub alias: String,
     /// Идентификатор модели, используемый сервером.
     pub id: String,
@@ -60,6 +78,12 @@ pub struct ModelConfig {
 /// Ровно один источник ключа, заданный провайдеру в TOML.
 #[derive(Clone)]
 pub enum ApiKeySource {
+    Anonymous,
+    Disconnected,
+    Stored {
+        account: String,
+        id: String,
+    },
     /// Имя переменной окружения.
     Env(String),
     /// Значение из TOML. Форматирование `Debug` скрывает его.
@@ -69,6 +93,9 @@ pub enum ApiKeySource {
 impl fmt::Debug for ApiKeySource {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Anonymous => formatter.write_str("Anonymous"),
+            Self::Disconnected => formatter.write_str("Disconnected"),
+            Self::Stored { account, .. } => formatter.debug_tuple("Stored").field(account).finish(),
             Self::Env(name) => formatter.debug_tuple("Env").field(name).finish(),
             Self::Inline(_) => formatter.write_str("Inline(<redacted>)"),
         }
@@ -76,6 +103,7 @@ impl fmt::Debug for ApiKeySource {
 }
 
 /// Декларативный профиль с выбранной моделью и текстом инструкций.
+#[derive(Clone)]
 pub struct AgentProfile {
     model: ModelConfig,
     edit_format: EditFormat,
@@ -118,6 +146,10 @@ impl fmt::Debug for AgentProfile {
 }
 
 impl Config {
+    /// Validate a prospective global configuration before replacing the file.
+    pub fn validate_text(path: &Path, text: &str) -> Result<Self, ConfigError> {
+        input::parse(path, text)
+    }
     /// Читает и проверяет явно указанный TOML и, если настроен, файл инструкций.
     /// Не ищет конфигурацию в проекте и не обращается к окружению.
     /// Путь к инструкциям разрешается относительно каталога указанного TOML
@@ -143,35 +175,82 @@ impl Config {
 
     pub(crate) fn new(
         models: BTreeMap<String, (ModelConfig, EditFormat)>,
-        default_model: ModelConfig,
+        default_model: Option<String>,
         prompts: crate::prompt::Prompts,
         edit_conflict_strategy: EditConflictStrategy,
-        edit_format: EditFormat,
+        providers: BTreeMap<String, ProviderConfig>,
         agent_profiles: BTreeMap<String, AgentProfile>,
     ) -> Self {
         Self {
             models,
             default_model,
-            prompts,
+            prompts: Arc::new(prompts),
             edit_conflict_strategy,
-            edit_format,
+            providers,
             agent_profiles,
         }
     }
 
     /// Configured provider/alias references, including models without a profile.
     pub fn models(&self) -> impl Iterator<Item = &str> {
-        self.models.keys().map(String::as_str)
+        self.models
+            .iter()
+            .filter(|(_, (m, _))| !matches!(m.api_key, ApiKeySource::Disconnected))
+            .map(|(key, _)| key.as_str())
     }
 
     pub fn model(&self, reference: &str) -> Option<(&ModelConfig, EditFormat)> {
         self.models
             .get(reference)
+            .filter(|(m, _)| !matches!(m.api_key, ApiKeySource::Disconnected))
             .map(|(model, format)| (model, *format))
     }
 
-    pub fn default_model(&self) -> &ModelConfig {
-        &self.default_model
+    pub fn default_model(&self) -> Option<&ModelConfig> {
+        self.model(self.default_model.as_deref()?).map(|m| m.0)
+    }
+
+    pub fn providers(&self) -> &BTreeMap<String, ProviderConfig> {
+        &self.providers
+    }
+
+    /// Build a fresh snapshot from the original declarations. Aliases win collisions.
+    pub fn with_catalog(
+        &self,
+        ids: impl IntoIterator<Item = (String, String)>,
+        mut enrich: impl FnMut(&mut ModelConfig),
+    ) -> Self {
+        let mut next = self.clone();
+        for (name, id) in ids {
+            let Some(p) = self.providers.get(&name) else {
+                continue;
+            };
+            next.models
+                .entry(format!("{name}/{id}"))
+                .or_insert_with(|| {
+                    (
+                        ModelConfig {
+                            vision: None,
+                            protocol: p.protocol,
+                            provider_name: name,
+                            alias: id.clone(),
+                            id,
+                            context_window: None,
+                            max_output_tokens: None,
+                            base_url: p.base_url.clone(),
+                            api_key: p.api_key.clone(),
+                        },
+                        EditFormat::Exact,
+                    )
+                });
+        }
+        for (model, _) in next.models.values_mut() {
+            enrich(model);
+        }
+        for profile in next.agent_profiles.values_mut() {
+            enrich(&mut profile.model);
+        }
+        next
     }
 
     /// Ищет профиль по точному имени с учётом регистра, без модели по умолчанию.
@@ -213,6 +292,10 @@ impl Config {
 
     /// Возвращает `edit_format` модели по умолчанию или `Exact`, если поле не задано.
     pub fn edit_format(&self) -> EditFormat {
-        self.edit_format
+        self.default_model
+            .as_deref()
+            .and_then(|key| self.model(key))
+            .map(|m| m.1)
+            .unwrap_or_default()
     }
 }

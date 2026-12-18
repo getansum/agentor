@@ -1,12 +1,16 @@
 use std::{borrow::Cow, env};
 
-use agentor_config::{ApiKeySource, ModelConfig};
+use agentor_config::{ApiKeySource, ModelConfig, Protocol};
 use agentor_model::{OpenAiCompatible, OpenAiConfigError};
 use thiserror::Error;
 
 /// A provider initialization failure. Neither variant contains the API key.
 #[derive(Debug, Error)]
 pub enum ProviderSetupError {
+    #[error("Provider is disconnected. Run agentor auth login.")]
+    Disconnected,
+    #[error(transparent)]
+    Account(#[from] agentor_auth::AuthError),
     #[error("API key is not Unicode")]
     NonUnicodeApiKey,
     #[error(transparent)]
@@ -17,14 +21,39 @@ pub enum ProviderSetupError {
 /// Uses the inline key or reads the configured environment variable. An unset
 /// or empty API key variable means the provider uses no authentication.
 pub fn connect(model: &ModelConfig) -> Result<OpenAiCompatible, ProviderSetupError> {
-    let api_key = match &model.api_key {
+    connection(model.base_url.as_str(), &model.api_key, model.protocol)
+        .map(|p| p.with_vision(model.vision))
+}
+
+pub(super) fn connection(
+    url: &str,
+    source: &ApiKeySource,
+    protocol: Protocol,
+) -> Result<OpenAiCompatible, ProviderSetupError> {
+    let mut client = if let ApiKeySource::Stored { id, .. } = source {
+        let account = agentor_auth::Account::new(id, url)?;
+        if !account.exists()? {
+            return Err(ProviderSetupError::Disconnected);
+        }
+        OpenAiCompatible::new(url, None)?.with_account(account)?
+    } else {
+        OpenAiCompatible::new(url, key(source)?.as_deref())?
+    };
+    if protocol == Protocol::Responses {
+        client = client.responses();
+    }
+    Ok(client)
+}
+
+pub(super) fn key(source: &ApiKeySource) -> Result<Option<Cow<'_, str>>, ProviderSetupError> {
+    Ok(match source {
+        ApiKeySource::Anonymous => None,
+        ApiKeySource::Disconnected | ApiKeySource::Stored { .. } => {
+            return Err(ProviderSetupError::Disconnected);
+        }
         ApiKeySource::Env(name) => optional_api_key(env::var(name))?.map(Cow::Owned),
         ApiKeySource::Inline(key) => Some(Cow::Borrowed(key.as_ref())),
-    };
-    Ok(OpenAiCompatible::new(
-        model.base_url.as_str(),
-        api_key.as_deref(),
-    )?)
+    })
 }
 
 fn optional_api_key(
@@ -71,6 +100,8 @@ mod tests {
     #[test]
     fn connect_uses_the_configured_url_and_preserves_constructor_errors() {
         let mut model = ModelConfig {
+            vision: None,
+            protocol: Protocol::ChatCompletions,
             provider_name: "fixture".into(),
             alias: "fixture".into(),
             id: "fixture".into(),

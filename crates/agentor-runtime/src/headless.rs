@@ -14,7 +14,8 @@ use agentor_tools::Workspace;
 use serde::Serialize;
 
 use crate::{
-    BootstrapOptions, bootstrap,
+    BootstrapOptions,
+    bootstrap::bootstrap_async,
     execution::{OneShot, OneShotError, QuestionCheckpointError, SaveError, run_once},
     journal::Journal,
     memory::LocalMemory,
@@ -35,6 +36,11 @@ pub struct Options<'a> {
 }
 
 pub enum Command {
+    SendImages {
+        prompt: String,
+        paths: Vec<PathBuf>,
+        database: Option<PathBuf>,
+    },
     /// A missing database path selects an ephemeral turn.
     Send {
         prompt: String,
@@ -140,13 +146,18 @@ pub async fn run(
     cancellation: &CancellationToken,
     progress: impl FnMut(Event<'_>) -> io::Result<()> + Send,
 ) -> io::Result<Outcome> {
-    let setup = match bootstrap(BootstrapOptions {
+    let prepare = bootstrap_async(BootstrapOptions {
         directory: options.directory,
         home: options.home,
         config_path: options.config_path,
         profile: options.profile,
         policy: tools::read_only_policy(),
-    }) {
+    });
+    let setup = match tokio::select! {
+        biased;
+        () = cancellation.cancelled() => return Ok(Outcome::failed(FailureCode::Cancelled, "turn cancelled")),
+        result = prepare => result,
+    } {
         Ok(setup) => setup,
         Err(error) => return Ok(Outcome::failed(FailureCode::Setup, error)),
     };
@@ -154,8 +165,24 @@ pub async fn run(
     let open_failure = || Outcome::failed(FailureCode::Session, "could not open session journal");
     let mut journal;
     let existing;
+    let images = if let Command::SendImages { paths, .. } = &command {
+        let store = crate::media::MediaStore::new(setup.workspace.root());
+        match paths
+            .iter()
+            .map(|path| store.import(&options.directory.join(path)))
+            .collect::<io::Result<Vec<_>>>()
+        {
+            Ok(images) => images,
+            Err(error) => return Ok(Outcome::failed(FailureCode::Setup, error)),
+        }
+    } else {
+        vec![]
+    };
     let input = match command {
-        Command::Send { prompt, database } => {
+        Command::Send { prompt, database }
+        | Command::SendImages {
+            prompt, database, ..
+        } => {
             let Ok(opened) = database
                 .map(|path| Journal::open(options.directory.join(path), id, setup.root))
                 .transpose()
@@ -164,6 +191,7 @@ pub async fn run(
             };
             journal = opened;
             OneShot::Send {
+                images,
                 prompt,
                 journal: journal.as_mut(),
             }

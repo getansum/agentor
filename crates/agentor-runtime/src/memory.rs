@@ -142,9 +142,9 @@ impl LocalMemory {
         let Some(Message::Assistant(reply)) = history.last() else {
             return;
         };
-        let start_index = history
-            .iter()
-            .rposition(|message| matches!(message, Message::User { .. }));
+        let start_index = history.iter().rposition(|message| {
+            matches!(message, Message::User { .. } | Message::UserMedia { .. })
+        });
         let mut entries = Vec::new();
         if let Some(index) = start_index {
             let messages = &history[index..];
@@ -513,6 +513,7 @@ mod tests {
                     }],
                 }),
                 Message::Tool(ToolResult {
+                    images: vec![],
                     tool_call_id: "q".into(),
                     content: serde_json::json!({"status":"answered", "text": text}).to_string(),
                 }),

@@ -85,6 +85,7 @@ pub(crate) fn decode<'de>(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ConfigInput {
+    #[serde(default)]
     defaults: DefaultsInput,
     providers: BTreeMap<String, ProviderInput>,
     #[serde(default)]
@@ -283,10 +284,10 @@ impl PromptsInput {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DefaultsInput {
-    model: String,
+    model: Option<String>,
     #[serde(default)]
     edit_conflict_strategy: EditConflictStrategy,
 }
@@ -294,17 +295,26 @@ struct DefaultsInput {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProviderInput {
+    discovery: Option<bool>,
     #[serde(rename = "type")]
-    _kind: ProviderKind,
-    base_url: String,
+    kind: ProviderKind,
+    base_url: Option<String>,
+    protocol: Option<crate::Protocol>,
+    auth: Option<String>,
+    account: Option<String>,
+    #[serde(default)]
+    accounts: BTreeMap<String, String>,
     api_key_env: Option<String>,
     api_key: Option<String>,
+    #[serde(default)]
     models: BTreeMap<String, ModelInput>,
 }
 
 #[derive(Deserialize)]
 enum ProviderKind {
-    #[serde(rename = "openai-compatible")]
+    #[serde(rename = "openai")]
+    OpenAi,
+    #[serde(rename = "openai-compatible", alias = "opencodex")]
     OpenAiCompatible,
 }
 
@@ -313,6 +323,7 @@ enum ProviderKind {
 struct ModelInput {
     id: String,
     context_window: Option<NonZeroU32>,
+    vision: Option<bool>,
     max_output_tokens: Option<NonZeroU32>,
     #[serde(default)]
     edit_format: EditFormat,
@@ -326,19 +337,18 @@ impl ConfigInput {
     ) -> Result<Config, ConfigError> {
         let path = sources.path(&["defaults", "model"]);
         let default_error = |message| field_error(path, "defaults.model".to_owned(), message);
-        let (provider_name, alias) =
-            split_model_reference(&self.defaults.model).map_err(default_error)?;
-        let mut default_model = None;
         let mut providers = BTreeMap::new();
         for (name, provider) in self.providers {
             let provider = provider.validate(sources.path(&["providers"]), &name)?;
-            if name == provider_name {
-                default_model = Some(provider.select_model(&name, alias).map_err(default_error)?);
-            }
             providers.insert(name, provider);
         }
-        let (default_model, edit_format) = default_model
-            .ok_or_else(|| default_error("the referenced provider is not configured"))?;
+        if providers.is_empty() {
+            return Err(field_error(
+                sources.path(&["providers"]),
+                "providers".into(),
+                "expected at least one provider",
+            ));
+        }
         let mut agent_profiles = BTreeMap::new();
         for (name, agent) in self.agents {
             let profile = agent.resolve(sources, &name, &providers)?;
@@ -349,9 +359,23 @@ impl ConfigInput {
             for alias in provider.models.keys() {
                 models.insert(
                     format!("{name}/{alias}"),
-                    provider.select_model(name, alias).map_err(default_error)?,
+                    provider.select_model(name, alias),
                 );
             }
+        }
+        if let Some(key) = &self.defaults.model {
+            let (name, id) = split_model_reference(key).map_err(default_error)?;
+            let provider = providers
+                .get(name)
+                .ok_or_else(|| default_error("the referenced provider is not configured"))?;
+            models.insert(key.clone(), provider.select_model(name, id));
+        }
+        for profile in agent_profiles.values() {
+            let m = profile.model();
+            models.insert(
+                format!("{}/{}", m.provider_name, m.alias),
+                (m.clone(), profile.edit_format()),
+            );
         }
         let base = self.prompts.resolve_base(sources, project)?;
         let files_path = sources.path(&["prompts", "files"]);
@@ -364,7 +388,7 @@ impl ConfigInput {
         let mut model_prompts = BTreeMap::new();
         for (key, profile) in self.model_profiles {
             let path = sources.path(&["model_profiles", &key, "instructions"]);
-            if !models.contains_key(&key) {
+            if !split_model_reference(&key).is_ok_and(|(name, _)| providers.contains_key(name)) {
                 return Err(field_error(
                     path,
                     format!("model_profiles.{key}"),
@@ -381,7 +405,7 @@ impl ConfigInput {
         }
         Ok(Config::new(
             models,
-            default_model,
+            self.defaults.model,
             prompt::Prompts {
                 base,
                 files,
@@ -389,7 +413,20 @@ impl ConfigInput {
                 agents_md: self.prompts.agents_md.unwrap_or(true),
             },
             self.defaults.edit_conflict_strategy,
-            edit_format,
+            providers
+                .into_iter()
+                .map(|(name, p)| {
+                    (
+                        name,
+                        crate::ProviderConfig {
+                            protocol: p.protocol,
+                            base_url: p.base_url,
+                            api_key: p.api_key,
+                            discovery: p.discovery,
+                        },
+                    )
+                })
+                .collect(),
             agent_profiles,
         ))
     }
@@ -420,9 +457,7 @@ impl AgentInput {
         let provider = providers
             .get(provider_name)
             .ok_or_else(|| model_error("the referenced provider is not configured"))?;
-        let (model, edit_format) = provider
-            .select_model(provider_name, alias)
-            .map_err(model_error)?;
+        let (model, edit_format) = provider.select_model(provider_name, alias);
         if self.instructions.trim().is_empty() {
             return Err(field_error(
                 sources.path(&["agents", name, "instructions"]),
@@ -435,6 +470,8 @@ impl AgentInput {
 }
 
 struct ValidatedProvider {
+    protocol: crate::Protocol,
+    discovery: bool,
     base_url: Url,
     api_key: ApiKeySource,
     models: BTreeMap<String, ModelInput>,
@@ -447,36 +484,85 @@ impl ProviderInput {
         if !valid_alias(name) {
             return Err(provider_error("", "invalid provider name"));
         }
-        let base_url = parse_base_url(&self.base_url).ok_or_else(|| {
+        let native = matches!(self.kind, ProviderKind::OpenAi);
+        let protocol = self.protocol.unwrap_or(if native {
+            crate::Protocol::Responses
+        } else {
+            crate::Protocol::ChatCompletions
+        });
+        let url = match (native, self.base_url.as_deref()) {
+            (true, None | Some("https://api.openai.com/v1")) => "https://api.openai.com/v1",
+            (false, Some(url)) => url,
+            _ => {
+                return Err(provider_error(
+                    ".base_url",
+                    "expected a provider API URL; openai uses its fixed API origin",
+                ));
+            }
+        };
+        let base_url = parse_base_url(url).ok_or_else(|| {
             provider_error(
                 ".base_url",
                 "expected an absolute HTTP(S) URL without credentials, query or fragment",
             )
         })?;
-        let api_key = match (self.api_key_env, self.api_key) {
-            (Some(name), None) if valid_env_name(&name) => ApiKeySource::Env(name),
-            (Some(_), None) => {
+        if self
+            .accounts
+            .iter()
+            .any(|(name, id)| !valid_alias(name) || !valid_alias(id))
+            || (self.auth.as_deref() != Some("stored")
+                && (self.account.is_some() || !self.accounts.is_empty()))
+        {
+            return Err(provider_error(".accounts", "invalid stored accounts"));
+        }
+        let api_key = if let Some(method) = self.auth {
+            if self.api_key_env.is_some() || self.api_key.is_some() {
                 return Err(provider_error(
-                    ".api_key_env",
-                    "expected an environment variable name using letters, digits and underscores, starting with a letter or underscore",
+                    ".auth",
+                    "conflicting authentication sources",
                 ));
             }
-            (None, Some(key))
-                if !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_graphic()) =>
-            {
-                ApiKeySource::Inline(key.into())
+            match method.as_str() {
+                "none" if !native => ApiKeySource::Anonymous,
+                "stored" => match self.account {
+                    Some(account) => ApiKeySource::Stored {
+                        id: self
+                            .accounts
+                            .get(&account)
+                            .ok_or_else(|| provider_error(".account", "unknown account"))?
+                            .clone(),
+                        account,
+                    },
+                    None => ApiKeySource::Disconnected,
+                },
+                _ => return Err(provider_error(".auth", "expected stored or none")),
             }
-            (None, Some(_)) => {
-                return Err(provider_error(
-                    ".api_key",
-                    "expected a non-empty API key with visible ASCII characters",
-                ));
-            }
-            _ => {
-                return Err(provider_error(
-                    "",
-                    "configure exactly one of api_key or api_key_env",
-                ));
+        } else {
+            match (self.api_key_env, self.api_key) {
+                (Some(name), None) if valid_env_name(&name) => ApiKeySource::Env(name),
+                (Some(_), None) => {
+                    return Err(provider_error(
+                        ".api_key_env",
+                        "expected an environment variable name using letters, digits and underscores, starting with a letter or underscore",
+                    ));
+                }
+                (None, Some(key))
+                    if !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_graphic()) =>
+                {
+                    ApiKeySource::Inline(key.into())
+                }
+                (None, Some(_)) => {
+                    return Err(provider_error(
+                        ".api_key",
+                        "expected a non-empty API key with visible ASCII characters",
+                    ));
+                }
+                _ => {
+                    return Err(provider_error(
+                        "",
+                        "configure exactly one of api_key or api_key_env",
+                    ));
+                }
             }
         };
         for (alias, model) in &self.models {
@@ -501,6 +587,9 @@ impl ProviderInput {
             }
         }
         Ok(ValidatedProvider {
+            protocol,
+            discovery: self.discovery.unwrap_or(true)
+                && !matches!(api_key, ApiKeySource::Disconnected),
             base_url,
             api_key,
             models: self.models,
@@ -509,25 +598,20 @@ impl ProviderInput {
 }
 
 impl ValidatedProvider {
-    fn select_model(
-        &self,
-        name: &str,
-        alias: &str,
-    ) -> Result<(ModelConfig, EditFormat), &'static str> {
-        let model = self
-            .models
-            .get(alias)
-            .ok_or("the referenced model alias is not configured")?;
+    fn select_model(&self, name: &str, alias: &str) -> (ModelConfig, EditFormat) {
+        let model = self.models.get(alias);
         let config = ModelConfig {
+            vision: model.and_then(|m| m.vision),
+            protocol: self.protocol,
             provider_name: name.to_owned(),
             alias: alias.to_owned(),
-            id: model.id.clone(),
-            context_window: model.context_window,
-            max_output_tokens: model.max_output_tokens,
+            id: model.map_or_else(|| alias.to_owned(), |m| m.id.clone()),
+            context_window: model.and_then(|m| m.context_window),
+            max_output_tokens: model.and_then(|m| m.max_output_tokens),
             base_url: self.base_url.clone(),
             api_key: self.api_key.clone(),
         };
-        Ok((config, model.edit_format))
+        (config, model.map(|m| m.edit_format).unwrap_or_default())
     }
 }
 
@@ -542,7 +626,7 @@ fn field_error(path: &Path, field: String, message: &'static str) -> ConfigError
 fn split_model_reference(reference: &str) -> Result<(&str, &str), &'static str> {
     reference
         .split_once('/')
-        .filter(|(provider, alias)| valid_alias(provider) && valid_alias(alias))
+        .filter(|(provider, id)| valid_alias(provider) && id.split('/').all(valid_name))
         .ok_or("expected a reference of the form provider/model")
 }
 

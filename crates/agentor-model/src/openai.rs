@@ -1,3 +1,4 @@
+mod responses;
 mod retry;
 mod stream;
 mod wire;
@@ -10,8 +11,12 @@ use crate::{CancellationToken, ModelError, ModelProvider, ModelRequest, ModelStr
 /// HTTP-адаптер Chat Completions. Для чтения потока нужен runtime Tokio.
 #[derive(Clone)]
 pub struct OpenAiCompatible {
+    vision: Option<bool>,
     client: Client,
     endpoint: Url,
+    base: Url,
+    account: Option<agentor_auth::Account>,
+    responses: Option<responses::State>,
     authorization: Option<HeaderValue>,
     succeeded: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -38,6 +43,7 @@ impl OpenAiCompatible {
         {
             return Err(OpenAiConfigError::InvalidBaseUrl);
         }
+        let base = endpoint.clone();
         endpoint
             .path_segments_mut()
             .map_err(|_| OpenAiConfigError::InvalidBaseUrl)?
@@ -53,11 +59,112 @@ impl OpenAiCompatible {
             .map_err(|_| OpenAiConfigError::Client)?;
 
         Ok(Self {
+            vision: None,
+            base,
+            account: None,
+            responses: None,
             client,
             endpoint,
             authorization,
             succeeded: Default::default(),
         })
+    }
+
+    pub fn with_vision(mut self, vision: Option<bool>) -> Self {
+        self.vision = vision;
+        self
+    }
+
+    pub fn with_account(
+        mut self,
+        account: agentor_auth::Account,
+    ) -> Result<Self, OpenAiConfigError> {
+        if account.resource() != self.base.as_str() {
+            return Err(OpenAiConfigError::InvalidBaseUrl);
+        }
+        self.account = Some(account);
+        Ok(self)
+    }
+
+    pub fn responses(mut self) -> Self {
+        self.endpoint = self.base.clone();
+        if let Ok(mut path) = self.endpoint.path_segments_mut() {
+            path.pop_if_empty().push("responses");
+        }
+        self.responses = Some(responses::State::default());
+        self
+    }
+
+    async fn authorized(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, ModelError> {
+        let send = |req: reqwest::RequestBuilder| async move {
+            req.send().await.map_err(|e| {
+                if e.is_builder() {
+                    ModelError::InvalidRequest
+                } else {
+                    ModelError::Network
+                }
+            })
+        };
+        if let Some(account) = &self.account {
+            let auth_error = |e| match e {
+                agentor_auth::AuthError::Network => ModelError::Network,
+                _ => ModelError::Authentication,
+            };
+            let token = account.token(None).await.map_err(auth_error)?;
+            let response = send(
+                request
+                    .try_clone()
+                    .ok_or(ModelError::InvalidRequest)?
+                    .bearer_auth(&token),
+            )
+            .await?;
+            if response.status() != StatusCode::UNAUTHORIZED {
+                return Ok(response);
+            }
+            let fresh = account.token(Some(&token)).await.map_err(auth_error)?;
+            let retry = send(request.bearer_auth(fresh)).await?;
+            if retry.status() == StatusCode::UNAUTHORIZED {
+                return Err(ModelError::Authentication);
+            }
+            return Ok(retry);
+        }
+        let request = if let Some(auth) = &self.authorization {
+            request.header(reqwest::header::AUTHORIZATION, auth)
+        } else {
+            request
+        };
+        send(request).await
+    }
+
+    /// A failed or malformed response must not replace a previously successful list.
+    pub async fn list_models(&self) -> Option<crate::ModelList> {
+        let mut url = self.base.clone();
+        url.path_segments_mut().ok()?.pop_if_empty().push("models");
+        let get = |url: Url| {
+            self.authorized(
+                self.client
+                    .get(url)
+                    .timeout(std::time::Duration::from_secs(10)),
+            )
+        };
+        let response = get(url.clone()).await.ok()?;
+        let opencodex = response.headers().contains_key("x-opencodex-served-by");
+        let data = crate::catalog::json(response).await?;
+        let mut models = crate::catalog::parse_list(&data)?;
+        if opencodex && data["data"].is_array() {
+            // opencodex selects the Codex catalog by the presence of client_version.
+            url.query_pairs_mut()
+                .append_pair("client_version", env!("CARGO_PKG_VERSION"));
+            let catalog = match get(url).await {
+                Ok(response) => crate::catalog::json(response).await,
+                Err(_) => None,
+            };
+            crate::catalog::apply_opencodex_windows(&mut models, &data, catalog.as_ref());
+        }
+        Some(models)
     }
 
     async fn send(&self, request: &ModelRequest) -> Result<reqwest::Response, ModelError> {
@@ -70,28 +177,31 @@ impl OpenAiCompatible {
             tools = request.tools.len(),
             max_output_tokens = request.generation.max_output_tokens
         );
-        let mut http_request = self
+        let http_request = self
             .client
             .post(self.endpoint.clone())
-            .header(reqwest::header::ACCEPT, "text/event-stream")
-            .json(&wire::Request::from(request));
-        if let Some(authorization) = &self.authorization {
-            http_request = http_request.header(reqwest::header::AUTHORIZATION, authorization);
-        }
-        let response = http_request.send().await.map_err(|error| {
-            tracing::warn!(
-                event = "model_http_failed",
-                builder = error.is_builder(),
-                timeout = error.is_timeout(),
-                connect = error.is_connect(),
-                elapsed_ms = started.elapsed().as_millis() as u64
-            );
-            if error.is_builder() {
-                ModelError::InvalidRequest
-            } else {
-                ModelError::Network
+            .header(reqwest::header::ACCEPT, "text/event-stream");
+        let http_request = match &self.responses {
+            Some(state)
+                if self
+                    .account
+                    .as_ref()
+                    .is_some_and(agentor_auth::Account::subscription) =>
+            {
+                // ChatGPT rejects large uncompressed prompts. Other gateways may not support zstd.
+                let json = serde_json::to_vec(&state.body(request))
+                    .map_err(|_| ModelError::InvalidRequest)?;
+                let payload =
+                    zstd::bulk::compress(&json, 1).map_err(|_| ModelError::InvalidRequest)?;
+                http_request
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .header(reqwest::header::CONTENT_ENCODING, "zstd")
+                    .body(payload)
             }
-        })?;
+            Some(state) => http_request.json(&state.body(request)),
+            None => http_request.json(&wire::Request::from(request)),
+        };
+        let response = self.authorized(http_request).await?;
         tracing::info!(
             event = "model_http_response",
             status = response.status().as_u16(),
@@ -113,6 +223,11 @@ fn bearer_header(api_key: &str) -> Result<HeaderValue, OpenAiConfigError> {
 
 impl ModelProvider for OpenAiCompatible {
     fn stream(&self, request: ModelRequest, cancellation: CancellationToken) -> ModelStream {
+        if self.vision == Some(false) && !request.images.is_empty() {
+            return Box::pin(futures_util::stream::once(async {
+                Err(ModelError::VisionUnsupported)
+            }));
+        }
         retry::stream(self.clone(), request, cancellation)
     }
 }

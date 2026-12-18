@@ -76,6 +76,7 @@ async fn inspect(provider: &FakeModel) -> (Vec<Value>, Outcome) {
         provider,
         &workspace,
         OneShot::Send {
+            images: vec![],
             prompt: "Inspect".into(),
             journal: None,
         },
@@ -248,6 +249,7 @@ async fn execute_with_journal(
         provider,
         workspace,
         OneShot::Send {
+            images: vec![],
             prompt: prompt.into(),
             journal: Some(journal),
         },
@@ -284,6 +286,7 @@ async fn progress_failure_preserves_only_the_prompt() {
         &provider,
         &fixture.workspace,
         OneShot::Send {
+            images: vec![],
             prompt: "Inspect".into(),
             journal: Some(&mut fixture.journal),
         },
@@ -633,6 +636,7 @@ async fn saves_the_pending_question_and_earlier_tool_result_before_reporting_nee
         &provider,
         &workspace,
         OneShot::Send {
+            images: vec![],
             prompt: "Inspect".into(),
             journal: Some(&mut journal),
         },
@@ -711,6 +715,7 @@ async fn question_save_failure_returns_a_session_failure_and_preserves_the_previ
         &provider,
         &workspace,
         OneShot::Send {
+            images: vec![],
             prompt: "Second".into(),
             journal: Some(&mut journal),
         },
@@ -1087,6 +1092,7 @@ async fn assert_no_project_context(workspace: &Workspace) {
         &provider,
         workspace,
         OneShot::Send {
+            images: vec![],
             prompt: "Inspect".into(),
             journal: None,
         },
@@ -1142,6 +1148,7 @@ async fn cancelled_run_preserves_only_admitted_prompts() {
             &provider,
             &fixture.workspace,
             OneShot::Send {
+                images: vec![],
                 prompt: "Second".into(),
                 journal: Some(&mut fixture.journal),
             },
@@ -1178,6 +1185,7 @@ async fn cancellation_on_tool_start_prevents_saving_the_question() {
         &provider,
         &fixture.workspace,
         OneShot::Send {
+            images: vec![],
             prompt: "Inspect".into(),
             journal: Some(&mut fixture.journal),
         },

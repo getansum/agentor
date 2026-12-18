@@ -125,7 +125,7 @@ async fn background_agents_use_independent_sessions_and_mailboxes() {
     let address = listener.local_addr().unwrap();
     fs::write(path.join("config.toml"), format!(
         "[defaults]\nmodel = 'fixture/default'\n[providers.fixture]\ntype = 'openai-compatible'\n\
-         base_url = 'http://{address}/v1'\napi_key = 'fixture'\n[providers.fixture.models.default]\nid = 'test'\n"
+         base_url = 'http://{address}/v1'\ndiscovery=false\napi_key = 'fixture'\n[providers.fixture.models.default]\nid = 'test'\n"
     )).unwrap();
     let (started, stall_ready) = tokio::sync::oneshot::channel();
     let (release, stalled) = std::sync::mpsc::channel();
@@ -340,7 +340,7 @@ async fn managed_turns_survive_views_and_cancel_from_another_session() {
     let address = listener.local_addr().unwrap();
     fs::write(path.join("config.toml"), format!(
         "[defaults]\nmodel = 'fixture/default'\n[providers.fixture]\ntype = 'openai-compatible'\n\
-         base_url = 'http://{address}/v1'\napi_key = 'fixture'\n[providers.fixture.models.default]\nid = 'test'\n"
+         base_url = 'http://{address}/v1'\ndiscovery=false\napi_key = 'fixture'\n[providers.fixture.models.default]\nid = 'test'\n"
     )).unwrap();
     let (started, ready) = tokio::sync::oneshot::channel();
     let (release, stalled) = std::sync::mpsc::channel();
@@ -452,7 +452,7 @@ async fn managed_named_memory_reopens_and_uses_only_the_exact_identity_scope() {
     let config_path = path.join("config.toml");
     fs::write(&config_path, format!(
         "[defaults]\nmodel = 'fixture/default'\n[providers.fixture]\ntype = 'openai-compatible'\n\
-         base_url = 'http://{address}/v1'\napi_key = 'fixture'\n[providers.fixture.models.default]\nid = 'test'\n\
+         base_url = 'http://{address}/v1'\ndiscovery=false\napi_key = 'fixture'\n[providers.fixture.models.default]\nid = 'test'\n\
          [providers.fixture.models.alternate]\nid = 'alternate'\n[agents.default]\nmodel = 'fixture/alternate'\ninstructions = 'Check changes.'\n"
     )).unwrap();
     let shared = path.join(".agentor/memory");
@@ -644,6 +644,8 @@ async fn managed_named_memory_reopens_and_uses_only_the_exact_identity_scope() {
             &agentor_tools::Workspace::new(path).unwrap(),
             read_only_policy(),
             agentor_tools::builtin::delegation::Start {
+                include_images: false,
+                images: vec![],
                 id: "Reviewer".into(),
                 prompt: "needle".into(),
                 profile: None,

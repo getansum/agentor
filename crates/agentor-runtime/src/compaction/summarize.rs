@@ -25,7 +25,7 @@ const INSTRUCTIONS: &str = include_str!("../../prompts/tasks/compaction.md").tri
 pub enum SummarizeError {
     #[error("compaction summary request cancelled")]
     Cancelled,
-    #[error("compaction history exceeds {MAX_HISTORY_BYTES} bytes")]
+    #[error("compaction history exceeds the summary request size limit")]
     HistoryTooLarge,
     #[error("could not encode compaction history")]
     EncodeHistory,
@@ -56,9 +56,53 @@ pub(super) async fn summarize(
     window: Option<NonZeroU32>,
     cancellation: CancellationToken,
 ) -> Result<String, SummarizeError> {
+    summarize_bounded(
+        provider,
+        model,
+        candidate,
+        window,
+        cancellation,
+        MAX_HISTORY_BYTES,
+    )
+    .await
+}
+
+/// A single completed turn cannot be divided without breaking tool exchanges.
+/// Let it use the source model's larger budget, still validating tokens before sending.
+pub(crate) async fn summarize_switch(
+    provider: &dyn ModelProvider,
+    model: &str,
+    candidate: &CompactionCandidate,
+    window: Option<NonZeroU32>,
+) -> Result<String, SummarizeError> {
+    let bytes = match window {
+        Some(n) if candidate.groups().len() == 1 => (n.get() as usize)
+            .saturating_mul(4)
+            .clamp(MAX_HISTORY_BYTES, 4 * 1024 * 1024),
+        _ => MAX_HISTORY_BYTES,
+    };
+    summarize_bounded(
+        provider,
+        model,
+        candidate,
+        window,
+        CancellationToken::new(),
+        bytes,
+    )
+    .await
+}
+
+async fn summarize_bounded(
+    provider: &dyn ModelProvider,
+    model: &str,
+    candidate: &CompactionCandidate,
+    window: Option<NonZeroU32>,
+    cancellation: CancellationToken,
+    bytes: usize,
+) -> Result<String, SummarizeError> {
     check_cancellation(&cancellation)?;
     for digest_only in [false, true] {
-        match encode_history(candidate, digest_only) {
+        match encode_history(candidate, digest_only, bytes) {
             Ok(history) => {
                 if let Some(request) = prepare(model, window, history) {
                     return generate(provider, request, &cancellation).await;
@@ -130,8 +174,9 @@ fn check_cancellation(cancellation: &CancellationToken) -> Result<(), SummarizeE
 fn encode_history(
     candidate: &CompactionCandidate,
     digest_only: bool,
+    limit: usize,
 ) -> Result<String, SummarizeError> {
-    let mut history = BoundedHistory(Vec::new());
+    let mut history = BoundedHistory(Vec::new(), limit);
     let turns = Turns(candidate);
     let input = match candidate.previous_summary() {
         Some(previous) => SummaryInput::Refresh {
@@ -178,9 +223,9 @@ impl Serialize for DigestTurn<'_> {
         let mut questions = &[][..];
         serializer.collect_seq(self.0.iter().filter_map(|message| {
             match message {
-                Message::User { content } | Message::Steering { content } => {
-                    Some(DigestRecord::User { user: content })
-                }
+                Message::User { content }
+                | Message::UserMedia { content, .. }
+                | Message::Steering { content } => Some(DigestRecord::User { user: content }),
                 Message::Assistant(a) => {
                     questions = &a.tool_calls;
                     let tools: Vec<_> = a
@@ -247,11 +292,11 @@ impl Serialize for Turns<'_> {
     }
 }
 
-struct BoundedHistory(Vec<u8>);
+struct BoundedHistory(Vec<u8>, usize);
 
 impl Write for BoundedHistory {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > MAX_HISTORY_BYTES - self.0.len() {
+        if bytes.len() > self.1 - self.0.len() {
             return Err(io::ErrorKind::FileTooLarge.into());
         }
         self.0.write(bytes)

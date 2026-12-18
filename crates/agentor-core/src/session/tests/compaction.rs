@@ -516,6 +516,7 @@ async fn resumed_summary_bounds_covered_history_without_losing_recent_correction
         Message::Assistant(tool_response(&[("read-before", "read"), ("ask", "question")]).message),
         Message::Tool(tool_result("read-before")),
         Message::Tool(ToolResult {
+            images: vec![],
             tool_call_id: "ask".into(),
             content: "Да.\n  Не запускай снова. ".into(),
         }),
