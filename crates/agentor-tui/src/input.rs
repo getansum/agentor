@@ -479,23 +479,29 @@ fn edit_line(
                 (KeyCode::Char('d' | 'в'), KeyModifiers::CONTROL) => {
                     editor.handle(InputRequest::DeleteNextChar);
                 }
-                (KeyCode::Up | KeyCode::Down, KeyModifiers::NONE)
-                    if editor.value().contains('\n') =>
-                {
-                    move_draft_line(editor, key.code == KeyCode::Down);
-                }
-                (KeyCode::Up, KeyModifiers::NONE) if history_index > 0 => {
-                    if history_index == history.len() {
-                        state.draft = editor.clone();
+                (KeyCode::Up | KeyCode::Down, KeyModifiers::NONE) => {
+                    let down = key.code == KeyCode::Down;
+                    let width = usize::from(terminal::size()?.0.saturating_sub(1));
+                    let draft = crate::screen::draft::Layout::new(
+                        prompt,
+                        editor.value(),
+                        editor.cursor(),
+                        width,
+                    );
+                    if let Some(cursor) = draft.adjacent(down) {
+                        editor.handle(InputRequest::SetCursor(cursor));
+                    } else if !down && history_index > 0 {
+                        if history_index == history.len() {
+                            state.draft = editor.clone();
+                        }
+                        history_index -= 1;
+                        *editor = Input::from(history[history_index].clone());
+                    } else if down && history_index < history.len() {
+                        history_index += 1;
+                        *editor = history
+                            .get(history_index)
+                            .map_or_else(|| state.draft.clone(), |line| Input::from(line.clone()));
                     }
-                    history_index -= 1;
-                    *editor = Input::from(history[history_index].clone());
-                }
-                (KeyCode::Down, KeyModifiers::NONE) if history_index < history.len() => {
-                    history_index += 1;
-                    *editor = history
-                        .get(history_index)
-                        .map_or_else(|| state.draft.clone(), |line| Input::from(line.clone()));
                 }
                 (KeyCode::Tab, KeyModifiers::NONE) if pasting => {
                     editor.handle(InputRequest::InsertChar('\t'));
@@ -547,34 +553,6 @@ fn insert_paste(editor: &mut Input, text: &str) {
     *editor = Input::from(value).with_cursor(cursor + text.chars().count());
 }
 
-fn move_draft_line(editor: &mut Input, down: bool) {
-    let value = editor.value();
-    let byte = value
-        .char_indices()
-        .nth(editor.cursor())
-        .map_or(value.len(), |(byte, _)| byte);
-    let start = value[..byte].rfind('\n').map_or(0, |position| position + 1);
-    let column = value[start..byte].chars().count();
-    let next = if down {
-        value[byte..].find('\n').map(|position| byte + position + 1)
-    } else {
-        start
-            .checked_sub(1)
-            .map(|end| value[..end].rfind('\n').map_or(0, |position| position + 1))
-    };
-    if let Some(next) = next {
-        let width = value[next..]
-            .split('\n')
-            .next()
-            .unwrap_or_default()
-            .chars()
-            .count();
-        editor.handle(InputRequest::SetCursor(
-            value[..next].chars().count() + column.min(width),
-        ));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -585,7 +563,7 @@ mod tests {
         insert_paste(&mut draft, "one\r\n\ttwo\rthree\x1b");
         assert_eq!(draft.value(), "яone\n\ttwo\nthree!");
         assert_eq!(draft.cursor(), 15);
-        move_draft_line(&mut draft, false);
-        assert_eq!(draft.cursor(), 9);
+        let layout = crate::screen::draft::Layout::new("> ", draft.value(), draft.cursor(), 80);
+        assert_eq!(layout.adjacent(false), Some(9));
     }
 }

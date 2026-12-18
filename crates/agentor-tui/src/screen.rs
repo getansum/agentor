@@ -15,6 +15,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::completion::Menu;
 use crate::markdown;
+pub(crate) mod draft;
 pub(crate) mod goal;
 mod suggestions;
 use goal::GoalLine;
@@ -549,13 +550,8 @@ impl Screen {
             .as_ref()
             .filter(|_| height > 1)
             .map(|(prompt, value, cursor)| {
-                editor_rows(
-                    prompt,
-                    value,
-                    *cursor,
-                    width,
-                    usize::from(height.saturating_sub(footer_height)).min(7),
-                )
+                draft::Layout::new(prompt, value, *cursor, width)
+                    .visible(usize::from(height.saturating_sub(footer_height + 1)).max(1))
             });
         let prompt_rows = draft.as_ref().map_or(0, |(rows, _, _)| rows.len() as u16);
         // Leave one transcript row on screen when a long preview fills the terminal.
@@ -929,88 +925,6 @@ fn wrap_tail(text: &str, width: usize, rows: usize) -> Vec<String> {
     lines.into()
 }
 
-fn editor_line(prompt: &str, value: &str, cursor: usize, width: usize) -> (String, u16) {
-    let prompt = fit(prompt, width / 2);
-    let value = value.replace(['\n', '\t'], " ");
-    let start = value
-        .char_indices()
-        .nth(cursor)
-        .map_or(value.len(), |(index, _)| index);
-    let before = &value[..start];
-    let available = width.saturating_sub(prompt.width() + 1);
-    let mut used = 0;
-    let mut offset = before.len();
-    for grapheme in before.graphemes(true).rev() {
-        used += grapheme.width();
-        if used > available {
-            break;
-        }
-        offset -= grapheme.len();
-    }
-    let column = (prompt.width() + before[offset..].width()) as u16;
-    (
-        format!(
-            "{prompt}{}",
-            fit(&value[offset..], width.saturating_sub(prompt.width()))
-        ),
-        column,
-    )
-}
-
-fn editor_rows(
-    prompt: &str,
-    value: &str,
-    cursor: usize,
-    width: usize,
-    limit: usize,
-) -> (Vec<String>, usize, u16) {
-    let byte = value
-        .char_indices()
-        .nth(cursor)
-        .map_or(value.len(), |(byte, _)| byte);
-    let before = &value[..byte];
-    let row = before.bytes().filter(|byte| *byte == b'\n').count();
-    let column = before
-        .rsplit('\n')
-        .next()
-        .unwrap_or_default()
-        .chars()
-        .count();
-    let total = value.bytes().filter(|byte| *byte == b'\n').count() + 1;
-    let visible = if total <= limit {
-        limit
-    } else {
-        limit.saturating_sub(1).max(1)
-    };
-    let start = (row + 1).saturating_sub(visible);
-    let mut cursor_column = 0;
-    let mut rows = value
-        .split('\n')
-        .enumerate()
-        .skip(start)
-        .take(visible)
-        .map(|(index, line)| {
-            let (line, position) = editor_line(
-                if index == 0 { prompt } else { "  " },
-                line,
-                if index == row { column } else { 0 },
-                width,
-            );
-            if index == row {
-                cursor_column = position;
-            }
-            line
-        })
-        .collect::<Vec<_>>();
-    if total > visible && limit > 1 {
-        rows.push(fit(
-            &format!("  Draft · line {}/{total} · ↑/↓ to review", row + 1),
-            width,
-        ));
-    }
-    (rows, row - start, cursor_column)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1151,11 +1065,5 @@ mod tests {
         assert!(screen.spinner().is_none());
         screen.state = TerminalState::Ready;
         assert!(screen.spinner().is_none());
-    }
-
-    #[test]
-    fn draft_keeps_cursor_at_the_same_grapheme_after_reflow() {
-        assert_eq!(editor_line("> ", "12漢字3", 4, 7), ("> 漢字3".into(), 6));
-        assert_eq!(editor_line("> ", "12漢字3", 4, 12), ("> 12漢字3".into(), 8));
     }
 }
