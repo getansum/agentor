@@ -233,6 +233,24 @@ impl Journal {
             .then_some(replacement))
     }
 
+    /// Display metadata is best effort: a failed suggestion must not undo a committed goal.
+    pub(crate) fn suggest_title(&self, title: &str) {
+        let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut chars = title.chars().filter(|c| {
+            !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        });
+        let mut short: String = chars.by_ref().take(72).collect();
+        if chars.next().is_some() {
+            short.pop();
+            short.push('…');
+        }
+        if !short.trim().is_empty()
+            && let Err(error) = self.store.suggest_title(&self.id, short.trim())
+        {
+            tracing::warn!(event = "session_title_failed", %error);
+        }
+    }
+
     pub(crate) fn bind_team(
         &self,
         team: &crate::team::LocalTeam,

@@ -177,11 +177,9 @@ pub(super) fn parse(args: &[OsString]) -> io::Result<Command> {
                 .command(LaunchSession::Default, false, journal)
         }
         Some(Action::Sessions { json }) => Ok(Command::ProjectSessions { json }),
-        Some(Action::New { name, options }) => options.command(
-            LaunchSession::New(name.unwrap_or_else(|| "Untitled".to_owned())),
-            false,
-            None,
-        ),
+        Some(Action::New { name, options }) => {
+            options.command(LaunchSession::New(name.unwrap_or_default()), false, None)
+        }
         Some(Action::Resume { id, last, options }) => options.command(
             id.map_or(LaunchSession::Last, LaunchSession::Resume),
             !last && id.is_none(),
@@ -190,7 +188,7 @@ pub(super) fn parse(args: &[OsString]) -> io::Result<Command> {
         Some(Action::Fork { id, name, options }) => options.command(
             LaunchSession::Fork {
                 number: id,
-                title: name.unwrap_or_else(|| "Untitled".to_owned()),
+                title: name.unwrap_or_default(),
             },
             false,
             None,

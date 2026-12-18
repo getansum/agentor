@@ -130,10 +130,7 @@ pub(super) async fn handle(
         ("new" | "fork" | "switch" | "model" | "profile", _) => {
             let selected = (value != "default").then_some(value);
             let view = match action {
-                "new" | "fork" => manager.create(
-                    if value.is_empty() { "Untitled" } else { value },
-                    action == "fork",
-                )?,
+                "new" | "fork" => manager.create(value, action == "fork")?,
                 "model" | "profile" => {
                     renderer.render(TerminalEvent::Divider(
                         "Checking context and adapting history… Ctrl+C to cancel.",

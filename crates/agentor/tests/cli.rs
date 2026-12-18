@@ -454,7 +454,7 @@ fn cli_pauses_unchanged_goal_without_starting_another_request() -> io::Result<()
         &fixture_tool_call(
             "session_goal",
             "goal-start",
-            json!({"action":"start","outcome":"Verify result.txt"}),
+            json!({"action":"start","outcome":"Verify result.txt","title":"Проверка result.txt"}),
         ),
     )?;
     // One new page followed by the existing stall streak. Call IDs are
@@ -469,6 +469,13 @@ fn cli_pauses_unchanged_goal_without_starting_another_request() -> io::Result<()
                 json!({"path":"result.txt"}),
             ),
         )?;
+        if index == 0 {
+            let mut list = session_fixture_command(root);
+            set_fixture_home(&mut list, &home);
+            let output = list.args(["sessions", "--json"]).output()?;
+            let rows: Vec<Value> = serde_json::from_slice(&output.stdout)?;
+            assert_eq!(rows[0]["name"], "Проверка result.txt");
+        }
     }
     let output = wait_without_model_request(&listener, child)?;
     let text = format!(

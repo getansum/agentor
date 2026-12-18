@@ -45,11 +45,15 @@ impl Choices {
         Ok(serde_json::to_string(&saved)?)
     }
     fn restore(config: &Config, entry: &SessionEntry, key: Option<&ModeKey>) -> Result<Self> {
-        let mut choices: Self = serde_json::from_str(&entry.settings)?;
+        Self::decode(config, &entry.settings, entry.id.as_str(), key)
+    }
+
+    fn decode(config: &Config, settings: &str, id: &str, key: Option<&ModeKey>) -> Result<Self> {
+        let mut choices: Self = serde_json::from_str(settings)?;
         if let Some(key) = key
             && choices.mode != PermissionMode::ReadOnly
         {
-            let expected = key.tag(entry.id.as_str(), &format!("{:?}", choices.mode), false)?;
+            let expected = key.tag(id, &format!("{:?}", choices.mode), false)?;
             if expected.is_none() || choices.mode_tag != expected {
                 choices.mode = PermissionMode::ReadOnly;
             }
@@ -83,6 +87,38 @@ struct Catalog {
     store: SessionStore,
     database: PathBuf,
     key: String,
+}
+
+impl Catalog {
+    fn new_choices(&self, config: &Config, mut fallback: Choices) -> Result<Choices> {
+        let (model, mode) = self.store.session_preferences(&self.key)?;
+        if let Some(model) = model {
+            fallback.model = config.model(&model).map(|_| model);
+        }
+        if let Some(settings) = mode {
+            // Empty IDs aren't valid session IDs: session tags cannot authorize defaults.
+            fallback.mode = Choices::decode(config, &settings, "", self.mode_key.as_ref())
+                .map_or(PermissionMode::ReadOnly, |choices| choices.mode);
+        }
+        Ok(fallback)
+    }
+
+    fn remember(&self, model: Option<&str>, mode: Option<PermissionMode>) -> Result<()> {
+        let settings = mode
+            .map(|mode| {
+                Choices {
+                    mode,
+                    mode_tag: None,
+                    model: None,
+                    profile: None,
+                }
+                .encode(self.mode_key.as_ref(), "")
+            })
+            .transpose()?;
+        Ok(self
+            .store
+            .remember_preferences(&self.key, model, settings.as_deref())?)
+    }
 }
 
 /// Controls the foreground session. Prepare a replacement before changing focus,
@@ -278,6 +314,10 @@ impl InteractiveSessions {
                 model: None,
             },
         };
+        if entry.is_none() {
+            choices = catalog.new_choices(&config, choices)?;
+        }
+        let mut picked = false;
         if let Some(mode) = mode {
             choices.mode = mode;
         }
@@ -307,9 +347,12 @@ impl InteractiveSessions {
                     return Err(format!("No available models. Check GET /models or configure an alias. Failed providers: {failed}").into());
                 }
                 (_, [only]) => only.clone(),
-                _ => pick(&keys)?
-                    .and_then(|i| keys.get(i).cloned())
-                    .ok_or_else(|| crate::SetupError::ModelRequired(keys.join(", ")))?,
+                _ => {
+                    picked = true;
+                    pick(&keys)?
+                        .and_then(|i| keys.get(i).cloned())
+                        .ok_or_else(|| crate::SetupError::ModelRequired(keys.join(", ")))?
+                }
             });
         }
         let created = title.is_some();
@@ -352,7 +395,20 @@ impl InteractiveSessions {
                 return Err(error);
             }
         };
+        sessions.save_preferences(picked, mode);
         Ok((sessions, view))
+    }
+
+    // The foreground change has already committed. Never discard a live replacement
+    // if saving a default for future sessions fails.
+    fn save_preferences(&self, picked: bool, mode: Option<PermissionMode>) {
+        if (picked || mode.is_some())
+            && let Err(error) = self
+                .catalog
+                .remember(if picked { self.model() } else { None }, mode)
+        {
+            tracing::warn!(event = "session_preferences_not_saved", %error);
+        }
     }
 
     fn activate(
@@ -619,11 +675,14 @@ impl InteractiveSessions {
 
     /// Stage and validate the conversation before committing. Dropping cancels the switch.
     pub async fn change_model(&mut self, model: Option<&str>) -> Result<ConfiguredSession> {
-        self.reconfigure(Choices {
-            model: model.map(str::to_owned),
-            ..self.choices.clone()
-        })
-        .await
+        let view = self
+            .reconfigure(Choices {
+                model: model.map(str::to_owned),
+                ..self.choices.clone()
+            })
+            .await?;
+        self.save_preferences(true, None);
+        Ok(view)
     }
     pub async fn change_profile(&mut self, profile: Option<&str>) -> Result<ConfiguredSession> {
         self.reconfigure(Choices {
@@ -710,6 +769,7 @@ impl InteractiveSessions {
             self.remember_mode(mode)
                 .map_err(|error| crate::RuntimeError::Persistence(error.to_string()))
         })?;
+        self.save_preferences(false, Some(mode));
         Ok(())
     }
 
@@ -777,13 +837,19 @@ impl InteractiveSessions {
         self.activate(e, choices, true)
     }
     pub fn create(&mut self, title: &str, fork: bool) -> Result<ConfiguredSession> {
+        let choices = if fork {
+            self.choices.clone()
+        } else {
+            self.catalog
+                .new_choices(&self.config, self.choices.clone())?
+        };
         let source = fork.then_some(&self.current.id);
         let c = &mut self.catalog;
         let e =
             c.store
                 .create_session_checked(&c.key, title, source, crate::journal::validate_fork)?;
         let number = e.number;
-        let result = self.activate(e, self.choices.clone(), true);
+        let result = self.activate(e, choices, true);
         if result.is_err() {
             self.delete(number)?;
         }
@@ -793,7 +859,7 @@ impl InteractiveSessions {
         let mut e = self.current.clone();
         e.title = title.into();
         let c = &mut self.catalog;
-        c.store.update_session(&c.key, &mut e, false)?;
+        c.store.rename_session(&c.key, &mut e)?;
         self.current = e;
         Ok(())
     }

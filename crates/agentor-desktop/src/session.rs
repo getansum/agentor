@@ -310,6 +310,10 @@ impl Project {
                         self.activity.entry(number).or_default().record(event);
                     }else if let Notice::Finished(number, error) = notice {
                         self.turns.remove(&number);
+                        // The model may have renamed a foreground or background session.
+                        if let Err(error) = self.refresh() {
+                            self.errors.insert(number, error.to_string());
+                        }
                         if let Some(error) = error {
                             self.errors.insert(number, error);
                         }

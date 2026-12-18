@@ -31,6 +31,49 @@ pub struct SessionStore {
 }
 
 impl SessionStore {
+    fn ensure_preferences(&self) -> Result<(), StorageError> {
+        self.connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS session_preferences (
+                workspace TEXT PRIMARY KEY NOT NULL, model TEXT, mode TEXT
+            ) STRICT;",
+        )?;
+        Ok(())
+    }
+
+    /// Workspace defaults are independent of conversation focus and deletion.
+    pub fn session_preferences(
+        &self,
+        workspace: &str,
+    ) -> Result<(Option<String>, Option<String>), StorageError> {
+        self.ensure_preferences()?;
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT model, mode FROM session_preferences WHERE workspace=?",
+                [workspace],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    /// Update only explicit choices, preserving other fields set by another client.
+    pub fn remember_preferences(
+        &self,
+        workspace: &str,
+        model: Option<&str>,
+        mode: Option<&str>,
+    ) -> Result<(), StorageError> {
+        self.ensure_preferences()?;
+        self.connection.execute(
+            "INSERT INTO session_preferences(workspace,model,mode) VALUES (?,?,?)
+             ON CONFLICT(workspace) DO UPDATE SET
+                model=coalesce(excluded.model,model), mode=coalesce(excluded.mode,mode)",
+            params![workspace, model, mode],
+        )?;
+        Ok(())
+    }
+
     /// Look up the project catalog without modifying its database.
     pub fn catalog_existing(
         path: &Path,

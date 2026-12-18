@@ -12,9 +12,34 @@ pub struct SessionEntry {
     pub active: bool,
     pub last_active: Option<i64>,
     revision: i64,
+    original_title: String,
 }
 
 impl SessionStore {
+    // Only legacy placeholder names are safe to adopt. Never repopulate this
+    // table on reopen: even renaming to the same placeholder pins the name.
+    fn init_titles(tx: &rusqlite::Transaction<'_>) -> Result<(), StorageError> {
+        if !tx.table_exists(None, "automatic_titles")? {
+            tx.execute_batch(
+                "CREATE TABLE automatic_titles (number INTEGER PRIMARY KEY) STRICT;
+                INSERT INTO automatic_titles SELECT number FROM session_catalog
+                    WHERE title IN ('Default','Untitled');
+                CREATE TRIGGER delete_automatic_title AFTER DELETE ON session_catalog
+                BEGIN DELETE FROM automatic_titles WHERE number=OLD.number; END;",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// A suggestion changes only display metadata, never settings or focus.
+    pub fn suggest_title(&self, id: &SessionId, title: &str) -> Result<bool, StorageError> {
+        Ok(self.connection.execute(
+            "UPDATE session_catalog SET title=?2 WHERE id=?1 AND title<>?2
+            AND number IN (SELECT number FROM automatic_titles)",
+            params![id.as_str(), title],
+        )? == 1)
+    }
+
     /// Optional extension for editable input. Older catalogs acquire it on
     /// first use. Queue writes must not change the conversation revision.
     pub fn pending_input(&self, id: &SessionId) -> Result<Option<Vec<u8>>, StorageError> {
@@ -66,6 +91,7 @@ pub(super) fn read_catalog(
             number: row.get(0)?,
             id: SessionId::new(row.get::<_, String>(1)?)?,
             title: row.get(2)?,
+            original_title: row.get(2)?,
             settings: row.get(3)?,
             active: row.get(4)?,
             revision: row.get(5)?,
@@ -85,18 +111,25 @@ impl SessionStore {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::init_titles(&tx)?;
         if let Some(id) = explicit {
             tx.execute(
                 "INSERT OR IGNORE INTO session_catalog(workspace,id,title) VALUES (?1,?2,?2)",
                 params![workspace, id.as_str()],
             )?;
         } else {
-            tx.execute(
+            let inserted = tx.execute(
                 "INSERT INTO session_catalog(workspace,id,title,active,last_active)
                  SELECT ?1, lower(hex(randomblob(16))), 'Default', 1, unixepoch()
                 WHERE NOT EXISTS(SELECT 1 FROM session_catalog WHERE workspace=?1 AND active=1)",
                 [workspace],
             )?;
+            if inserted == 1 {
+                tx.execute(
+                    "INSERT INTO automatic_titles VALUES (?)",
+                    [tx.last_insert_rowid()],
+                )?;
+            }
         }
         tx.commit()?;
         self.catalog(workspace)?
@@ -126,12 +159,16 @@ impl SessionStore {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::init_titles(&tx)?;
         let number: i64 = tx.query_row(
             "INSERT INTO session_catalog(workspace,id,title)
              VALUES (?,lower(hex(randomblob(16))),?) RETURNING number",
-            params![workspace, title],
+            params![workspace, if title.is_empty() { "Untitled" } else { title }],
             |row| row.get(0),
         )?;
+        if title.is_empty() {
+            tx.execute("INSERT INTO automatic_titles VALUES (?)", [number])?;
+        }
         if let Some(source) = fork {
             let valid: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM session_catalog WHERE workspace=? AND id=?)",
@@ -177,7 +214,22 @@ impl SessionStore {
         entry: &mut SessionEntry,
         select: bool,
     ) -> Result<(), StorageError> {
-        self.update_entry(workspace, entry, select, None)
+        self.update_entry(
+            workspace,
+            entry,
+            select,
+            None,
+            entry.title != entry.original_title,
+        )
+    }
+
+    /// Explicit rename pins even an unchanged name.
+    pub fn rename_session(
+        &mut self,
+        workspace: &str,
+        entry: &mut SessionEntry,
+    ) -> Result<(), StorageError> {
+        self.update_entry(workspace, entry, false, None, true)
     }
 
     /// Commit model selection and optional adapted history against the same snapshot.
@@ -189,7 +241,13 @@ impl SessionStore {
         expected: Option<&SessionPayload>,
         replacement: Option<&SessionPayload>,
     ) -> Result<(), StorageError> {
-        self.update_entry(workspace, entry, false, Some((expected, replacement)))
+        self.update_entry(
+            workspace,
+            entry,
+            false,
+            Some((expected, replacement)),
+            false,
+        )
     }
 
     fn update_entry(
@@ -198,6 +256,7 @@ impl SessionStore {
         entry: &mut SessionEntry,
         select: bool,
         snapshot: Option<(Option<&SessionPayload>, Option<&SessionPayload>)>,
+        rename: bool,
     ) -> Result<(), StorageError> {
         let tx = self
             .connection
@@ -214,31 +273,43 @@ impl SessionStore {
                 return Err(StorageError::SessionUnavailable);
             }
         }
+        if select || rename {
+            Self::init_titles(&tx)?;
+        }
         if select {
             tx.execute(
                 "UPDATE session_catalog SET active=0 WHERE workspace=? AND active=1",
                 [workspace],
             )?;
         }
-        let changed = tx.execute(
-            "UPDATE session_catalog SET title=?1, settings=?2,
+        if rename {
+            tx.execute(
+                "DELETE FROM automatic_titles WHERE number=?",
+                [entry.number],
+            )?;
+        }
+        let title: String = tx
+            .query_row(
+                "UPDATE session_catalog SET title=coalesce(?1,title), settings=?2,
              active=CASE WHEN ?3 THEN 1 ELSE active END, revision=revision+1,
              last_active=CASE WHEN ?3 THEN unixepoch() ELSE last_active END
-             WHERE workspace=?4 AND number=?5 AND id=?6 AND revision=?7",
-            params![
-                entry.title,
-                entry.settings,
-                select,
-                workspace,
-                entry.number,
-                entry.id.as_str(),
-                entry.revision
-            ],
-        )?;
-        if changed != 1 {
-            return Err(StorageError::SessionUnavailable);
-        }
+             WHERE workspace=?4 AND number=?5 AND id=?6 AND revision=?7 RETURNING title",
+                params![
+                    rename.then_some(&entry.title),
+                    entry.settings,
+                    select,
+                    workspace,
+                    entry.number,
+                    entry.id.as_str(),
+                    entry.revision
+                ],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(StorageError::SessionUnavailable)?;
         tx.commit()?;
+        entry.original_title.clone_from(&title);
+        entry.title = title;
         entry.revision += 1;
         entry.active |= select;
         Ok(())

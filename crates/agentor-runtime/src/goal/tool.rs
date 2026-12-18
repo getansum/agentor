@@ -33,7 +33,7 @@ pub(crate) fn definition(source_reports: bool) -> ToolDefinition {
     let mut tool = ToolDefinition {
         name: NAME.into(),
         description: Some(format!(
-            "get/checks: no required arguments; start: outcome. Other actions need id + revision. revise: outcome + constraints (plan only); progress: criterion_id + status, explain verified/failed/blocked in evidence; verify: passed + evidence, on success include coverage; blocked: evidence; continue/complete: no extras. Verify before complete. {evidence} Only the operator cancels."
+            "get/checks: no required arguments; start: outcome and a short session title; refine title during progress if needed. Other actions need id + revision. revise: outcome + constraints (plan only); progress: criterion_id + status, explain verified/failed/blocked in evidence; verify: passed + evidence, on success include coverage; blocked: evidence; continue/complete: no extras. Verify before complete. {evidence} Only the operator cancels."
         )),
         parameters: Map::from_iter([
             ("type".into(), json!("object")),
@@ -43,6 +43,7 @@ pub(crate) fn definition(source_reports: bool) -> ToolDefinition {
                 "properties".into(),
                 json!({
                     "action": {"enum": ["get", "checks", "start", "revise", "progress", "verify", "complete", "continue", "blocked"]},
+                    "title": {"type":"string","maxLength":72,"description":"Concise session topic in the user's language, no secrets. Manual names take priority."},
                     "criterion_id": {"type":"integer", "minimum":1,"description":"One-based original constraint index."},
                     "status": {"enum":["pending","in_progress","verified","failed","blocked"]},
                     "id": {"type": "integer", "minimum": 1},
@@ -159,7 +160,10 @@ pub(crate) fn invoke(
         }
         (data, None)
     };
-    let request = match serde_json::from_value::<Request>(Value::Object(call.arguments.clone())) {
+    // Optional display metadata is not part of the goal or its revision.
+    let mut arguments = call.arguments.clone();
+    arguments.remove("title");
+    let request = match serde_json::from_value::<Request>(Value::Object(arguments)) {
         Ok(request) => request,
         Err(error) => {
             return failure(

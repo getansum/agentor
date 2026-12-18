@@ -369,6 +369,21 @@ where
             )
         };
         if let Some(goal) = changed {
+            if let Some(checkpoints) = &self.checkpoints
+                && let JournalAccess::Owned(journal, _) = &checkpoints.storage
+            {
+                let title = call
+                    .arguments
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty());
+                if let Some(title) = title.or_else(|| {
+                    (call.arguments.get("action").and_then(Value::as_str) == Some("start"))
+                        .then_some(goal.spec.outcome.as_str())
+                }) {
+                    journal.suggest_title(title);
+                }
+            }
             self.dispatcher.update_action_goal(&goal);
             if let Some(observe) = self.goal_observer {
                 observe(goal);
