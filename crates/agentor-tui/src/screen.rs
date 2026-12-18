@@ -912,6 +912,28 @@ fn key_hint(line: &str, width: usize) -> String {
         .collect()
 }
 
+pub(crate) fn divider(label: &str, width: usize) -> String {
+    if width < 5 {
+        return "─".repeat(width);
+    }
+    let label = fit(label, width - 4);
+    let bars = width - label.width() - 2;
+    format!(
+        "{} {label} {}",
+        "─".repeat(bars / 2),
+        "─".repeat(bars - bars / 2)
+    )
+}
+
+#[test]
+fn divider_fills_one_row_even_in_narrow_terminals() {
+    for width in 0..100 {
+        let line = divider("Сжатие\n漢字…", width);
+        assert_eq!(line.width(), width);
+        assert!(!line.contains('\n'));
+    }
+}
+
 fn fit(text: &str, width: usize) -> String {
     let text = clean(text);
     if text.width() <= width {

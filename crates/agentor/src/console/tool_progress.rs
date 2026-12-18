@@ -20,6 +20,7 @@ pub(super) enum Update {
     McpProgress(String),
     Steering(String),
     TextDelta(String),
+    Compacting,
     ModelStepEnded,
     ToolStarted {
         id: String,
@@ -44,6 +45,7 @@ impl From<Progress<'_>> for Update {
             Progress::McpProgress(detail) => Self::McpProgress(detail.to_owned()),
             Progress::Steering(text) => Self::Steering(text.to_owned()),
             Progress::TextDelta(text) => Self::TextDelta(text.to_owned()),
+            Progress::Compacting => Self::Compacting,
             Progress::ModelStepEnded => Self::ModelStepEnded,
             Progress::ToolStarted {
                 id,
@@ -158,6 +160,9 @@ impl ToolProgress {
             (Update::TextDelta(text), Some(status)) => {
                 status.activity(TerminalState::Responding, None)?;
                 status.markdown_delta(&text)
+            }
+            (Update::Compacting, _) => {
+                renderer.render(TerminalEvent::Divider("Compacting history…"))
             }
             (Update::ModelStepEnded, Some(status)) => {
                 status.finish_markdown()?;

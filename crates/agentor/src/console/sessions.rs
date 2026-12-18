@@ -135,7 +135,7 @@ pub(super) async fn handle(
                     action == "fork",
                 )?,
                 "model" | "profile" => {
-                    renderer.render(TerminalEvent::Result(
+                    renderer.render(TerminalEvent::Divider(
                         "Checking context and adapting history… Ctrl+C to cancel.",
                     ))?;
                     super::wait_or_interrupt(async {

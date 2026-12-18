@@ -9,6 +9,7 @@ use tracing::Instrument;
 use crate::{Session, SessionError, SessionProgress};
 
 pub(crate) enum ModelStepEvent<'a> {
+    Compacting,
     Text(&'a str),
     Context(&'a crate::ContextReport),
 }
@@ -16,6 +17,7 @@ pub(crate) enum ModelStepEvent<'a> {
 /// Observations from a running turn, independent of the client's output format.
 pub enum TurnEvent<'a> {
     TextDelta(&'a str),
+    Compacting,
     ModelStepEnded,
     ToolStarted(&'a ToolCall),
     ToolFinished { call: &'a ToolCall, ok: bool },
@@ -102,6 +104,7 @@ pub enum TurnOutcome {
 #[derive(Default)]
 pub struct Turn {
     requests: usize,
+    prefix: agentor_model::PrefixTracker,
 }
 
 impl Turn {
@@ -198,8 +201,9 @@ impl Turn {
                     span.in_scope(|| tracing::info!(event = "model_step_interrupted"));
                     return Err(ModelError::Cancelled.into());
                 }
-                progress = session.step_observed(provider, cancellation.clone(), |event| {
+                progress = session.step_observed(provider, cancellation.clone(), &mut self.prefix, |event| {
                     match event {
+                        ModelStepEvent::Compacting => host.event(TurnEvent::Compacting),
                         ModelStepEvent::Text(text) => host.event(TurnEvent::TextDelta(text)),
                         ModelStepEvent::Context(report) => { host.context_report(*report); Ok(()) }
                     }

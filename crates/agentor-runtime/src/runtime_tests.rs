@@ -654,7 +654,7 @@ async fn completion_gate_rejects_stale_checks_after_workspace_and_artifact_chang
                 .unwrap()
                 .wait()
                 .await,
-            Err(RuntimeError::Session(SessionError::IncompleteAssignment(_)))
+            Err(ref error) if error.is_assignment_paused()
         ));
         assert_eq!(*provider.step.lock().unwrap(), 14);
         let goal = session.goal().unwrap().unwrap();

@@ -155,14 +155,6 @@ pub(crate) fn project_check(
     inputs.dedup();
     let input_version = inputs_version(&root, &inputs)?;
     validate_contract_version(&root, &contract_version)?;
-    let mut digest = blake3::Hasher::new();
-    hash_field(
-        &mut digest,
-        command.program().as_os_str().as_encoded_bytes(),
-    );
-    for arg in command.args() {
-        hash_field(&mut digest, arg.as_encoded_bytes());
-    }
     Ok(ProjectCheck {
         name: name.into(),
         criteria: profile.criteria.clone(),
@@ -170,7 +162,7 @@ pub(crate) fn project_check(
         worker: worker.map(str::to_owned),
         inputs,
         input_version,
-        command_version: digest.finalize().to_hex().to_string(),
+        command_version: command.command_version(),
         contract_version: Some(contract_version),
     })
 }

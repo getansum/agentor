@@ -38,6 +38,7 @@ impl Question<'_> {
 pub enum TerminalEvent<'a> {
     TextDelta(&'a str),
     Result(&'a str),
+    Divider(&'a str),
     Question(Question<'a>),
     Error(&'a str),
 }
@@ -68,6 +69,16 @@ impl<W: Write> TerminalRenderer<W> {
                 if !text.is_empty() {
                     self.at_line_start = text.ends_with('\n');
                 }
+            }
+            TerminalEvent::Divider(label) => {
+                let columns = crossterm::terminal::size().map_or(80, |(width, _)| width);
+                let width = if columns == 0 {
+                    80
+                } else {
+                    usize::from(columns)
+                };
+                self.start_line(&screen::divider(label, width))?;
+                self.end_line()?;
             }
             TerminalEvent::Result(summary) => {
                 self.start_line("  ")?;

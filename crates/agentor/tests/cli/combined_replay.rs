@@ -199,6 +199,11 @@ fn setup(root: &Path) -> Result<(TcpListener, Value)> {
     } else {
         "cmp body.txt spec.txt"
     };
+    let check = approve_check(root, script, &["body.txt", "spec.txt"])?;
+    Ok((listener, check))
+}
+
+pub(super) fn approve_check(root: &Path, script: &str, inputs: &[&str]) -> Result<Value> {
     let status = session_fixture_command(root)
         .args([
             "workspace",
@@ -212,9 +217,7 @@ fn setup(root: &Path) -> Result<(TcpListener, Value)> {
     assert!(status.status.success(), "{status:?}");
     let contract = root.join(".agentor/checks.json");
     fs::create_dir_all(root.join(".agentor"))?;
-    let document =
-        json!({"body":{"script":script,"criteria":[0],"inputs":["body.txt","spec.txt"]}})
-            .to_string();
+    let document = json!({"body":{"script":script,"criteria":[0],"inputs":inputs}}).to_string();
     fs::write(&contract, &document)?;
     let output = session_fixture_command(root)
         .args(["checks", "inspect"])
@@ -228,7 +231,7 @@ fn setup(root: &Path) -> Result<(TcpListener, Value)> {
         .args(["checks", "approve", "--confirm", digest])
         .output()?;
     assert!(output.status.success(), "{output:?}");
-    Ok((listener, json!({"script":script,"check":"body"})))
+    Ok(json!({"script":script,"check":"body"}))
 }
 
 async fn seed(terminal: &Terminal, listener: &TcpListener, counts: &mut Counts) -> Result<()> {

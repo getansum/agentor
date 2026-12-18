@@ -88,10 +88,9 @@ async fn wait_displays_completion_and_leaves_summary_available_for_install() {
         assert!(wait.await.unwrap());
     }
 
-    assert_eq!(
-        output,
-        format!("  Compaction {id} · Summary ready\n").as_bytes()
-    );
+    let line = String::from_utf8(output).unwrap();
+    assert!(line.starts_with('─') && line.ends_with("─\n"));
+    assert!(line.contains(&format!("Compaction {id} · Summary ready")));
     let mut restored = Session::new("fixture".into(), String::new(), vec![]);
     assert!(journal.restore(&mut restored).unwrap().is_none());
     assert!(restored.compaction_snapshot().is_none());
@@ -114,11 +113,9 @@ async fn wait_displays_failure_for_a_finished_task() {
         .unwrap();
 
     assert!(handling);
-    assert_eq!(
-        output,
-        format!("  Compaction #{id} · Failed\nError: compaction summary response is blank\n")
-            .as_bytes()
-    );
+    let output = String::from_utf8(output).unwrap();
+    assert!(output.contains(&format!("Compaction #{id} · Failed")));
+    assert!(output.ends_with("─\nError: compaction summary response is blank\n"));
     let mut restored = Session::new("fixture".into(), String::new(), vec![]);
     assert!(journal.restore(&mut restored).unwrap().is_none());
     assert!(restored.compaction_snapshot().is_none());

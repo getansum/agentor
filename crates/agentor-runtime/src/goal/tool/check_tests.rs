@@ -56,6 +56,51 @@ fn unapproved_profile_allows_ordinary_evidence_but_not_failed_exits() -> Result<
 }
 
 #[test]
+fn only_a_verified_exact_retry_resolves_an_ordinary_failure() -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let root = WorkspaceRoot::new(dir.path())?;
+    let journal = Journal::open(dir.path().join("sessions.db"), "owner", root)?;
+    let mut session = Session::new(String::new(), String::new(), vec![]);
+    let goal = new_goal(
+        None,
+        GoalSpec {
+            outcome: "Run tests".into(),
+            constraints: vec![],
+        },
+    )?;
+    let snapshot = goal.snapshot();
+    session.set_goal(goal);
+    let scope = journal.action_scope(&session, None, None);
+    let run = |arg: &str, success: bool| -> Result<i64, Box<dyn Error>> {
+        let cmd = crate::process::LocalCommand::direct("/bin/test".into(), vec![arg.into()]);
+        let attempt = scope.begin_checked(
+            ExternalActionKind::Exec,
+            CommandExecution::Foreground,
+            None,
+            None,
+            Some(cmd.command_version()),
+        )?;
+        let id = attempt.id();
+        attempt.finish(ExternalActionStatus::Exited {
+            success,
+            exit_code: Some(i64::from(!success)),
+        })?;
+        Ok(id)
+    };
+    let verify = |ids: &[i64]| validate_checks(Some(&scope), Some(&snapshot), ids, true, None);
+    let prior = run("a", true)?;
+    run("a", false)?;
+    let unrelated = run("b", true)?;
+    assert!(verify(&[prior, unrelated]).is_err());
+    let retry = run("a", true)?;
+    verify(&[retry])?;
+    let latest = run("b", true)?;
+    assert!(verify(&[latest]).is_err());
+    verify(&[retry, latest])?;
+    Ok(())
+}
+
+#[test]
 fn older_checks_are_discoverable_and_verified_groups_survive_completion()
 -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;

@@ -226,13 +226,14 @@ fn prepare(
     let workspace = Workspace::new(&root).inspect_err(
         |error| tracing::warn!(event = "setup_failed", stage = "workspace", kind = ?error.kind()),
     )?;
-    let system = instructions::build(
+    let (system, project_start) = instructions::build(
         config,
         model,
         profile.map(AgentProfile::instructions),
         project,
     );
     let mut session = Session::new(model.id.clone(), system, Vec::new())
+        .with_project_instruction_start(project_start)
         .with_model_limits(model.context_window, model.max_output_tokens);
     tools::configure_catalog(&mut session, policy, editing.format)?;
     tracing::info!(event = "setup_finished", workspace = %root.as_path().display(), model = model.id, context_window = ?model.context_window, max_output_tokens = ?model.max_output_tokens, edit_format = ?editing.format, edit_conflicts = ?editing.conflicts);

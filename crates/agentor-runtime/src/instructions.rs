@@ -167,8 +167,8 @@ pub(crate) fn build(
     model: &ModelConfig,
     profile: Option<&str>,
     project: &[(PathBuf, String)],
-) -> String {
-    render(&assemble(
+) -> (String, usize) {
+    render_with_boundary(&assemble(
         config,
         model,
         profile.map(|text| ("profile", text)),
@@ -240,8 +240,16 @@ fn assemble<'a>(
 }
 
 fn render(blocks: &[Block<'_>]) -> String {
+    render_with_boundary(blocks).0
+}
+
+fn render_with_boundary(blocks: &[Block<'_>]) -> (String, usize) {
     let mut system = String::new();
+    let mut project_start = None;
     for (index, block) in blocks.iter().enumerate() {
+        if block.source == PromptSource::Project {
+            project_start.get_or_insert(system.len());
+        }
         if index != 0 {
             system.push_str("\n\n");
         }
@@ -252,7 +260,8 @@ fn render(blocks: &[Block<'_>]) -> String {
         }
         system.push_str(block.text);
     }
-    system
+    let start = project_start.unwrap_or(system.len());
+    (system, start)
 }
 
 /// Guide discovery through the advertised `tool_search` schema. Only reference tools

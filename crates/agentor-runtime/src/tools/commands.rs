@@ -247,6 +247,7 @@ impl Processes {
             })
             .transpose()?;
         let named = checked.is_some();
+        let version = (!named && !pty).then(|| command.command_version());
         let prepared = permissions.prepare_command(root.to_owned(), policy, command, execution)?;
         let command = prepared.authorize(&cancellation).await?;
         if let (Some(scope), Some(check)) = (&scope, &checked) {
@@ -256,7 +257,9 @@ impl Processes {
         }
         let begin = move || {
             scope
-                .map(|scope| scope.begin_checked(kind, execution, Some(tool_call_id), checked))
+                .map(|scope| {
+                    scope.begin_checked(kind, execution, Some(tool_call_id), checked, version)
+                })
                 .transpose()
         };
         if background || pty {

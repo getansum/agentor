@@ -5,6 +5,8 @@ pub enum Progress<'a> {
     /// User guidance admitted at a complete tool boundary.
     Steering(&'a str),
     TextDelta(&'a str),
+    /// Automatic history compaction is starting, before the next model request.
+    Compacting,
     ModelStepEnded,
     McpProgress(&'a str),
     ToolStarted {

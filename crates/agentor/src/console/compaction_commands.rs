@@ -25,7 +25,7 @@ pub(super) async fn handle(
     match command {
         "/compact-start" => match argument.trim().parse::<NonZeroUsize>() {
             Ok(count) => match session.start_compaction(count) {
-                Ok((key, _)) => renderer.render(TerminalEvent::Result(&format!(
+                Ok((key, _)) => renderer.render(TerminalEvent::Divider(&format!(
                     "Compaction #{} · Started",
                     key.local_number()
                 )))?,
@@ -54,7 +54,7 @@ pub(super) async fn handle(
             const NOT_CURRENT: &str = "No current compaction with that ID.";
             if command == "/compact-install" {
                 match session.install_compaction_number(id) {
-                    Ok(()) => renderer.render(TerminalEvent::Result("Summary applied"))?,
+                    Ok(()) => renderer.render(TerminalEvent::Divider("Summary applied"))?,
                     Err(error @ RuntimeError::InstallCompaction(_)) => {
                         renderer.render(TerminalEvent::Error(&error.to_string()))?
                     }
@@ -99,7 +99,7 @@ fn render_status(
     } else {
         format!("{:?}", status.status)
     };
-    renderer.render(TerminalEvent::Result(&format!(
+    renderer.render(TerminalEvent::Divider(&format!(
         "Compaction #{} · {state}",
         status.number
     )))?;

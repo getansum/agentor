@@ -86,6 +86,18 @@ impl WeakRuntime {
     }
 }
 
+impl RuntimeError {
+    /// An explicit pause leaves the assignment open. It is not a successful completion.
+    pub fn is_assignment_paused(&self) -> bool {
+        matches!(
+            self,
+            Self::Session(SessionError::IncompleteAssignment(
+                crate::execution::REPORTED_BLOCKER
+            ))
+        )
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeError {
     #[error(transparent)]

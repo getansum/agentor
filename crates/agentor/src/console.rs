@@ -940,6 +940,11 @@ async fn run_loop(
                     "The session is occupied by a background turn. See /turn list.",
                 ))?;
             }
+            Err(error) if error.is_assignment_paused() && session.can_continue_after(&error) => {
+                renderer.render(TerminalEvent::Result(
+                    "Task paused · Send a message to continue.",
+                ))?;
+            }
             Err(error) if session.can_continue_after(&error) => {
                 let message = match error {
                     RuntimeError::Cancelled => "model request cancelled".to_owned(),

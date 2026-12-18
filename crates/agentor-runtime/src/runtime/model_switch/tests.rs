@@ -25,7 +25,15 @@ impl ModelProvider for Recorder {
         } else {
             Ok(ModelEvent::Completed(ModelResponse {
                 message: AssistantMessage {
-                    content: Some("Summary".into()),
+                    content: Some(
+                        if request.model == "verbose"
+                            && request.generation.max_output_tokens == Some(1024)
+                        {
+                            "я".repeat(4097)
+                        } else {
+                            "Summary".into()
+                        },
+                    ),
                     tool_calls: vec![],
                 },
                 finish_reason: FinishReason::Stop,
@@ -56,7 +64,7 @@ async fn batches_large_prefix_and_uses_target_only_after_provider_failure() -> R
             ]
         })
         .collect();
-    for model in ["source", "offline"] {
+    for model in ["source", "offline", "verbose"] {
         let recorder = Recorder::default();
         let mut session = fixture(60000);
         session.restore_history(history.clone())?;
@@ -70,7 +78,10 @@ async fn batches_large_prefix_and_uses_target_only_after_provider_failure() -> R
             .await?
         );
         let calls = recorder.0.lock().unwrap();
-        if model == "source" {
+        if model == "verbose" {
+            assert_eq!(*calls, ["verbose"; 4]);
+            assert_eq!(session.compaction_snapshot().unwrap().summary, "Summary");
+        } else if model == "source" {
             assert_eq!(*calls, ["source", "source"]);
         } else {
             assert_eq!(*calls, ["offline", "target", "target"]);

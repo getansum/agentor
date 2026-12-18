@@ -117,6 +117,8 @@ pub struct ExternalAction {
     pub status: ExternalActionStatus,
     #[serde(skip)]
     pub(crate) agent_reply: Option<String>,
+    #[serde(skip)]
+    pub(crate) command_version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) project_check: Option<crate::coordination::ProjectCheck>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -158,6 +160,8 @@ pub enum ExternalActionError {
 
 #[derive(Serialize, Deserialize)]
 struct Intent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    command_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     project_check: Option<crate::coordination::ProjectCheck>,
     kind: ExternalActionKind,
@@ -550,7 +554,7 @@ impl ExternalActions {
         execution: CommandExecution,
         tool_call_id: Option<String>,
     ) -> Result<ExternalActionAttempt, ExternalActionError> {
-        self.begin_checked(kind, execution, tool_call_id, Default::default())
+        self.begin_checked(kind, execution, tool_call_id, None, None)
     }
 
     pub(crate) fn begin_checked(
@@ -559,8 +563,10 @@ impl ExternalActions {
         execution: CommandExecution,
         tool_call_id: Option<String>,
         project_check: Option<crate::coordination::ProjectCheck>,
+        command_version: Option<String>,
     ) -> Result<ExternalActionAttempt, ExternalActionError> {
         let mut intent = self.intent(kind, execution, tool_call_id);
+        intent.command_version = command_version;
         intent.project_check = project_check;
         self.record_intent(&intent)
     }
@@ -588,6 +594,7 @@ impl ExternalActions {
         tool_call_id: Option<String>,
     ) -> Intent {
         Intent {
+            command_version: None,
             project_check: None,
             kind,
             execution: execution.into(),
@@ -835,6 +842,7 @@ impl Journal {
                     },
                 )?;
                 Ok(ExternalAction {
+                    command_version: intent.command_version,
                     project_check: intent.project_check,
                     check_error: outcome.check_error,
                     timeout_reason: outcome.timeout_reason,

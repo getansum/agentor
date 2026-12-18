@@ -42,6 +42,17 @@ impl TextRequest {
 }
 
 impl PreparedTextRequest {
+    /// Retry the same input with a smaller output budget, without changing its context.
+    pub(crate) fn shorter_retry(&self) -> Self {
+        let mut request = self.request.clone();
+        request.generation.max_output_tokens =
+            request.generation.max_output_tokens.map(|n| n.div_ceil(2));
+        Self {
+            request,
+            max_response_bytes: self.max_response_bytes,
+        }
+    }
+
     pub fn validate_context(
         &mut self,
         window: Option<NonZeroU32>,

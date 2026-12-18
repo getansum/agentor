@@ -209,19 +209,24 @@ impl Gate {
             return Ok(());
         }
         if self.seen.unavailable() || self.coverage.unavailable() {
-            return Err(
+            return pause(
+                "index_unavailable",
                 "the temporary observation index is unavailable; free local storage and explicitly continue the assignment",
             );
         }
         if self.repeats >= 8 || self.stops >= 4 {
-            if self.coverage.repeating() {
-                tracing::warn!(
-                    event = "completion_gate",
-                    decision = "pause",
-                    reason = "repeated_source_coverage"
-                );
-            }
-            return Err(match self.last_observation {
+            let reason = if self.stops >= 4 {
+                "incomplete_stop"
+            } else if self.coverage.repeating() {
+                "repeated_source_coverage"
+            } else {
+                match self.last_observation {
+                    Some("command diagnostics") => "unchanged_diagnostics",
+                    Some("team state") => "unchanged_team",
+                    _ => "stalled",
+                }
+            };
+            let message = match self.last_observation {
                 Some("source inspection") => {
                     "source inspection yielded no new findings; resume with a concrete change, check or missing decision"
                 }
@@ -232,7 +237,8 @@ impl Gate {
                     "team state did not change; resume when the pending result or decision is available"
                 }
                 _ => "no progress after a change-of-approach request",
-            });
+            };
+            return pause(reason, message);
         }
         if !self.replanned && self.repeats >= 4 && self.coverage.repeating() {
             self.replanned = true;
@@ -255,6 +261,11 @@ impl Gate {
         session.set_control_notice(Some(format!("The previous response is an interim report. Completion gate: {reason}. Continue the same assignment now; take the next authorized action, wait for dependent work with the appropriate tool, or ask a concrete question if input is necessary. Verify the complete original assignment before requesting complete.")));
         tracing::info!(event = "completion_gate", decision = "continue", reason);
     }
+}
+
+fn pause(reason: &'static str, message: &'static str) -> Result<(), &'static str> {
+    tracing::warn!(event = "completion_gate", decision = "pause", reason);
+    Err(message)
 }
 
 /// A revision identifies the scope, not the freshness of a result. Require
@@ -290,11 +301,14 @@ pub(crate) fn eligible(
 }
 
 #[cfg(test)]
+mod telemetry_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
-    fn fixture() -> (Gate, Session) {
+    pub(super) fn fixture() -> (Gate, Session) {
         let mut session = Session::new("fixture".into(), String::new(), vec![]);
         session.set_goal(
             crate::goal::new_goal(
@@ -315,7 +329,7 @@ mod tests {
         )
     }
 
-    fn observe(gate: &mut Gate, name: &str, args: Value, result: Value) {
+    pub(super) fn observe(gate: &mut Gate, name: &str, args: Value, result: Value) {
         gate.observe(
             &ToolCall {
                 id: String::new(),

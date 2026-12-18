@@ -610,11 +610,21 @@ async fn extra_files_require_review_and_integrated_versions_require_fresh_checks
     }
     fs::write(fixture.source().join("extra/seed.rs"), "seed\n")?;
     fs::write(fixture.source().join("untracked.rs"), "coordinator\n")?;
-    let (_interactive, view) = InteractiveSessions::open(
-        fixture.options()?.source,
-        SessionServices::default(),
-        Some(PermissionMode::Bypass),
-    )?;
+    let open = || {
+        InteractiveSessions::open(
+            fixture.options()?.source,
+            SessionServices::default(),
+            Some(PermissionMode::Bypass),
+        )
+    };
+    let (interactive, view) = open()?;
+    let number = interactive.current().number;
+    let integrated = || -> io::Result<bool> {
+        Ok(
+            fs::read(fixture.source().join("untracked.rs"))? == b"worker + IDE 2\n"
+                && fs::read(fixture.source().join("new.rs"))? == b"new\n",
+        )
+    };
     timeout(Duration::from_secs(30), async {
         let run = view.session.send_message("Integrate worker".into())?;
         let listener = &fixture.listener;
@@ -695,6 +705,26 @@ async fn extra_files_require_review_and_integrated_versions_require_fresh_checks
         tool(stream, "agent_accept", json!({"id":"editor"})).await?;
         let (stream, reply) = accept(listener).await?;
         assert!(tool_result(&reply)?["error"].as_str().is_some_and(|s| s.contains("did not pass")), "{reply}");
+        complete(stream, "stop").await?;
+        run.wait().await?;
+        drop(view);
+        drop(interactive);
+
+        let (mut reopened, view) = open()?;
+        let view = if reopened.current().number == number {
+            view
+        } else {
+            reopened.switch(number)?
+        };
+        let run = view.session.send_message("Fix the failed check and accept".into())?;
+        let (stream, _) = accept(listener).await?;
+        assert!(integrated()?);
+        tool(stream, "agent_publish", json!({"id":"editor","additional_paths":paths})).await?;
+        let (stream, reply) = accept(listener).await?;
+        assert!(tool_result(&reply)?["error"].is_string(), "{reply}");
+        tool(stream, "agent_accept", json!({"id":"editor"})).await?;
+        let (stream, reply) = accept(listener).await?;
+        assert!(tool_result(&reply)?["error"].is_string(), "{reply}");
         fs::write(fixture.source().join("check-input"), "ready\n")?;
         tool(stream, "shell", project_check_args("merge", CHECK, "editor")).await?;
         let (stream, reply) = accept(listener).await?;
@@ -736,6 +766,9 @@ async fn extra_files_require_review_and_integrated_versions_require_fresh_checks
         assert_eq!(tool_result(&reply)?["published"], true);
         complete(stream, "stop").await?;
         run.wait().await?;
+        assert!(integrated()?);
+        fs::write(&current, "worker\n")?;
+        assert!(!integrated()?, "missing IDE edit must fail the independent check");
         assert_eq!(
             fs::read(fixture.source().join(".git/index"))?,
             fixture.index
@@ -2087,16 +2120,28 @@ async fn durable_items_publish_once_with_independent_undo_and_no_index_writes()
 #[tokio::test]
 async fn interrupted_work_item_reservation_blocks_replay_without_history()
 -> Result<(), Box<dyn Error>> {
-    verify_interrupted_reservation(false).await
+    verify_interrupted_reservation(InterruptedAt::Reservation).await
 }
 
 #[tokio::test]
 async fn interrupted_publication_intent_blocks_replay_before_marker() -> Result<(), Box<dyn Error>>
 {
-    verify_interrupted_reservation(true).await
+    verify_interrupted_reservation(InterruptedAt::Intent).await
 }
 
-async fn verify_interrupted_reservation(intent_only: bool) -> Result<(), Box<dyn Error>> {
+#[tokio::test]
+async fn interrupted_publication_after_effect_preserves_ide_edit_without_replay()
+-> Result<(), Box<dyn Error>> {
+    verify_interrupted_reservation(InterruptedAt::FileWritten).await
+}
+
+enum InterruptedAt {
+    Intent,
+    Reservation,
+    FileWritten,
+}
+
+async fn verify_interrupted_reservation(stage: InterruptedAt) -> Result<(), Box<dyn Error>> {
     let fixture = Fixture::new().await?;
     let session = fixture.create_board(None)?;
     let selection = || WorkItemSelection {
@@ -2113,12 +2158,11 @@ async fn verify_interrupted_reservation(intent_only: bool) -> Result<(), Box<dyn
             &token,
         )
         .await?;
-    // Simulate interruption after the durable write reservation but before
-    // publication or the history append. A fresh invocation cannot replay it.
+    // Simulate the durable state left by a crash before the history append.
     let key = serde_json::to_vec(&(session.id.as_str(), "body"))?;
     let local = fixture.source().join(".agentor/local");
     let change_set = format!("work-item-{}", blake3::hash(&key));
-    if intent_only {
+    if !matches!(stage, InterruptedAt::Reservation) {
         drop(SessionStore::begin_external_action(
             &local.join("sessions.sqlite3"),
             &session.id,
@@ -2128,9 +2172,19 @@ async fn verify_interrupted_reservation(intent_only: bool) -> Result<(), Box<dyn
                 "publication":{"work_item":"body", "change_set":change_set}
             }))?,
         )?);
-    } else {
+    }
+    if !matches!(stage, InterruptedAt::Intent) {
         fs::File::create_new(local.join(format!("{change_set}.attempted")))?.sync_all()?;
     }
+    let file = fixture.source().join("file");
+    let expected = if matches!(stage, InterruptedAt::FileWritten) {
+        fs::write(&file, EDITED)?;
+        let edited = EDITED.replace("working header", "IDE after interruption");
+        fs::write(&file, &edited)?;
+        edited
+    } else {
+        INITIAL.to_owned()
+    };
     assert!(matches!(
         plan.publish_confirmed(fixture.options()?.source.policy, &token),
         Err(WorkItemRunError::AlreadyAttempted(_))
@@ -2144,7 +2198,16 @@ async fn verify_interrupted_reservation(intent_only: bool) -> Result<(), Box<dyn
     ));
     assert!(!replacement.exists());
     assert_eq!(fs::read_to_string(fixture.checkout.join("file"))?, EDITED);
-    assert_eq!(fs::read_to_string(fixture.source().join("file"))?, INITIAL);
+    assert_eq!(fs::read_to_string(&file)?, expected);
+    if matches!(stage, InterruptedAt::FileWritten) {
+        use agentor_runtime::saved_sessions::{ExternalActionStatus, SavedSessions};
+        let saved = SavedSessions::new(fixture.source(), local.join("sessions.sqlite3"))?;
+        let actions = saved.external_actions(&session.id)?;
+        let [publication] = actions.as_slice() else {
+            panic!("expected one unreconciled publication: {actions:?}");
+        };
+        assert_eq!(publication.status, ExternalActionStatus::OutcomeUnknown);
+    }
     Ok(())
 }
 

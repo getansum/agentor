@@ -7,6 +7,7 @@ use thiserror::Error;
 use crate::{Goal, GoalStatus};
 
 use super::{SessionError, compaction::InstalledSummary, last_turn_start, turns};
+pub(super) mod attribution;
 mod input;
 use input::Counter;
 

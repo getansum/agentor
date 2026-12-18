@@ -141,6 +141,21 @@ async fn generate(
     cancellation: &CancellationToken,
 ) -> Result<String, SummarizeError> {
     check_cancellation(cancellation)?;
+    let retry = request.shorter_retry();
+    match generate_once(provider, request, cancellation).await {
+        Err(SummarizeError::SummaryTooLarge) => {
+            check_cancellation(cancellation)?;
+            generate_once(provider, retry, cancellation).await
+        }
+        result => result,
+    }
+}
+
+async fn generate_once(
+    provider: &dyn ModelProvider,
+    request: text_generation::PreparedTextRequest,
+    cancellation: &CancellationToken,
+) -> Result<String, SummarizeError> {
     let started = std::time::Instant::now();
     let result = text_generation::generate_prepared(provider, request, cancellation)
         .await

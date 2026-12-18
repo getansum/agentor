@@ -527,6 +527,7 @@ fn summary(label: &str, id: usize, outcome: Option<&TurnOutcome>) -> String {
             reason => format!("completed ({reason:?}) · /turn show {id}"),
         },
         Some(Err(RuntimeError::Cancelled)) => "cancelled".to_owned(),
+        Some(Err(error)) if error.is_assignment_paused() => format!("paused · /turn show {id}"),
         Some(Err(error)) => format!("failed: {error}"),
     };
     format!("{label} · {state}")

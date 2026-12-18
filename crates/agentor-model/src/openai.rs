@@ -191,6 +191,7 @@ impl OpenAiCompatible {
                 // ChatGPT rejects large uncompressed prompts. Other gateways may not support zstd.
                 let json = serde_json::to_vec(&state.body(request))
                     .map_err(|_| ModelError::InvalidRequest)?;
+                crate::prefix::capture(request, &json, true);
                 let payload =
                     zstd::bulk::compress(&json, 1).map_err(|_| ModelError::InvalidRequest)?;
                 http_request
@@ -198,8 +199,17 @@ impl OpenAiCompatible {
                     .header(reqwest::header::CONTENT_ENCODING, "zstd")
                     .body(payload)
             }
-            Some(state) => http_request.json(&state.body(request)),
-            None => http_request.json(&wire::Request::from(request)),
+            state => {
+                let json = match state {
+                    Some(state) => serde_json::to_vec(&state.body(request)),
+                    None => serde_json::to_vec(&wire::Request::from(request)),
+                }
+                .map_err(|_| ModelError::InvalidRequest)?;
+                crate::prefix::capture(request, &json, state.is_some());
+                http_request
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(json)
+            }
         };
         let response = self.authorized(http_request).await?;
         tracing::info!(

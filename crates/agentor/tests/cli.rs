@@ -147,7 +147,7 @@ fn interactive_model_delegates_read_only_without_manually_creating_a_team() -> i
         "discover",
         json!({"names":["web_search", "github_search_repos", "agent_start", "exec", "write"]}),
     );
-    let wait = fixture_tool_call("agent_wait", "wait", json!({"id":"research"}));
+    let wait = fixture_tool_call("agent_wait", "wait-research", json!({"id":"research"}));
     for _ in 0..4 {
         serve_model_fixture_with(&listener, &mut child, |request| {
             if request["messages"][1]["content"] == "Read fact.txt" {
@@ -294,14 +294,14 @@ fn collect_worker(
     worker: &str,
     reply: &str,
 ) -> io::Result<Value> {
-    let mut id = "wait".to_owned();
+    let mut id = format!("wait-{worker}");
     for index in 1..=6 {
         let mut report = None;
         serve_model_fixture_with(listener, child, |request| {
             let value = result(request, &id)?;
             if value["status"] == "wait_yielded" {
                 assert_eq!(value["cancelled"], false);
-                id = format!("wait-{index}");
+                id = format!("wait-{worker}-{index}");
                 return Ok(fixture_tool_call("agent_wait", &id, json!({"id":worker})));
             }
             report = Some(value);
@@ -348,7 +348,7 @@ fn worker_question(root: &Path, home: &Path, listener: &TcpListener) -> io::Resu
         "scope",
         json!({"question":"Which module?", "options":[{"id":"core", "label":"Core"}]}),
     );
-    let wait = fixture_tool_call("agent_wait", "wait", json!({"id":"reader"}));
+    let wait = fixture_tool_call("agent_wait", "wait-reader", json!({"id":"reader"}));
     let is_worker = |request: &Value| {
         request["messages"].as_array().is_some_and(|messages| {
             messages.iter().any(|m| {
@@ -370,8 +370,30 @@ fn worker_question(root: &Path, home: &Path, listener: &TcpListener) -> io::Resu
             })
         })?;
     }
-    let report = collect_worker(listener, &mut child, "reader", FIXTURE_RESPONSE)?;
+    let start_tests = fixture_tool_call(
+        "agent_start",
+        "start-tests",
+        json!({"id":"tests", "prompt":"Specify the copper format test"}),
+    );
+    let report = collect_worker(listener, &mut child, "reader", &start_tests)?;
     assert!(report.to_string().contains("Which module?"), "{report}");
+    // The coordinator and test worker can request their next turns in either order.
+    for _ in 0..2 {
+        serve_model_fixture_with(listener, &mut child, |request| {
+            if request["messages"][1]["content"] == "Specify the copper format test" {
+                Ok(FIXTURE_RESPONSE.replace("Fixture response", "Expect confirmed copper"))
+            } else {
+                assert_eq!(result(request, "start-tests")?["status"], "started");
+                Ok(fixture_tool_call(
+                    "agent_wait",
+                    "wait-tests",
+                    json!({"id":"tests"}),
+                ))
+            }
+        })?;
+    }
+    let tests = collect_worker(listener, &mut child, "tests", FIXTURE_RESPONSE)?;
+    assert_eq!(tests["reply"], "Expect confirmed copper");
     let output = wait_without_model_request(listener, child)?;
     assert!(output.status.success(), "{output:?}");
 
@@ -1912,20 +1934,33 @@ mod native {
             ),
         )?;
         std::fs::write(root.join("result.txt"), "unchanged evidence\n")?;
-        std::fs::write(root.join("final.txt"), "confirmed copper\n")?;
+        std::fs::write(root.join("final.txt"), "copper\n")?;
         worker_question(root, &home, &listener)?;
-        let terminal = Terminal::spawn(
-            Path::new(env!("CARGO_BIN_EXE_agentor")),
-            &[
-                "--config".into(),
-                config.to_string_lossy().into_owned(),
-                "--mode".into(),
-                "bypass".into(),
-            ],
-            root,
-        )
-        .await?;
-        let steer = "Use final.txt instead";
+        let spawn = || async {
+            Terminal::spawn(
+                Path::new(env!("CARGO_BIN_EXE_agentor")),
+                &[
+                    "--config".into(),
+                    config.to_string_lossy().into_owned(),
+                    "--trust-db".into(),
+                    "trust.sqlite3".into(),
+                    "--mode".into(),
+                    "bypass".into(),
+                ],
+                root,
+            )
+            .await
+        };
+        let steer = "Require confirmed copper in final.txt";
+        let summary = "Copper format check failed in final.txt.";
+        let script = if cfg!(windows) {
+            "Add-Content attempts.txt run; if ((Get-Content final.txt) -cne 'confirmed copper') { exit 1 }"
+        } else {
+            "echo run >> attempts.txt; grep -Fx 'confirmed copper' final.txt"
+        };
+        let approved = combined_replay::approve_check(root, script, &["final.txt"])?;
+        let terminal = spawn().await?;
+        let mut goal = Value::Null;
         let exchange = |stream, name: &'static str, id: String, arguments| async move {
             let reply = fixture_tool_call(name, &id, arguments);
             tokio::task::spawn_blocking(move || {
@@ -1943,7 +1978,6 @@ mod native {
                 json!({"action":"start","outcome":"Verify the result"}),
             )
             .await?;
-            let mut goal = Value::Null;
             for index in 0..=STALL_REPEATS {
                 let stream = accept(&listener).await?;
                 if index == STALL_REPEATS {
@@ -1989,17 +2023,72 @@ mod native {
                     .count(),
                 1
             );
-            let script = if cfg!(windows) {
-                "if ((Get-Content final.txt) -cne 'confirmed copper') { exit 1 }"
-            } else {
-                "grep -Fx 'confirmed copper' final.txt"
-            };
-            let request = exchange(accept(&listener).await?, "shell", "check".into(),
+            let request = exchange(accept(&listener).await?, "shell", "bad-format".into(),
                 json!({"script":script})).await?;
-            assert_eq!(
-                result(&request, "final")?["lines"][0]["text"],
-                "confirmed copper"
-            );
+            assert_eq!(result(&request, "final")?["lines"][0]["text"], "copper");
+            let request = exchange(accept(&listener).await?, "session_goal", "failed".into(), json!({
+                "action":"verify", "id":goal["id"], "revision":goal["revision"], "passed":false,
+                "evidence":"Missing confirmed prefix"
+            })).await?;
+            assert_eq!(result(&request,"bad-format")?["exit_code"], 1);
+            let request = exchange(accept(&listener).await?, "session_goal", "pause".into(), json!({
+                "action":"blocked", "id":goal["id"], "revision":goal["revision"], "evidence":"Missing confirmed prefix"
+            })).await?;
+            let failed = result(&request, "failed")?;
+            assert_eq!(failed["goal"]["verification"]["passed"], false, "{failed}");
+            let stream = accept(&listener).await?;
+            let request = tokio::task::spawn_blocking(move || answer(stream, "Prefix missing")).await??;
+            assert!(result(&request,"pause")?.get("error").is_none());
+            visible(&terminal, "Prefix missing").await?;
+            enter(&terminal, "/compact-generate 2").await?;
+            let stream = accept(&listener).await?;
+            let request = tokio::task::spawn_blocking(move || answer(stream, summary)).await??;
+            assert!(request["tools"].as_array().is_none_or(Vec::is_empty));
+            for marker in [steer, "Which module?", "Expect confirmed copper"] {
+                assert!(request["messages"].to_string().contains(marker), "missing {marker}");
+            }
+            visible(&terminal, "Summary applied").await?;
+            enter(&terminal, "/exit").await?;
+            Ok(())
+        }).await?;
+
+        let mut command = session_fixture_command(root);
+        set_fixture_home(&mut command, &home);
+        let mut child = command.stdin(Stdio::piped()).spawn_fixture()?;
+        writeln!(child.stdin.take().unwrap(), "/goal\n/queue list\n/exit")?;
+        let output = wait_without_model_request(&listener, child)?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        for marker in [
+            "Active): Verify the result",
+            "Queue: 1 · paused",
+            "Next · Summarize the review",
+        ] {
+            assert!(text.contains(marker), "missing {marker}: {output:?}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(root.join("attempts.txt"))?
+                .lines()
+                .count(),
+            1
+        );
+        assert_eq!(std::fs::read_to_string(root.join("final.txt"))?, "copper\n");
+        let terminal = spawn().await?;
+        drive(&terminal, async {
+            visible(&terminal, "Ready").await?;
+            enter(&terminal, "Continue and fix the prefix").await?;
+            let request = exchange(accept(&listener).await?, "session_goal", "restored".into(), json!({"action":"get"})).await?;
+            assert!(request["messages"].to_string().contains(summary));
+            let request = exchange(accept(&listener).await?, "read", "snapshot".into(), json!({"path":"final.txt","for_edit":true})).await?;
+            let restored = result(&request,"restored")?;
+            assert_eq!(restored["goal"]["id"],goal["id"],"{restored}");
+            assert_eq!(restored["goal"]["revision"], goal["revision"], "{restored}");
+            let stream = accept(&listener).await?;
+            tokio::task::spawn_blocking(move || respond_to_fixture(stream, |request| {
+                let snapshot = result(request, "snapshot")?;
+                Ok(fixture_tool_call("write", "repair", json!({"path":"final.txt", "snapshot_id":snapshot["snapshot_id"], "text":"confirmed copper\n"})))
+            })).await??;
+            let request = exchange(accept(&listener).await?, "shell", "check".into(), approved).await?;
+            assert!(result(&request, "repair")?.get("error").is_none());
             let request = exchange(accept(&listener).await?, "session_goal", "checks".into(), json!({"action":"checks"})).await?;
             let check = result(&request,"check")?;
             assert_eq!(check["exit_code"], 0, "{check}");
@@ -2035,28 +2124,24 @@ mod native {
         })
         .await?;
 
-        let mut command = session_fixture_command(root);
-        set_fixture_home(&mut command, &home);
+        assert_eq!(
+            std::fs::read_to_string(root.join("attempts.txt"))?
+                .lines()
+                .count(),
+            2
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("final.txt"))?,
+            "confirmed copper\n"
+        );
         let mut child = command.stdin(Stdio::piped()).spawn_fixture()?;
-        writeln!(
-            child.stdin.take().unwrap(),
-            "/goal\n/queue list\n/compact-generate 2\n/exit"
-        )?;
-        let summary = "Verified copper using final.txt after correction.";
-        let request = answer(
-            accept_request(&listener, &mut child)?.expect("compaction"),
-            summary,
-        )?;
-        assert!(request["tools"].as_array().is_none_or(Vec::is_empty));
-        assert!(request["messages"].to_string().contains(steer));
-        assert!(request["messages"].to_string().contains("Which module?"));
+        writeln!(child.stdin.take().unwrap(), "/goal\n/queue list\n/exit")?;
         let output = wait_without_model_request(&listener, child)?;
         let text = String::from_utf8_lossy(&output.stdout);
         for marker in [
             "Completed",
             "Queue: 1 · paused",
             "Next · Summarize the review",
-            "Summary applied",
         ] {
             assert!(text.contains(marker), "missing {marker}: {output:?}");
         }

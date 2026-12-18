@@ -157,6 +157,19 @@ impl LocalCommand {
         &self.args
     }
 
+    /// Identify an exact invocation without storing scripts or arguments in the journal.
+    pub(crate) fn command_version(&self) -> String {
+        let mut digest = blake3::Hasher::new();
+        for field in std::iter::once(self.program.as_os_str())
+            .chain(self.args.iter().map(OsString::as_os_str))
+        {
+            let bytes = field.as_encoded_bytes();
+            digest.update(&(bytes.len() as u64).to_le_bytes());
+            digest.update(bytes);
+        }
+        digest.finalize().to_hex().to_string()
+    }
+
     pub(crate) fn action_kind(&self) -> ExternalActionKind {
         self.kind
     }

@@ -7,6 +7,8 @@ use std::{
     time::Instant,
 };
 
+pub(crate) const REPORTED_BLOCKER: &str = "agent reported a blocker; see the turn history";
+
 use agentor_core::{Session, SessionError, ToolOutcome, Turn, TurnEvent, TurnHost, TurnOutcome};
 use agentor_model::{CancellationToken, Message, ModelError, ModelProvider, ToolCall, ToolResult};
 use agentor_protocol::{
@@ -191,6 +193,7 @@ where
         }
         (self.progress)(match event {
             TurnEvent::TextDelta(text) => Progress::TextDelta(text),
+            TurnEvent::Compacting => Progress::Compacting,
             TurnEvent::ModelStepEnded => Progress::ModelStepEnded,
             TurnEvent::ToolStarted(call) => {
                 let arguments_json =
@@ -1040,9 +1043,7 @@ impl Execution {
                     }
                     let revision = (snapshot.id, snapshot.revision);
                     if host.gate.blocker == Some(revision) {
-                        return Err(SessionError::IncompleteAssignment(
-                            "agent reported a blocker; see the turn history",
-                        ));
+                        return Err(SessionError::IncompleteAssignment(REPORTED_BLOCKER));
                     }
                     let reason = if host.gate.candidate == Some(revision) {
                         match host.completion_eligible(session, &snapshot) {

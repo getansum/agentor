@@ -19,7 +19,7 @@
 
 | Область | Документы |
 |---|---|
-| Продукт | [Сценарии и границы](vision.md) · [Архитектура и словарь](architecture.md) · [Этапы](roadmap.md) |
+| Продукт | [Сценарии и границы](vision.md) · [Архитектура и словарь](architecture.md) · [Этапы](roadmap.md) · [Аудит ядра и план P2.4](p2.4.md) |
 | Исполнение | [Цель работы](goals.md) · [Runtime](runtime.md) · [Сессии и восстановление](sessions.md) · [Фоновые задачи и процессы](tasks.md) |
 | Агенты | [Профили и экземпляры](agent-profiles.md) · [Команды агентов](teams.md) · [Workflows](workflows.md) |
 | Модели | [Провайдеры и opencodex](providers.md) · [Контекст](context.md) · [Компактизация](compaction.md) |

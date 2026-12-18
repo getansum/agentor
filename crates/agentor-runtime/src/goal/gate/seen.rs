@@ -47,6 +47,11 @@ impl<const HOT: usize> Seen<HOT> {
         false
     }
 
+    #[cfg(test)]
+    pub(super) fn mark_unavailable(&mut self) {
+        self.0 = Index::Unavailable;
+    }
+
     pub(super) fn unavailable(&self) -> bool {
         matches!(self.0, Index::Unavailable)
     }

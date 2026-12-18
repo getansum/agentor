@@ -361,6 +361,12 @@ async fn bounds_streamed_and_final_utf8_text() {
         ))],
     ] {
         let provider = Fixture::events(events);
+        let oversized = completed(FinishReason::Stop, Some(format!("{boundary}!")), vec![]);
+        provider
+            .responses
+            .lock()
+            .unwrap()
+            .push_back(stream::iter([Ok(oversized)]).boxed());
         assert_eq!(
             summarize(
                 &provider,

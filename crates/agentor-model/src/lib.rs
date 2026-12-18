@@ -5,6 +5,8 @@ mod contract;
 pub use catalog::{ModelList, ModelMetadata, load_reference};
 mod embeddings;
 mod openai;
+mod prefix;
+pub use prefix::PrefixTracker;
 #[cfg(test)]
 mod tests;
 

@@ -5,10 +5,44 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 
-from attempt_metrics import analyze
+from attempt_metrics import REQUIRED_PARTS, analyze
 
 
 class AttemptMetricsTest(unittest.TestCase):
+    def test_parts_require_consistent_complete_step(self):
+        fields = dict.fromkeys(REQUIRED_PARTS, 0)
+        fields['system_bytes'] = 9
+        for _ in range(2):
+            self.emit('a', 'context_prepared', required_json_bytes=9, **fields)
+        self.emit('a', 'context_prepared', run='legacy', required_json_bytes=2)
+        self.emit('b', 'context_prepared', required_json_bytes=10, **fields)
+        fields['system_bytes'] = 'private'
+        self.emit('b', 'context_prepared', run='invalid', required_json_bytes=9, **fields)
+        a, b = analyze(self.root, 12)['attempts']
+        self.assertEqual(a['context_bytes']['required_json_bytes']['observed_sum'], 11)
+        self.assertEqual(a['required_parts']['system_bytes'], {'observed_sum': 9, 'samples': 1})
+        self.assertEqual(a['required_parts']['team_bytes'], {'observed_sum': 0, 'samples': 1})
+        self.assertNotIn('private', json.dumps(b))
+        for item in b['required_parts'].values():
+            self.assertEqual(item, {'observed_sum': None, 'samples': 0})
+
+    def test_prefix_and_cache_use_only_matching_steps(self):
+        sample = dict(adapter='chat', body_bytes=110, previous_bytes=100, shared_bytes=70,
+                      tools_change='order', instructions_changed=False, extra='secret')
+        self.emit('a', 'context_usage', actual_input_tokens=20, cached_input_tokens=5)
+        self.emit('a', 'request_prefix', **sample)
+        self.emit('a', 'request_prefix', **sample)
+        self.emit('a', 'request_prefix', run='other', **sample)
+        self.emit('b', 'request_prefix', **dict(sample, shared_bytes=101))
+        self.emit('b', 'context_usage', actual_input_tokens=40, cached_input_tokens=0)
+        result = analyze(self.root, 12)
+        self.assertNotIn('secret', json.dumps(result))
+        a, b = (attempt['prefix'] for attempt in result['attempts'])
+        self.assertEqual(a['shared_bytes'], {'observed_sum': 140, 'samples': 2})
+        self.assertEqual(a['paired_cached_tokens'], {'observed_sum': 5, 'samples': 1})
+        self.assertEqual(a['tools'], {'order': 2})
+        self.assertIsNone(b['paired_cached_tokens']['observed_sum'])
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -34,7 +68,8 @@ class AttemptMetricsTest(unittest.TestCase):
         if call:
             spans.extend([dict(name='tool', tool_call_id=call),
                           dict(name='runtime_session', session_id='worker'), dict(name='turn', turn_id=2)])
-        spans.append(dict(name='model_step', request_index=1))
+        if event != 'completion_gate':
+            spans.append(dict(name='model_step', request_index=1))
         with self.log.open('a', encoding='utf8') as out:
             print(json.dumps(dict(spans=spans, fields=dict(event=event, **values))), file=out)
 
@@ -77,6 +112,34 @@ class AttemptMetricsTest(unittest.TestCase):
         self.assertEqual(a['source_coverage']['repeated_lines'], 7)
         self.assertEqual(a['gate_decisions'], {'replan': 1})
         self.assertEqual((a['context_reductions'], a['collapsed_reads']), (1, 2))
+
+    def test_pauses_without_model_step_and_prepared_bytes(self):
+        self.emit('a', 'completion_gate', decision='pause', reason='unchanged_team')
+        self.emit('a', 'completion_gate', decision='pause')
+        self.emit('b', 'completion_gate', decision='pause', reason='private')
+        self.emit('b', 'completion_gate', decision='pause', reason='incomplete_stop')
+        for _ in range(2):
+            self.emit('a', 'context_prepared', required_json_bytes=10,
+                      selected_history_json_bytes=0, optional_context_json_bytes=4)
+        self.emit('a', 'context_prepared', run='restart', required_json_bytes=8)
+        self.emit('b', 'context_prepared', required_json_bytes=-1, optional_context_json_bytes=True)
+        result = analyze(self.root, 12)
+        self.assertNotIn('private', json.dumps(result))
+        self.assertIsNone(result['coordinator']['pause_reasons'])
+        a, b = result['attempts']
+        for attempt in (a, b):
+            self.assertEqual(sum(attempt['pause_reasons'].values()), attempt['gate_decisions']['pause'])
+        self.assertEqual(a['pause_reasons'], {'unchanged_team': 1, 'unknown': 1})
+        self.assertEqual(b['pause_reasons'], {'incomplete_stop': 1, 'unknown': 1})
+        self.assertEqual(a['duplicate_step_events'], 1)
+        self.assertEqual(a['context_bytes'], {
+            'required_json_bytes': {'observed_sum': 18, 'samples': 2},
+            'selected_history_json_bytes': {'observed_sum': 0, 'samples': 1},
+            'optional_context_json_bytes': {'observed_sum': 4, 'samples': 1},
+        })
+        for field in b['context_bytes'].values():
+            self.assertEqual(field, {'observed_sum': None, 'samples': 0})
+        self.assertIsNone(a['estimated_input_tokens']['observed_sum'])
 
     def test_no_logs_preserves_journal(self):
         result = analyze(self.root, 12)

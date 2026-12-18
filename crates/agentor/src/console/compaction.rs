@@ -22,12 +22,15 @@ pub(super) async fn generate(
         ))?;
         return Ok(());
     };
+    renderer.render(TerminalEvent::Divider(
+        "Compacting history… Ctrl+C to cancel.",
+    ))?;
     match super::wait_or_interrupt(session.generate_compaction(count))
         .await?
         .transpose()
     {
         Ok(Some(())) => show_installed(&mut renderer, count)?,
-        Ok(None) => renderer.render(TerminalEvent::Result("Compaction cancelled."))?,
+        Ok(None) => renderer.render(TerminalEvent::Divider("Compaction cancelled."))?,
         Err(error @ RuntimeError::GenerateCompaction(_)) => {
             renderer.render(TerminalEvent::Error(&error.to_string()))?
         }
@@ -80,7 +83,7 @@ fn show_installed(
     renderer: &mut TerminalRenderer<impl Write>,
     count: NonZeroUsize,
 ) -> std::io::Result<()> {
-    renderer.render(TerminalEvent::Result(&format!(
+    renderer.render(TerminalEvent::Divider(&format!(
         "Summary applied · {count} turns"
     )))
 }

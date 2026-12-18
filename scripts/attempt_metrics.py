@@ -55,11 +55,43 @@ def count(value):
     return type(value) is int and value >= 0
 
 
+CONTEXT_BYTES = ("required_json_bytes", "selected_history_json_bytes", "optional_context_json_bytes")
+REQUIRED_PARTS = ("system_bytes", "project_bytes", "team_bytes", "control_bytes",
+                  "tool_description_bytes", "tool_schema_bytes", "goal_bytes",
+                  "current_turn_bytes", "tool_result_bytes", "envelope_and_retained_bytes")
+
+
+def required_parts(prepared):
+    parts = {key: prepared.get(key) for key in REQUIRED_PARTS}
+    total = prepared.get('required_json_bytes')
+    if count(total) and all(map(count, parts.values())) and sum(parts.values()) == total:
+        return parts
+    return {}
+
+
+PAUSE_REASONS = ("repeated_source_coverage", "unchanged_diagnostics", "unchanged_team",
+                 "incomplete_stop", "stalled", "index_unavailable")
+
+
+def prefix_sample(step):
+    p = step.get('request_prefix', {})
+    if p.get('adapter') not in ('chat', 'responses') or not count(p.get('body_bytes')):
+        return {}
+    result = dict(adapter=p['adapter'], body_bytes=p['body_bytes'])
+    if (count(p.get('previous_bytes')) and count(p.get('shared_bytes'))
+            and p['shared_bytes'] <= min(p['body_bytes'], p['previous_bytes'])
+            and p.get('tools_change') in ('stable', 'order', 'selection', 'definitions')
+            and isinstance(p.get('instructions_changed'), bool)):
+        result.update({k: p[k] for k in ('previous_bytes', 'shared_bytes', 'tools_change', 'instructions_changed')})
+    return result
+
+
 class Metrics:
     def __init__(self):
         self.events = Counter()
         self.steps = defaultdict(dict)
         self.gates = Counter()
+        self.pause_reasons = Counter()
         self.coverage = Counter()
         self.reads = Counter()
         self.ranges = set()
@@ -68,7 +100,7 @@ class Metrics:
     def observe(self, spans, fields):
         event = fields["event"]
         self.events[event] += 1
-        if event in ("model_stream_completed", "context_usage", "context_prepared"):
+        if event in ("model_stream_completed", "context_usage", "context_prepared", "request_prefix"):
             context = {s.get("name"): s for s in spans if isinstance(s.get("name"), str)}
             key = (context.get("run", {}).get("run_id"), context.get("turn", {}).get("turn_id"),
                    context.get("model_step", {}).get("request_index"))
@@ -88,6 +120,9 @@ class Metrics:
                                 "verified_complete", "no_active_assignment"):
                 decision = "unknown"
             self.gates[decision] += 1
+            if decision == "pause":
+                reason = fields.get("reason")
+                self.pause_reasons[reason if reason in PAUSE_REASONS else "unknown"] += 1
         elif event == "tool_started" and spans:
             tool = spans[-1].get("tool")
             if tool in ("read", "read_batch"):
@@ -109,9 +144,11 @@ class Metrics:
     def report(self):
         sums, samples = Counter(), Counter()
         responses = 0
+        changes = Counter()
         for step in self.steps.values():
             stream = step.get("model_stream_completed", {})
             usage = step.get("context_usage", {})
+            prepared = step.get("context_prepared", {})
             if "model_stream_completed" in step or "context_usage" in step:
                 responses += 1
             values = {
@@ -119,9 +156,19 @@ class Metrics:
                 "cached_input_tokens": usage.get("cached_input_tokens"),
                 "output_tokens": stream.get("output_tokens"),
                 "cost_microusd": usage.get("cost_microusd"),
-                "estimated_input_tokens": step.get("context_prepared", {}).get(
+                **{name: prepared.get(name) for name in CONTEXT_BYTES},
+                **required_parts(prepared),
+                "estimated_input_tokens": prepared.get(
                     "estimated_input_tokens", usage.get("estimated_input_tokens")),
             }
+            prefix = prefix_sample(step)
+            if 'shared_bytes' in prefix:
+                changes[prefix['tools_change']] += 1
+                values.update(shared_bytes=prefix['shared_bytes'], paired_body_bytes=prefix['body_bytes'],
+                              instructions_changed=int(prefix['instructions_changed']))
+                actual, cached = values['input_tokens'], values['cached_input_tokens']
+                if count(actual) and count(cached) and cached <= actual:
+                    values.update(paired_input_tokens=actual, paired_cached_tokens=cached)
             for name, value in values.items():
                 if count(value):
                     sums[name] += value
@@ -137,6 +184,11 @@ class Metrics:
             "provider": {k: measurement(k) for k in (
                 "input_tokens", "cached_input_tokens", "output_tokens", "cost_microusd")},
             "estimated_input_tokens": measurement("estimated_input_tokens"),
+            "context_bytes": {name: measurement(name) for name in CONTEXT_BYTES},
+            "required_parts": {name: measurement(name) for name in REQUIRED_PARTS},
+            "prefix": dict(tools=changes or None, **{name: measurement(name) for name in (
+                'shared_bytes', 'paired_body_bytes', 'instructions_changed',
+                'paired_input_tokens', 'paired_cached_tokens')}),
             "context_reductions": e.get("turn_context_reduced"),
             "read_calls": self.reads.get("read"),
             "read_batch_calls": self.reads.get("read_batch"),
@@ -145,6 +197,7 @@ class Metrics:
             "collapsed_reads": e.get("omitted"),
             "source_coverage": self.coverage or None,
             "gate_decisions": self.gates or None,
+            "pause_reasons": self.pause_reasons or None,
             "unkeyed_step_events": e["unkeyed_steps"],
             "duplicate_step_events": self.duplicates,
         }

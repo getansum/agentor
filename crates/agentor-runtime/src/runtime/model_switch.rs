@@ -104,11 +104,11 @@ async fn adapt(
                     count = count.div_ceil(2);
                     batch = count;
                 }
-                Err(SummarizeError::Provider(_) | SummarizeError::RequestOverBudget)
-                    if !fallback =>
-                {
-                    fallback = true
-                }
+                Err(
+                    SummarizeError::Provider(_)
+                    | SummarizeError::RequestOverBudget
+                    | SummarizeError::SummaryTooLarge,
+                ) if !fallback => fallback = true,
                 Err(error) => return Err(error.into()),
             }
         };

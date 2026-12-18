@@ -4,6 +4,23 @@
 
 Отдельный клиент `agentor-desktop` на Rust и GPUI. Он использует тот же публичный API [ядра](architecture.md), что и CLI, без WebView, IPC и зависимости от `agentor-tui`. Ядро не зависит от GPUI. `gpui` 0.2.2 отвечает за окно, события и отрисовку, совместимый `gpui-component` 0.5.1 — за редактирование текста и тему. Оба крейта под Apache-2.0. Обновлять их нужно вместе, проверяя отсутствие второй версии GPUI в дереве зависимостей.
 
+## Подготовка macOS
+
+Для сборки нужны актуальный Rust с Cargo и полный Xcode: одних Command Line Tools недостаточно. Откройте Xcode и завершите первоначальную настройку. Если `xcode-select -p` указывает на `/Library/Developer/CommandLineTools`, выберите Xcode для текущего терминала:
+
+```sh
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+```
+
+Проверьте компилятор шейдеров GPUI командой `xcrun metal --version`. Если она сообщает `missing Metal Toolchain`, установите компонент и повторите проверку:
+
+```sh
+xcodebuild -downloadComponent MetalToolchain
+xcrun metal --version
+```
+
+Чтобы проверить отрисовку без настройки провайдера, из корня репозитория запустите галерею: `cargo run --locked -p agentor-desktop -- --gallery`.
+
 ## Запуск первого экрана
 
 Из корня репозитория с [настроенным провайдером](configuration.md):

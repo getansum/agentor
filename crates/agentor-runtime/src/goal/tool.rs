@@ -664,16 +664,27 @@ fn validate_checks(
         }
     }
     if passed && !named_evidence {
-        // A legacy exit has no identity tying it to the failed operation.
-        // Do not infer that a later, unrelated success supersedes that failure.
-        if let Some(failed) = actions.iter().find(|action| {
+        // Only fresh, explicitly verified successes can resolve a matching failure.
+        // Legacy attempts and interactive terminals have no replayable identity.
+        for failed in actions.iter().filter(|a| {
             matches!(
-                action.status,
+                a.status,
                 ExternalActionStatus::Exited { success: false, .. }
             )
         }) {
+            if failed.command_version.is_some()
+                && actions.iter().any(|retry| {
+                    retry.id > failed.id
+                        && ids.contains(&retry.id)
+                        && retry.kind == failed.kind
+                        && retry.executor == failed.executor
+                        && retry.command_version == failed.command_version
+                })
+            {
+                continue;
+            }
             return Err(format!(
-                "ordinary command #{} failed; a later ordinary success cannot reconcile it. Run an approved project check",
+                "ordinary command #{} failed; a later ordinary success cannot reconcile it unless it is an exact retry. Include the successful retry in check_ids or run an approved project check",
                 failed.id
             ));
         }
