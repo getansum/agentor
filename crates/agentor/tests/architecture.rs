@@ -52,6 +52,25 @@ fn allowed(from: &str, dependency: &Dependency, packages: &[Package]) -> bool {
                 "tracing-subscriber",
             ],
         ),
+        "agentor-desktop-model" => (&["agentor-protocol"], &[]),
+        "agentor-ui" => (&[], &["gpui", "gpui-component"]),
+        "agentor-desktop" => (
+            &[
+                "agentor-runtime",
+                "agentor-protocol",
+                "agentor-desktop-model",
+                "agentor-ui",
+            ],
+            &[
+                "gpui",
+                "gpui-component",
+                "gpui-component-assets",
+                "serde",
+                "serde_json",
+                "tempfile",
+                "tokio",
+            ],
+        ),
         "agentor-tui" => (
             &["agentor-protocol"],
             &[
@@ -70,6 +89,11 @@ fn allowed(from: &str, dependency: &Dependency, packages: &[Package]) -> bool {
             return !matches!(
                 to,
                 "agentor"
+                    | "agentor-desktop"
+                    | "agentor-desktop-model"
+                    | "agentor-ui"
+                    | "gpui"
+                    | "gpui-component"
                     | "agentor-tui"
                     | "rustyline"
                     | "crossterm"

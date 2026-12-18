@@ -264,6 +264,32 @@ pub enum TrustError {
     Store(#[from] WorkspaceTrustError),
 }
 
+/// Shared interactive launch defaults. Only explicit CLI overrides may change the
+/// trust database or deletion policy. The catalog restores the session mode later.
+pub fn interactive_policy(
+    directory: &Path,
+    home: Option<&Path>,
+    explicit_journal: bool,
+    database: Option<PathBuf>,
+    confirm_delete: bool,
+) -> Result<(crate::PermissionPolicy, Option<PathBuf>), Box<dyn Error>> {
+    let root = crate::project_data::workspace(directory, explicit_journal)?;
+    let database = database.or_else(|| home.map(|home| home.join(".config/agentor/trust.sqlite3")));
+    let trust = match database.as_deref() {
+        Some(path) => workspace_trust(root.as_path(), path)?,
+        None => WorkspaceTrust::Undecided,
+    };
+    let deletion = if confirm_delete {
+        crate::DeletionPolicy::RequireConfirmation
+    } else {
+        crate::DeletionPolicy::Deny
+    };
+    Ok((
+        crate::PermissionPolicy::new(crate::PermissionMode::ReadOnly, deletion, trust),
+        database,
+    ))
+}
+
 /// Reads only the decision for the canonical workspace, never an ancestor.
 pub fn workspace_trust(directory: &Path, database: &Path) -> Result<WorkspaceTrust, TrustError> {
     let root = WorkspaceRoot::new(directory)?;

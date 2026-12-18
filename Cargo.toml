@@ -7,6 +7,8 @@ members = [
     "crates/agentor-context",
     "crates/agentor-core",
     "crates/agentor-desktop",
+    "crates/agentor-desktop-model",
+    "crates/agentor-ui",
     "crates/agentor-git",
     "crates/agentor-hooks",
     "crates/agentor-index",
@@ -31,6 +33,8 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
+agentor-desktop-model = { path = "crates/agentor-desktop-model" }
+agentor-ui = { path = "crates/agentor-ui" }
 agentor-auth = { path = "crates/agentor-auth" }
 agentor-config = { path = "crates/agentor-config" }
 agentor-context = { path = "crates/agentor-context" }

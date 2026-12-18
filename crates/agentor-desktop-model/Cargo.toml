@@ -1,0 +1,11 @@
+[package]
+name = "agentor-desktop-model"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+agentor-protocol.workspace = true
+
+[lints]
+workspace = true

@@ -455,24 +455,15 @@ async fn run(
             } else {
                 *selection
             };
-            let workspace_root =
-                agentor_runtime::project_data::workspace(&directory, journal.is_some())?;
             let home = user_home();
-            let trust_database = trust_database.or_else(|| {
-                home.as_ref()
-                    .map(|home| home.join(".config/agentor/trust.sqlite3"))
-            });
-            let trust = match trust_database.as_deref() {
-                Some(database) => application::workspace_trust(workspace_root.as_path(), database)?,
-                None => WorkspaceTrust::Undecided,
-            };
-            let deletion = if confirm_delete {
-                DeletionPolicy::RequireConfirmation
-            } else {
-                DeletionPolicy::Deny
-            };
-            let policy =
-                PermissionPolicy::new(agentor_runtime::PermissionMode::ReadOnly, deletion, trust);
+            let (policy, trust_database) = application::interactive_policy(
+                &directory,
+                home.as_deref(),
+                journal.is_some(),
+                trust_database,
+                confirm_delete,
+            )?;
+            let trust = policy.workspace_trust();
             let (mut input, mut output) = TerminalInput::open();
             if config.is_none()
                 && agentor_tui::PromptInput::is_interactive(&input)

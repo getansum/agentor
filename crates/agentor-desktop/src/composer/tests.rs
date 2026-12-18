@@ -1,0 +1,103 @@
+use super::{Composer, Event, Props};
+use crate::contracts::Attachment;
+use gpui::{AppContext, TestAppContext};
+use gpui_component::Root;
+use std::sync::mpsc;
+
+fn ready() -> Props {
+    Props {
+        current: Some(1),
+        sessions: vec![1, 2],
+        enabled: true,
+        ..Props::default()
+    }
+}
+
+#[gpui::test]
+fn multiline_editor_emits_text_and_pasted_image(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    let (tx, rx) = mpsc::channel();
+    let mut editor = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| Composer::new(ready(), window, cx));
+        cx.subscribe(&view, move |_, _, event: &Event, _| {
+            tx.send(event.clone()).unwrap()
+        })
+        .detach();
+        editor = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = editor.unwrap();
+    cx.update(|window, cx| view.update(cx, |view, cx| view.focus(window, cx)));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("a shift-enter b");
+    assert!(rx.try_recv().is_err());
+    let bytes = vec![137, 80, 78, 71];
+    cx.update(|_, cx| {
+        let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes.clone());
+        cx.write_to_clipboard(gpui::ClipboardItem::new_image(&image));
+    });
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-v"
+    } else {
+        "ctrl-v"
+    });
+    cx.simulate_keystrokes("enter");
+    let Event::Send(text, images) = rx.try_recv().expect("Enter should dispatch") else {
+        panic!("expected Send")
+    };
+    assert_eq!(text, "a\nb");
+    assert!(matches!(images.as_slice(), [Attachment::Clipboard(data)] if data.as_ref() == bytes));
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            assert_eq!(view.input.read(cx).value().as_ref(), "a\nb");
+            view.sync(Props { ack: 1, ..ready() }, window, cx);
+            assert!(view.input.read(cx).value().is_empty());
+            assert!(view.vm.attachments().is_empty());
+        })
+    });
+}
+
+#[gpui::test]
+fn drafts_survive_switch_and_edits_during_send(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    let mut editor = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| Composer::new(ready(), window, cx));
+        editor = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = editor.unwrap();
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.input
+                .update(cx, |input, cx| input.set_value("first", window, cx));
+            view.sync(
+                Props {
+                    current: Some(2),
+                    ..ready()
+                },
+                window,
+                cx,
+            );
+            assert!(view.input.read(cx).value().is_empty());
+            view.input
+                .update(cx, |input, cx| input.set_value("second", window, cx));
+            view.sync(ready(), window, cx);
+            assert_eq!(view.input.read(cx).value().as_ref(), "first");
+            view.submit(false, cx);
+            view.sync(
+                Props {
+                    enabled: false,
+                    ..ready()
+                },
+                window,
+                cx,
+            );
+            view.input
+                .update(cx, |input, cx| input.set_value("edited", window, cx));
+            view.sync(Props { ack: 1, ..ready() }, window, cx);
+            assert_eq!(view.input.read(cx).value().as_ref(), "edited");
+        })
+    });
+}
