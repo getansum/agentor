@@ -97,7 +97,6 @@ fn reads_one_work_item_by_exact_id_as_an_owned_snapshot() -> Result<(), TeamErro
             spec: spec.clone(),
             status: WorkStatus::Open,
             artifacts: vec![],
-            check_ids: vec![],
         }
     );
     assert_eq!(
@@ -108,7 +107,6 @@ fn reads_one_work_item_by_exact_id_as_an_owned_snapshot() -> Result<(), TeamErro
             spec,
             status: WorkStatus::Completed(alice),
             artifacts,
-            check_ids: vec![],
         }
     );
     Ok(())
@@ -238,7 +236,6 @@ fn coordinator_can_unassign_only_assigned_items() -> Result<(), TeamError> {
             spec: spec.clone(),
             status: WorkStatus::Open,
             artifacts: vec![],
-            check_ids: vec![],
         }]
     );
     team.assign_work_item(&coordinator, item, &bob)?;
@@ -287,7 +284,6 @@ fn coordinator_can_retry_only_failed_items() -> Result<(), TeamError> {
         spec: spec.clone(),
         status: WorkStatus::Failed(alice.clone()),
         artifacts: vec!["failure.log".into()],
-        check_ids: vec![],
     }));
     assert_eq!(
         team.retry_work_item(&alice, item),
@@ -305,7 +301,6 @@ fn coordinator_can_retry_only_failed_items() -> Result<(), TeamError> {
             spec: spec.clone(),
             status: WorkStatus::Open,
             artifacts: vec![],
-            check_ids: vec![],
         }]
     );
     let blocked = Err(TeamError::Blocked {
@@ -356,7 +351,6 @@ fn both_assignment_paths_require_successful_dependencies() -> Result<(), TeamErr
                 spec: prerequisite,
                 status: WorkStatus::Open,
                 artifacts: vec![],
-                check_ids: vec![],
             }]
         );
         let blocked = Err(TeamError::Blocked {
@@ -396,7 +390,6 @@ fn both_assignment_paths_require_successful_dependencies() -> Result<(), TeamErr
                         spec: dependent,
                         status: WorkStatus::Open,
                         artifacts: vec![],
-                        check_ids: vec![],
                     }]
                 );
                 assert_eq!(team.claim_work_item(&bob, &item), Ok(()));

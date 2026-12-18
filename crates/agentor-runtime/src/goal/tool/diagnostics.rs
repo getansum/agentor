@@ -1,46 +1,16 @@
 //! Advisory evidence diagnostics. Verification always checks the journal again.
 use super::*;
 
-pub(super) fn validate_fresh_project_check(
-    journal: &ExternalActions,
-    actions: &[ExternalAction],
-    action: &ExternalAction,
-) -> Result<(), String> {
-    let id = action.id;
-    let check = action
-        .project_check
-        .as_ref()
-        .ok_or_else(|| format!("ordinary command #{id} is not a project check"))?;
-    if actions.iter().any(|later| {
-        later.id > id
-            && later
-                .project_check
-                .as_ref()
-                .is_some_and(|c| c.name == check.name && c.worker_attempt == check.worker_attempt)
-    }) {
-        return Err(format!("check #{id} was superseded by a later attempt"));
-    }
-    action
-        .validate_project_check(journal)
-        .map_err(|e| e.to_string())
-}
-
 pub(super) fn eligibility(
     data: &mut Value,
-    journal: Option<&ExternalActions>,
     goal: Option<&GoalSnapshot>,
-    actions: &[ExternalAction],
     page: &[&ExternalAction],
 ) -> Result<(), String> {
-    let journal = journal.ok_or("this session has no operation journal")?;
     let goal = goal.ok_or("no active goal")?;
     let mut eligible = vec![];
     let mut stale = vec![];
     for action in page {
-        if goal.checks_after.is_some_and(|floor| action.id <= floor)
-            || (action.project_check.is_some()
-                && validate_fresh_project_check(journal, actions, action).is_err())
-        {
+        if goal.checks_after.is_some_and(|floor| action.id <= floor) {
             stale.push(action.id);
         } else if matches!(
             action.status,
@@ -54,11 +24,6 @@ pub(super) fn eligibility(
     }
     data["eligible_check_ids"] = json!(eligible);
     data["stale_check_ids"] = json!(stale);
-    if goal.assignment.is_some()
-        && let Some(latest) = actions.last()
-    {
-        data["required_latest_check_id"] = json!(latest.id);
-    }
     Ok(())
 }
 
@@ -103,7 +68,7 @@ pub(super) fn verify(
         .rev()
         .filter(|a| ids.contains(&a.id))
         .collect();
-    if eligibility(recovery, journal, goal, &actions, &selected).is_ok()
+    if eligibility(recovery, goal, &selected).is_ok()
         && let Some(stale) = recovery["stale_check_ids"].as_array_mut()
     {
         stale.extend(

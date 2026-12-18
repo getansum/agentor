@@ -86,20 +86,14 @@ pub(crate) fn is_test(command: &agentor_tools::builtin::commands::Command) -> bo
         }
     }
     match command {
-        Command::Exec(args) => {
-            args.check.is_some()
-                || runner(
-                    std::iter::once(args.program.to_str().unwrap_or_default())
-                        .chain(args.args.iter().map(String::as_str)),
-                )
-        }
-        Command::Shell(args) => {
-            args.check.is_some()
-                || args
-                    .script
-                    .split([';', '\n', '&', '|', '('])
-                    .any(|s| runner(s.split_whitespace()))
-        }
+        Command::Exec(args) => runner(
+            std::iter::once(args.program.to_str().unwrap_or_default())
+                .chain(args.args.iter().map(String::as_str)),
+        ),
+        Command::Shell(args) => args
+            .script
+            .split([';', '\n', '&', '|', '('])
+            .any(|s| runner(s.split_whitespace())),
     }
 }
 

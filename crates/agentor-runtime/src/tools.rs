@@ -239,15 +239,6 @@ impl Dispatcher {
                     item.spec.id.0
                 ));
             }
-            let accepted = items.iter().filter(|item| {
-                item.goal.is_some_and(|reference| {
-                    reference.id == goal.id.0 && reference.revision == goal.revision.0
-                }) && matches!(item.status, agentor_agents::WorkStatus::Completed(_))
-                    && !item.check_ids.is_empty()
-            });
-            if let Some(scope) = self.external_actions() {
-                delegation::validate_accepted_checks(scope, goal, accepted)?;
-            }
         }
         Ok(())
     }
@@ -1053,7 +1044,6 @@ impl Dispatcher {
             let data = Box::pin(self.processes.invoke(
                 call,
                 self.workspace.root(),
-                self.mailbox.as_ref().filter(|_| !self.local_only),
                 self.policy,
                 permissions,
                 self.cancellation.clone(),

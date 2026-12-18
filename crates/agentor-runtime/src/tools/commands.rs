@@ -169,14 +169,13 @@ impl Processes {
         &mut self,
         call: &ToolCall,
         root: &Path,
-        mailbox: Option<&crate::agents::AgentMailbox>,
         policy: PermissionPolicy,
         permissions: &PermissionRequests,
         cancellation: CancellationToken,
     ) -> Result<Value, Box<dyn Error>> {
         let name = call.name.as_str();
         let parsed = Command::parse(name, Value::Object(call.arguments.clone()))?;
-        let (mut command, background, pty, check, worker, invocation) = match &parsed {
+        let (mut command, background, pty) = match &parsed {
             Command::Exec(args) => (
                 LocalCommand::direct(
                     args.program.clone(),
@@ -184,9 +183,6 @@ impl Processes {
                 ),
                 args.background,
                 args.pty,
-                args.check.as_deref(),
-                args.check_worker.as_deref(),
-                crate::coordination::CheckInvocation::Exec(&args.program, &args.args),
             ),
             Command::Shell(args) => (
                 LocalCommand::shell_command(
@@ -205,18 +201,8 @@ impl Processes {
                 })?,
                 args.background,
                 args.pty,
-                args.check.as_deref(),
-                args.check_worker.as_deref(),
-                crate::coordination::CheckInvocation::Shell(args.shell.as_deref(), &args.script),
             ),
         };
-        if (check.is_some() && (background || pty)) || (worker.is_some() && check.is_none()) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "checks require foreground execution; check_worker requires check",
-            )
-            .into());
-        }
         if pty && cfg!(all(target_os = "linux", target_env = "musl")) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -236,30 +222,11 @@ impl Processes {
         let kind = command.action_kind();
         let scope = self.external_actions.clone();
         let tool_call_id = call.id.clone();
-        let checked = check
-            .map(|name| {
-                let scope = scope
-                    .as_ref()
-                    .ok_or("project checks require a saved operation journal")?;
-                crate::coordination::project_check(
-                    scope, root, mailbox, name, worker, invocation, &command,
-                )
-            })
-            .transpose()?;
-        let named = checked.is_some();
-        let version = (!named && !pty).then(|| command.command_version());
         let prepared = permissions.prepare_command(root.to_owned(), policy, command, execution)?;
         let command = prepared.authorize(&cancellation).await?;
-        if let (Some(scope), Some(check)) = (&scope, &checked) {
-            // Approval can take arbitrarily long. Do not run a command against
-            // a different contract or inputs than those announced in its intent.
-            check.validate(scope)?;
-        }
         let begin = move || {
             scope
-                .map(|scope| {
-                    scope.begin_checked(kind, execution, Some(tool_call_id), checked, version)
-                })
+                .map(|scope| scope.begin(kind, execution, Some(tool_call_id)))
                 .transpose()
         };
         if background || pty {
@@ -371,11 +338,6 @@ impl Processes {
             return Ok(json!({"status":"queued","id":task.id().0,"next":BACKGROUND_HINT}));
         }
         let attempt = begin()?;
-        let check_id = if named {
-            attempt.as_ref().map(ExternalActionAttempt::id)
-        } else {
-            None
-        };
         let op = self.supervisor.start(
             if test { "test" } else { name },
             None,
@@ -383,11 +345,7 @@ impl Processes {
         );
         op.attach(output.clone());
         let (outcome, diagnostics) = run_authorized_retained(command, cancellation, attempt).await;
-        let mut result = output.annotate(with_diagnostics(outcome_data(&outcome?), diagnostics));
-        if let Some(id) = check_id {
-            result["check_id"] = json!(id);
-        }
-        Ok(result)
+        Ok(output.annotate(with_diagnostics(outcome_data(&outcome?), diagnostics)))
     }
 }
 

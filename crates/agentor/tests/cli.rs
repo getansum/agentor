@@ -1934,33 +1934,20 @@ mod native {
             ),
         )?;
         std::fs::write(root.join("result.txt"), "unchanged evidence\n")?;
-        std::fs::write(root.join("final.txt"), "copper\n")?;
+        std::fs::write(root.join("final.txt"), "confirmed copper\n")?;
         worker_question(root, &home, &listener)?;
-        let spawn = || async {
-            Terminal::spawn(
-                Path::new(env!("CARGO_BIN_EXE_agentor")),
-                &[
-                    "--config".into(),
-                    config.to_string_lossy().into_owned(),
-                    "--trust-db".into(),
-                    "trust.sqlite3".into(),
-                    "--mode".into(),
-                    "bypass".into(),
-                ],
-                root,
-            )
-            .await
-        };
-        let steer = "Require confirmed copper in final.txt";
-        let summary = "Copper format check failed in final.txt.";
-        let script = if cfg!(windows) {
-            "Add-Content attempts.txt run; if ((Get-Content final.txt) -cne 'confirmed copper') { exit 1 }"
-        } else {
-            "echo run >> attempts.txt; grep -Fx 'confirmed copper' final.txt"
-        };
-        let approved = combined_replay::approve_check(root, script, &["final.txt"])?;
-        let terminal = spawn().await?;
-        let mut goal = Value::Null;
+        let terminal = Terminal::spawn(
+            Path::new(env!("CARGO_BIN_EXE_agentor")),
+            &[
+                "--config".into(),
+                config.to_string_lossy().into_owned(),
+                "--mode".into(),
+                "bypass".into(),
+            ],
+            root,
+        )
+        .await?;
+        let steer = "Use final.txt instead";
         let exchange = |stream, name: &'static str, id: String, arguments| async move {
             let reply = fixture_tool_call(name, &id, arguments);
             tokio::task::spawn_blocking(move || {
@@ -1978,6 +1965,7 @@ mod native {
                 json!({"action":"start","outcome":"Verify the result"}),
             )
             .await?;
+            let mut goal = Value::Null;
             for index in 0..=STALL_REPEATS {
                 let stream = accept(&listener).await?;
                 if index == STALL_REPEATS {
@@ -2023,85 +2011,28 @@ mod native {
                     .count(),
                 1
             );
-            let request = exchange(accept(&listener).await?, "shell", "bad-format".into(),
+            let script = if cfg!(windows) {
+                "if ((Get-Content final.txt) -cne 'confirmed copper') { exit 1 }"
+            } else {
+                "grep -Fx 'confirmed copper' final.txt"
+            };
+            let request = exchange(accept(&listener).await?, "shell", "check".into(),
                 json!({"script":script})).await?;
-            assert_eq!(result(&request, "final")?["lines"][0]["text"], "copper");
-            let request = exchange(accept(&listener).await?, "session_goal", "failed".into(), json!({
-                "action":"verify", "id":goal["id"], "revision":goal["revision"], "passed":false,
-                "evidence":"Missing confirmed prefix"
-            })).await?;
-            assert_eq!(result(&request,"bad-format")?["exit_code"], 1);
-            let request = exchange(accept(&listener).await?, "session_goal", "pause".into(), json!({
-                "action":"blocked", "id":goal["id"], "revision":goal["revision"], "evidence":"Missing confirmed prefix"
-            })).await?;
-            let failed = result(&request, "failed")?;
-            assert_eq!(failed["goal"]["verification"]["passed"], false, "{failed}");
-            let stream = accept(&listener).await?;
-            let request = tokio::task::spawn_blocking(move || answer(stream, "Prefix missing")).await??;
-            assert!(result(&request,"pause")?.get("error").is_none());
-            visible(&terminal, "Prefix missing").await?;
-            enter(&terminal, "/compact-generate 2").await?;
-            let stream = accept(&listener).await?;
-            let request = tokio::task::spawn_blocking(move || answer(stream, summary)).await??;
-            assert!(request["tools"].as_array().is_none_or(Vec::is_empty));
-            for marker in [steer, "Which module?", "Expect confirmed copper"] {
-                assert!(request["messages"].to_string().contains(marker), "missing {marker}");
-            }
-            visible(&terminal, "Summary applied").await?;
-            enter(&terminal, "/exit").await?;
-            Ok(())
-        }).await?;
-
-        let mut command = session_fixture_command(root);
-        set_fixture_home(&mut command, &home);
-        let mut child = command.stdin(Stdio::piped()).spawn_fixture()?;
-        writeln!(child.stdin.take().unwrap(), "/goal\n/queue list\n/exit")?;
-        let output = wait_without_model_request(&listener, child)?;
-        let text = String::from_utf8_lossy(&output.stdout);
-        for marker in [
-            "Active): Verify the result",
-            "Queue: 1 · paused",
-            "Next · Summarize the review",
-        ] {
-            assert!(text.contains(marker), "missing {marker}: {output:?}");
-        }
-        assert_eq!(
-            std::fs::read_to_string(root.join("attempts.txt"))?
-                .lines()
-                .count(),
-            1
-        );
-        assert_eq!(std::fs::read_to_string(root.join("final.txt"))?, "copper\n");
-        let terminal = spawn().await?;
-        drive(&terminal, async {
-            visible(&terminal, "Ready").await?;
-            enter(&terminal, "Continue and fix the prefix").await?;
-            let request = exchange(accept(&listener).await?, "session_goal", "restored".into(), json!({"action":"get"})).await?;
-            assert!(request["messages"].to_string().contains(summary));
-            let request = exchange(accept(&listener).await?, "read", "snapshot".into(), json!({"path":"final.txt","for_edit":true})).await?;
-            let restored = result(&request,"restored")?;
-            assert_eq!(restored["goal"]["id"],goal["id"],"{restored}");
-            assert_eq!(restored["goal"]["revision"], goal["revision"], "{restored}");
-            let stream = accept(&listener).await?;
-            tokio::task::spawn_blocking(move || respond_to_fixture(stream, |request| {
-                let snapshot = result(request, "snapshot")?;
-                Ok(fixture_tool_call("write", "repair", json!({"path":"final.txt", "snapshot_id":snapshot["snapshot_id"], "text":"confirmed copper\n"})))
-            })).await??;
-            let request = exchange(accept(&listener).await?, "shell", "check".into(), approved).await?;
-            assert!(result(&request, "repair")?.get("error").is_none());
-            let request = exchange(accept(&listener).await?, "session_goal", "checks".into(), json!({"action":"checks"})).await?;
+            assert_eq!(
+                result(&request, "final")?["lines"][0]["text"],
+                "confirmed copper"
+            );
+            let request = exchange(
+                accept(&listener).await?,
+                "session_goal",
+                "verify".into(),
+                json!({
+                    "action":"verify", "id":goal["id"], "revision":goal["revision"], "passed":true,
+                    "evidence":"final.txt contains confirmed copper", "coverage":["confirmed copper"]
+                }),
+            ).await?;
             let check = result(&request,"check")?;
             assert_eq!(check["exit_code"], 0, "{check}");
-            let stream = accept(&listener).await?;
-            let verification_goal = goal.clone();
-            tokio::task::spawn_blocking(move || respond_to_fixture(stream, |request| {
-                let checks = result(request,"checks")?;
-                Ok(fixture_tool_call("session_goal", "verify", json!({
-                    "action":"verify", "id":verification_goal["id"], "revision":verification_goal["revision"], "passed":true,
-                    "evidence":"confirmed copper", "coverage":["confirmed copper"],
-                    "check_ids":[checks["checks"][0]["id"]]
-                })))
-            })).await??;
             let request = exchange(
                 accept(&listener).await?,
                 "session_goal",
@@ -2110,6 +2041,7 @@ mod native {
             )
             .await?;
             let verification = result(&request, "verify")?;
+            assert!(verification["goal"]["verification"]["check_ids"].is_null(), "{verification}");
             assert_eq!(
                 verification["goal"]["verification"]["passed"], true,
                 "{verification}"
@@ -2124,24 +2056,28 @@ mod native {
         })
         .await?;
 
-        assert_eq!(
-            std::fs::read_to_string(root.join("attempts.txt"))?
-                .lines()
-                .count(),
-            2
-        );
-        assert_eq!(
-            std::fs::read_to_string(root.join("final.txt"))?,
-            "confirmed copper\n"
-        );
+        let mut command = session_fixture_command(root);
+        set_fixture_home(&mut command, &home);
         let mut child = command.stdin(Stdio::piped()).spawn_fixture()?;
-        writeln!(child.stdin.take().unwrap(), "/goal\n/queue list\n/exit")?;
+        writeln!(
+            child.stdin.take().unwrap(),
+            "/goal\n/queue list\n/compact-generate 2\n/exit"
+        )?;
+        let summary = "Verified copper using final.txt after correction.";
+        let request = answer(
+            accept_request(&listener, &mut child)?.expect("compaction"),
+            summary,
+        )?;
+        assert!(request["tools"].as_array().is_none_or(Vec::is_empty));
+        assert!(request["messages"].to_string().contains(steer));
+        assert!(request["messages"].to_string().contains("Which module?"));
         let output = wait_without_model_request(&listener, child)?;
         let text = String::from_utf8_lossy(&output.stdout);
         for marker in [
             "Completed",
             "Queue: 1 · paused",
             "Next · Summarize the review",
+            "Summary applied",
         ] {
             assert!(text.contains(marker), "missing {marker}: {output:?}");
         }

@@ -25,13 +25,8 @@ pub(crate) use external_actions::{ExternalActionAttempt, ExternalActions};
 const VERSION: u32 = 1;
 const SESSION_LIST_LIMIT: u32 = 1_000;
 
-pub(crate) fn default_operator_home() -> Option<PathBuf> {
-    std::env::home_dir().filter(|path| path.is_absolute())
-}
-
 /// Persists completed turns and interactive question checkpoints with the current goal.
 pub struct Journal {
-    operator_home: Option<PathBuf>,
     path: PathBuf,
     store: SessionStore,
     id: SessionId,
@@ -280,13 +275,7 @@ impl Journal {
             id,
             root,
             path,
-            operator_home: default_operator_home(),
         })
-    }
-
-    pub(crate) fn with_operator_home(mut self, home: Option<&Path>) -> Self {
-        self.operator_home = home.map(Path::to_owned);
-        self
     }
 
     /// Binds an existing-only journal. The database is opened on the first restore.

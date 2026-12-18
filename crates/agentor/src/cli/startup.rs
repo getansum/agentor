@@ -17,7 +17,6 @@ Usage: agentor [OPTIONS] | agentor <COMMAND> [ARGS]
   agentor auth login         Connect OpenAI, opencodex or a custom endpoint
   agentor models list        Show models from all connections
   agentor models use         Choose the default model
-  agentor checks inspect     Review the project verification contract
 
 Launch options: --config PATH, --agent NAME, --mode MODE
 
@@ -39,7 +38,6 @@ pub(crate) fn parse(args: &[OsString]) -> io::Result<Option<Command>> {
         "models",
         "session",
         "workspace",
-        "checks",
         "git",
         "snapshot",
         "workflow",

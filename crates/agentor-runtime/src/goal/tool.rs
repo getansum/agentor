@@ -23,13 +23,12 @@ const EVIDENCE_CHARS: usize = 4096;
 const COVERAGE_CHARS: usize = 512;
 
 mod diagnostics;
-use diagnostics::validate_fresh_project_check;
 
 pub(crate) fn definition(source_reports: bool) -> ToolDefinition {
     let evidence = if source_reports {
         "Passing reports require sources instead of check_ids."
     } else {
-        "verify automatically uses the latest journal command if check_ids are omitted. Use checks to inspect results."
+        "Command evidence is optional. Use checks to inspect journal results."
     };
     let mut tool = ToolDefinition {
         name: NAME.into(),
@@ -49,10 +48,8 @@ pub(crate) fn definition(source_reports: bool) -> ToolDefinition {
                     "id": {"type": "integer", "minimum": 1},
                     "revision": {"type": "integer", "minimum": 1},
                     "outcome": {"type": "string", "minLength":1, "maxLength":OUTCOME_CHARS, "description": format!("Requested result in the user's language, up to {OUTCOME_CHARS} characters.")},
-                    "check_ids": {"type":"array","maxItems":16,"uniqueItems":true,"items":{"type":"integer","minimum":1},"description":"Evidence IDs, or exact lookups with checks. Verify also uses IDs from verified criterion progress."},
+                    "check_ids": {"type":"array","maxItems":16,"uniqueItems":true,"items":{"type":"integer","minimum":1},"description":"Optional journal IDs for progress or verify, or exact lookups with checks."},
                     "before_check_id": {"type":"integer","minimum":1},
-                    "check_name": {"type":"string"},
-                    "check_criterion": {"type":"integer","minimum":0,"description":"0 is the outcome."},
                     "sources": {"type":"array", "description":"Exact nonblank full lines including indentation; relative path and quote up to 512 bytes each.", "minItems":1, "maxItems":8, "uniqueItems":true, "items":{
                         "type":"object", "additionalProperties":false, "required":["path","line","quote"],
                         "properties":{
@@ -81,8 +78,6 @@ enum Request {
     Get {},
     Checks {
         before_check_id: Option<i64>,
-        check_name: Option<String>,
-        check_criterion: Option<usize>,
         #[serde(default)]
         check_ids: Vec<i64>,
     },
@@ -183,8 +178,6 @@ pub(crate) fn invoke(
     }
     if let Request::Checks {
         before_check_id,
-        check_name,
-        check_criterion,
         check_ids,
     } = &request
     {
@@ -203,15 +196,9 @@ pub(crate) fn invoke(
             );
         }
         let result = checks(journal, before.as_ref()).and_then(|actions| {
-            let (page, next) = check_page(
-                &actions,
-                *before_check_id,
-                check_name.as_deref(),
-                *check_criterion,
-                check_ids,
-            );
+            let (page, next) = check_page(&actions, *before_check_id, check_ids);
             let mut data = json!({"goal":before, "checks":page, "next_before_check_id":next});
-            diagnostics::eligibility(&mut data, journal, before.as_ref(), &actions, &page)?;
+            diagnostics::eligibility(&mut data, before.as_ref(), &page)?;
             Ok(data)
         });
         return match result {
@@ -332,18 +319,8 @@ fn apply(
             {
                 return Err("only verified or failed criteria accept checks".into());
             }
-            if (verified || status == CriterionStatus::Failed)
-                && sources.is_empty()
-                && (report_workspace.is_none() || !verified)
-            {
-                validate_checks(
-                    journal,
-                    Some(snapshot),
-                    &check_ids,
-                    verified,
-                    Some(criterion_id),
-                )?;
-            } else if verified || status == CriterionStatus::Failed {
+            if verified || status == CriterionStatus::Failed {
+                distinct_ids(&check_ids)?;
                 validate_verification(
                     journal,
                     report_workspace,
@@ -408,31 +385,13 @@ fn apply(
             {
                 return Err("passing verification requires coverage of the original outcome and every fixed acceptance criterion".into());
             }
-            let mut verification = GoalVerification {
+            let verification = GoalVerification {
                 passed,
                 evidence: evidence.into(),
                 coverage,
                 check_ids,
                 sources,
             };
-            if passed && verification.sources.is_empty() {
-                if verification.check_ids.is_empty()
-                    && journal.is_some()
-                    && report_workspace.is_none()
-                    && let Some(latest) = checks(journal, Some(snapshot))?.last()
-                {
-                    verification.check_ids.push(latest.id);
-                }
-                verification.check_ids.extend(
-                    snapshot
-                        .progress
-                        .iter()
-                        .filter(|p| p.status == CriterionStatus::Verified)
-                        .flat_map(|p| p.check_ids.iter().copied()),
-                );
-                verification.check_ids.sort_unstable();
-                verification.check_ids.dedup();
-            }
             validate_verification(journal, report_workspace, snapshot, &verification)?;
             let mut goal = current(previous, id)?;
             goal.verify(revision, verification)
@@ -442,7 +401,9 @@ fn apply(
         Request::Complete { id, revision } => {
             let goal = require_active(previous, id, revision)?;
             let Some(verification) = goal.verification.as_ref().filter(|v| v.passed) else {
-                return Err("completion requires passing verification for the current goal revision; fix failed checks before retrying".into());
+                return Err(
+                    "completion requires passing verification for the current goal revision".into(),
+                );
             };
             validate_verification(journal, report_workspace, goal, verification)?;
             Ok(None) // Only the stop boundary may commit a model completion request.
@@ -459,25 +420,11 @@ const CHECK_PAGE_SIZE: usize = 32;
 fn check_page<'a>(
     checks: &'a [ExternalAction],
     before: Option<i64>,
-    name: Option<&str>,
-    criterion: Option<usize>,
     ids: &[i64],
 ) -> (Vec<&'a ExternalAction>, Option<i64>) {
     let mut filtered = checks.iter().rev().filter(|action| {
         before.is_none_or(|before| action.id < before)
             && (ids.is_empty() || ids.contains(&action.id))
-            && name.is_none_or(|name| {
-                action
-                    .project_check
-                    .as_ref()
-                    .is_some_and(|c| c.name == name)
-            })
-            && criterion.is_none_or(|id| {
-                action
-                    .project_check
-                    .as_ref()
-                    .is_some_and(|c| c.criteria.contains(&id))
-            })
     });
     let page: Vec<_> = filtered.by_ref().take(CHECK_PAGE_SIZE).collect();
     let next = filtered
@@ -521,7 +468,6 @@ pub(super) fn validate_verification(
             Some(goal),
             &verification.check_ids,
             verification.passed,
-            None,
         );
     }
     let workspace = report_workspace.ok_or("only read-only workers can verify with sources")?;
@@ -586,22 +532,12 @@ fn validate_checks(
     goal: Option<&GoalSnapshot>,
     ids: &[i64],
     passed: bool,
-    criterion: Option<usize>,
 ) -> Result<(), String> {
     if ids.is_empty() {
-        if journal.is_some() && passed {
-            return Err("a passing verification requires check_ids from the operation journal; for a non-executable criterion request operator confirmation".into());
-        }
         return Ok(());
     }
-    if criterion.is_some() {
-        distinct_ids(ids)?;
-    }
     let actions = checks(journal, goal)?;
-    let journal = journal.ok_or("this session has no operation journal")?;
     let mut all_passed = true;
-    let mut named_evidence = false;
-    let mut covered = std::collections::BTreeSet::new();
     for id in ids {
         let action = actions
             .iter()
@@ -616,20 +552,6 @@ fn validate_checks(
                 "check #{id} predates a later operation; verify the current result"
             ));
         }
-        if let Some(check) = &action.project_check {
-            if !check.criteria.is_empty()
-                && criterion.is_some_and(|id| !check.criteria.contains(&id))
-            {
-                return Err(format!(
-                    "check #{id} does not cover the requested criterion"
-                ));
-            }
-            if passed {
-                validate_fresh_project_check(journal, &actions, action)?;
-                named_evidence = true;
-                covered.extend(check.criteria.iter().copied());
-            }
-        }
         match action.status {
             ExternalActionStatus::Exited { success, exit_code } => {
                 all_passed &= success && exit_code == Some(0)
@@ -639,71 +561,6 @@ fn validate_checks(
     }
     if passed != all_passed {
         return Err("reported verification disagrees with the recorded check exits".into());
-    }
-    if passed
-        && (actions.iter().any(|action| action.project_check.is_some())
-            || crate::coordination::has_check_approval(
-                journal.workspace_root(),
-                journal.operator_home(),
-            )
-            .map_err(|err| err.to_string())?)
-    {
-        if !named_evidence {
-            return Err("passing verification requires fresh approved project check evidence; ordinary commands cannot replace it".into());
-        }
-        let missing = match criterion {
-            Some(id) => (!covered.contains(&id)).then_some(id),
-            None => goal.and_then(|goal| {
-                (0..=goal.acceptance().constraints.len()).find(|id| !covered.contains(id))
-            }),
-        };
-        if let Some(id) = missing {
-            return Err(format!(
-                "no fresh approved project check covers criterion {id}"
-            ));
-        }
-    }
-    if passed && !named_evidence {
-        // Only fresh, explicitly verified successes can resolve a matching failure.
-        // Legacy attempts and interactive terminals have no replayable identity.
-        for failed in actions.iter().filter(|a| {
-            matches!(
-                a.status,
-                ExternalActionStatus::Exited { success: false, .. }
-            )
-        }) {
-            if failed.command_version.is_some()
-                && actions.iter().any(|retry| {
-                    retry.id > failed.id
-                        && ids.contains(&retry.id)
-                        && retry.kind == failed.kind
-                        && retry.executor == failed.executor
-                        && retry.command_version == failed.command_version
-                })
-            {
-                continue;
-            }
-            return Err(format!(
-                "ordinary command #{} failed; a later ordinary success cannot reconcile it unless it is an exact retry. Include the successful retry in check_ids or run an approved project check",
-                failed.id
-            ));
-        }
-    }
-    if passed
-        && !named_evidence
-        && criterion.is_none()
-        && goal.is_some_and(|goal| goal.assignment.is_some())
-    {
-        // We cannot tell a foreground check from a command that rewrites the
-        // deliverable. Do not accept a set that omits a later command.
-        if actions
-            .last()
-            .is_some_and(|latest| !ids.contains(&latest.id))
-        {
-            return Err(
-                "verification must include the latest command in this goal revision".into(),
-            );
-        }
     }
     Ok(())
 }

@@ -25,6 +25,28 @@ use crate::{
 const CRASH_TEST_DIRECTORY: &str = "AGENTOR_TEST_EXTERNAL_ACTION_CRASH_DIR";
 
 #[test]
+fn legacy_project_check_is_read_only_metadata() -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let journal = Journal::open(
+        directory.path().join("sessions.db"),
+        "owner",
+        WorkspaceRoot::new(directory.path())?,
+    )?;
+    let scope = journal.operation_scope();
+    let mut saved = serde_json::to_value(scope.intent(
+        ExternalActionKind::Shell,
+        CommandExecution::Foreground,
+        None,
+    ))?;
+    assert!(saved.get("project_check").is_none());
+    saved["project_check"] = json!({"name":"legacy","criteria":[0]});
+    let intent: Intent = serde_json::from_value(saved.clone())?;
+    assert_eq!(intent.project_check.as_ref(), saved.get("project_check"));
+    assert!(serde_json::to_value(intent)?.get("project_check").is_none());
+    Ok(())
+}
+
+#[test]
 fn worker_questions_require_proven_successful_continuations() -> Result<(), Box<dyn Error>> {
     use ExternalActionStatus::*;
     use agentor_protocol::QuestionId;
