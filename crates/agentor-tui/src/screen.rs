@@ -205,6 +205,15 @@ impl TerminalStatus {
         Ok(())
     }
 
+    pub fn session_label(&self, label: String) -> io::Result<()> {
+        let mut screen = self.screen()?;
+        if screen.session_label != label {
+            screen.session_label = label;
+            screen.draw("")?;
+        }
+        Ok(())
+    }
+
     pub fn session_goal(&self, goal: Option<GoalLine>) -> io::Result<()> {
         let mut screen = self.screen()?;
         if screen.goal == goal {
@@ -463,6 +472,7 @@ struct Screen {
     model: String,
     mode: String,
     context: String,
+    session_label: String,
     goal: Option<GoalLine>,
     goal_expanded: bool,
     state: TerminalState,
@@ -529,6 +539,11 @@ impl Frame {
 }
 
 impl Screen {
+    fn idle_label(&self, width: usize) -> Option<String> {
+        (!self.session_label.is_empty() && self.goal.as_ref().is_none_or(GoalLine::finished))
+            .then(|| accent(&fit(&self.session_label, width), Color::Cyan))
+    }
+
     fn draw(&mut self, transcript: &str) -> io::Result<()> {
         self.draw_rows(transcript, &[])
     }
@@ -554,7 +569,12 @@ impl Screen {
             .goal
             .as_ref()
             .filter(|g| !answering && height >= 3 && !g.finished());
-        let footer_height = 1 + u16::from(goal.is_some());
+        let label = if !answering && height >= 3 {
+            self.idle_label(width)
+        } else {
+            None
+        };
+        let footer_height = 1 + u16::from(goal.is_some() || label.is_some());
         let draft = self
             .editor
             .as_ref()
@@ -575,14 +595,17 @@ impl Screen {
             });
         let body_rows = body_rows.saturating_sub(suggestions.len());
         let spinner = self.spinner();
-        let goal_rows = goal.map_or_else(Vec::new, |goal| {
-            let available = if self.goal_expanded && self.menu.is_none() {
-                body_rows.saturating_sub(2).min(usize::from(height) / 2)
-            } else {
-                0
-            };
-            goal.rows(width, available, spinner)
-        });
+        let goal_rows = goal.map_or_else(
+            || label.into_iter().collect(),
+            |goal| {
+                let available = if self.goal_expanded && self.menu.is_none() {
+                    body_rows.saturating_sub(2).min(usize::from(height) / 2)
+                } else {
+                    0
+                };
+                goal.rows(width, available, spinner)
+            },
+        );
         let body_rows = body_rows.saturating_sub(goal_rows.len().saturating_sub(1));
         let choices = self.question.as_ref().map_or_else(Vec::new, |question| {
             question.rows(
@@ -995,6 +1018,32 @@ fn wrap_tail(text: &str, width: usize, rows: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_label_returns_when_goal_finishes() {
+        let mut screen = Screen {
+            session_label: "#7 · Сессия".into(),
+            ..Default::default()
+        };
+        let label = screen.idle_label(80).unwrap();
+        assert!(label.contains("#7 · Сессия"));
+        for state in [
+            goal::Mark::Active,
+            goal::Mark::Verified,
+            goal::Mark::Cancelled,
+        ] {
+            screen.goal = Some(GoalLine {
+                id: 1,
+                title: "Goal".into(),
+                state,
+                criteria: vec![],
+            });
+            assert_eq!(
+                screen.idle_label(80).as_ref(),
+                (state != goal::Mark::Active).then_some(&label)
+            );
+        }
+    }
 
     #[test]
     fn streaming_scrolls_before_finish_and_commits_each_row_once() {

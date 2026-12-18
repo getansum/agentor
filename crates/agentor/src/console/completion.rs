@@ -23,7 +23,8 @@ pub(super) fn provider(
     manager: Option<&InteractiveSessions>,
     turns: &BackgroundTurns,
     recent: &[&'static str],
-) -> Suggest {
+) -> (Suggest, String) {
+    let mut label = String::new();
     let mut data = Data {
         mode: session
             .permission_policy()
@@ -50,6 +51,12 @@ pub(super) fn provider(
             .push(Candidate::new("refresh", "Reload provider models"));
         data.profiles = choices(manager.profiles(), manager.profile());
         let mut sessions = manager.list().unwrap_or_default();
+        // Goal tools can update the catalog title without changing the open handle.
+        let current = sessions
+            .iter()
+            .find(|e| e.id == manager.current().id)
+            .unwrap_or(manager.current());
+        label = format!("#{} · {}", current.number, current.title);
         sessions.sort_by_key(|entry| std::cmp::Reverse((entry.last_active, entry.number)));
         data.sessions = sessions
             .into_iter()
@@ -64,7 +71,10 @@ pub(super) fn provider(
         data.others = manager.background_sessions();
     }
     let session = session.clone();
-    Box::new(move |line, running| data.complete(&session, line, running))
+    (
+        Box::new(move |line, running| data.complete(&session, line, running)),
+        label,
+    )
 }
 
 fn searchable(value: String, detail: String) -> Candidate {

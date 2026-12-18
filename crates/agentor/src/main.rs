@@ -428,8 +428,11 @@ async fn run(
         } => {
             tracing::info!(event = "mode_selected", mode = "interactive");
             let directory = env::current_dir()?;
-            let selection = if pick_session {
-                let Some(selection) = startup_sessions::pick(&directory)? else {
+            let selection = if pick_session
+                || (*selection == agentor_runtime::interactive::LaunchSession::Default
+                    && journal.is_none())
+            {
+                let Some(selection) = startup_sessions::pick(&directory, !pick_session)? else {
                     return Ok(ExitCode::SUCCESS);
                 };
                 selection
