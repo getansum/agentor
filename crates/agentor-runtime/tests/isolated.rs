@@ -597,7 +597,7 @@ async fn directory_selection_freezes_existing_files_and_reviews_new_children()
 }
 
 #[tokio::test]
-async fn extra_files_require_review_and_integrated_versions_require_fresh_checks()
+async fn extra_files_require_review_and_merged_files_require_revision_review()
 -> Result<(), Box<dyn Error>> {
     use agentor_runtime::{application::SessionServices, interactive::InteractiveSessions};
     let fixture = Fixture::with_repository(true).await?;
@@ -680,42 +680,6 @@ async fn extra_files_require_review_and_integrated_versions_require_fresh_checks
         let (stream, reply) = accept(listener).await?;
         assert_eq!(tool_result(&reply)?["work"]["published"], true);
         assert_eq!(fs::read_to_string(&current)?,"worker + IDE 2\n");
-        #[cfg(windows)]
-        const CHECK: &str = "if ((Get-Content untracked.rs) -cne 'worker + IDE 2' -or (Get-Content check-input) -cne 'ready') { exit 1 }; if (Test-Path change-during-check) { Set-Content check-input changed }";
-        #[cfg(not(windows))]
-        const CHECK: &str = "grep -Fx 'worker + IDE 2' untracked.rs && grep -Fx ready check-input && if test -f change-during-check; then printf 'changed\\n' > check-input; fi";
-        write_checks(&fixture, &[("merge", CHECK, &["check-input"])])?;
-        fs::write(fixture.source().join("check-input"), "not ready\n")?;
-        tool(stream, "shell", project_check_args("merge", CHECK, "editor")).await?;
-        let (stream, reply) = accept(listener).await?;
-        assert_eq!(tool_result(&reply)?["exit_code"], 1);
-        tool(stream, "shell", json!({"script":"echo 'not a check'"})).await?;
-        let (stream, reply) = accept(listener).await?;
-        assert_eq!(tool_result(&reply)?["exit_code"], 0);
-        tool(stream, "agent_accept", json!({"id":"editor"})).await?;
-        let (stream, reply) = accept(listener).await?;
-        assert!(tool_result(&reply)?["error"].as_str().is_some_and(|s| s.contains("did not pass")), "{reply}");
-        fs::write(fixture.source().join("check-input"), "ready\n")?;
-        tool(stream, "shell", project_check_args("merge", CHECK, "editor")).await?;
-        let (stream, reply) = accept(listener).await?;
-        assert_eq!(tool_result(&reply)?["exit_code"], 0, "{reply}");
-        fs::write(fixture.source().join("check-input"), "stale\n")?;
-        tool(stream, "agent_accept", json!({"id":"editor"})).await?;
-        let (stream, reply) = accept(listener).await?;
-        assert!(tool_result(&reply)?["error"].as_str().is_some_and(|s| s.contains("inputs changed")), "{reply}");
-        fs::write(fixture.source().join("check-input"), "ready\n")?;
-        fs::write(fixture.source().join("change-during-check"), "")?;
-        tool(stream, "shell", project_check_args("merge", CHECK, "editor")).await?;
-        let (stream, reply) = accept(listener).await?;
-        assert_eq!(tool_result(&reply)?["exit_code"], 0);
-        fs::remove_file(fixture.source().join("change-during-check"))?;
-        fs::write(fixture.source().join("check-input"), "ready\n")?;
-        tool(stream, "agent_accept", json!({"id":"editor"})).await?;
-        let (stream, reply) = accept(listener).await?;
-        assert!(tool_result(&reply)?["error"].as_str().is_some_and(|s| s.contains("inputs changed")));
-        tool(stream, "shell", project_check_args("merge", CHECK, "editor")).await?;
-        let (stream, reply) = accept(listener).await?;
-        assert!(tool_result(&reply)?["check_id"].is_i64(), "{reply}");
         tool(stream, "team_board", json!({})).await?;
         let (stream, _) = accept(listener).await?;
         tool(stream, "agent_accept", json!({"id":"editor"})).await?;
@@ -790,19 +754,6 @@ async fn manually_integrated_rename_requires_both_paths_and_a_checked_revision()
         );
         fs::copy(root.join("old.rs"), root.join("new.rs"))?;
         let mut args = json!({"id":"editor","additional_paths":["new.rs"]});
-        #[cfg(windows)]
-        const CHECK: &str =
-            "if ((Test-Path old.rs) -or (Get-Content new.rs) -cne 'original') { exit 1 }";
-        #[cfg(not(windows))]
-        const CHECK: &str = "test ! -e old.rs && grep -Fx original new.rs";
-        write_checks(&fixture, &[("rename", CHECK, &[])])?;
-        tool(
-            stream,
-            "shell",
-            project_check_args("rename", CHECK, "editor"),
-        )
-        .await?;
-        let (stream, _) = accept(listener).await?;
         tool(stream, "agent_accept", args.clone()).await?;
         let (stream, reply) = accept(listener).await?;
         assert!(
@@ -811,13 +762,6 @@ async fn manually_integrated_rename_requires_both_paths_and_a_checked_revision()
                 .is_some_and(|s| s.contains("presence"))
         );
         fs::remove_file(root.join("old.rs"))?;
-        tool(
-            stream,
-            "shell",
-            project_check_args("rename", CHECK, "editor"),
-        )
-        .await?;
-        let (stream, _) = accept(listener).await?;
         tool(stream, "agent_accept", args.clone()).await?;
         let (stream, reply) = accept(listener).await?;
         let result = tool_result(&reply)?;
@@ -850,36 +794,6 @@ async fn manually_integrated_rename_requires_both_paths_and_a_checked_revision()
 const BODY_CHECK: &str = "if ((Get-Content file) -cnotcontains 'agent body') { exit 1 }";
 #[cfg(not(windows))]
 const BODY_CHECK: &str = "grep -Fx 'agent body' file";
-
-fn write_checks(fixture: &Fixture, profiles: &[(&str, &str, &[&str])]) -> io::Result<()> {
-    let root = fixture.source();
-    let config: serde_json::Map<String, Value> = profiles
-        .iter()
-        .map(|(name, script, inputs)| {
-            (
-                (*name).into(),
-                json!({"script":script,"criteria":[0],"inputs":inputs}),
-            )
-        })
-        .collect();
-    fs::create_dir_all(root.join(".agentor"))?;
-    fs::write(
-        root.join(".agentor/checks.json"),
-        serde_json::to_vec(&config)?,
-    )?;
-    approve_fixture_checks(fixture).map_err(|error| io::Error::other(error.to_string()))
-}
-
-fn approve_fixture_checks(fixture: &Fixture) -> Result<(), Box<dyn Error>> {
-    use agentor_runtime::coordination::{approve_check_contract, inspect_check_contract};
-    let root = agentor_runtime::project_data::workspace(fixture.source(), false)?;
-    let (digest, _) = inspect_check_contract(&root)?;
-    approve_check_contract(&root, fixture.directory.path(), &digest)
-}
-
-fn project_check_args(name: &str, script: &str, worker: &str) -> Value {
-    json!({"script":script,"check":name,"check_worker":worker})
-}
 
 async fn verify_interactive_delegation(in_git: bool) -> Result<(), Box<dyn Error>> {
     use agentor_runtime::{application::SessionServices, interactive::InteractiveSessions};
@@ -991,16 +905,8 @@ async fn verify_interactive_delegation(in_git: bool) -> Result<(), Box<dyn Error
         let footer = "if ((Get-Content file) -cnotcontains 'agent footer') { exit 1 }";
         #[cfg(not(windows))]
         let footer = "grep -Fx 'agent footer' file";
-        if in_git {
-            write_checks(&fixture, &[("body", body, &[]), ("footer", footer, &[])])?;
-        }
-        for (id, name, script) in [("editor-1", "body", body), ("editor-2", "footer", footer)] {
-            let args = if in_git {
-                project_check_args(name, script, id)
-            } else {
-                json!({"script":script})
-            };
-            tool(stream, "shell", args).await?;
+        for (id, script) in [("editor-1", body), ("editor-2", footer)] {
+            tool(stream, "shell", json!({"script":script})).await?;
             let (next, reply) = accept(&fixture.listener).await?;
             assert_eq!(tool_result(&reply)?["exit_code"], 0, "{reply}");
             stream = next;
@@ -1550,7 +1456,7 @@ async fn resumes_saved_worker_question_with_original_baseline() -> Result<(), Bo
         assert_eq!(last.question_id, second.opened_question_id);
         assert_eq!(last.goal, Some((goal.id, goal.revision)));
         let script = BODY_CHECK;
-        write_checks(&fixture, &[("body", script, &["file"])])?;
+        fs::create_dir_all(fixture.source().join(".agentor"))?;
         let run = view.session.send_message("Publish saved body".into())?;
         timeout(Duration::from_secs(60), async {
             let (stream, _) = accept(&fixture.listener).await?;
@@ -1574,7 +1480,7 @@ async fn resumes_saved_worker_question_with_original_baseline() -> Result<(), Bo
             })), "{reply}");
             tool(stream,"agent_wait",json!({"id":"editor"})).await?;
             let (stream, _) = accept(&fixture.listener).await?;
-            tool(stream,"shell",json!({"script":script,"check":"body","check_worker":"editor"})).await?;
+            tool(stream,"shell",json!({"script":script})).await?;
             let (stream, reply) = accept(&fixture.listener).await?;
             assert_eq!(tool_result(&reply)?["exit_code"], 0, "{reply}");
             tool(stream,"session_goal",json!({"action":"revise","id":goal.id,"revision":goal.revision,"outcome":"Verify the published body again","constraints":[]})).await?;
@@ -1589,55 +1495,12 @@ async fn resumes_saved_worker_question_with_original_baseline() -> Result<(), Bo
             let token = result["error"].as_str().and_then(|s|s.split_once("reviewed_revision="))
                 .and_then(|(_,s)|s.get(..64)).ok_or_else(||format!("missing revision review: {result}"))?;
             let confirm = json!({"id":"editor","reviewed_revision":token});
-            tool(stream,"agent_accept",confirm.clone()).await?;
-            let (stream, reply) = accept(&fixture.listener).await?;
-            assert!(tool_result(&reply)?["error"].as_str().is_some_and(|s|s.contains("Rerun linked check")));
-            tool(stream,"shell",json!({"script":script,"check":"body","check_worker":"editor"})).await?;
-            let (stream, reply) = accept(&fixture.listener).await?;
-            assert_eq!(tool_result(&reply)?["exit_code"], 0, "{}",tool_result(&reply)?);
+            assert_eq!(fs::read_to_string(fixture.source().join("file"))?, EDITED);
             tool(stream,"agent_accept",confirm).await?;
             let (stream, reply) = accept(&fixture.listener).await?;
             assert_eq!(tool_result(&reply)?["accepted"], true, "{}",tool_result(&reply)?);
-            fs::write(fixture.source().join("file"), format!("{EDITED}late edit\n"))?;
-            tool(stream,"shell",json!({"script":script,"check":"body"})).await?;
-            let (stream, reply) = accept(&fixture.listener).await?;
-            assert_eq!(tool_result(&reply)?["exit_code"], 0, "{reply}");
-            let check = tool_result(&reply)?["check_id"].as_i64().ok_or("missing check attempt")?;
-            tool(stream,"session_goal",json!({"action":"verify","id":goal.id,"revision":goal.revision,"passed":true,"coverage":["Checked the published body"],"evidence":"Unrelated goal check cannot refresh stale acceptance","check_ids":[check]})).await?;
-            let (stream, reply) = accept(&fixture.listener).await?;
-            assert!(tool_result(&reply)?["error"].is_null(), "{reply}");
-            tool(stream,"session_goal",json!({"action":"complete","id":goal.id,"revision":goal.revision})).await?;
-            let (stream, reply) = accept(&fixture.listener).await?;
-            let result = tool_result(&reply)?;
-            assert!(result["error"].as_str().is_some_and(|error| error.contains("check inputs changed")), "{result}");
-            fs::write(fixture.source().join("file"), EDITED)?;
-            let contract = fixture.source().join(".agentor/checks.json");
-            let original_contract = fs::read(&contract)?;
-            let replacement = "echo 'not a test'";
-            fs::write(&contract, json!({"body":{"script":replacement,"criteria":[0],"inputs":["file"]}}).to_string())?;
-            tool(stream,"shell",json!({"script":replacement,"check":"body","check_worker":"editor"})).await?;
-            let (stream, reply) = accept(&fixture.listener).await?;
-            assert!(tool_result(&reply)?["error"].as_str().is_some_and(|error| error.contains("not approved")), "{reply}");
-            approve_fixture_checks(&fixture)?;
-            tool(stream,"shell",json!({"script":replacement,"check":"body","check_worker":"editor"})).await?;
-            let (stream, reply) = accept(&fixture.listener).await?;
-            assert_eq!(tool_result(&reply)?["exit_code"], 0, "{reply}");
-            let check = tool_result(&reply)?["check_id"].as_i64().ok_or("missing replacement check")?;
-            tool(stream,"session_goal",json!({"action":"verify","id":goal.id,"revision":goal.revision,"passed":true,"coverage":["Published body"],"evidence":"Replacement check","check_ids":[check]})).await?;
-            let (stream, reply) = accept(&fixture.listener).await?;
-            assert!(tool_result(&reply)?["error"].is_null(), "{reply}");
-            tool(stream,"session_goal",json!({"action":"complete","id":goal.id,"revision":goal.revision})).await?;
-            let (stream, reply) = accept(&fixture.listener).await?;
-            let result = tool_result(&reply)?;
-            assert!(result["error"].as_str().is_some_and(|error| error.contains("changed its command")), "{result}");
-            fs::write(contract, original_contract)?;
-            tool(stream,"shell",json!({"script":script,"check":"body","check_worker":"editor"})).await?;
-            let (stream, reply) = accept(&fixture.listener).await?;
-            assert_eq!(tool_result(&reply)?["exit_code"], 0, "{reply}");
-            tool(stream,"session_goal",json!({"action":"checks"})).await?;
-            let (stream, reply) = accept(&fixture.listener).await?;
-            let check = tool_result(&reply)?["checks"][0]["id"].as_i64().ok_or("missing check")?;
-            tool(stream,"session_goal",json!({"action":"verify","id":goal.id,"revision":goal.revision,"passed":true,"coverage":["Checked the published body"],"evidence":"Project check matched agent body in the source file","check_ids":[check]})).await?;
+            fs::write(fixture.source().join(".agentor/checks.json"), "invalid legacy config")?;
+            tool(stream,"session_goal",json!({"action":"verify","id":goal.id,"revision":goal.revision,"passed":true,"coverage":["Checked the published body"],"evidence":"Reviewed the published file against the revised goal"})).await?;
             let (stream, reply) = accept(&fixture.listener).await?;
             assert!(tool_result(&reply)?["error"].is_null(), "{reply}");
             tool(stream,"session_goal",json!({"action":"complete","id":goal.id,"revision":goal.revision})).await?;

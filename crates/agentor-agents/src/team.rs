@@ -459,7 +459,7 @@ impl Team {
         })
     }
 
-    /// Host callback after verifying the publication and a subsequent integration check.
+    /// Host callback after verifying the integrated changes.
     pub fn accept_publication(
         &self,
         coordinator: &AgentInstanceId,
@@ -467,26 +467,11 @@ impl Team {
         member: &AgentInstanceId,
         change_set: String,
     ) -> Result<(), TeamError> {
-        self.accept_checked_publication(coordinator, item, member, change_set, Vec::new())
-    }
-
-    /// Save the publication and its journal evidence in the same board update.
-    pub fn accept_checked_publication(
-        &self,
-        coordinator: &AgentInstanceId,
-        item: &WorkItemId,
-        member: &AgentInstanceId,
-        change_set: String,
-        check_ids: Vec<i64>,
-    ) -> Result<(), TeamError> {
         self.require_coordinator(coordinator)?;
         self.update(|state| {
-            state.board.accept(
-                item,
-                member,
-                self.current_goal()?,
-                Some((change_set, check_ids)),
-            )
+            state
+                .board
+                .accept(item, member, self.current_goal()?, Some(change_set))
         })
     }
 
@@ -498,7 +483,6 @@ impl Team {
         item: &WorkItemId,
         member: &AgentInstanceId,
         change_set: String,
-        check_ids: Vec<i64>,
         revisions: (WorkGoal, WorkGoal),
     ) -> Result<(), TeamError> {
         self.require_coordinator(coordinator)?;
@@ -513,7 +497,7 @@ impl Team {
             }
             state
                 .board
-                .accept(item, member, Some(old), Some((change_set, check_ids)))?;
+                .accept(item, member, Some(old), Some(change_set))?;
             state.board.item_mut(item)?.goal = Some(current);
             Ok(())
         })

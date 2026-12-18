@@ -118,9 +118,7 @@ pub struct ExternalAction {
     #[serde(skip)]
     pub(crate) agent_reply: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) project_check: Option<crate::coordination::ProjectCheck>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) check_error: Option<String>,
+    pub(crate) project_check: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_reason: Option<String>,
 }
@@ -158,8 +156,9 @@ pub enum ExternalActionError {
 
 #[derive(Serialize, Deserialize)]
 struct Intent {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    project_check: Option<crate::coordination::ProjectCheck>,
+    // Preserve historical metadata for display only; new attempts never write it.
+    #[serde(default, skip_serializing)]
+    project_check: Option<serde_json::Value>,
     kind: ExternalActionKind,
     execution: ExternalActionExecution,
     executor: Option<String>,
@@ -178,7 +177,6 @@ struct Intent {
 
 #[derive(Clone)]
 pub(crate) struct ExternalActions {
-    operator_home: Option<PathBuf>,
     database: PathBuf,
     workspace: PathBuf,
     root: WorkspaceRoot,
@@ -264,10 +262,6 @@ impl ExternalActions {
     pub(crate) fn without_goal(mut self) -> Self {
         self.goal = None;
         self
-    }
-
-    pub(crate) fn operator_home(&self) -> Option<&Path> {
-        self.operator_home.as_deref()
     }
 
     pub(crate) fn workspace_root(&self) -> &WorkspaceRoot {
@@ -446,7 +440,6 @@ impl ExternalActions {
         command_id: Option<CommandId>,
     ) -> Self {
         Self {
-            operator_home: super::default_operator_home(),
             database: database.to_owned(),
             workspace: binding(database, workspace).to_owned(),
             root: workspace.clone(),
@@ -537,7 +530,7 @@ impl ExternalActions {
             )
         })?;
         self.parent_id = Some(pending.id());
-        Ok(ExternalActionAttempt(pending, None))
+        Ok(ExternalActionAttempt(pending))
     }
 
     pub(crate) fn queued_under(&mut self, admission: Option<i64>) {
@@ -550,26 +543,10 @@ impl ExternalActions {
         execution: CommandExecution,
         tool_call_id: Option<String>,
     ) -> Result<ExternalActionAttempt, ExternalActionError> {
-        self.begin_checked(kind, execution, tool_call_id, Default::default())
-    }
-
-    pub(crate) fn begin_checked(
-        &self,
-        kind: ExternalActionKind,
-        execution: CommandExecution,
-        tool_call_id: Option<String>,
-        project_check: Option<crate::coordination::ProjectCheck>,
-    ) -> Result<ExternalActionAttempt, ExternalActionError> {
-        let mut intent = self.intent(kind, execution, tool_call_id);
-        intent.project_check = project_check;
-        self.record_intent(&intent)
+        self.record_intent(&self.intent(kind, execution, tool_call_id))
     }
 
     fn record_intent(&self, intent: &Intent) -> Result<ExternalActionAttempt, ExternalActionError> {
-        let validation = intent
-            .project_check
-            .clone()
-            .map(|check| (self.clone(), check));
         let intent = serde_json::to_vec(intent).map_err(ExternalActionError::IntentEncoding)?;
         let pending = SessionStore::begin_external_action(
             &self.database,
@@ -578,7 +555,7 @@ impl ExternalActions {
             &intent,
         )
         .map_err(ExternalActionError::IntentStorage)?;
-        Ok(ExternalActionAttempt(pending, validation))
+        Ok(ExternalActionAttempt(pending))
     }
 
     fn intent(
@@ -612,15 +589,10 @@ struct RecordedOutcome {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     opened_question_id: Option<agentor_protocol::QuestionId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    check_error: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     timeout_reason: Option<String>,
 }
 
-pub(crate) struct ExternalActionAttempt(
-    PendingExternalAction,
-    Option<(ExternalActions, crate::coordination::ProjectCheck)>,
-);
+pub(crate) struct ExternalActionAttempt(PendingExternalAction);
 
 impl ExternalActionAttempt {
     pub(crate) fn retain_diagnostic(
@@ -680,14 +652,10 @@ impl ExternalActionAttempt {
         opened_question_id: Option<agentor_protocol::QuestionId>,
         timeout_reason: Option<String>,
     ) -> Result<(), ExternalActionError> {
-        let check_error = self
-            .1
-            .and_then(|(scope, check)| check.validate(&scope).err().map(|error| error.to_string()));
         let outcome = serde_json::to_vec(&RecordedOutcome {
             timeout_reason,
             status,
             reply,
-            check_error,
             opened_question_id,
         })
         .map_err(ExternalActionError::OutcomeEncoding)?;
@@ -763,9 +731,7 @@ impl Journal {
     }
 
     pub(crate) fn operation_scope(&self) -> ExternalActions {
-        let mut scope = Self::operation_scope_at(&self.path, &self.id, &self.root);
-        scope.operator_home.clone_from(&self.operator_home);
-        scope
+        Self::operation_scope_at(&self.path, &self.id, &self.root)
     }
 
     pub(crate) fn operation_scope_at(
@@ -774,7 +740,6 @@ impl Journal {
         root: &WorkspaceRoot,
     ) -> ExternalActions {
         ExternalActions {
-            operator_home: super::default_operator_home(),
             database: database.to_owned(),
             workspace: binding(database, root).to_owned(),
             root: root.clone(),
@@ -794,11 +759,9 @@ impl Journal {
         executor: Option<&str>,
         command_id: Option<CommandId>,
     ) -> ExternalActions {
-        let mut scope = ExternalActions::new(
+        ExternalActions::new(
             &self.path, &self.root, &self.id, session, executor, command_id,
-        );
-        scope.operator_home.clone_from(&self.operator_home);
-        scope
+        )
     }
 
     /// Reads attempts for this exact workspace and session without changing the
@@ -826,7 +789,6 @@ impl Journal {
                         status: ExternalActionStatus::OutcomeUnknown,
                         reply: None,
                         opened_question_id: None,
-                        check_error: None,
                         timeout_reason: None,
                     }),
                     |outcome| {
@@ -836,7 +798,6 @@ impl Journal {
                 )?;
                 Ok(ExternalAction {
                     project_check: intent.project_check,
-                    check_error: outcome.check_error,
                     timeout_reason: outcome.timeout_reason,
                     id: record.id,
                     kind: intent.kind,

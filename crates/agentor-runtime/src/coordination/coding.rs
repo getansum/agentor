@@ -24,8 +24,6 @@ mod changes;
 mod integration;
 mod plain_checkout;
 mod recovery;
-pub(crate) use integration::{CheckInvocation, ProjectCheck, has_check_approval, project_check};
-pub use integration::{approve_check_contract, inspect_check_contract};
 use plain_checkout::PlainCheckout;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -695,7 +693,6 @@ impl Coordination {
                     .into(),
             );
         }
-        let after = publication.map_or(work.attempt, |p| p.id);
         let change_set = publication
             .and_then(|p| p.publication.as_ref())
             .map(|p| p.change_set.as_str());
@@ -728,16 +725,9 @@ impl Coordination {
                 blake3::hash(format!("{}:{}:{current}", goal_id.0, new.0).as_bytes()).to_hex();
             if reviewed_revision != Some(token.as_str()) {
                 let paths: Vec<_> = work.snapshot.paths().collect();
-                return Err(format!("Goal {} changed from revision {} to {}. Inspect {paths:?} against the new requirements, rerun tests (repeat linked checks with check_worker={}), then confirm reviewed_revision={token}. Do not republish.",goal_id.0,old.0,new.0,id.0).into());
+                return Err(format!("Goal {} changed from revision {} to {}. Inspect {paths:?} against the new requirements, then confirm reviewed_revision={token}. Do not republish.",goal_id.0,old.0,new.0).into());
             }
         }
-        let check_ids = integration::acceptance_checks(
-            scope,
-            &scope.actions()?,
-            scope.goal_reference(),
-            after,
-            &work,
-        )?;
         if revised.is_none() && !review.is_empty() && reviewed_revision != Some(current.as_str()) {
             tracing::info!(event = "integration_review_required", files = review.len());
             return Err(format!("Published lines changed during integration in {review:?}. Inspect the merged files and confirm the worker result is preserved with reviewed_revision={current}. Never reapply the old snapshot.").into());
@@ -750,16 +740,6 @@ impl Coordination {
             || format!("manual:{}:{current}", work.attempt),
             str::to_owned,
         );
-        let latest_checks = integration::acceptance_checks(
-            scope,
-            &scope.actions()?,
-            scope.goal_reference(),
-            after,
-            &work,
-        )?;
-        if latest_checks != check_ids {
-            return Err("checks changed during acceptance; review the latest results".into());
-        }
         if let Some(((goal, old), (_, new))) = revised {
             let at = |revision| agentor_agents::WorkGoal {
                 id: goal.0,
@@ -770,20 +750,12 @@ impl Coordination {
                 &work.item,
                 id,
                 evidence,
-                check_ids.clone(),
                 (at(old.0), at(new.0)),
             )?;
         } else {
-            team.accept_checked_publication(
-                team.coordinator(),
-                &work.item,
-                id,
-                evidence,
-                check_ids.clone(),
-            )?;
+            team.accept_publication(team.coordinator(), &work.item, id, evidence)?;
         }
         let mut details = work.details(change_set);
-        details["check_ids"] = json!(check_ids);
         details["accepted"] = json!(true);
         details["ready"] = json!(false);
         details["review"] = json!("accepted");

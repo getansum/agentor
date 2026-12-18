@@ -2000,19 +2000,17 @@ mod native {
                 result(&request, "final")?["lines"][0]["text"],
                 "confirmed copper"
             );
-            let request = exchange(accept(&listener).await?, "session_goal", "checks".into(), json!({"action":"checks"})).await?;
+            let request = exchange(
+                accept(&listener).await?,
+                "session_goal",
+                "verify".into(),
+                json!({
+                    "action":"verify", "id":goal["id"], "revision":goal["revision"], "passed":true,
+                    "evidence":"final.txt contains confirmed copper", "coverage":["confirmed copper"]
+                }),
+            ).await?;
             let check = result(&request,"check")?;
             assert_eq!(check["exit_code"], 0, "{check}");
-            let stream = accept(&listener).await?;
-            let verification_goal = goal.clone();
-            tokio::task::spawn_blocking(move || respond_to_fixture(stream, |request| {
-                let checks = result(request,"checks")?;
-                Ok(fixture_tool_call("session_goal", "verify", json!({
-                    "action":"verify", "id":verification_goal["id"], "revision":verification_goal["revision"], "passed":true,
-                    "evidence":"confirmed copper", "coverage":["confirmed copper"],
-                    "check_ids":[checks["checks"][0]["id"]]
-                })))
-            })).await??;
             let request = exchange(
                 accept(&listener).await?,
                 "session_goal",
@@ -2021,6 +2019,7 @@ mod native {
             )
             .await?;
             let verification = result(&request, "verify")?;
+            assert!(verification["goal"]["verification"]["check_ids"].is_null(), "{verification}");
             assert_eq!(
                 verification["goal"]["verification"]["passed"], true,
                 "{verification}"

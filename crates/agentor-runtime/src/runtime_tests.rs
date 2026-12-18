@@ -953,7 +953,7 @@ async fn model_maintains_a_journalled_goal_across_compaction_and_reopen()
                     json!({"action":"verify", "id":1, "revision":2, "passed":true, "evidence":"claim", "coverage":["Observed recovery"], "check_ids":[interrupted_check]}),
                 ),
                 (
-                    "superseded-check",
+                    "earlier-check",
                     json!({"action":"verify", "id":1, "revision":2, "passed":true, "evidence":"claim", "coverage":["Observed recovery"], "check_ids":[earlier_success]}),
                 ),
                 (
@@ -995,11 +995,10 @@ async fn model_maintains_a_journalled_goal_across_compaction_and_reopen()
     session
         .send_message("Verify recovery".into())?
         .wait()
-        .await
-        .expect_err("a later ordinary exit cannot prove the failed check was resolved");
-    let active = session.goal()?.unwrap();
-    assert_eq!(active.status, crate::goal::GoalStatus::Active);
-    assert_eq!(active.revision.0, 2);
+        .await?;
+    let completed = session.goal()?.unwrap();
+    assert_eq!(completed.status, crate::goal::GoalStatus::Completed);
+    assert_eq!(completed.revision.0, 3);
 
     let seen = provider.observed.lock().unwrap();
     assert!(
@@ -1028,23 +1027,20 @@ async fn model_maintains_a_journalled_goal_across_compaction_and_reopen()
         ("forged", "disagrees with the recorded check exits"),
         ("old-check", "not a process in the current goal revision"),
         ("unknown-check", "has no recorded exit"),
-        (
-            "superseded-check",
-            "a later ordinary success cannot reconcile it",
-        ),
-        ("verified", "a later ordinary success cannot reconcile it"),
     ] {
         assert!(seen[7].0.messages.iter().any(|message| matches!(message,
             Message::Tool(result) if result.tool_call_id == id && result.content.contains(reason)
         )), "missing rejection for {id}");
     }
-    assert!(!active.verification.as_ref().unwrap().passed);
+    assert!(seen[7].0.messages.iter().any(|message| matches!(message,
+        Message::Tool(result) if result.tool_call_id == "earlier-check" && !result.content.contains("error")
+    )));
+    assert!(completed.verification.as_ref().unwrap().passed);
+    let verified = seen[7].1.as_ref().unwrap();
+    assert_eq!(verified.status, crate::goal::GoalStatus::Active);
+    assert_eq!(verified.verification, completed.verification);
     assert_eq!(
-        seen[7].1.as_ref().unwrap().status,
-        crate::goal::GoalStatus::Active
-    );
-    assert_eq!(
-        active.assignment.as_ref().unwrap().user_request,
+        completed.assignment.as_ref().unwrap().user_request,
         "Preserve work"
     );
     Ok(())
@@ -1052,7 +1048,7 @@ async fn model_maintains_a_journalled_goal_across_compaction_and_reopen()
 
 #[cfg(any(windows, unix))]
 #[tokio::test]
-async fn reopened_goal_requires_linked_evidence_after_a_failed_ordinary_check()
+async fn reopened_goal_accepts_successful_retry_after_a_failed_ordinary_check()
 -> Result<(), Box<dyn std::error::Error>> {
     use crate::journal::{ExternalActionKind, ExternalActionStatus};
     use serde_json::json;
@@ -1133,8 +1129,8 @@ async fn reopened_goal_requires_linked_evidence_after_a_failed_ordinary_check()
         .wait()
         .await?;
     let saved = session.goal()?.unwrap();
-    assert_eq!(saved.status, crate::goal::GoalStatus::Active);
-    assert!(saved.verification.is_none());
+    assert_eq!(saved.status, crate::goal::GoalStatus::Completed);
+    assert!(saved.verification.as_ref().unwrap().passed);
     assert_eq!(std::fs::read(path)?, b"ready");
     Ok(())
 }

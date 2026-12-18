@@ -53,9 +53,6 @@ pub struct WorkItem {
     pub goal: Option<WorkGoal>,
     /// Ссылки, оставленные исполнителем при завершении работы.
     pub artifacts: Vec<String>,
-    /// Journal evidence used by the host to accept an implementation.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub check_ids: Vec<i64>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -91,7 +88,6 @@ impl Board {
                 status: WorkStatus::Open,
                 goal,
                 artifacts: Vec::new(),
-                check_ids: Vec::new(),
             },
         );
         Ok(())
@@ -218,7 +214,7 @@ impl Board {
         item: &WorkItemId,
         member: &AgentInstanceId,
         goal: Option<WorkGoal>,
-        publication: Option<(String, Vec<i64>)>,
+        publication: Option<String>,
     ) -> Result<(), TeamError> {
         let work = self.item_mut(item)?;
         Self::require_current(work, goal)?;
@@ -235,9 +231,8 @@ impl Board {
                     return Err(TeamError::MissingResearch(item.clone()));
                 }
             }
-            (WorkRequirement::Implementation, Some((id, check_ids))) if !id.trim().is_empty() => {
+            (WorkRequirement::Implementation, Some(id)) if !id.trim().is_empty() => {
                 work.artifacts = vec![id];
-                work.check_ids = check_ids;
             }
             _ => return Err(TeamError::WrongRequirement(item.clone())),
         }

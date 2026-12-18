@@ -5,19 +5,10 @@ use agentor_workspace::WorkspaceRoot;
 use std::error::Error;
 
 #[test]
-fn unapproved_profile_allows_ordinary_evidence_but_not_failed_exits() -> Result<(), Box<dyn Error>>
-{
+fn only_explicit_checks_must_match_recorded_exits() -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
-    let home = tempfile::tempdir()?;
     let root = WorkspaceRoot::new(dir.path())?;
-    std::fs::create_dir(root.as_path().join(".agentor"))?;
-    let contract = root.as_path().join(".agentor/checks.json");
-    std::fs::write(
-        &contract,
-        r#"{"test":{"script":"cargo test","criteria":[0],"inputs":[]}}"#,
-    )?;
-    let journal = Journal::open(dir.path().join("sessions.db"), "owner", root.clone())?
-        .with_operator_home(Some(home.path()));
+    let journal = Journal::open(dir.path().join("sessions.db"), "owner", root)?;
     let mut session = Session::new(String::new(), String::new(), vec![]);
     let goal = new_goal(
         None,
@@ -38,26 +29,17 @@ fn unapproved_profile_allows_ordinary_evidence_but_not_failed_exits() -> Result<
         })?;
         Ok(id)
     };
-    let failed = run(false)?;
-    let result = validate_checks(Some(&scope), Some(&snapshot), &[failed], true, None);
-    assert!(result.is_err_and(|error| error.contains("recorded check exits")));
     let passed = run(true)?;
-    assert!(
-        validate_checks(Some(&scope), Some(&snapshot), &[passed], true, None)
-            .is_err_and(|error| error.contains("a later ordinary success cannot reconcile it"))
-    );
-    let (digest, _) = crate::coordination::inspect_check_contract(&root)?;
-    crate::coordination::approve_check_contract(&root, home.path(), &digest)?;
-    let check_ordinary = || validate_checks(Some(&scope), Some(&snapshot), &[passed], true, None);
-    assert!(check_ordinary().is_err_and(|error| error.contains("fresh approved project check")));
-    std::fs::remove_file(contract)?;
-    assert!(check_ordinary().is_err_and(|error| error.contains("fresh approved project check")));
+    let failed = run(false)?;
+    let validate = |ids: &[i64]| validate_checks(Some(&scope), Some(&snapshot), ids, true);
+    validate(&[])?;
+    validate(&[passed])?;
+    assert!(validate(&[failed]).is_err_and(|error| error.contains("recorded check exits")));
     Ok(())
 }
 
 #[test]
-fn older_checks_are_discoverable_and_verified_groups_survive_completion()
--> Result<(), Box<dyn Error>> {
+fn older_checks_are_discoverable_but_not_implicitly_included() -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
     let root = WorkspaceRoot::new(dir.path().canonicalize()?)?;
     let journal = Journal::open(dir.path().join("sessions.db"), "owner", root)?;
@@ -127,7 +109,15 @@ fn older_checks_are_discoverable_and_verified_groups_survive_completion()
     let verified = run(
         json!({"action":"verify", "id":1,"revision":1,"passed":true,"evidence":"Grouped evidence", "check_ids":&ids[32..]}),
     );
-    assert_eq!(verified["goal"]["verification"]["check_ids"], json!(ids));
+    assert_eq!(
+        verified["goal"]["verification"]["check_ids"],
+        json!(&ids[32..])
+    );
+    let manual = run(
+        json!({"action":"verify", "id":1,"revision":1,"passed":true,"evidence":"Reviewed both results"}),
+    );
+    assert!(manual["error"].is_null(), "{manual}");
+    assert!(manual["goal"]["verification"].get("check_ids").is_none());
     let completed = run(json!({"action":"complete", "id":1,"revision":1}));
     assert!(completed["error"].is_null(), "{completed}");
     Ok(())

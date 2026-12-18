@@ -210,25 +210,7 @@ fn setup(root: &Path) -> Result<(TcpListener, Value)> {
         ])
         .output()?;
     assert!(status.status.success(), "{status:?}");
-    let contract = root.join(".agentor/checks.json");
-    fs::create_dir_all(root.join(".agentor"))?;
-    let document =
-        json!({"body":{"script":script,"criteria":[0],"inputs":["body.txt","spec.txt"]}})
-            .to_string();
-    fs::write(&contract, &document)?;
-    let output = session_fixture_command(root)
-        .args(["checks", "inspect"])
-        .output()?;
-    assert!(output.status.success(), "{output:?}");
-    let inspected: Value = serde_json::from_slice(&output.stdout)?;
-    let digest = inspected["digest"]
-        .as_str()
-        .ok_or("missing contract digest")?;
-    let output = session_fixture_command(root)
-        .args(["checks", "approve", "--confirm", digest])
-        .output()?;
-    assert!(output.status.success(), "{output:?}");
-    Ok((listener, json!({"script":script,"check":"body"})))
+    Ok((listener, json!({"script":script})))
 }
 
 async fn seed(terminal: &Terminal, listener: &TcpListener, counts: &mut Counts) -> Result<()> {
@@ -413,14 +395,14 @@ async fn portable_combined_cli_replay() -> Result<()> {
         Request::next(&listener).await?.reply(|request| {
             let checked = result(request, "check");
             assert_eq!(checked["exit_code"], 0);
-            fixture_tool_call("session_goal", "checks", json!({"action":"checks","check_name":"body","check_criterion":0}))
+            fixture_tool_call("session_goal", "checks", json!({"action":"checks"}))
         }, &mut coordinator).await?;
         let goal = saved(root)?.0["goal"].clone();
         let goal_for_verify = goal.clone();
         Request::next(&listener).await?.reply(move |request| {
             let checked = result(request, "checks");
             let Some(check_id) = checked["checks"][0]["id"].as_i64() else {
-                panic!("missing named check id: {checked}");
+                panic!("missing journal check id: {checked}");
             };
             fixture_tool_call("session_goal", "verify", json!({"action":"verify","id":goal_for_verify["id"],"revision":goal_for_verify["revision"],"passed":true,"check_ids":[check_id],"coverage":["Fixture matches spec.txt"],"evidence":"body.txt and spec.txt match."}))
         }, &mut coordinator).await?;

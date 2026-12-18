@@ -9,11 +9,11 @@ pub fn definitions() -> [Value; 8] {
     [
         json!({"name":"exec","description":"Run an absolute executable in the workspace without a shell. Not sandboxed. Never access private .agentor/local. Avoid prompts; use git --no-pager. May need approval.","parameters":{
             "type":"object","required":["program","args"],"additionalProperties":false,
-            "properties":{"program":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"check":{"type":"string","description":"Named foreground check from .agentor/checks.json."},"check_worker":{"type":"string","description":"Submitted worker whose integration is checked."},"background":{"type":"boolean"},"pty":{"type":"boolean","description":"Defaults to false. Set true only when the command needs a terminal."}}
+            "properties":{"program":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"background":{"type":"boolean"},"pty":{"type":"boolean","description":"Defaults to false. Set true only when the command needs a terminal."}}
         }}),
         json!({"name":"shell","description":format!("Workspace commands (default {}). Not sandboxed. Never access private .agentor/local. Prefer read/glob/grep for inspection. Avoid prompts and pagers. Background independent work; process_wait only when blocked. May need approval.", default_shell_name()),"parameters":{
             "type":"object","required":["script"],"additionalProperties":false,
-            "properties":{"shell":{"type":"string","description":"Optional absolute path to a supported shell executable."},"script":{"type":"string"},"check":{"type":"string","description":"Named foreground check from .agentor/checks.json."},"check_worker":{"type":"string","description":"Submitted worker whose integration is checked."},"background":{"type":"boolean"},"pty":{"type":"boolean","description":"Defaults to false. Set true only when the command needs a terminal."}}
+            "properties":{"shell":{"type":"string","description":"Optional absolute path to a supported shell executable."},"script":{"type":"string"},"background":{"type":"boolean"},"pty":{"type":"boolean","description":"Defaults to false. Set true only when the command needs a terminal."}}
         }}),
         process_definition(
             "process_status",
@@ -52,8 +52,6 @@ fn process_definition(name: &str, description: &str) -> Value {
 pub struct Exec {
     pub program: PathBuf,
     pub args: Vec<String>,
-    pub check: Option<String>,
-    pub check_worker: Option<String>,
     #[serde(default)]
     pub background: bool,
     #[serde(default)]
@@ -65,8 +63,6 @@ pub struct Exec {
 pub struct Shell {
     pub shell: Option<PathBuf>,
     pub script: String,
-    pub check: Option<String>,
-    pub check_worker: Option<String>,
     #[serde(default)]
     pub background: bool,
     #[serde(default)]

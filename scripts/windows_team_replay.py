@@ -157,10 +157,7 @@ def coordinator(root):
         assert notices[role]['item'] == f'implement-{role}', received
         assert notices[role]['attempt'] > 0, received
 
-    tool, command = check_command()
     for role in FACTORS:
-        check = yield tool, dict(**command, check='factors', check_worker=role)
-        assert check['exit_code'] == 0, check
         accepted = yield 'agent_accept', dict(id=role)
         assert accepted['published'], accepted
     board = yield 'team_board', {}
@@ -168,13 +165,10 @@ def coordinator(root):
     assert {item['assignee']: item['requirement'] for item in board['items']} == {
         'research': 'research', 'review': 'research', **dict.fromkeys(FACTORS, 'implementation')
     }, board
-    # Acceptance advances the goal's check boundary. Verify the accepted state.
-    final_check = yield tool, dict(**command, check='factors')
+    final_check = yield check_command()
     assert final_check['exit_code'] == 0, final_check
-    checks = yield 'session_goal', dict(action='checks', check_name='factors')
-    check_id = checks['checks'][0]['id']
     evidence = 'Review passed; Double 4 = 8, Triple 4 = 12, Triple (Double 4) = 24.'
-    yield from finish_goal(ref, evidence, check_ids=[check_id])
+    yield from finish_goal(ref, evidence)
     return DONE
 
 
@@ -190,13 +184,6 @@ if ((Double 4) -ne 8 -or (Triple 4) -ne 12 -or (Triple (Double 4)) -ne 24) { exi
         tool, command = 'exec', dict(program=os.environ.get('AGENTOR_TEST_PWSH', '/usr/local/bin/pwsh'),
                                      args=['-NoProfile', '-NonInteractive', '-Command', script])
     return tool, command
-
-
-def write_checks(root):
-    _, command = check_command()
-    contract = json.dumps({'factors': dict(**command, criteria=[0],
-                                           inputs=[f'{role}.ps1' for role in FACTORS])})
-    (root / '.agentor/checks.json').write_text(contract, encoding='utf-8')
 
 
 class Provider(http.server.ThreadingHTTPServer):
@@ -318,14 +305,6 @@ max_output_tokens=2000
                 assert result.returncode == 0, (result.stdout[-1500:], result.stderr)
                 return result.stdout
 
-            write_checks(root)
-            def contract_command(*args):
-                result = subprocess.run([exe, 'checks', *args],
-                                        cwd=root, env=env, capture_output=True, timeout=30)
-                assert result.returncode == 0, (result.stdout, result.stderr)
-                return result.stdout
-            digest = json.loads(contract_command('inspect'))['digest']
-            contract_command('approve', '--confirm', digest)
             tmp = launch([TASK, '/compact 1 Both validated operations have been accepted.'])
             assert DONE.encode() in tmp and b'Summary applied' in tmp, (server.errors, tmp[-1500:])
             assert not server.sessions, server.sessions.keys()

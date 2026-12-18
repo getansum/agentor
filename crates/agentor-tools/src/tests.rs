@@ -20,13 +20,13 @@ pub(crate) fn workspace(files: &[(&str, &[u8])]) -> (TempDir, Workspace) {
 #[test]
 fn private_state_is_not_advertised_by_directory_reads() {
     let (_directory, workspace) =
-        workspace(&[(".agentor/local/db", b""), (".agentor/checks.json", b"{}")]);
+        workspace(&[(".agentor/local/db", b""), (".agentor/config.toml", b"")]);
     let page = workspace
         .read_directory(Path::new(".agentor"), None)
         .unwrap()
         .unwrap();
     assert_eq!(page.entries.len(), 1);
-    assert_eq!(page.entries[0].0, "checks.json");
+    assert_eq!(page.entries[0].0, "config.toml");
     assert!(
         workspace
             .read_directory(Path::new(".agentor/local"), None)

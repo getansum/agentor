@@ -247,66 +247,6 @@ pub(super) fn require_reports(
     Ok(())
 }
 
-/// Revalidate each accepted check against the newest result of the same
-/// check and worker attempt. A general goal check cannot replace it.
-pub(super) fn validate_accepted_checks<'a>(
-    scope: &crate::journal::ExternalActions,
-    goal: &crate::goal::GoalSnapshot,
-    items: impl Iterator<Item = &'a agentor_agents::WorkItem>,
-) -> Result<(), String> {
-    use crate::journal::ExternalActionStatus;
-    let mut items = items.peekable();
-    if items.peek().is_none() {
-        return Ok(());
-    }
-    let actions = scope.actions().map_err(|error| error.to_string())?;
-    let current = Some((goal.id, goal.revision));
-    for item in items {
-        for id in &item.check_ids {
-            let original = actions.iter().find(|action| action.id == *id && action.goal == current)
-                .and_then(|action| action.project_check.as_ref())
-                .ok_or_else(|| format!("work item {} has no journal evidence for check #{id}; reconcile its acceptance", item.spec.id.0))?;
-            let latest = actions
-                .iter()
-                .filter(|action| action.goal == current && action.id >= *id)
-                .filter(|action| {
-                    action.project_check.as_ref().is_some_and(|check| {
-                        check.name == original.name
-                            && check.worker_attempt == original.worker_attempt
-                    })
-                })
-                .max_by_key(|action| action.id)
-                .ok_or_else(|| format!("missing result for check #{id}"))?;
-            if latest.project_check.as_ref().is_some_and(|check| {
-                check.command_version != original.command_version
-                    || check.criteria != original.criteria
-                    || check.inputs != original.inputs
-            }) {
-                return Err(format!(
-                    "work item {}: check #{} changed its command, criteria or declared inputs; reconcile the original acceptance",
-                    item.spec.id.0, latest.id
-                ));
-            }
-            if !matches!(
-                latest.status,
-                ExternalActionStatus::Exited {
-                    success: true,
-                    exit_code: Some(0)
-                }
-            ) {
-                return Err(format!(
-                    "work item {}: check #{} did not pass",
-                    item.spec.id.0, latest.id
-                ));
-            }
-            latest
-                .validate_project_check(scope)
-                .map_err(|error| format!("work item {}: {error}", item.spec.id.0))?;
-        }
-    }
-    Ok(())
-}
-
 pub(super) fn result_output(
     id: &str,
     live: Option<Value>,
