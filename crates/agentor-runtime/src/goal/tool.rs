@@ -1,6 +1,9 @@
 //! Model-facing operations on the current conversation's goal.
 
-use agentor_core::{Goal, GoalId, GoalRevision, GoalSource, GoalSpec, GoalVerification, Session};
+use agentor_core::{
+    CriterionProgress, CriterionStatus, Goal, GoalId, GoalRevision, GoalSource, GoalSpec,
+    GoalVerification, Session,
+};
 use agentor_model::{ToolCall, ToolDefinition};
 use agentor_tools::{OutputLimits, ReadOptions, Workspace};
 use serde::Deserialize;
@@ -10,6 +13,11 @@ use super::{GoalSnapshot, GoalStatus, new_goal};
 use crate::journal::{ExternalAction, ExternalActionKind, ExternalActionStatus, ExternalActions};
 
 pub(crate) const NAME: &str = "session_goal";
+const OUTCOME_CHARS: usize = 512;
+const CONSTRAINT_CHARS: usize = 2048;
+const MAX_CRITERIA: usize = 16;
+const EVIDENCE_CHARS: usize = 4096;
+const COVERAGE_CHARS: usize = 512;
 
 pub(crate) fn definition() -> ToolDefinition {
     ToolDefinition {
@@ -17,6 +25,7 @@ pub(crate) fn definition() -> ToolDefinition {
         description: Some(concat!(
             "Start substantive work with outcome and fixed constraints. get shows the original assignment; revise changes only the plan. continue resumes it, not for side questions. ",
             "Use current id and revision. verify requires passed, evidence and ordered coverage (original outcome then each constraint). Use check_ids from checks for executable work. ",
+            "Use progress with criterion_id (1-based fixed constraint) and status as work changes. For verified include evidence and checks or sources as for verify. Progress does not replace verify. ",
             "Read-only workers: report in evidence with sources (relative path, 1-based line, exact full line quote). ",
             "Fix failures and reverify. complete commits at Stop. Use question for input or blocked with evidence for an unavoidable obstacle. Only the operator cancels bound work."
         ).into()),
@@ -25,10 +34,12 @@ pub(crate) fn definition() -> ToolDefinition {
             ("additionalProperties".into(), json!(false)),
             ("required".into(), json!(["action"])),
             ("properties".into(), json!({
-                "action": {"enum": ["get", "checks", "start", "revise", "verify", "complete", "cancel", "continue", "blocked"]},
+                "action": {"enum": ["get", "checks", "start", "revise", "progress", "verify", "complete", "cancel", "continue", "blocked"]},
+                "criterion_id": {"type":"integer", "minimum":1},
+                "status": {"enum":["pending","in_progress","verified","failed","blocked"]},
                 "id": {"type": "integer", "minimum": 1},
                 "revision": {"type": "integer", "minimum": 1},
-                "outcome": {"type": "string", "description": "The requested result, in the user's language."},
+                "outcome": {"type": "string", "minLength":1, "maxLength":OUTCOME_CHARS, "description": format!("Requested result in the user's language, up to {OUTCOME_CHARS} characters.")},
                 "check_ids": {"type":"array","maxItems":16,"uniqueItems":true,"items":{"type":"integer","minimum":1}},
                 "sources": {"type":"array", "minItems":1, "maxItems":8, "uniqueItems":true, "items":{
                     "type":"object", "additionalProperties":false, "required":["path","line","quote"],
@@ -39,9 +50,9 @@ pub(crate) fn definition() -> ToolDefinition {
                     }
                 }},
                 "passed": {"type": "boolean"},
-                "evidence": {"type": "string", "maxLength": 4096},
-                "coverage": {"type": "array", "maxItems": 13, "items": {"type": "string", "maxLength": 512}},
-                "constraints": {"type": "array", "items": {"type": "string"}}
+                "evidence": {"type": "string", "maxLength": EVIDENCE_CHARS, "description":format!("Observed result: up to {COVERAGE_CHARS} characters for progress, {EVIDENCE_CHARS} for verify or blocked.")},
+                "coverage": {"type": "array", "maxItems": MAX_CRITERIA + 1, "items": {"type": "string", "maxLength": COVERAGE_CHARS}},
+                "constraints": {"type": "array", "maxItems": MAX_CRITERIA, "description":format!("User requirements and observable acceptance criteria only. Optional; up to {MAX_CRITERIA} entries, {CONSTRAINT_CHARS} characters TOTAL."),"items": {"type": "string", "minLength":1, "maxLength":CONSTRAINT_CHARS}}
             })),
         ]),
     }
@@ -71,6 +82,18 @@ enum Request {
         revision: GoalRevision,
         outcome: String,
         constraints: Vec<String>,
+    },
+    Progress {
+        id: GoalId,
+        revision: GoalRevision,
+        criterion_id: usize,
+        status: CriterionStatus,
+        #[serde(default)]
+        evidence: String,
+        #[serde(default)]
+        check_ids: Vec<i64>,
+        #[serde(default)]
+        sources: Vec<GoalSource>,
     },
     Verify {
         id: GoalId,
@@ -152,9 +175,11 @@ fn apply(
             evidence,
         } => {
             require_active(previous, id, revision)?;
-            if evidence.trim().is_empty() || evidence.len() > 4096 {
-                return Err("provide concrete blocker evidence (1–4096 UTF-8 bytes)".into());
-            }
+            validate_length(
+                "blocker evidence",
+                evidence.trim().chars().count(),
+                EVIDENCE_CHARS,
+            )?;
             Ok(None)
         }
         Request::Continue { id, revision } => {
@@ -190,6 +215,59 @@ fn apply(
                 .map_err(|error| error.to_string())?;
             Ok(Some(goal))
         }
+        Request::Progress {
+            id,
+            revision,
+            criterion_id,
+            status,
+            evidence,
+            check_ids,
+            sources,
+        } => {
+            let snapshot = require_active(previous, id, revision)?;
+            let evidence = evidence.trim().to_owned();
+            if !evidence.is_empty() {
+                validate_length(
+                    "criterion evidence",
+                    evidence.chars().count(),
+                    COVERAGE_CHARS,
+                )?;
+            }
+            let verified = status == CriterionStatus::Verified;
+            if !verified
+                && status != CriterionStatus::Failed
+                && (!check_ids.is_empty() || !sources.is_empty())
+            {
+                return Err("only verified or failed criteria accept checks".into());
+            }
+            if verified || status == CriterionStatus::Failed {
+                validate_verification(
+                    journal,
+                    report_workspace,
+                    snapshot,
+                    &GoalVerification {
+                        passed: verified,
+                        evidence: evidence.clone(),
+                        coverage: vec![],
+                        check_ids: check_ids.clone(),
+                        sources: sources.clone(),
+                    },
+                )?;
+            }
+            let mut goal = current(previous, id)?;
+            goal.record_progress(
+                revision,
+                CriterionProgress {
+                    criterion_id,
+                    status,
+                    evidence,
+                    check_ids,
+                    sources,
+                },
+            )
+            .map_err(|err| err.to_string())?;
+            Ok(Some(goal))
+        }
         Request::Verify {
             id,
             revision,
@@ -201,15 +279,24 @@ fn apply(
         } => {
             let snapshot = require_active(previous, id, revision)?;
             let evidence = evidence.trim();
-            if evidence.is_empty() || evidence.len() > 4096 {
-                return Err("verification evidence must contain 1–4096 UTF-8 bytes".into());
+            validate_length(
+                "verification evidence",
+                evidence.chars().count(),
+                EVIDENCE_CHARS,
+            )?;
+            if coverage.len() > MAX_CRITERIA + 1 {
+                return Err(format!(
+                    "coverage: {} entries; provide one for the outcome and one per original criterion (at most {} total)",
+                    coverage.len(),
+                    MAX_CRITERIA + 1
+                ));
             }
-            if coverage.len() > 13
-                || coverage
-                    .iter()
-                    .any(|text| text.trim().is_empty() || text.len() > 512)
-            {
-                return Err("invalid per-criterion coverage".into());
+            for text in &coverage {
+                validate_length(
+                    "coverage entry",
+                    text.trim().chars().count(),
+                    COVERAGE_CHARS,
+                )?;
             }
             if passed
                 && let Some(assignment) = &snapshot.assignment
@@ -413,6 +500,19 @@ fn current(previous: Option<&GoalSnapshot>, id: GoalId) -> Result<Goal, String> 
     Goal::from_snapshot(snapshot.clone()).map_err(|error| error.to_string())
 }
 
+fn validate_length(field: &str, actual: usize, limit: usize) -> Result<(), String> {
+    if actual == 0 {
+        return Err(format!("{field} must be nonempty"));
+    }
+    if actual > limit {
+        return Err(format!(
+            "{field}: {actual}/{limit} characters; shorten by at least {} characters",
+            actual - limit
+        ));
+    }
+    Ok(())
+}
+
 fn spec(outcome: String, constraints: Vec<String>) -> Result<GoalSpec, String> {
     let outcome = outcome.trim().to_owned();
     let constraints: Vec<_> = constraints
@@ -422,11 +522,19 @@ fn spec(outcome: String, constraints: Vec<String>) -> Result<GoalSpec, String> {
     if outcome.is_empty() || constraints.iter().any(String::is_empty) {
         return Err("the goal outcome and each constraint must be nonempty".into());
     }
-    if outcome.len() > 512
-        || constraints.len() > 12
-        || constraints.iter().map(String::len).sum::<usize>() > 1536
-    {
-        return Err("keep the outcome within 512 UTF-8 bytes and the constraints within 12 entries and 1536 bytes total".into());
+    validate_length("outcome", outcome.chars().count(), OUTCOME_CHARS)?;
+    if constraints.len() > MAX_CRITERIA {
+        return Err(format!(
+            "constraints: {}/{MAX_CRITERIA} entries; group related requirements without dropping any",
+            constraints.len()
+        ));
+    }
+    if !constraints.is_empty() {
+        validate_length(
+            "constraints combined",
+            constraints.iter().map(|s| s.chars().count()).sum(),
+            CONSTRAINT_CHARS,
+        )?;
     }
     Ok(GoalSpec {
         outcome,
@@ -437,6 +545,102 @@ fn spec(outcome: String, constraints: Vec<String>) -> Result<GoalSpec, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn criterion_progress_is_revision_scoped_and_never_completes_the_goal() {
+        let mut goal = Goal::new(
+            GoalId(1),
+            GoalSpec {
+                outcome: "Ship".into(),
+                constraints: vec!["Build".into(), "Test".into()],
+            },
+        );
+        goal.bind_assignment("Ship".into());
+        let update = |goal: &Goal, args| {
+            apply(
+                Some(&goal.snapshot()),
+                serde_json::from_value(args).unwrap(),
+                None,
+                None,
+            )
+        };
+        let progress = |id, status: &str, evidence: &str| json!({"action":"progress", "id":1,"revision":1,"criterion_id":id,"status":status,"evidence":evidence});
+        assert!(update(&goal, progress(0, "in_progress", "")).is_err());
+        assert!(update(&goal, progress(3, "verified", "ok")).is_err());
+        assert!(update(&goal, progress(1, "verified", " ")).is_err());
+        let goal = update(&goal, progress(1, "verified", "build ok"))
+            .unwrap()
+            .unwrap();
+        let goal = update(&goal, progress(2, "failed", "one failure"))
+            .unwrap()
+            .unwrap();
+        let saved = serde_json::to_vec(&goal.snapshot()).unwrap();
+        let mut restored = Goal::from_snapshot(serde_json::from_slice(&saved).unwrap()).unwrap();
+        let snapshot = restored.snapshot();
+        assert_eq!(
+            snapshot.criteria().collect::<Vec<_>>(),
+            [
+                ("Build", CriterionStatus::Verified, "build ok"),
+                ("Test", CriterionStatus::Failed, "one failure")
+            ]
+        );
+        assert!(update(&restored, json!({"action":"complete", "id":1,"revision":1})).is_err());
+        restored.invalidate_checks(None);
+        assert_eq!(
+            restored.snapshot().criteria().next().unwrap().1,
+            CriterionStatus::Pending
+        );
+        restored
+            .replace_spec(
+                GoalRevision(1),
+                GoalSpec {
+                    outcome: "Repair".into(),
+                    constraints: vec![],
+                },
+            )
+            .unwrap();
+        assert!(update(&restored, progress(2, "verified", "stale")).is_err());
+        assert_eq!(restored.snapshot().criteria().count(), 2);
+        assert!(restored.snapshot().progress.is_empty());
+        let verified = update(&restored, json!({"action":"verify", "id":1,"revision":2,"passed":true,"evidence":"ok","coverage":["shipped","built","tested"]})).unwrap().unwrap();
+        assert!(
+            verified
+                .snapshot()
+                .criteria()
+                .all(|(_, status, _)| status == CriterionStatus::Verified)
+        );
+        assert_eq!(verified.status(), GoalStatus::Active);
+    }
+
+    #[test]
+    fn goal_schema_and_validation_count_characters_not_utf8_bytes() {
+        let props = &definition().parameters["properties"];
+        let outcome = "Я".repeat(props["outcome"]["maxLength"].as_u64().unwrap() as usize);
+        let constraints = vec!["Ж".repeat(128); 16];
+        assert!(
+            props["constraints"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("2048")
+        );
+        let accepted = spec(outcome.clone(), constraints.clone()).unwrap();
+        assert_eq!(accepted.constraints, constraints);
+        assert!(
+            spec(format!("{outcome}🚀"), vec![])
+                .unwrap_err()
+                .contains("513/512")
+        );
+        let mut large = constraints;
+        large.push("ещё".into());
+        assert!(
+            spec(outcome.clone(), large.clone())
+                .unwrap_err()
+                .contains("17/16")
+        );
+        large.pop();
+        large[0].push_str("ещё");
+        assert!(spec(outcome, large).unwrap_err().contains("2051/2048"));
+    }
 
     #[test]
     fn journalled_report_requires_worker_and_live_sources_through_stop() {

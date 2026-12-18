@@ -146,6 +146,8 @@ pub enum CoordinationError {
     AlreadyBound,
     #[error("the delegated prompt must contain text")]
     InvalidPrompt,
+    #[error("cannot prepare isolated worker {worker:?}: {reason}")]
+    PrepareWorker { worker: String, reason: String },
     #[error("automatic delegation uses the foreground profile and model")]
     ProfileOverride,
     #[error("automatic delegation is disabled for a workspace explicitly marked untrusted")]
@@ -822,12 +824,11 @@ impl ModelDelegation {
         let id = AgentInstanceId(id);
         let profile = profile.as_deref();
         AutomaticDelegation::authorize(policy)?;
-        if item.is_none() != paths.is_empty() || item.is_some() && self.automatic.is_none() {
-            return Err(RuntimeError::Persistence(
-                "implementation requires automatic delegation, a board item and selected paths"
-                    .into(),
-            )
-            .into());
+        if (item.is_none() && !paths.is_empty()) || (item.is_some() && self.automatic.is_none()) {
+            return Err(CoordinationError::PrepareWorker {
+                worker: id.0,
+                reason: "implementation requires automatic delegation and a board item".into(),
+            });
         }
         let coordination = self.coordination()?;
         tokio::runtime::Handle::try_current().map_err(|_| RuntimeError::NoExecutor)?;
@@ -864,7 +865,11 @@ impl ModelDelegation {
             if profile.is_some_and(|profile| Some(profile) != settings.profile.as_deref()) {
                 return Err(CoordinationError::ProfileOverride);
             }
-            let prompt = if item.is_some() {
+            let prompt = if item.is_some() && paths.is_empty() {
+                format!(
+                    "Choose the files needed for this assignment. Changes will be reviewed by the coordinator. Do not commit changes.\n\n{prompt}"
+                )
+            } else if item.is_some() {
                 format!(
                     "Initial file scope: {paths:?}. Report any additional files to the coordinator for publication review. Do not commit changes.\n\n{prompt}"
                 )
@@ -876,10 +881,7 @@ impl ModelDelegation {
                     let (scope, _) = journal.ok_or_else(|| {
                         RuntimeError::Persistence("coding requires a saved conversation".into())
                     })?;
-                    let team = coordination
-                        .team()
-                        .shared_team()
-                        .map_err(|error| RuntimeError::Persistence(error.to_string()))?;
+                    let team = coordination.team().shared_team()?;
                     coding::CodingWork::prepare(
                         team,
                         workspace,
@@ -889,7 +891,10 @@ impl ModelDelegation {
                         scope,
                         &id,
                     )
-                    .map_err(|error| RuntimeError::Persistence(error.to_string()))
+                    .map_err(|error| CoordinationError::PrepareWorker {
+                        worker: id.0.clone(),
+                        reason: error.to_string(),
+                    })
                 })
                 .transpose()?;
             let is_coding = coding.is_some();

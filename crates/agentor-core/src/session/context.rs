@@ -392,6 +392,18 @@ fn request_envelope(
             "outcome": snapshot.spec.outcome,
             "constraints": snapshot.spec.constraints,
         });
+        if !snapshot.progress.is_empty() {
+            details["progress"] = serde_json::json!(
+                snapshot
+                    .progress
+                    .iter()
+                    .map(|item| (item.criterion_id, item.status))
+                    .collect::<Vec<_>>()
+            );
+        }
+        if snapshot.acceptance() != &snapshot.spec {
+            details["acceptance"] = serde_json::json!(snapshot.acceptance());
+        }
         if let Some(verification) = snapshot.verification {
             details["verification_passed"] = serde_json::json!(verification.passed);
         }

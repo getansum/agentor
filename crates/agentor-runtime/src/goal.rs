@@ -3,8 +3,8 @@
 pub(crate) mod gate;
 pub(crate) mod tool;
 
+pub use agentor_core::{CriterionStatus, GoalSnapshot, GoalStatus};
 use agentor_core::{Goal, GoalError, GoalId, GoalSpec, Session};
-pub use agentor_core::{GoalSnapshot, GoalStatus};
 
 #[derive(Clone, Copy)]
 pub enum GoalTransition {

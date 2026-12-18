@@ -16,6 +16,7 @@ use crate::worktree::Worktree;
 pub enum GitOperation {
     Discover,
     Status,
+    ListFiles,
     Diff,
     Log,
     Show,
@@ -34,6 +35,7 @@ impl fmt::Display for GitOperation {
         f.write_str(match self {
             Self::Discover => "discover repository",
             Self::Status => "read status",
+            Self::ListFiles => "list project files",
             Self::Diff => "read diff",
             Self::Log => "read commit log",
             Self::Show => "show commit",
@@ -252,6 +254,48 @@ impl Repository {
             directory: self.root.clone(),
             reason,
         })
+    }
+
+    /// Index entries under literal project paths. Untracked files come from status.
+    /// Index entries may be missing on disk (unstaged deletions).
+    pub fn tracked_files_under(
+        &self,
+        paths: &[crate::RepositoryPath],
+    ) -> Result<Vec<PathBuf>, GitError> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let operation = GitOperation::ListFiles;
+        let output = run(
+            self.command()
+                .args([
+                    "-c",
+                    "core.fsmonitor=false",
+                    "--literal-pathspecs",
+                    "ls-files",
+                    "--cached",
+                    "-z",
+                    "--",
+                ])
+                .args(paths.iter().map(|p| p.as_os_str())),
+            operation,
+            &self.root,
+        )?;
+        if !output.status.success() {
+            return Err(failed(output, operation, &self.root));
+        }
+        output
+            .stdout
+            .split(|b| *b == 0)
+            .filter(|part| !part.is_empty())
+            .map(|part| {
+                git_path(part).map_err(|reason| GitError::InvalidOutput {
+                    operation,
+                    directory: self.root.clone(),
+                    reason,
+                })
+            })
+            .collect()
     }
 
     /// Читает список рабочих деревьев в порядке Git, включая основную запись

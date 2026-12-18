@@ -337,6 +337,29 @@ impl Workspace {
         Ok(())
     }
 
+    /// Create missing components of an authorized directory, checking links,
+    /// private paths and write hooks at each step. Never overwrite an entry.
+    pub fn ensure_snapshot_directory(
+        &self,
+        path: &agentor_workspace::SnapshotPath,
+    ) -> Result<(), MutationError> {
+        let mut prefix = PathBuf::new();
+        for name in path.as_path() {
+            prefix.push(name);
+            self.relative(&self.root().join(&prefix))?;
+            match check_target(self.root(), &prefix) {
+                Ok(()) => {
+                    if !self.resolve(&prefix)?.is_dir() {
+                        return Err(MutationError::AlreadyExists);
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => self.create_directory(&prefix)?,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
     /// Creates a selected snapshot file under an existing, non-linked directory.
     pub fn publish_snapshot_create(
         &self,

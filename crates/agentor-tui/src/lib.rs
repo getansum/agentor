@@ -7,6 +7,7 @@ mod markdown;
 mod screen;
 
 pub use input::{PromptInput, PromptLine, RawInput, TerminalInput, TurnAction};
+pub use screen::goal::{GoalLine, Mark};
 pub use screen::{TerminalOutput, TerminalState, TerminalStatus};
 
 /// Данные активного вопроса. Номера вариантов начинаются с единицы.

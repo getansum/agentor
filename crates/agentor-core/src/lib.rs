@@ -7,8 +7,8 @@ mod session;
 mod turn;
 
 pub use goal::{
-    Goal, GoalError, GoalId, GoalRevision, GoalSnapshot, GoalSource, GoalSpec, GoalStatus,
-    GoalVerification,
+    CriterionProgress, CriterionStatus, Goal, GoalError, GoalId, GoalRevision, GoalSnapshot,
+    GoalSource, GoalSpec, GoalStatus, GoalVerification,
 };
 pub use permissions::{
     CommandAllowRule, CommandInvocation, CommandInvocationError, CommandRule, ConfirmationReason,

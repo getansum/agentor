@@ -1,21 +1,78 @@
 use std::{error::Error, io::Write};
 
+use agentor_runtime::goal::{CriterionStatus, GoalSnapshot, GoalStatus};
 use agentor_runtime::{RuntimeError, SessionHandle, goal};
-use agentor_tui::{TerminalEvent, TerminalRenderer};
+use agentor_tui::{GoalLine, Mark, TerminalEvent, TerminalRenderer};
+
+pub(super) fn line(goal: &GoalSnapshot) -> GoalLine {
+    let single = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let criteria: Vec<_> = goal
+        .criteria()
+        .map(|(text, status, _)| {
+            let mark = match status {
+                CriterionStatus::Pending => Mark::Pending,
+                CriterionStatus::InProgress => Mark::Working,
+                CriterionStatus::Verified => Mark::Verified,
+                CriterionStatus::Failed => Mark::Failed,
+                CriterionStatus::Blocked => Mark::Blocked,
+            };
+            (mark, single(text))
+        })
+        .collect();
+    let state = match goal.status {
+        GoalStatus::Completed => Mark::Verified,
+        GoalStatus::Cancelled => Mark::Cancelled,
+        GoalStatus::Active if goal.verification.as_ref().is_some_and(|v| !v.passed) => Mark::Failed,
+        GoalStatus::Active
+            if !criteria.is_empty() && criteria.iter().all(|(m, _)| *m == Mark::Verified) =>
+        {
+            Mark::Working
+        }
+        GoalStatus::Active => Mark::Active,
+    };
+    GoalLine {
+        id: goal.id.0,
+        title: single(&goal.acceptance().outcome),
+        state,
+        criteria,
+    }
+}
 
 const NO_GOAL: &str = "No goal set. Use /goal <outcome> to set one.";
 
 pub(super) use goal::GoalTransition as Transition;
 
 pub(super) fn show(session: &SessionHandle, output: &mut impl Write) -> Result<(), Box<dyn Error>> {
-    let summary = match session.goal()? {
+    let snapshot = session.subscribe_goal().borrow().clone();
+    let summary = match &snapshot {
         Some(goal) => format!(
             "Goal #{} (revision {}, {:?}): {}",
             goal.id.0, goal.revision.0, goal.status, goal.spec.outcome
         ),
         None => NO_GOAL.into(),
     };
-    Ok(TerminalRenderer::new(output).render(TerminalEvent::Result(&summary))?)
+    let mut renderer = TerminalRenderer::new(output);
+    renderer.render(TerminalEvent::Result(&summary))?;
+    if let Some(goal) = snapshot {
+        if goal.acceptance().outcome != goal.spec.outcome {
+            renderer.render(TerminalEvent::Result(&format!(
+                "Original goal: {}",
+                goal.acceptance().outcome
+            )))?;
+        }
+        for (index, (text, status, evidence)) in goal.criteria().enumerate() {
+            let detail = if evidence.is_empty() {
+                String::new()
+            } else {
+                format!(" · {evidence}")
+            };
+            renderer.render(TerminalEvent::Result(&format!(
+                "  {}. {status:?} · {text}{detail}",
+                index + 1
+            )))?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn set(

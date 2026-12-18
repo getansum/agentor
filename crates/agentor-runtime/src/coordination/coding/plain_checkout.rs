@@ -30,16 +30,17 @@ impl PlainCheckout {
     pub(super) fn prepare(
         root: &WorkspaceRoot,
         selected: &[SnapshotPath],
+        directories: &std::collections::BTreeSet<SnapshotPath>,
     ) -> Result<OwnedCheckout> {
         let plan = SnapshotPlan::capture(root, selected.iter().cloned(), MAX_BYTES)?;
         let directory = tempfile::Builder::new()
             .prefix(PREFIX)
             .tempdir_in(root.as_path().parent().ok_or("workspace has no parent")?)?;
+        for dir in directories {
+            std::fs::create_dir_all(directory.path().join(dir.as_path()))?;
+        }
         for entry in plan.entries() {
             let parent = entry.path.as_path().parent().ok_or("missing file parent")?;
-            if !root.as_path().join(parent).is_dir() {
-                return Err("selected files require an existing parent directory".into());
-            }
             let destination = directory.path().join(parent);
             std::fs::create_dir_all(destination)?;
             if let SnapshotChange::Contents(bytes) = &entry.change {
@@ -225,7 +226,11 @@ mod tests {
         fs::create_dir_all(source.join("nested"))?;
         fs::write(source.join("nested/file"), "source")?;
         let root = WorkspaceRoot::new(&source)?;
-        let owned = PlainCheckout::prepare(&root, &[SnapshotPath::new("nested/file")?])?;
+        let owned = PlainCheckout::prepare(
+            &root,
+            &[SnapshotPath::new("nested/file")?],
+            &Default::default(),
+        )?;
         let baseline = owned.plain.ok_or("missing cleanup baseline")?;
 
         #[cfg(unix)]

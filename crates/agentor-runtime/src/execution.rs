@@ -270,6 +270,10 @@ where
                     // A series of commands before verification can jointly furnish evidence.
                     // After verification an opaque command may change the checked result.
                     if snapshot.verification.is_some()
+                        || snapshot
+                            .progress
+                            .iter()
+                            .any(|p| p.status == agentor_core::CriterionStatus::Verified)
                         || (effect != crate::tools::ResultEffect::CheckCommand
                             && floor > snapshot.checks_after)
                     {
@@ -319,7 +323,7 @@ where
         {
             let revision = (current.id(), current.revision());
             match call.arguments.get("action").and_then(Value::as_str) {
-                Some("start" | "continue" | "revise" | "verify") => {
+                Some("start" | "continue" | "revise" | "progress" | "verify") => {
                     self.gate.engaged = true;
                     self.gate.candidate = None;
                     self.gate.blocker = None;

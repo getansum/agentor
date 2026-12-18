@@ -1,6 +1,8 @@
 /target/
 /.agentor/
 /.opencode/
+__pycache__/
+*.pyc
 .env
 .env.*
 !.env.example

@@ -39,7 +39,7 @@ pub use snapshot_publication::{
 };
 pub use text::{OutputLimits, ReadOptions, ReadResult, TextLine};
 pub use undo::{TextModification, UndoConflict, undo_text};
-pub use workspace::Workspace;
+pub use workspace::{Workspace, is_private_state};
 
 #[cfg(test)]
 mod mutation_tests;

@@ -1,4 +1,4 @@
-use std::{error::Error, io, path::PathBuf};
+use std::{error::Error, path::PathBuf};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -17,7 +17,7 @@ pub(super) fn definitions() -> [Value; 2] {
             "type":"object", "required":["pattern"], "additionalProperties":false,
             "properties":{"pattern":{"type":"string"}, "literal":{"type":"boolean"}, "include":{"type":"string"},
                 "directory":{"type":"string"}, "case_insensitive":{"type":"boolean"},
-                "context":{"type":"integer","minimum":0,"maximum":20}}
+                "context":{"type":"integer","minimum":0}}
         }}),
     ]
 }
@@ -69,13 +69,6 @@ pub(super) fn glob(workspace: &Workspace, args: Value) -> Result<Value, Box<dyn 
 
 pub(super) fn grep(workspace: &Workspace, args: Value) -> Result<Value, Box<dyn Error>> {
     let args: GrepArgs = decode(args)?;
-    if args.context > 20 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "grep context must be at most 20 lines per side",
-        )
-        .into());
-    }
     let result = workspace.grep(
         &args.pattern,
         GrepOptions {
@@ -106,4 +99,33 @@ pub(super) fn grep(workspace: &Workspace, args: Value) -> Result<Value, Box<dyn 
         })
         .collect::<Vec<_>>();
     Ok(json!({"lines": lines, "truncated": result.truncated}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_context_preserves_the_match_and_reports_omitted_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(dir.path()).unwrap();
+        std::fs::write(
+            dir.path().join("input"),
+            format!("{}hit\n{}", "x\n".repeat(300), "y\n".repeat(25)),
+        )
+        .unwrap();
+        let result = grep(&workspace, json!({"pattern":"hit","context":25})).unwrap();
+        assert_eq!(result["lines"].as_array().unwrap().len(), 51);
+        assert_eq!(result["lines"][25]["matched"], true);
+        assert_eq!(result["truncated"], false);
+        let result = grep(&workspace, json!({"pattern":"hit","context":usize::MAX})).unwrap();
+        assert_eq!(result["truncated"], true);
+        assert!(
+            result["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|l| l["matched"] == true && l["number"] == 301)
+        );
+    }
 }

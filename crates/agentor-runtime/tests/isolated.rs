@@ -181,6 +181,185 @@ async fn interactive_delegation_publishes_without_a_git_repository() -> Result<(
 }
 
 #[tokio::test]
+async fn one_batch_starts_eight_workers_with_overlapping_directory_selections()
+-> Result<(), Box<dyn Error>> {
+    use agentor_runtime::{application::SessionServices, interactive::InteractiveSessions};
+    let fixture = Fixture::new().await?;
+    let listener = &fixture.listener;
+    fs::create_dir_all(fixture.source().join("src/builtin"))?;
+    fs::write(fixture.source().join("src/builtin/files.rs"), "source\n")?;
+    fs::write(fixture.source().join("src/builtin/asset.bin"), [0, 255])?;
+    git(fixture.source(), &["add", "src"])?;
+    git(
+        fixture.source(),
+        &["commit", "-qm", "clean directory with binary asset"],
+    )?;
+    git(fixture.source(), &["restore", "file"])?;
+    fs::create_dir_all(fixture.source().join("node_modules/pkg"))?;
+    fs::write(
+        fixture.source().join("node_modules/pkg/index.js"),
+        "generated",
+    )?;
+    fs::write(fixture.source().join("src/builtin/cache.bin"), [0, 255])?;
+    fs::File::create(fixture.source().join("oversized.log"))?.set_len(12 * 1024 * 1024)?;
+    let (_interactive, view) = InteractiveSessions::open(
+        fixture.options()?.source,
+        SessionServices::default(),
+        Some(PermissionMode::Bypass),
+    )?;
+    let batch = |stream, name: &'static str| {
+        let calls: Vec<_> = (0..8).map(|index| {
+            let id = format!("worker-{index}");
+            let args = match name {
+                "team_add" => json!({"id":id, "expected_result":"Update source"}),
+                "agent_start" if index == 0 => json!({"id":id,"item":id,"prompt":"Edit source"}),
+                "agent_start" => {
+                    let paths = match index {
+                        1 => json!(["src/builtin"]),
+                        _ => json!(["src/builtin/files.rs", "src/builtin"]),
+                    };
+                    json!({"id":id,"item":id,"prompt":"Edit source", "paths":paths})
+                }
+                _ => json!({"id":id}),
+            };
+            json!({"index":index,"id":format!("{name}-{index}"),"type":"function","function":{"name":name,"arguments":args.to_string()}})
+        }).collect();
+        send(
+            stream,
+            json!({"choices":[{"index":0,"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}]}),
+        )
+    };
+    timeout(Duration::from_secs(60), async {
+        let run = view.session.send_message("Coordinate".into())?;
+        batch(accept(listener).await?.0, "team_add").await?;
+        batch(accept(listener).await?.0, "agent_start").await?;
+        let mut workers = Vec::new();
+        let mut owner = None;
+        for _ in 0..9 {
+            let (stream, request) = accept(listener).await?;
+            if tool_result(&request).is_err() {
+                workers.push(stream);
+                continue;
+            }
+            let mut roots = std::collections::BTreeSet::new();
+            for message in request["messages"].as_array().unwrap().iter().rev().take(8) {
+                let result: Value = serde_json::from_str(message["content"].as_str().unwrap())?;
+                assert_eq!(result["status"], "started", "{result}");
+                let checkout = Path::new(result["work"]["checkout"].as_str().unwrap());
+                assert_eq!(result["work"]["omitted_untracked"], 2);
+                assert!(!checkout.join("node_modules").exists());
+                assert!(!checkout.join("src/builtin/cache.bin").exists());
+                assert!(!checkout.join("oversized.log").exists());
+                assert!(checkout.join("src/builtin/asset.bin").is_file());
+                fs::write(checkout.join("src/builtin/files.rs"), "modified\n")?;
+                roots.insert(checkout.to_owned());
+            }
+            assert_eq!(roots.len(), 8);
+            owner = Some(stream);
+        }
+        assert_eq!(workers.len(), 8);
+        batch(owner.unwrap(), "agent_wait").await?;
+        for worker in workers {
+            complete(worker, "stop").await?;
+        }
+        let (stream, reply) = accept(listener).await?;
+        for (i, message) in reply["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .take(8)
+            .enumerate()
+        {
+            let result: Value = serde_json::from_str(message["content"].as_str().unwrap())?;
+            assert_eq!(result["work"]["ready"], true, "{result}");
+            assert_eq!(
+                result["work"]["changed_paths"],
+                json!(["src/builtin/files.rs"])
+            );
+            assert_eq!(
+                result["work"]["additional_paths"],
+                if i == 7 {
+                    json!(["src/builtin/files.rs"])
+                } else {
+                    json!([])
+                }
+            );
+        }
+        complete(stream, "stop").await?;
+        run.wait().await?;
+        Ok::<_, Box<dyn Error>>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn directory_selection_freezes_existing_files_and_reviews_new_children()
+-> Result<(), Box<dyn Error>> {
+    use agentor_runtime::{application::SessionServices, interactive::InteractiveSessions};
+    for in_git in [true, false] {
+        let fixture = Fixture::with_repository(in_git).await?;
+        let source = fixture.source();
+        fs::create_dir_all(source.join("src/nested"))?;
+        fs::write(source.join("src/shared.rs"), "original\n")?;
+        if in_git {
+            fs::write(source.join(".gitignore"), "*.cache\n.agentor/\n")?;
+            fs::write(source.join("src/data.cache"), [0, 255])?;
+            git(source, &["add", "src/shared.rs", ".gitignore"])?;
+            git(source, &["commit", "-qm", "tracked source"])?;
+        }
+        fs::write(source.join("src/nested/input.rs"), "untracked\n")?;
+        fs::create_dir_all(source.join("src/.agentor/local"))?;
+        fs::write(source.join("src/.agentor/local/private"), "private")?;
+        let (_interactive, view) = InteractiveSessions::open(
+            fixture.options()?.source,
+            SessionServices::default(),
+            Some(PermissionMode::Bypass),
+        )?;
+        let listener = &fixture.listener;
+        timeout(Duration::from_secs(30), async {
+            let run = view.session.send_message("Coordinate".into())?;
+            let (stream, _) = accept(listener).await?;
+            tool(stream, "team_add", json!({"id":"edit","expected_result":"update sources"})).await?;
+            let (stream, _) = accept(listener).await?;
+            tool(stream, "agent_start", json!({"id":"editor","item":"edit","prompt":"Implement","paths":["src/shared.rs","./src/","src/nested","src","fresh/deep/planned.rs", "empty/"]})).await?;
+            let (owner, worker) = started(listener).await?;
+            let work = tool_result(&owner.1)?;
+            let checkout = Path::new(work["work"]["checkout"].as_str().ok_or("missing checkout")?);
+            assert!(!checkout.join("src/.agentor/local/private").exists());
+            assert!(!checkout.join("src/data.cache").exists());
+            assert_eq!(fs::read_to_string(checkout.join("src/nested/input.rs"))?, "untracked\n");
+            fs::write(checkout.join("src/shared.rs"), "edited\n")?;
+            fs::write(checkout.join("src/nested/input.rs"), "updated\n")?;
+            assert!(checkout.join("empty").is_dir());
+            fs::write(checkout.join("fresh/deep/planned.rs"), "planned\n")?;
+            fs::write(checkout.join("src/new.rs"), "extra\n")?;
+            tool(owner.0, "agent_wait", json!({"id":"editor"})).await?;
+            complete(worker.0, "stop").await?;
+            let (stream, reply) = accept(listener).await?;
+            let result = tool_result(&reply)?;
+            assert_eq!(result["work"]["additional_paths"], json!(["src/new.rs"]), "{result}");
+            assert_eq!(result["work"]["changed_paths"].as_array().unwrap().len(), 4);
+            tool(stream, "agent_publish", json!({"id":"editor"})).await?;
+            let (stream, reply) = accept(listener).await?;
+            assert!(tool_result(&reply)?["error"].is_string());
+            assert_eq!(fs::read_to_string(source.join("src/shared.rs"))?, "original\n");
+            assert!(!source.join("fresh").exists());
+            tool(stream, "agent_publish", json!({"id":"editor","additional_paths":["src/new.rs"]})).await?;
+            let (stream, reply) = accept(listener).await?;
+            assert_eq!(tool_result(&reply)?["work"]["published"], true);
+            assert_eq!(fs::read_to_string(source.join("src/nested/input.rs"))?, "updated\n");
+            assert_eq!(fs::read_to_string(source.join("fresh/deep/planned.rs"))?, "planned\n");
+            assert!(!source.join("empty").exists());
+            complete(stream, "stop").await?;
+            run.wait().await?;
+            Ok::<_,Box<dyn Error>>(())
+        }).await??;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn extra_files_require_review_and_integrated_versions_require_fresh_checks()
 -> Result<(), Box<dyn Error>> {
     use agentor_runtime::{application::SessionServices, interactive::InteractiveSessions};
@@ -788,8 +967,19 @@ async fn resumes_saved_worker_question_with_original_baseline() -> Result<(), Bo
     use agentor_runtime::{
         application::SessionServices, interactive::InteractiveSessions, team::AgentInstanceId,
     };
-    for in_git in [true, false] {
+    for (in_git, commit_only) in [(true, false), (false, false), (true, true)] {
         let fixture = Fixture::with_repository(in_git).await?;
+        if commit_only {
+            fs::create_dir(fixture.source().join("src"))?;
+            fs::write(fixture.source().join("src/lib.rs"), "source\n")?;
+            git(fixture.source(), &["add", "file", "src"])?;
+            git(
+                fixture.source(),
+                &["commit", "-qm", "clean worker baseline"],
+            )?;
+        }
+        let path = if commit_only { "src" } else { "file" };
+        let additional = if commit_only { vec!["file"] } else { vec![] };
         let open = || {
             InteractiveSessions::open(
                 fixture.options()?.source,
@@ -814,7 +1004,7 @@ async fn resumes_saved_worker_question_with_original_baseline() -> Result<(), Bo
             tool(
                 stream,
                 "agent_start",
-                json!({"id":"editor","prompt":"Edit body","item":"body","paths":["file"]}),
+                json!({"id":"editor","prompt":"Edit body","item":"body","paths":[path]}),
             )
             .await?;
             let (coordinator, worker) = started(&fixture.listener).await?;
@@ -874,7 +1064,12 @@ async fn resumes_saved_worker_question_with_original_baseline() -> Result<(), Bo
         let run = view.session.send_message("Publish saved body".into())?;
         timeout(Duration::from_secs(20), async {
             let (stream, _) = accept(&fixture.listener).await?;
-            tool(stream, "agent_publish", json!({"id":"editor"})).await?;
+            tool(
+                stream,
+                "agent_publish",
+                json!({"id":"editor", "additional_paths":additional}),
+            )
+            .await?;
             let (stream, reply) = accept(&fixture.listener).await?;
             assert!(
                 tool_result(&reply)?["work"]["change_set"].is_string(),

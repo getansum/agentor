@@ -14,6 +14,8 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::markdown;
+pub(crate) mod goal;
+use goal::GoalLine;
 
 /// Shared handle for updating the visible terminal without touching the editor.
 #[derive(Clone)]
@@ -199,11 +201,31 @@ impl TerminalStatus {
         Ok(())
     }
 
-    pub fn session_goal(&self, label: Option<String>) -> io::Result<()> {
+    pub fn session_goal(&self, goal: Option<GoalLine>) -> io::Result<()> {
         let mut screen = self.screen()?;
-        let label = label.map(|label| clean(&label));
-        if screen.goal != label {
-            screen.goal = label;
+        if screen.goal == goal {
+            return Ok(());
+        }
+        if screen.goal.as_ref().map(|g| g.id) != goal.as_ref().map(|g| g.id) {
+            screen.goal_expanded = false;
+        }
+        screen.goal = goal;
+        if let Some(goal) = screen.goal.as_ref().filter(|g| g.finished()) {
+            let width = usize::from(terminal::size()?.0.saturating_sub(1));
+            let line = goal.header(width, None);
+            return screen.draw_rows("", &[line]);
+        }
+        screen.draw("")
+    }
+
+    pub(crate) fn toggle_goal(&self) -> io::Result<()> {
+        let mut screen = self.screen()?;
+        if screen
+            .goal
+            .as_ref()
+            .is_some_and(|g| !g.finished() && !g.criteria.is_empty())
+        {
+            screen.goal_expanded = !screen.goal_expanded;
             screen.draw("")?;
         }
         Ok(())
@@ -421,7 +443,8 @@ struct Screen {
     model: String,
     mode: String,
     context: String,
-    goal: Option<String>,
+    goal: Option<GoalLine>,
+    goal_expanded: bool,
     state: TerminalState,
     busy_since: Option<Instant>,
     last_spinner: Option<char>,
@@ -486,7 +509,7 @@ impl Screen {
                 queue!(output, Print(line.trim_end_matches('\r')), Print("\r\n"))?;
             }
         }
-        let goal = self.goal.as_deref().filter(|_| height >= 3);
+        let goal = self.goal.as_ref().filter(|g| height >= 3 && !g.finished());
         let footer_height = 1 + u16::from(goal.is_some());
         let draft = self
             .editor
@@ -504,6 +527,16 @@ impl Screen {
         let prompt_rows = draft.as_ref().map_or(0, |(rows, _, _)| rows.len() as u16);
         // Leave one transcript row on screen when a long preview fills the terminal.
         let body_rows = usize::from(height.saturating_sub(1 + footer_height + prompt_rows));
+        let spinner = self.spinner();
+        let goal_rows = goal.map_or_else(Vec::new, |goal| {
+            let available = if self.goal_expanded {
+                body_rows.saturating_sub(2).min(usize::from(height) / 2)
+            } else {
+                0
+            };
+            goal.rows(width, available, spinner)
+        });
+        let body_rows = body_rows.saturating_sub(goal_rows.len().saturating_sub(1));
         let hint = (self.state.is_busy() && self.editor.is_some()).then_some(if self.has_pending {
             "  ↑ edit · Enter steer · Ctrl+Q queue · Ctrl+S send now · Esc stop"
         } else {
@@ -531,9 +564,9 @@ impl Screen {
             response_rows.saturating_sub(preview.len()),
         );
         rows.extend(response.iter().map(|line| fit(line, width)));
-        let spinner = self.spinner();
         rows.extend(activity.map(|line| activity_row(line, width, spinner)));
         rows.extend(pending.map(|line| accent(&fit(line, width), Color::DarkGrey)));
+        rows.extend(goal_rows);
         let mut cursor_row = rows.len() as u16;
         let cursor_column = if let Some((draft, row, column)) = draft {
             cursor_row += row as u16;
@@ -542,9 +575,6 @@ impl Screen {
         } else {
             0
         };
-        if let Some(goal) = goal {
-            rows.push(fit(&format!(" {goal}"), width));
-        }
         rows.push(self.footer(width, spinner.filter(|_| self.state.is_busy())));
         let frame = Frame {
             size: (columns, height),

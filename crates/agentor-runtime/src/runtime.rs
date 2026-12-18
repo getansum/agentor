@@ -1310,7 +1310,13 @@ impl LiveSession {
             .map_err(|error| RuntimeError::Persistence(error.to_string()))?
             .and_then(|actions| actions.last().map(|action| action.id));
         let snapshot = goal.snapshot();
-        if snapshot.verification.is_some() || floor > snapshot.checks_after {
+        if snapshot.verification.is_some()
+            || snapshot
+                .progress
+                .iter()
+                .any(|p| p.status == agentor_core::CriterionStatus::Verified)
+            || floor > snapshot.checks_after
+        {
             let mut next =
                 agentor_core::Goal::from_snapshot(snapshot).map_err(GoalUpdateError::from)?;
             next.invalidate_checks(floor);

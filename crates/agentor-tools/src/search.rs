@@ -96,7 +96,9 @@ impl Workspace {
         while let Some(relative) = walk.next_file()? {
             let mut reader = self.open_file(&relative)?;
             let mut buffer = Vec::new();
-            let mut preceding = VecDeque::new();
+            let mut preceding = VecDeque::<TextLine>::new();
+            let mut buffered_bytes = 0;
+            let mut omitted = false;
             let mut following = 0;
             let mut number = 0;
             let path_bytes = relative.as_os_str().len();
@@ -104,11 +106,26 @@ impl Workspace {
                 number += 1;
                 let Ok(text) = text_line(bytes) else {
                     preceding.clear();
+                    buffered_bytes = 0;
+                    omitted = false;
                     following = 0;
                     continue;
                 };
                 let matching = expression.find(text);
                 if matching.is_some() {
+                    // Context is optional. Reserve room for the hit itself even
+                    // when a large requested window or long lines exceed the page.
+                    let reserve = path_bytes.saturating_add(text.len());
+                    while buffered_bytes > remaining_bytes.saturating_sub(reserve) {
+                        let Some(line) = preceding.pop_front() else {
+                            break;
+                        };
+                        buffered_bytes -= path_bytes + line.text.len();
+                        omitted = true;
+                    }
+                    result.truncated |= omitted;
+                    omitted = false;
+                    buffered_bytes = 0;
                     for context_line in preceding.drain(..) {
                         if !result.push_line(
                             &relative,
@@ -125,14 +142,19 @@ impl Workspace {
                     following -= 1;
                 } else {
                     if options.context != 0 {
-                        preceding.push_back(excerpt(
-                            number,
-                            text,
-                            remaining_bytes.saturating_sub(path_bytes),
-                            0,
-                        ));
-                        if preceding.len() > options.context {
-                            preceding.pop_front();
+                        let line =
+                            excerpt(number, text, remaining_bytes.saturating_sub(path_bytes), 0);
+                        buffered_bytes += path_bytes + line.text.len();
+                        preceding.push_back(line);
+                        let capacity = limits.max_items.saturating_sub(result.items.len() + 1);
+                        while preceding.len() > options.context.min(capacity)
+                            || buffered_bytes > remaining_bytes
+                        {
+                            omitted = preceding.len() <= options.context;
+                            let Some(line) = preceding.pop_front() else {
+                                break;
+                            };
+                            buffered_bytes -= path_bytes + line.text.len();
                         }
                     }
                     continue;

@@ -58,6 +58,29 @@ pub struct GoalAssignment {
     pub acceptance: GoalSpec,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CriterionStatus {
+    Pending,
+    InProgress,
+    Verified,
+    Failed,
+    Blocked,
+}
+
+/// A one-based position in the fixed acceptance list, scoped to a goal revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CriterionProgress {
+    pub criterion_id: usize,
+    pub status: CriterionStatus,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub evidence: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub check_ids: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<GoalSource>,
+}
+
 /// Persisted goal data. Validate it with [`Goal::from_snapshot`] before use.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoalSnapshot {
@@ -71,10 +94,42 @@ pub struct GoalSnapshot {
     pub assignment: Option<GoalAssignment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checks_after: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub progress: Vec<CriterionProgress>,
+}
+
+impl GoalSnapshot {
+    pub fn acceptance(&self) -> &GoalSpec {
+        self.assignment
+            .as_ref()
+            .map_or(&self.spec, |a| &a.acceptance)
+    }
+
+    /// Also projects older snapshots with only a passing, ordered verification.
+    pub fn criteria(&self) -> impl Iterator<Item = (&str, CriterionStatus, &str)> {
+        let criteria = &self.acceptance().constraints;
+        let passed = self
+            .verification
+            .as_ref()
+            .filter(|v| v.passed && v.coverage.len() == criteria.len() + 1);
+        criteria.iter().enumerate().map(move |(index, text)| {
+            let id = index + 1;
+            let (status, evidence) = if let Some(v) = passed {
+                (CriterionStatus::Verified, v.coverage[id].as_str())
+            } else if let Some(item) = self.progress.iter().find(|item| item.criterion_id == id) {
+                (item.status, item.evidence.as_str())
+            } else {
+                (CriterionStatus::Pending, "")
+            };
+            (text.as_str(), status, evidence)
+        })
+    }
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum GoalError {
+    #[error("invalid criterion ID or missing evidence for criterion {0}")]
+    InvalidCriterion(usize),
     #[error("expected goal revision {expected:?}, found {actual:?}")]
     StaleRevision {
         expected: GoalRevision,
@@ -108,6 +163,7 @@ pub struct Goal {
     verification: Option<GoalVerification>,
     assignment: Option<GoalAssignment>,
     checks_after: Option<i64>,
+    progress: Vec<CriterionProgress>,
 }
 
 impl Goal {
@@ -121,6 +177,7 @@ impl Goal {
             verification: None,
             assignment: None,
             checks_after: None,
+            progress: vec![],
         }
     }
 
@@ -134,11 +191,20 @@ impl Goal {
             verification: self.verification.clone(),
             assignment: self.assignment.clone(),
             checks_after: self.checks_after,
+            progress: self.progress.clone(),
         }
     }
 
     /// Restores a goal without advancing its revision. Revision 1 is always active.
     pub fn from_snapshot(snapshot: GoalSnapshot) -> Result<Self, GoalError> {
+        let count = snapshot.acceptance().constraints.len();
+        let mut seen = std::collections::HashSet::new();
+        for item in &snapshot.progress {
+            item.validate(count)?;
+            if !seen.insert(item.criterion_id) {
+                return Err(GoalError::InvalidCriterion(item.criterion_id));
+            }
+        }
         let GoalSnapshot {
             id,
             revision,
@@ -147,6 +213,7 @@ impl Goal {
             verification,
             assignment,
             checks_after,
+            progress,
         } = snapshot;
         let minimum_revision = match status {
             GoalStatus::Active => 1,
@@ -163,6 +230,7 @@ impl Goal {
             verification,
             assignment,
             checks_after,
+            progress,
         })
     }
 
@@ -197,6 +265,8 @@ impl Goal {
     /// Invalidate an assessment before a known mutation can change the result.
     pub fn invalidate_checks(&mut self, through: Option<i64>) {
         self.verification = None;
+        self.progress
+            .retain(|p| p.status != CriterionStatus::Verified);
         self.checks_after = self.checks_after.max(through);
     }
 
@@ -208,9 +278,31 @@ impl Goal {
     ) -> Result<GoalRevision, GoalError> {
         let revision = self.next_revision(expected, GoalStatus::Active)?;
         self.spec = spec;
+        self.progress.clear();
         self.verification = None;
         self.revision = revision;
         Ok(revision)
+    }
+
+    /// Progress is an assessment, not a specification revision or a completion request.
+    pub fn record_progress(
+        &mut self,
+        expected: GoalRevision,
+        item: CriterionProgress,
+    ) -> Result<(), GoalError> {
+        self.require(expected, GoalStatus::Active)?;
+        let spec = self
+            .assignment
+            .as_ref()
+            .map_or(&self.spec, |a| &a.acceptance);
+        item.validate(spec.constraints.len())?;
+        self.verification = None;
+        self.progress
+            .retain(|p| p.criterion_id != item.criterion_id);
+        if item.status != CriterionStatus::Pending {
+            self.progress.push(item);
+        }
+        Ok(())
     }
 
     /// Records evidence against the exact active revision without changing the specification.
@@ -220,6 +312,9 @@ impl Goal {
         verification: GoalVerification,
     ) -> Result<(), GoalError> {
         self.require(expected, GoalStatus::Active)?;
+        if verification.passed {
+            self.progress.clear();
+        }
         self.verification = Some(verification);
         Ok(())
     }
@@ -249,6 +344,7 @@ impl Goal {
         self.status = status;
         if status != GoalStatus::Completed {
             self.verification = None;
+            self.progress.clear();
         }
         self.revision = revision;
         Ok(revision)
@@ -279,6 +375,20 @@ impl Goal {
                 required,
                 actual: self.status,
             });
+        }
+        Ok(())
+    }
+}
+
+impl CriterionProgress {
+    fn validate(&self, count: usize) -> Result<(), GoalError> {
+        if !(1..=count).contains(&self.criterion_id)
+            || (matches!(
+                self.status,
+                CriterionStatus::Verified | CriterionStatus::Failed | CriterionStatus::Blocked
+            ) && self.evidence.trim().is_empty())
+        {
+            return Err(GoalError::InvalidCriterion(self.criterion_id));
         }
         Ok(())
     }

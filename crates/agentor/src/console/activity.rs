@@ -9,10 +9,7 @@ use std::{
 use agentor_protocol::{
     SessionEventKind, SessionPhase, TaskIdentity, TaskProjection, TaskState, TaskType,
 };
-use agentor_runtime::{
-    SessionHandle,
-    goal::{GoalSnapshot, GoalStatus},
-};
+use agentor_runtime::{SessionHandle, goal::GoalSnapshot};
 use agentor_tui::TerminalStatus;
 use tokio::{
     sync::{Notify, broadcast},
@@ -200,20 +197,7 @@ fn update_goal(
     status: &TerminalStatus,
     updates: &mut tokio::sync::watch::Receiver<Option<GoalSnapshot>>,
 ) -> std::io::Result<()> {
-    let label = updates.borrow_and_update().as_ref().map(|goal| {
-        let label = match goal.status {
-            GoalStatus::Active => "Goal",
-            GoalStatus::Completed => "Goal completed",
-            GoalStatus::Cancelled => "Goal cancelled",
-        };
-        let outcome = goal
-            .spec
-            .outcome
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        format!("{label}: {outcome}")
-    });
+    let label = updates.borrow_and_update().as_ref().map(super::goal::line);
     status.session_goal(label)
 }
 

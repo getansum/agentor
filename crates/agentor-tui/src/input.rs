@@ -411,6 +411,11 @@ fn edit_line(
                     return Ok(EditResult::Submitted(format!("{}\n", editor.value())));
                 }
                 // Windows reports the character in the active keyboard layout.
+                (KeyCode::Char('g' | 'п'), KeyModifiers::CONTROL)
+                    if key.kind == KeyEventKind::Press =>
+                {
+                    status.toggle_goal()?
+                }
                 (KeyCode::Char('q' | 'й'), KeyModifiers::CONTROL) if running => {
                     return Ok(EditResult::Queue);
                 }

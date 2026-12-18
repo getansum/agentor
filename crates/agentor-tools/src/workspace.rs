@@ -186,7 +186,7 @@ impl Workspace {
 }
 
 /// Private journals are neither source files nor valid inputs for model tools.
-pub(crate) fn is_private_state(path: &Path) -> bool {
+pub fn is_private_state(path: &Path) -> bool {
     let mut parts = path.components();
     while let Some(part) = parts.next() {
         if part.as_os_str().eq_ignore_ascii_case(".agentor")

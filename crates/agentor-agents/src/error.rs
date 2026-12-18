@@ -61,7 +61,7 @@ impl fmt::Display for TeamError {
             }
             Self::WrongRequirement(id) => write!(
                 f,
-                "work item {:?} requires a different workflow: use agent_start with item and paths, agent_publish and agent_accept for implementation; claim and submit research for coordinator review",
+                "work item {:?} requires a different workflow: use agent_start with item, agent_publish and agent_accept for implementation; claim and submit research for coordinator review",
                 id.0
             ),
             Self::MissingResearch(id) => write!(

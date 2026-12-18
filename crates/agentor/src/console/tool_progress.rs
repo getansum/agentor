@@ -418,6 +418,8 @@ fn tool_label(name: &str, arguments: &str) -> String {
         "session_goal" => match get("action").as_deref() {
             Some("start") => "Set session goal",
             Some("revise") => "Update session goal",
+            Some("progress") => "Update criterion",
+            Some("verify") => "Verify session goal",
             Some("complete") => "Complete session goal",
             Some("cancel") => "Cancel session goal",
             _ => "Read session goal",

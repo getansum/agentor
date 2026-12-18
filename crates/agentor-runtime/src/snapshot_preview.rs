@@ -244,9 +244,10 @@ impl SnapshotBaseline {
     pub(crate) fn restore(
         root: WorkspaceRoot,
         saved: FrozenSnapshot,
+        empty_initial: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         use agentor_workspace::{SnapshotChange, SnapshotEntry};
-        if saved.0.is_empty() {
+        if saved.0.is_empty() != empty_initial {
             return Err("invalid worker baseline size".into());
         }
         let initial = SnapshotPlan::new(
@@ -279,7 +280,10 @@ impl SnapshotBaseline {
     }
 
     pub(crate) fn contains(&self, path: &SnapshotPath) -> bool {
-        self.initial.entries().iter().any(|e| &e.path == path)
+        self.initial
+            .entries()
+            .binary_search_by(|entry| entry.path.cmp(path))
+            .is_ok()
     }
 
     /// Reads the finished checkout and destination and plans only the agent's
@@ -337,7 +341,7 @@ fn prepare_transfer(
 }
 
 /// Immutable initial and proposed states of a normally finished coding turn.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct FrozenSnapshot(Vec<FrozenEntry>);
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -347,6 +351,23 @@ struct FrozenEntry {
     before: Option<Vec<u8>>,
     #[serde(with = "saved_text")]
     after: Option<Vec<u8>>,
+}
+
+/// Size of one before-only entry in the managed baseline, including a separator.
+pub(crate) fn saved_entry_size(
+    entry: &agentor_workspace::SnapshotEntry,
+) -> Result<usize, serde_json::Error> {
+    let before = match &entry.change {
+        agentor_workspace::SnapshotChange::Contents(bytes) => Some(bytes.clone()),
+        agentor_workspace::SnapshotChange::Delete => None,
+    };
+    Ok(serde_json::to_vec(&FrozenEntry {
+        path: entry.path.as_str().into(),
+        before,
+        after: None,
+    })?
+    .len()
+        + 1)
 }
 
 // Persist UTF-8 once rather than encoding each byte as a decimal JSON number.
@@ -485,11 +506,7 @@ impl FrozenSnapshot {
                 .iter()
                 .map(|entry| {
                     let path = SnapshotPath::new(&entry.path)?;
-                    workspace.check_snapshot_path(&path).map_err(|err|{
-                        if err.kind()==io::ErrorKind::NotFound && entry.before.is_none(){
-                            io::Error::new(err.kind(),format!("missing parent for {path:?}; review agent_diff and create directories with mkdir before publishing"))
-                        }else{err}
-                    })?;
+                    workspace.check_snapshot_source(&path)?;
                     let bytes = if after { &entry.after } else { &entry.before };
                     Ok(SnapshotEntry {
                         path,
@@ -953,6 +970,15 @@ fn publish_managed(
                         ))
                     })
                     .and_then(|text| {
+                        if let Some((parent, _)) = path.as_str().rsplit_once('/') {
+                            let directory = SnapshotPath::new(parent).map_err(|e| {
+                                agentor_tools::MutationError::from(io::Error::new(
+                                    io::ErrorKind::InvalidInput,
+                                    e,
+                                ))
+                            })?;
+                            workspace.ensure_snapshot_directory(&directory)?;
+                        }
                         workspace
                             .publish_snapshot_create(path, text)
                             .map_err(Into::into)

@@ -52,7 +52,7 @@ pub fn definitions() -> [ToolDefinition; 7] {
         ),
         definition(
             CLAIM,
-            "Claim ready research or manual work. Implementation requires agent_start with item and paths.",
+            "Claim ready research or manual work. For implementation use agent_start with item.",
             &["item"],
             json!({"item": {"type": "string"}}),
         ),

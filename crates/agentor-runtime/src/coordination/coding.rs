@@ -38,6 +38,7 @@ pub(super) struct CodingWork {
     baseline: Arc<SnapshotBaseline>,
     dispatch: ExternalActions,
     ready: bool,
+    omitted: usize,
     cancelled: bool,
     publication: Option<Option<String>>,
 }
@@ -70,35 +71,49 @@ impl CodingWork {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
             Err(error) => return Err(error.into()),
         }
-        let selected = paths
-            .into_iter()
-            .map(SnapshotPath::new)
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        if selected.is_empty() {
-            return Err("select at least one project file".into());
+        let repository = Repository::discover(root.as_path())?;
+        if let Some(repo) = &repository
+            && WorkspaceRoot::new(repo.root())? != root
+        {
+            return Err("coding delegation needs the Git worktree root as its workspace".into());
         }
-        for path in &selected {
-            workspace.check_snapshot_path(path)?;
-        }
-        let (owned, initial) = match Repository::discover(root.as_path())? {
-            Some(repository) => prepare_git_checkout(&root, workspace, &repository, &selected)?,
-            None => (PlainCheckout::prepare(&root, &selected)?, selected.clone()),
+        let mut selected = changes::select(workspace, repository.as_ref(), paths)?;
+        let (session, _) = dispatch.worker_journal(&id.0)?;
+        let mut saved = SavedBaseline {
+            selected: Vec::new(),
+            empty_initial: false,
+            omitted: usize::MAX,
+            item: item.clone(),
+            goal: dispatch.goal_reference(),
+            session: session.as_str().to_owned(),
+            initial: FrozenSnapshot::default(),
+        };
+        let (owned, initial) = match &repository {
+            Some(repository) => prepare_git_checkout(
+                &root,
+                workspace,
+                repository,
+                &mut selected,
+                serde_json::to_vec(&saved)?.len(),
+            )?,
+            None => (
+                PlainCheckout::prepare(&root, &selected.files, &selected.directories)?,
+                selected.files.clone(),
+            ),
         };
         save_record(&ownership, &owned)?;
         let checkout = owned.checkout;
         let baseline = SnapshotBaseline::managed(&checkout, &initial)
             .map_err(|error| format!("worktree retained at {}: {error}", checkout.display()))?;
-        let (session, _) = dispatch.worker_journal(&id.0)?;
-        save_record(
-            &record_path(&root, dispatch, id, "baseline")?,
-            &SavedBaseline {
-                selected: selected.iter().map(|p| p.as_str().to_owned()).collect(),
-                item: item.clone(),
-                goal: dispatch.goal_reference(),
-                session: session.as_str().to_owned(),
-                initial: baseline.saved_initial(),
-            },
-        )?;
+        saved.selected = selected
+            .files
+            .iter()
+            .map(|p| p.as_str().to_owned())
+            .collect();
+        saved.empty_initial = initial.is_empty();
+        saved.omitted = selected.omitted;
+        saved.initial = baseline.saved_initial();
+        save_record(&record_path(&root, dispatch, id, "baseline")?, &saved)?;
         Ok(Self {
             team,
             _checkout_lease: lease,
@@ -108,6 +123,7 @@ impl CodingWork {
             baseline: Arc::new(baseline),
             dispatch: dispatch.clone(),
             ready: false,
+            omitted: selected.omitted,
             cancelled: false,
             publication: None,
         })
@@ -173,7 +189,8 @@ impl CodingWork {
         let session = crate::SessionId::new(saved.session)?;
         let question = crate::journal::Journal::open_question(&database, &session, &checkout_root)?
             .ok_or("worker has no unanswered saved question")?;
-        let baseline = SnapshotBaseline::restore(checkout_root, saved.initial)?;
+        let baseline =
+            SnapshotBaseline::restore(checkout_root, saved.initial, saved.empty_initial)?;
         Ok((
             Self {
                 team: team.clone(),
@@ -184,6 +201,7 @@ impl CodingWork {
                 baseline: Arc::new(baseline),
                 dispatch,
                 ready: false,
+                omitted: saved.omitted,
                 cancelled: false,
                 publication: None,
             },
@@ -198,6 +216,10 @@ impl CodingWork {
 struct SavedBaseline {
     #[serde(default)]
     selected: Vec<String>,
+    #[serde(default)]
+    empty_initial: bool,
+    #[serde(default)]
+    omitted: usize,
     item: WorkItemId,
     goal: Option<(agentor_core::GoalId, agentor_core::GoalRevision)>,
     session: String,
@@ -208,11 +230,9 @@ fn prepare_git_checkout(
     root: &WorkspaceRoot,
     workspace: &Workspace,
     repository: &Repository,
-    selected: &[SnapshotPath],
+    selected: &mut changes::Selection,
+    record_overhead: usize,
 ) -> Result<(OwnedCheckout, Vec<SnapshotPath>)> {
-    if WorkspaceRoot::new(repository.root())? != *root {
-        return Err("coding delegation needs the Git worktree root as its workspace".into());
-    }
     let commit: CommitOid = repository
         .worktrees()?
         .into_iter()
@@ -223,33 +243,17 @@ fn prepare_git_checkout(
         })
         .ok_or("coding delegation requires a Git commit")?
         .parse()?;
-    let mut startup = selected
-        .iter()
-        .cloned()
-        .collect::<std::collections::BTreeSet<_>>();
-    for entry in repository.status()?.entries() {
-        let path = entry.path();
-        if path.starts_with(".agentor/local") {
-            continue;
-        }
-        startup.insert(SnapshotPath::new(path)?);
-        if let agentor_git::StatusEntry::RenamedOrCopied { original_path, .. } = entry {
-            startup.insert(SnapshotPath::new(original_path)?);
-        }
-        if matches!(entry, agentor_git::StatusEntry::Unmerged { .. }) {
-            return Err("resolve Git index conflicts before delegating writes".into());
-        }
-    }
-    let startup = Vec::from_iter(startup);
-    for path in &startup {
-        workspace.check_snapshot_source(path)?;
-    }
+    let startup = changes::startup(root, workspace, repository, selected, record_overhead)?;
     let parent = tempfile::Builder::new()
         .prefix("agentor-work-")
         .tempdir_in(root.as_path().parent().ok_or("workspace has no parent")?)?;
     let destination = parent.keep().join("checkout");
     let checkout = changes::seed(repository, &commit, &destination, &startup)?;
     let checkout = repository.check_detached_worktree(&commit, &checkout)?;
+    let target = Workspace::new(&checkout)?;
+    for path in &selected.directories {
+        target.ensure_snapshot_directory(path)?;
+    }
     let git_dir = Repository::discover(&checkout)?
         .ok_or("missing worker repository")?
         .git_dir()
@@ -263,7 +267,11 @@ fn prepare_git_checkout(
             }),
             plain: None,
         },
-        startup,
+        startup
+            .entries()
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect(),
     ))
 }
 
@@ -294,7 +302,7 @@ impl CodingWork {
     }
 
     pub(super) fn details(&self) -> Value {
-        json!({"item":self.item.0,"checkout":self.checkout,"ready":self.ready && !self.cancelled,"published":self.publication.is_some(),"change_set":self.publication.as_ref().and_then(Option::as_ref)})
+        json!({"item":self.item.0,"checkout":self.checkout,"ready":self.ready && !self.cancelled,"published":self.publication.is_some(),"change_set":self.publication.as_ref().and_then(Option::as_ref),"omitted_untracked":self.omitted})
     }
 }
 
@@ -737,9 +745,11 @@ impl FreezeResult {
             return Err("worker checkout changed".into());
         }
         let snapshot = changes::freeze(&self.root, &owned, &self.baseline)?;
+        let selected =
+            std::collections::BTreeSet::from_iter(saved.selected.iter().map(String::as_str));
         let additional = snapshot
             .paths()
-            .filter(|path| !saved.selected.iter().any(|p| p == path))
+            .filter(|path| !selected.contains(path))
             .map(str::to_owned)
             .collect::<Vec<_>>();
         tracing::info!(
