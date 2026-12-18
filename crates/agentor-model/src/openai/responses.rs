@@ -15,8 +15,28 @@ use std::{
 type ReasoningHistory = VecDeque<(String, Vec<Value>)>;
 #[derive(Clone, Default)]
 pub(super) struct State(Arc<Mutex<ReasoningHistory>>);
+
+// A struct rather than a JSON map keeps growing input last regardless of map ordering.
+#[derive(serde::Serialize)]
+pub(super) struct Request<'a> {
+    model: &'a str,
+    stream: bool,
+    store: bool,
+    include: [&'static str; 1],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_output_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_p: Option<f32>,
+    tools: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instructions: Option<&'a str>,
+    input: Vec<Value>,
+}
+
 impl State {
-    pub fn body(&self, request: &ModelRequest) -> Value {
+    pub fn body<'a>(&self, request: &'a ModelRequest) -> Request<'a> {
         let mut input = Vec::new();
         for (index, message) in request.messages.iter().enumerate() {
             match message {
@@ -77,23 +97,18 @@ impl State {
             "type":"function", "name":t.name, "description":t.description.as_deref().unwrap_or_default(),
             "parameters":t.parameters, "strict":false
         })).collect();
-        let mut body = json!({
-            "model":request.model, "stream":true, "store":false, "input":input,
-            "tools":tools, "include":["reasoning.encrypted_content"]
-        });
-        if let Some(text) = &request.instructions {
-            body["instructions"] = json!(text);
+        Request {
+            model: &request.model,
+            stream: true,
+            store: false,
+            include: ["reasoning.encrypted_content"],
+            max_output_tokens: request.generation.max_output_tokens,
+            temperature: request.generation.temperature,
+            top_p: request.generation.top_p,
+            tools,
+            instructions: request.instructions.as_deref(),
+            input,
         }
-        if let Some(n) = request.generation.max_output_tokens {
-            body["max_output_tokens"] = json!(n);
-        }
-        if let Some(n) = request.generation.temperature {
-            body["temperature"] = json!(n);
-        }
-        if let Some(n) = request.generation.top_p {
-            body["top_p"] = json!(n);
-        }
-        body
     }
 
     fn finish(&self, response: &Value, incomplete: bool) -> Result<ModelResponse, ModelError> {

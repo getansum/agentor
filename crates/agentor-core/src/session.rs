@@ -36,6 +36,15 @@ type Summarizer = for<'a> fn(
 #[cfg(test)]
 mod tests;
 
+/// Coordinator-visible work for one step. No worker-authored text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TeamWorkCounts {
+    pub open: usize,
+    pub assigned: usize,
+    pub failed: usize,
+    pub submitted: usize,
+}
+
 /// Owns the conversation and its current goal, and accepts tool results in call order.
 pub struct Session {
     summarizer: Option<Summarizer>,
@@ -55,7 +64,7 @@ pub struct Session {
     scoped_instructions: Option<Box<ScopedInstructions>>,
     control_notice: Option<String>,
     unread_messages: usize,
-    pending_work: (usize, usize),
+    pending_work: TeamWorkCounts,
     context_limit_observer: Option<Box<dyn Fn(NonZeroU32) + Send + Sync>>,
 }
 
@@ -134,7 +143,7 @@ impl Session {
             scoped_instructions: None,
             control_notice: None,
             unread_messages: 0,
-            pending_work: (0, 0),
+            pending_work: TeamWorkCounts::default(),
             context_limit_observer: None,
         }
     }
@@ -388,7 +397,15 @@ impl Session {
 
     /// Coordinator-only board counts. Never interpolate worker-authored text here.
     pub fn set_pending_work(&mut self, open: usize, submitted: usize) {
-        self.pending_work = (open, submitted);
+        self.set_team_work(TeamWorkCounts {
+            open,
+            submitted,
+            ..Default::default()
+        });
+    }
+
+    pub fn set_team_work(&mut self, counts: TeamWorkCounts) {
+        self.pending_work = counts;
     }
 
     /// Reopen a consistent model-stop boundary of the same live turn. This does
@@ -518,9 +535,14 @@ impl Session {
                 }
             }
             let team_start = instruction_len(&full);
-            if self.pending_work != (0, 0) {
-                let (open, submitted) = self.pending_work;
-                full.to_mut().instructions.get_or_insert_with(String::new).push_str(&format!("\n\nTeam board: {open} open, {submitted} submitted. Inspect team_board when resolving these items; publish, check and accept or return unpublished work via team_rework. Use fresh worker IDs for reassignment."));
+            if self.pending_work != TeamWorkCounts::default() {
+                let TeamWorkCounts {
+                    open,
+                    assigned,
+                    failed,
+                    submitted,
+                } = self.pending_work;
+                full.to_mut().instructions.get_or_insert_with(String::new).push_str(&format!("\n\nTeam board: {open} open, {assigned} assigned, {failed} failed, {submitted} submitted. Inspect team_board when resolving these items; publish, check and accept or return unpublished work via team_rework. Use fresh worker IDs for reassignment."));
             }
             if self.unread_messages > 0 {
                 let instructions = full.to_mut().instructions.get_or_insert_with(String::new);
@@ -551,7 +573,13 @@ impl Session {
                         )) if expanded.tools.len() > self.request.tools.len() => {
                             expanded.tools.pop();
                         }
-                        result => break result?,
+                        result => {
+                            let (mut request, report) = result?;
+                            // Recency controls eviction, not the order sent to the provider.
+                            request.tools[self.request.tools.len()..]
+                                .sort_by(|a, b| a.name.cmp(&b.name));
+                            break (request, report);
+                        }
                     }
                 }
             };

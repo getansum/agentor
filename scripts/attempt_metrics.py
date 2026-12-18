@@ -100,15 +100,31 @@ class Metrics:
     def observe(self, spans, fields):
         event = fields["event"]
         self.events[event] += 1
-        if event in ("model_stream_completed", "context_usage", "context_prepared", "request_prefix"):
+        if event in ("model_stream_completed", "context_usage", "context_prepared", "request_prefix",
+                     "step_tool", "model_step_finished"):
             context = {s.get("name"): s for s in spans if isinstance(s.get("name"), str)}
             key = (context.get("run", {}).get("run_id"), context.get("turn", {}).get("turn_id"),
+                   fields.get('request_index') if event == 'step_tool' else
                    context.get("model_step", {}).get("request_index"))
             if not (isinstance(key[0], str) and key[0] and count(key[1]) and count(key[2])):
                 self.events["unkeyed_steps"] += 1
                 return
             step = self.steps[key]
-            if event in step:
+            if event == 'step_tool':
+                kind = fields.get('kind')
+                if kind not in ('read', 'read_batch', 'grep', 'glob', 'symbols', 'write', 'edit', 'apply_patch',
+                                'tool_search', 'tool_list', 'shell', 'exec', 'process_wait', 'process_output',
+                                'agent_start', 'agent_wait', 'agent_status', 'team_board', 'team_receive',
+                                'session_goal', 'question'):
+                    kind = 'other'
+                action = fields.get('action')
+                if kind == 'session_goal' and action in ('get', 'checks', 'start', 'revise', 'progress',
+                                                         'verify', 'complete', 'continue', 'blocked'):
+                    kind += '.' + action
+                ok, size = fields.get('ok'), fields.get('result_bytes')
+                step.setdefault('tools', []).append(dict(kind=kind, ok=ok if isinstance(ok, bool) else None,
+                                                         result_bytes=size if count(size) else None))
+            elif event in step:
                 self.duplicates += 1
                 if step[event] != fields:
                     step[event] = {}  # Conflicting records cannot supply a measurement.

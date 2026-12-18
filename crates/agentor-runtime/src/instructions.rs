@@ -275,6 +275,7 @@ pub(crate) fn guide_tool_discovery(core: &mut [ToolDefinition], deferred: &[Tool
         return;
     };
     for (name, guidance) in [
+        ("exec", "For shell-free argv, load exec."),
         (
             "mcp_call",
             "For external tools, discover mcp_servers, then query 'server-id tool keywords' to load matching schemas and mcp_call. Use mcp_result to page through retained outputs.",

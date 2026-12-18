@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod prefix_tests;
 mod responses;
 mod retry;
 mod stream;

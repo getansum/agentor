@@ -91,7 +91,7 @@ async fn run(
     };
     if global_providers && agentor_runtime::auth::secure_inline_keys().await.is_err() {
         eprintln!(
-            "Could not move provider keys to secure storage. Check the OS keyring and global config permissions. Agentor will retry automatically."
+            "Could not save provider keys. Check profile and global config permissions. Agentor will retry automatically."
         );
     }
     match command {

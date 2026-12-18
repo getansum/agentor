@@ -138,17 +138,15 @@ where
             .observe_dependencies(unread)
             .map_err(io::Error::other)?;
         session.set_unread_messages(unread);
-        let (open, submitted) = self
+        let (counts, observation) = self
             .dispatcher
-            .pending_work(session)
+            .team_snapshot(session)
             .map_err(io::Error::other)?;
-        session.set_pending_work(open, submitted);
-        self.gate.observe_pending(unread, (open, submitted));
-        self.gate.observe_team(
-            self.dispatcher
-                .team_observation(session)
-                .map_err(io::Error::other)?,
-        );
+        session.set_team_work(counts);
+        let unsubmitted = counts.open + counts.assigned + counts.failed;
+        self.gate
+            .observe_pending(unread, (unsubmitted, counts.submitted));
+        self.gate.observe_team(observation);
         let guidance = self.input.guidance()?;
         for item in &guidance {
             session.steer(item.text.clone())?;

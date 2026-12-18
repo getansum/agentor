@@ -38,9 +38,41 @@ def valid(root):
         return False
 
 
+def json_size(value):
+    size = len(json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode())
+    return size - 2 if isinstance(value, str) else size
+
+
+def first_request_costs(request, sections):
+    """Offline fixture only: split the actual system message using this binary's section lengths."""
+    system = request['messages'][0]['content'].encode()
+    prompt = {}
+    offset = 0
+    for section in sections:
+        if offset:
+            if system[offset:offset + 2] != b'\n\n':
+                raise ValueError('Unexpected prompt separator')
+            offset += 2
+        end = offset + section['bytes']
+        prompt[section['name']] = json_size(system[offset:end].decode())
+        offset = end
+    if offset != len(system):
+        raise ValueError('Unexpected fixture prompt length')
+    prompt['separators'] = json_size(request['messages'][0]['content']) - sum(prompt.values())
+    tools = {}
+    for tool in request['tools']:
+        fn = tool['function']
+        description = json_size(fn.get('description') or '')
+        schema = json_size(fn['parameters'])
+        tools[fn['name']] = dict(description=description, schema=schema, total=description + schema)
+    return dict(system=prompt, tools=dict(sorted(tools.items(), key=lambda item: -item[1]['total'])))
+
+
 class Repair(Provider):
     def respond(self, request):
         step = len(self.calls)
+        if step == 0:
+            self.costs = first_request_costs(request, self.sections)
         self.calls[step] = True
         if step == 5:
             return {'content': 'Verified.'}, 'stop'
@@ -70,16 +102,20 @@ def measure(logs):
             model = fields.get('model')
     # Use the same run/turn/request keys as the aggregate, not event arrival order.
     steps = []
-    for step in metrics.steps.values():
+    for (_, turn, index), step in sorted(metrics.steps.items()):
         usage = step.get('context_usage', {})
         prepared = step.get('context_prepared', {})
-        steps.append(dict(required_bytes=prepared.get('required_json_bytes'),
+        stream = step.get('model_stream_completed', {})
+        steps.append(dict(turn=turn, request=index, tools=step.get('tools', []),
+                          model_ms=step.get('model_step_finished', {}).get('elapsed_ms'),
+                          output_tokens=stream.get('output_tokens'), cost_microusd=usage.get('cost_microusd'),
+                          required_bytes=prepared.get('required_json_bytes'),
                           required_parts=required_parts(prepared) or None,
                           prefix=prefix_sample(step) or None,
                           history_bytes=prepared.get('selected_history_json_bytes'),
                           optional_bytes=prepared.get('optional_context_json_bytes'),
                           estimated_input_tokens=prepared.get('estimated_input_tokens'),
-                          actual_input_tokens=usage.get('actual_input_tokens'),
+                          actual_input_tokens=stream.get('input_tokens', usage.get('actual_input_tokens')),
                           cached_input_tokens=usage.get('cached_input_tokens')))
     return dict(model=model, window_tokens=window, steps=steps, issues=issues, **metrics.report())
 
@@ -123,6 +159,10 @@ api_key='fixture'
 id='fixture'
 context_window=128000
 ''')
+            inspection = subprocess.check_output(
+                [binary, 'prompt', 'inspect', '--config', config], cwd=root,
+                env=dict(os.environ, HOME=str(home), USERPROFILE=str(home)), timeout=30)
+            server.sections = json.loads(inspection)['sections']
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
                 report = execute(binary, home, root, config)
@@ -130,7 +170,16 @@ context_window=128000
                 server.shutdown()
             if server.errors or len(server.calls) != 6:
                 raise RuntimeError('Unexpected fixture request sequence')
+            report['metrics']['first_request_bytes'] = server.costs
             return report
+
+
+def binary_sha256(binary):
+    digest = hashlib.sha256()
+    with binary.open('rb') as source:
+        for block in iter(lambda: source.read(1024 * 1024), b''):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 if __name__ == '__main__':
@@ -139,12 +188,9 @@ if __name__ == '__main__':
     parser.add_argument('--binary', type=Path, default=debug_binary())
     args = parser.parse_args()
     binary = args.binary.resolve()
-    with binary.open('rb') as source:
-        digest = hashlib.sha256()
-        for block in iter(lambda: source.read(1024 * 1024), b''):
-            digest.update(block)
+    digest = binary_sha256(binary)
     report = run(binary, args.live)
-    report['binary_sha256'] = digest.hexdigest()
+    report['binary_sha256'] = digest
     print(json.dumps(report, indent=2))
     if report['exit'] != 0 or not report['files_valid'] or not report['metrics']['responses']:
         raise SystemExit(1)

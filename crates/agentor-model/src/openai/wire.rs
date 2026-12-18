@@ -8,7 +8,6 @@ pub(super) struct Request<'a> {
     model: &'a str,
     stream: bool,
     stream_options: StreamOptions,
-    messages: Vec<ChatMessage<'a>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tools: Vec<FunctionTool<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -17,6 +16,8 @@ pub(super) struct Request<'a> {
     temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     top_p: Option<f32>,
+    // Serialize growing history last, after stable settings and schemas.
+    messages: Vec<ChatMessage<'a>>,
 }
 
 impl<'a> From<&'a ModelRequest> for Request<'a> {

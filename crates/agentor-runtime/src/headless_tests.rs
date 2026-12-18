@@ -134,6 +134,12 @@ async fn tool_discovery_guidance_tracks_the_installed_catalog() {
             .unwrap();
         let guidance = search.description.as_deref().unwrap();
         assert_eq!(guidance.contains("load apply_patch"), can_edit);
+        assert_eq!(guidance.contains("load exec"), can_edit);
+        assert_eq!(
+            request.tools.iter().any(|tool| tool.name == "shell"),
+            can_edit
+        );
+        assert!(!request.tools.iter().any(|tool| tool.name == "exec"));
         assert!(!guidance.contains("load semantic_search"));
         assert!(!guidance.contains("load agent_start"));
         assert!(!request.tools.iter().any(|tool| tool.name == "apply_patch"));
