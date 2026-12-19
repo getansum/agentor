@@ -57,7 +57,40 @@ pub struct Activity {
 }
 
 impl Activity {
-    /// Process numbers belong to a runtime instance, not to the saved session.
+    /// Seed the activity log with committed steps, outside the live turn cursor.
+    pub fn from_restored(
+        steps: impl IntoIterator<Item = (usize, String, Option<bool>, Option<ToolDetail>)>,
+    ) -> Self {
+        let steps: Vec<_> = steps
+            .into_iter()
+            .enumerate()
+            .map(|(key, (after, mut label, outcome, tool))| {
+                let status = match outcome {
+                    Some(true) => Status::Done,
+                    Some(false) => Status::Failed,
+                    None => {
+                        label.push_str(" · No recorded result");
+                        Status::Info
+                    }
+                };
+                Step {
+                    after,
+                    label,
+                    status,
+                    id: None,
+                    tool: tool.map(|tool| Arc::new(ToolDetail { key, ..tool })),
+                    process: None,
+                }
+            })
+            .collect();
+        Self {
+            start: steps.len(),
+            steps: Arc::new(steps),
+            ..Self::default()
+        }
+    }
+
+    /// Finish restoring synthetic gallery activity without live process links.
     pub fn finish_restore(&mut self) {
         for step in Arc::make_mut(&mut self.steps) {
             step.process = None;

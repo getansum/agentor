@@ -175,12 +175,24 @@ impl Project {
         if let std::collections::hash_map::Entry::Vacant(slot) =
             self.activity.entry(self.sessions.current().number)
         {
-            let mut log = Activity::default();
-            let mut cursor = Cursor::default();
-            self.current.replay_tools(|after, event| {
-                cursor.record_at(&mut log, event, after, crate::activity::label)
-            })?;
-            log.finish_restore();
+            let transcript = self.current.restored_transcript_with_tools()?;
+            // The live snapshot already holds the dialogue; only seed its tool overlay.
+            let log =
+                Activity::from_restored(transcript.entries().filter_map(|entry| match entry {
+                    agentor_runtime::RestoredEntry::Tool(tool) => {
+                        let detail = tool.details.as_ref().map(|detail| {
+                            agentor_desktop_model::activity::ToolDetail {
+                                key: 0,
+                                id: detail.id.clone(),
+                                arguments: detail.arguments.clone(),
+                                result: detail.result.clone(),
+                                diff: None,
+                            }
+                        });
+                        Some((tool.after, tool.label.clone(), tool.outcome, detail))
+                    }
+                    agentor_runtime::RestoredEntry::Message(_) => None,
+                }));
             slot.insert(Arc::new(Mutex::new(log)));
         }
         self.sessions.update_models(false);

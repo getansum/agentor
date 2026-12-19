@@ -129,7 +129,7 @@ async fn busy_input_steers_after_tools_then_runs_independent_work() {
 }
 
 #[tokio::test]
-async fn interactive_restart_shows_recent_dialogue_and_last_edit_without_replaying_it() {
+async fn interactive_restart_shows_recent_dialogue_and_edit_without_running_it() {
     struct Terminal;
     impl PromptInput for Terminal {
         fn is_interactive(&self) -> bool {
@@ -161,17 +161,19 @@ async fn interactive_restart_shows_recent_dialogue_and_last_edit_without_replayi
     .await
     .unwrap();
     let text = String::from_utf8(output).unwrap();
-    for part in [
+    let positions = [
         "Resumed conversation",
         "Проверь очередь",
         "Нашёл ошибку",
         "продолжай",
-        "edit queue.rs",
-        "edited",
-        "no final reply",
-    ] {
-        assert!(text.contains(part), "{text}");
-    }
+        "edit  queue.rs · Done",
+    ]
+    .map(|part| {
+        text.find(part)
+            .unwrap_or_else(|| panic!("missing {part}: {text}"))
+    });
+    assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+    assert_eq!(text.matches("queue.rs").count(), 1);
     assert!(!text.contains("private"));
 }
 

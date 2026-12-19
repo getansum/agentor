@@ -760,12 +760,16 @@ fn saved_question_resumes_across_processes(headless: bool) -> io::Result<()> {
     assert!(!save_answer("1", "2")?.status.success());
 
     let mut child = if headless {
-        resume_headless()
+        resume_headless().stdin(Stdio::null()).spawn_fixture()?
     } else {
-        resume()
-    }
-    .stdin(Stdio::null())
-    .spawn_fixture()?;
+        let mut child = resume().stdin(Stdio::piped()).spawn_fixture()?;
+        let mut input = child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("missing piped stdin"))?;
+        writeln!(input, "/continue")?;
+        child
+    };
     let (headers, request) = serve_model_fixture(&listener, &mut child)?;
     assert_eq!(headers.iter().any(|header| header.eq_ignore_ascii_case("authorization: Bearer auto-fixture-key\r\n")), headless);
     let output = wait_without_model_request(&listener, child)?;
