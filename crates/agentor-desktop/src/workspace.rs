@@ -18,6 +18,9 @@ use gpui_component::{
 
 pub enum Event {
     PickProject,
+    SelectAgent(crate::agent_chat::Key),
+    CloseAgent(crate::agent_chat::Key),
+    MainChat,
     ToggleSidebar,
     ToggleNotifications,
     OpenSession(i64),
@@ -43,6 +46,8 @@ pub struct Workspace {
     pub inspector: Entity<Inspector>,
     pub preview: Option<(i64, Entity<crate::saved_history::SavedHistory>)>,
     pub preview_pending: bool,
+    pub agent_tabs: Vec<(crate::agent_chat::Key, Entity<crate::agent_chat::Chat>)>,
+    pub active_agent: Option<crate::agent_chat::Key>,
 }
 impl EventEmitter<Event> for Workspace {}
 impl Workspace {
@@ -56,6 +61,55 @@ impl Workspace {
             .flex_col()
             .bg(rgb(CANVAS))
             .child(Sessions::tabs(&self.sessions, cx));
+        if !self.agent_tabs.is_empty() {
+            center = center.child(
+                row(TAB)
+                    .id("agent-tabs")
+                    .overflow_x_scroll()
+                    .child(
+                        div()
+                            .id("main-chat")
+                            .cursor_pointer()
+                            .px_2()
+                            .child("Main chat")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(Event::MainChat))),
+                    )
+                    .children(self.agent_tabs.iter().map(|(key, _)| {
+                        let select = key.clone();
+                        let close = key.clone();
+                        row(TAB)
+                            .id(SharedString::from(format!(
+                                "agent-{}-{}",
+                                key.owner, key.id
+                            )))
+                            .w(px(190.))
+                            .flex_shrink_0()
+                            .px_2()
+                            .when(self.active_agent.as_ref() == Some(key), |s| {
+                                s.bg(rgb(SELECTED))
+                            })
+                            .child(
+                                div()
+                                    .id("select")
+                                    .cursor_pointer()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(key.id.clone())
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.emit(Event::SelectAgent(select.clone()))
+                                    })),
+                            )
+                            .child(
+                                control("Close agent tab", IconName::Close, false)
+                                    .flex_shrink_0()
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.emit(Event::CloseAgent(close.clone()))
+                                    })),
+                            )
+                    })),
+            );
+        }
 
         if let Some(error) = &self.panel.error {
             center = center.child(
@@ -67,6 +121,13 @@ impl Workspace {
                     .text_color(rgb(AMBER))
                     .child(error.clone()),
             );
+        }
+        if let Some((_, chat)) = self
+            .agent_tabs
+            .iter()
+            .find(|(key, _)| self.active_agent.as_ref() == Some(key))
+        {
+            return center.child(chat.clone());
         }
         if let Some((number, history)) = &self.preview {
             let number = *number;

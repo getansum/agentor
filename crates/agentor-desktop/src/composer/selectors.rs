@@ -16,6 +16,7 @@ pub(super) struct Selectors {
 fn combo(
     window: &mut Window,
     cx: &mut Context<Composer>,
+    allow_busy: bool,
     event: impl Fn(&str) -> Option<Event> + 'static,
 ) -> Combo {
     let state = cx.new(|cx| SelectState::new(Vec::<String>::new(), None, window, cx));
@@ -23,7 +24,7 @@ fn combo(
         &state,
         move |this, _, choice: &SelectEvent<Vec<String>>, cx| {
             if this.vm.props.enabled
-                && !this.vm.props.busy
+                && (allow_busy || !this.vm.props.busy)
                 && let SelectEvent::Confirm(Some(value)) = choice
                 && let Some(action) = event(value)
             {
@@ -38,18 +39,18 @@ fn combo(
 impl Selectors {
     pub(super) fn new(props: &Props, window: &mut Window, cx: &mut Context<Composer>) -> Self {
         let controls = Self {
-            mode: combo(window, cx, |label| {
+            mode: combo(window, cx, true, |label| {
                 Mode::ALL
                     .into_iter()
                     .find(|m| m.label() == label)
                     .map(Event::Mode)
             }),
-            model: combo(window, cx, |label| {
+            model: combo(window, cx, false, |label| {
                 Some(Event::Model(
                     (label != "Default model").then(|| label.to_owned()),
                 ))
             }),
-            profile: combo(window, cx, |label| {
+            profile: combo(window, cx, false, |label| {
                 Some(Event::Profile(
                     (label != "Default profile").then(|| label.to_owned()),
                 ))
@@ -128,7 +129,7 @@ impl Selectors {
                         .xsmall()
                         .w_full()
                         .menu_width(px(menu))
-                        .disabled(!p.enabled || p.busy || p.current.is_none()),
+                        .disabled(!p.enabled || (p.busy && id != "mode") || p.current.is_none()),
                 )
         })
     }

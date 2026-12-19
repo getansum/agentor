@@ -26,7 +26,9 @@ pub struct Coordinator {
     view: Entity<Workspace>,
     directory: PathBuf,
     layout: Layout,
-    actions: mpsc::Sender<Action>,
+    actions: Option<mpsc::Sender<Action>>,
+    remote_rename_pending: bool,
+    agent_send: Option<Entity<crate::agent_chat::Chat>>,
     delivery: Delivery,
     state: State,
     notice: Option<String>,
@@ -91,7 +93,7 @@ impl Coordinator {
     fn bind(
         directory: PathBuf,
         layout: Layout,
-        actions: mpsc::Sender<Action>,
+        actions: impl Into<Option<mpsc::Sender<Action>>>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -179,6 +181,9 @@ impl Coordinator {
                 let action = match event.clone() {
                     Event::Resolve(event) => Action::Resolve(event.id, event.response),
                     Event::Answer(answer) => Action::Answer(answer),
+                    Event::Agent(agentor_desktop_model::agents::Event::Inspect(id)) => {
+                        return host.open_agent(id, w, cx);
+                    }
                     Event::Agent(event) => Action::Agent(event),
                 };
                 host.dispatch(action, Origin::Other, w, cx);
@@ -193,6 +198,8 @@ impl Coordinator {
             panel,
             preview: None,
             preview_pending: false,
+            agent_tabs: Vec::new(),
+            active_agent: None,
         });
         cx.subscribe_in(&view, w, |host, _, event, w, cx| host.shell(event, w, cx))
             .detach();
@@ -203,24 +210,75 @@ impl Coordinator {
             view,
             directory,
             layout,
-            actions,
+            actions: actions.into(),
+            remote_rename_pending: false,
+            agent_send: None,
             delivery: Delivery::default(),
             state: State::default(),
             notice: None,
         }
     }
+    fn open_agent(&mut self, id: String, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(owner) = self.state.current else {
+            return;
+        };
+        if self.delivery.pending() || self.state.preview.is_some() {
+            return;
+        }
+        let key = crate::agent_chat::Key { owner, id };
+        if !self.view.read(cx).agent_tabs.iter().any(|(k, _)| k == &key) {
+            let chat = cx.new(|cx| crate::agent_chat::Chat::new(w, cx));
+            let target = key.clone();
+            cx.subscribe_in(
+                &chat,
+                w,
+                move |host, chat, send: &crate::agent_chat::Send, w, cx| {
+                    if host.delivery.pending() {
+                        chat.update(cx, |chat, cx| chat.ack(false, w, cx));
+                        return;
+                    }
+                    let action = Action::SendAgent(target.clone(), send.0, send.1.clone());
+                    host.dispatch(action, Origin::Other, w, cx);
+                    if host.delivery.pending() && host.notice.is_none() {
+                        host.agent_send = Some(chat.clone());
+                    } else {
+                        chat.update(cx, |chat, cx| chat.ack(false, w, cx));
+                    }
+                },
+            )
+            .detach();
+            self.view.update(cx, |view, cx| {
+                view.agent_tabs.push((key.clone(), chat));
+                cx.notify();
+            });
+        }
+        self.set_active_agent(Some(key.clone()), cx);
+        self.dispatch(Action::WatchAgent(key, true), Origin::Other, w, cx);
+    }
+
+    fn set_active_agent(&self, key: Option<crate::agent_chat::Key>, cx: &mut Context<Self>) {
+        self.view.update(cx, |view, cx| {
+            view.active_agent = key;
+            cx.notify();
+        });
+    }
+
     fn navigate(&mut self, event: sessions::Event, w: &mut Window, cx: &mut Context<Self>) {
         use sessions::Event::*;
         let action = match event {
-            Switch(n) => Action::Preview(n),
+            Switch(n) => {
+                self.set_active_agent(None, cx);
+                Action::Preview(n)
+            }
+
             Create(name) => Action::Create(name),
-            Rename(name) => Action::Rename(name),
+            Rename(path, n, name) if path == self.directory => Action::Rename(n, name),
+            Rename(path, n, name) => return cx.emit(Navigation::Rename(path, n, name)),
             Delete(path, n) if path == self.directory => Action::Delete(n),
             Delete(path, n) => return cx.emit(Navigation::Delete(path, n)),
             Toggle => return self.shell(&workspace::Event::ToggleSidebar, w, cx),
             PickFolder => return self.pick(cx),
             Activate(path, number) => return cx.emit(Navigation::Activate(path, number)),
-            BrowseHistory(path, number) => return crate::saved_history::open(path, number, cx),
             Changed => return self.sync(None, w, cx),
         };
         self.dispatch(action, Origin::Navigation, w, cx);
@@ -228,6 +286,28 @@ impl Coordinator {
     fn shell(&mut self, event: &workspace::Event, w: &mut Window, cx: &mut Context<Self>) {
         use workspace::Event::*;
         match event {
+            SelectAgent(key) => {
+                self.set_active_agent(Some(key.clone()), cx);
+                return;
+            }
+            MainChat => {
+                self.set_active_agent(None, cx);
+                return;
+            }
+            CloseAgent(key) => {
+                if self.delivery.pending() {
+                    return;
+                }
+                self.view.update(cx, |view, cx| {
+                    view.agent_tabs.retain(|(tab, _)| tab != key);
+                    if view.active_agent.as_ref() == Some(key) {
+                        view.active_agent = None;
+                    }
+                    cx.notify();
+                });
+                self.dispatch(Action::WatchAgent(key.clone(), false), Origin::Other, w, cx);
+                return;
+            }
             ToggleNotifications => self.layout.notifications = !self.layout.notifications,
             OpenSession(number) => {
                 let sessions = self.view.read(cx).sessions.clone();
@@ -264,7 +344,7 @@ impl Coordinator {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Open project".into()),
+            prompt: Some("Add folder".into()),
         });
         cx.spawn(async move |host, cx| {
             let path = match paths.await {
@@ -277,7 +357,7 @@ impl Coordinator {
             };
             if let Some(result) = path {
                 let _ = host.update(cx, |host, cx| match result {
-                    Ok(path) => cx.emit(Navigation::Activate(path, None)),
+                    Ok(path) => cx.emit(Navigation::Add(path)),
                     Err(error) => {
                         host.notice = Some(error);
                         host.refresh_panel(cx);
@@ -288,20 +368,27 @@ impl Coordinator {
         .detach();
     }
     fn dispatch(&mut self, action: Action, origin: Origin, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(actions) = &self.actions else {
+            return;
+        };
         if self.delivery.pending() {
             return;
         }
         if self.state.preview.is_some()
             && !matches!(
                 action,
-                Action::Preview(_) | Action::Switch(_) | Action::Create(_) | Action::Delete(_)
+                Action::Preview(_)
+                    | Action::Switch(_)
+                    | Action::Create(_)
+                    | Action::Delete(_)
+                    | Action::Rename(..)
             )
         {
             self.notice = Some("Continue the saved session before making changes.".into());
             self.sync((origin == Origin::Navigation).then_some(false), w, cx);
             return;
         }
-        let failed = match self.actions.try_send(action) {
+        let failed = match actions.try_send(action) {
             Ok(()) => {
                 self.delivery.sent(self.state.ack, origin);
                 self.notice = None;
@@ -321,6 +408,17 @@ impl Coordinator {
     fn receive(&mut self, mut state: State, w: &mut Window, cx: &mut Context<Self>) {
         let origin = self.delivery.receive(state.ack);
         let success = state.error.is_none();
+        if origin == Some(Origin::RemoteRename) {
+            cx.emit(Navigation::RenameDone(state.error.clone()));
+        }
+        if origin.is_some()
+            && let Some(chat) = self.agent_send.take()
+        {
+            chat.update(cx, |chat, cx| chat.ack(success, w, cx));
+        }
+        for (key, chat) in self.view.read(cx).agent_tabs.clone() {
+            chat.update(cx, |chat, cx| chat.sync(state.agent_chats.get(&key), cx));
+        }
         let follow = origin == Some(Origin::Submit) && success;
         let inspector = self.view.read(cx).inspector.clone();
         let props = crate::inspector::Props::from_snapshot(
@@ -334,6 +432,7 @@ impl Coordinator {
         conversation.update(cx, |view, cx| {
             state.activity.agents = state.agents.clone();
             view.activity(std::mem::take(&mut state.activity));
+            view.live_tools = std::mem::take(&mut state.live_tools);
             view.sync(state.current, state.snapshot.take(), follow, cx)
         });
         if self.state.entries != state.entries {
@@ -367,7 +466,7 @@ impl Coordinator {
         );
     }
     fn sync(&mut self, ack: Option<bool>, w: &mut Window, cx: &mut Context<Self>) {
-        let pending = self.delivery.pending();
+        let pending = self.delivery.pending() || self.remote_rename_pending;
         let state = &self.state;
         let view = self.view.read(cx);
         let sessions = view.sessions.clone();

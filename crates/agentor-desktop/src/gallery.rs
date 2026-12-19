@@ -72,6 +72,11 @@ impl Gallery {
                                 waiting: false,
                             }],
                         },
+                        agentor_desktop_model::sessions::Group {
+                            directory: "Offline".into(),
+                            label: "Offline · unavailable".into(),
+                            entries: vec![],
+                        },
                     ],
                     current: Some(1),
                     tabs: vec![1, 2],

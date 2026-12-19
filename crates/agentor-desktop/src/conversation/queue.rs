@@ -73,8 +73,8 @@ impl Conversation {
             div().child(Input::new(&editor.input).w_full())
         } else {
             header = header
-                .child(
-                    action("Edit").on_click(cx.listener(move |this, _, window, cx| {
+                .child(crate::assets::edit_button("Edit").on_click(cx.listener(
+                    move |this, _, window, cx| {
                         let input = cx.new(|cx| InputState::new(window, cx).auto_grow(2, 8));
                         input.update(cx, |input, cx| {
                             input.set_value(text.clone(), window, cx);
@@ -87,9 +87,9 @@ impl Conversation {
                             original: text.clone(),
                         });
                         cx.notify();
-                    })),
-                )
-                .child(action("Remove").on_click(
+                    },
+                )))
+                .child(control("Remove", IconName::Delete, false).on_click(
                     cx.listener(move |_, _, _, cx| cx.emit(QueueAction::Remove(session, id))),
                 ));
             div()

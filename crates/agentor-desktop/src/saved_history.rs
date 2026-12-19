@@ -6,33 +6,10 @@ use agentor_runtime::{
     project_data,
 };
 use gpui::{prelude::*, *};
-use gpui_component::{IconName, Root, text::TextView};
+use gpui_component::{IconName, text::TextView};
 use std::{collections::VecDeque, path::PathBuf};
 
 pub(crate) const PAGE: usize = 128;
-
-pub fn open(directory: PathBuf, number: i64, cx: &mut App) {
-    let options = WindowOptions {
-        titlebar: Some(TitlebarOptions {
-            title: Some(format!("Agentor · Saved history #{number}").into()),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    if let Err(error) = cx.open_window(options, |window, cx| {
-        let view = cx.new(|cx| {
-            let mut view = SavedHistory::new(directory, number);
-            view.load(true, cx);
-            view
-        });
-        cx.new(|cx| Root::new(view, window, cx))
-    }) {
-        eprintln!("Saved history: {error}");
-        if cx.windows().is_empty() {
-            cx.quit();
-        }
-    }
-}
 
 pub(crate) struct SavedHistory {
     directory: PathBuf,

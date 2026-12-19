@@ -1,4 +1,4 @@
-//! Borrowed observations for synchronous in-process sinks. No tool payloads.
+//! Borrowed observations for synchronous in-process sinks.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Progress<'a> {
@@ -23,6 +23,11 @@ pub enum Progress<'a> {
         id: &'a str,
         name: &'a str,
         summary: ToolSummary<'a>,
+    },
+    ToolDetail {
+        id: &'a str,
+        result: &'a str,
+        diff: Option<&'a str>,
     },
     HistoryFailure(&'a str),
 }

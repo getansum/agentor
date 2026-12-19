@@ -645,6 +645,11 @@ impl SessionHandle {
         operations
     }
 
+    /// Bounded output from active shell calls in this session.
+    pub fn live_tool_output(&self) -> Vec<(String, [String; 2])> {
+        self.inner.view.supervisor.tool_output()
+    }
+
     fn local_operations(&self) -> Vec<crate::OperationSnapshot> {
         self.inner.view.supervisor.snapshot(self.agent_name())
     }
@@ -1381,7 +1386,7 @@ impl SessionHandle {
                 &view,
                 &token,
                 CancelRecovery::Abort,
-                (None, None),
+                (None, None, None),
                 progress,
             )
             .instrument(self.inner.span.clone())
@@ -1405,6 +1410,14 @@ impl SessionHandle {
                 )
         ) && matches!(self.phase(), SessionPhase::Idle)
     }
+}
+
+type SaveMode = Box<dyn FnOnce() -> Result<(), RuntimeError> + Send>;
+
+struct QueuedMode {
+    value: PermissionMode,
+    coordination: crate::coordination::Coordination,
+    save: SaveMode,
 }
 
 enum CancelRecovery {
@@ -1520,7 +1533,7 @@ impl LiveSession {
         view: &View,
         token: &CancellationToken,
         cancelled: CancelRecovery,
-        (admission, handoff): (Option<i64>, Option<u64>),
+        (admission, handoff, mode): (Option<i64>, Option<u64>, Option<QueuedMode>),
         progress: impl for<'event> FnMut(Progress<'event>) -> io::Result<()> + Send,
     ) -> Result<CommandResult, RuntimeError> {
         if token.is_cancelled() {
@@ -1566,7 +1579,7 @@ impl LiveSession {
                 view,
                 token,
                 (actions, attempt.as_ref().and_then(|a| a.interrupted())),
-                handoff,
+                (handoff, mode),
                 |event| {
                     if let Some(worker) = &worker {
                         worker.activity();
@@ -1653,7 +1666,7 @@ impl LiveSession {
         view: &View,
         token: &CancellationToken,
         (actions, interrupted): (Option<crate::journal::ExternalActions>, Option<i64>),
-        handoff: Option<u64>,
+        (handoff, mode): (Option<u64>, Option<QueuedMode>),
         mut progress: impl for<'event> FnMut(Progress<'event>) -> io::Result<()> + Send,
     ) -> Result<CommandResult, RuntimeError> {
         match command {
@@ -1678,6 +1691,21 @@ impl LiveSession {
                     .map_err(|error| RuntimeError::Persistence(error.to_string()))?;
                     self.session.interrupt_turn()?;
                     self.pending = None;
+                }
+                if let Some(mode) = mode {
+                    let previous = self.dispatcher.policy().mode();
+                    if previous != mode.value {
+                        if mode.coordination.has_live_coding_worker() {
+                            return Err(RuntimeError::Busy);
+                        }
+                        self.dispatcher
+                            .set_permission_mode(&mut self.session, mode.value)?;
+                        if let Err(error) = (mode.save)() {
+                            self.dispatcher
+                                .set_permission_mode(&mut self.session, previous)?;
+                            return Err(error);
+                        }
+                    }
                 }
                 self.session.start_with_images(message.clone(), images)?;
                 let guidance =

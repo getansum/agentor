@@ -7,6 +7,68 @@ use gpui::{AppContext, TestAppContext};
 use gpui_component::Root;
 use std::sync::Arc;
 
+#[gpui::test]
+fn tool_details_toggle_on_click(cx: &mut TestAppContext) {
+    use agentor_desktop_model::activity::{Activity, Cursor};
+    use agentor_protocol::Progress;
+    use gpui::{Modifiers, MouseButton};
+    cx.update(gpui_component::init);
+    let view = cx.new(|cx| {
+        let mut view = Conversation::default();
+        let mut activity = Activity::default();
+        let mut cursor = Cursor::default();
+        for event in [
+            Progress::ToolStarted {
+                id: "edit",
+                name: "edit",
+                arguments_json: "{}",
+            },
+            Progress::ToolDetail {
+                id: "edit",
+                result: "{}",
+                diff: Some("-old\n+new"),
+            },
+        ] {
+            cursor.record_at(&mut activity, event, 0, crate::activity::label);
+        }
+        let mut data = snapshot();
+        data.messages = vec![DialogueMessage::User("Edit a file".into())].into();
+        data.phase = SessionPhase::Idle;
+        data.partial_answer.clear();
+        view.activity(activity);
+        view.sync(Some(1), Some(data), false, cx);
+        view
+    });
+    struct Column(gpui::Entity<Conversation>);
+    impl gpui::Render for Column {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            use gpui::prelude::*;
+            gpui::div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(self.0.clone())
+        }
+    }
+    let column = cx.new(|_| Column(view.clone()));
+    let (_, cx) = cx.add_window_view(|w, cx| Root::new(column, w, cx));
+    cx.simulate_resize(gpui::size(gpui::px(640.), gpui::px(480.)));
+    cx.run_until_parked();
+    for expanded in [true, false] {
+        let point = cx.debug_bounds("tool-toggle-0").unwrap().center();
+        cx.simulate_mouse_down(point, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(point, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        view.update(cx, |v, _| {
+            assert_eq!(v.expanded_tools.contains(&0), expanded)
+        });
+    }
+}
+
 #[test]
 fn process_status_stays_at_launch_across_turns() {
     use agentor_desktop_model::activity::{Activity, Cursor, Status};
@@ -62,7 +124,7 @@ fn process_status_stays_at_launch_across_turns() {
         vm.activity = log.clone();
         vm.sync(Some(1), Some(data.clone()), false, 0.);
         assert!(
-            matches!(&vm.rows[1], Row::Progress(status, text) if *status == expected && text.contains("cargo test") && text.contains("#17"))
+            matches!(&vm.rows[1], Row::Tool(status, text, _) if *status == expected && text.contains("cargo test") && text.contains("#17"))
         );
         assert!(matches!(
             vm.rows.last(),
@@ -71,7 +133,7 @@ fn process_status_stays_at_launch_across_turns() {
         assert_eq!(
             vm.rows
                 .iter()
-                .filter(|row| matches!(row, Row::Progress(_, text) if text.contains("#17")))
+                .filter(|row| matches!(row, Row::Tool(_, text, _) | Row::Progress(_, text) if text.contains("#17")))
                 .count(),
             1
         );
@@ -84,7 +146,7 @@ fn process_status_stays_at_launch_across_turns() {
     vm.activity = log;
     data.tasks[17].status = TaskState::Running;
     vm.sync(Some(1), Some(data), false, 0.);
-    assert!(matches!(vm.rows[1], Row::Progress(Status::Done, _)));
+    assert!(matches!(vm.rows[1], Row::Tool(Status::Done, _, _)));
     assert!(matches!(
         vm.rows.last(),
         Some(Row::Progress(Status::Running, _))
@@ -164,9 +226,8 @@ fn progress_survives_stream_commit_and_queue_drains() {
     };
     vm.activity.queued.push(queued.clone());
     vm.sync(Some(1), Some(data.clone()), false, 0.);
-    assert_eq!(
-        vm.rows[2],
-        Row::Progress(Status::Done, "read  Cargo.toml".into())
+    assert!(
+        matches!(&vm.rows[2], Row::Tool(Status::Done, label, detail) if label == "read  Cargo.toml" && detail.id == "1")
     );
     assert!(matches!(vm.rows[4], Row::Progress(Status::Running, _)));
     assert_eq!(vm.rows[5], Row::Queued(1, queued));

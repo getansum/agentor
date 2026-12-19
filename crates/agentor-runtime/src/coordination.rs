@@ -515,6 +515,15 @@ impl Coordination {
             .collect())
     }
 
+    /// Read the live transcript without consuming the worker's completion receipt.
+    pub fn agent_snapshot(
+        &self,
+        id: &AgentInstanceId,
+    ) -> Result<SessionSnapshot, CoordinationError> {
+        let mut agents = self.agents()?;
+        Ok(lookup(&mut agents, id)?.handle.snapshot())
+    }
+
     /// Reports a completed worker's error once, without waiting on live work.
     pub async fn status(&self, id: &AgentInstanceId) -> Result<AgentStatus, CoordinationError> {
         let (handle, finished) = {

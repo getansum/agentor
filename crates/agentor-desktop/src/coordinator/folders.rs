@@ -3,35 +3,196 @@
 mod tests;
 
 use super::*;
+use crate::projects::{self, Registry};
 use agentor_desktop_model::sessions::Group;
 
 pub(super) enum Navigation {
+    Add(PathBuf),
     Activate(PathBuf, Option<i64>),
     Delete(PathBuf, i64),
+    Rename(PathBuf, i64, String),
+    RenameDone(Option<String>),
     Changed,
 }
 impl EventEmitter<Navigation> for Coordinator {}
 
 pub struct Folders {
     hosts: Vec<Entity<Coordinator>>,
-    active: usize,
-    recent: Vec<PathBuf>,
+    active: Option<usize>,
+    saved: Vec<Group>,
+    registry_dir: Option<PathBuf>,
+    empty: Entity<Coordinator>,
+    renames: std::collections::HashMap<EntityId, Entity<Coordinator>>,
 }
 
 impl Folders {
     pub fn new(directory: Option<PathBuf>, w: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut this = Self {
-            hosts: Vec::new(),
-            active: 0,
-            recent: layout::recent()
-                .into_iter()
-                .filter(|p| p.is_dir())
-                .collect(),
-        };
+        let directory_result = layout::directory();
+        let mut this = Self::empty(directory_result.as_ref().ok().cloned(), w, cx);
         if let Some(path) = directory {
-            this.activate(path, None, w, cx);
+            this.add(&this.empty.clone(), path, w, cx);
+        }
+        match directory_result {
+            Ok(dir) => this.restore(dir, w, cx),
+            Err(error) => Self::error(&this.empty, error.to_string(), w, cx),
         }
         this
+    }
+
+    fn empty(registry_dir: Option<PathBuf>, w: &mut Window, cx: &mut Context<Self>) -> Self {
+        let empty = cx.new(|cx| Coordinator::bind(PathBuf::new(), Layout::default(), None, w, cx));
+        Self::subscribe(&empty, w, cx);
+        Self {
+            hosts: Vec::new(),
+            active: None,
+            saved: Vec::new(),
+            registry_dir,
+            empty,
+            renames: Default::default(),
+        }
+    }
+
+    fn restore(&self, dir: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
+        let scan = cx.background_spawn(async move {
+            Registry::open(&dir)?
+                .restore(&dir)
+                .map(|paths| paths.into_iter().map(projects::group).collect::<Vec<_>>())
+        });
+        cx.spawn_in(w, async move |folders, cx| {
+            let result = scan.await;
+            let _ = folders.update_in(cx, |folders, w, cx| match result {
+                Ok(groups) => folders.merge(groups, cx),
+                Err(error) => Self::error(&folders.empty, error.to_string(), w, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn merge(&mut self, groups: Vec<Group>, cx: &mut Context<Self>) {
+        for group in groups {
+            if !self
+                .saved
+                .iter()
+                .any(|known| known.directory == group.directory)
+            {
+                self.saved.push(group);
+            }
+        }
+        self.refresh(cx);
+    }
+
+    fn add(
+        &mut self,
+        source: &Entity<Coordinator>,
+        path: PathBuf,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dir) = self.registry_dir.clone() else {
+            Self::error(source, "Desktop registry is unavailable".into(), w, cx);
+            return;
+        };
+        let register = cx.background_spawn(async move {
+            let path = projects::canonical_project(&path)?;
+            Registry::open(&dir)
+                .and_then(|db| db.register(&path))
+                .map_err(|error| error.to_string())?;
+            Ok::<_, String>(projects::group(path))
+        });
+        cx.spawn_in(w, async move |folders, cx| {
+            let result = register.await;
+            let _ = folders.update_in(cx, |folders, w, cx| match result {
+                Ok(group) => {
+                    let path = group.directory.clone();
+                    if let Some(previous) = folders
+                        .saved
+                        .iter_mut()
+                        .find(|saved| saved.directory == path)
+                    {
+                        *previous = group;
+                    } else {
+                        folders.saved.push(group);
+                    }
+                    folders.activate(path, None, w, cx);
+                }
+                Err(error) => Self::error(folders.active_host(), error, w, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn error(host: &Entity<Coordinator>, error: String, w: &mut Window, cx: &mut Context<Self>) {
+        host.update(cx, |host, cx| {
+            host.notice = Some(error);
+            host.sync(Some(false), w, cx);
+        });
+    }
+
+    fn subscribe(host: &Entity<Coordinator>, w: &mut Window, cx: &mut Context<Self>) {
+        cx.subscribe_in(
+            host,
+            w,
+            |this, source, event: &Navigation, w, cx| match event {
+                Navigation::Add(path) => this.add(source, path.clone(), w, cx),
+                Navigation::Activate(path, n) => this.activate(path.clone(), *n, w, cx),
+                Navigation::Delete(path, n) => {
+                    let (_, host) = this.host(path.clone(), w, cx);
+                    host.update(cx, |host, cx| {
+                        host.dispatch(Action::Delete(*n), Origin::Navigation, w, cx)
+                    });
+                }
+                Navigation::Rename(path, n, title) => {
+                    let (_, target) = this.host(path.clone(), w, cx);
+                    let error = {
+                        let result = target.update(cx, |host, cx| {
+                            if host.delivery.pending() {
+                                return Err("Another session action is pending.".into());
+                            }
+                            host.dispatch(
+                                Action::Rename(*n, title.clone()),
+                                Origin::RemoteRename,
+                                w,
+                                cx,
+                            );
+                            if host.delivery.pending() {
+                                Ok(())
+                            } else {
+                                Err(host
+                                    .notice
+                                    .clone()
+                                    .unwrap_or_else(|| "Session is unavailable.".into()))
+                            }
+                        });
+                        match result {
+                            Ok(()) => {
+                                source.update(cx, |host, cx| {
+                                    host.remote_rename_pending = true;
+                                    host.sync(None, w, cx);
+                                });
+                                this.renames.insert(target.entity_id(), source.clone());
+                                return;
+                            }
+                            Err(error) => error,
+                        }
+                    };
+                    source.update(cx, |host, cx| {
+                        host.notice = Some(error);
+                        host.sync(Some(false), w, cx);
+                    });
+                }
+                Navigation::RenameDone(error) => {
+                    if let Some(requester) = this.renames.remove(&source.entity_id()) {
+                        requester.update(cx, |host, cx| {
+                            host.remote_rename_pending = false;
+                            host.notice = error.clone();
+                            host.sync(Some(error.is_none()), w, cx);
+                        });
+                    }
+                }
+                Navigation::Changed => this.refresh(cx),
+            },
+        )
+        .detach();
     }
 
     // A session number is only meaningful inside its own directory.
@@ -42,122 +203,75 @@ impl Folders {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.active = if let Some(i) = self.hosts.iter().position(|h| h.read(cx).directory == path)
-        {
-            i
-        } else {
-            let host = cx.new(|cx| connect(path, w, cx));
-            cx.subscribe_in(&host, w, |this, _, event: &Navigation, w, cx| match event {
-                Navigation::Activate(path, n) => this.activate(path.clone(), *n, w, cx),
-                Navigation::Delete(path, n) => {
-                    if let Some(host) = this.hosts.iter().find(|h| h.read(cx).directory == *path) {
-                        host.update(cx, |host, cx| {
-                            host.dispatch(Action::Delete(*n), Origin::Navigation, w, cx)
-                        });
-                    }
-                }
-                Navigation::Changed => this.refresh(cx),
-            })
-            .detach();
-            self.hosts.push(host);
-            self.hosts.len() - 1
-        };
+        let (index, host) = self.host(path, w, cx);
+        self.active = Some(index);
         if let Some(n) = number {
-            self.hosts[self.active].update(cx, |host, cx| {
-                host.shell(&workspace::Event::OpenSession(n), w, cx)
+            // A newly connected host does not have its first runtime catalogue yet.
+            host.update(cx, |host, cx| {
+                host.dispatch(Action::Preview(n), Origin::Navigation, w, cx)
             });
         }
         self.refresh(cx);
         cx.notify();
     }
 
-    fn refresh(&self, cx: &mut Context<Self>) {
-        let groups = self
+    fn host(
+        &mut self,
+        path: PathBuf,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (usize, Entity<Coordinator>) {
+        if let Some((index, host)) = self
             .hosts
             .iter()
-            .map(|host| {
-                let host = host.read(cx);
-                Group {
-                    directory: host.directory.clone(),
-                    label: host.view.read(cx).panel.project.clone(),
-                    entries: host.state.entries.clone(),
-                }
-            })
-            .collect();
-        let sessions = self.hosts[self.active]
-            .read(cx)
-            .view
-            .read(cx)
-            .sessions
-            .clone();
+            .enumerate()
+            .find(|(_, h)| h.read(cx).directory == path)
+        {
+            return (index, host.clone());
+        }
+        let host = cx.new(|cx| connect(path, w, cx));
+        Self::subscribe(&host, w, cx);
+        self.hosts.push(host.clone());
+        (self.hosts.len() - 1, host)
+    }
+
+    fn refresh(&self, cx: &mut Context<Self>) {
+        let active = self.active_host();
+        let mut groups = self.saved.clone();
+        for host in &self.hosts {
+            let host = host.read(cx);
+            let group = groups
+                .iter_mut()
+                .find(|group| group.directory == host.directory);
+            // Keep the scanned catalogue until the live host delivers a successful snapshot.
+            if host.state.current.is_none() && group.is_some() {
+                continue;
+            }
+            let live = Group {
+                directory: host.directory.clone(),
+                label: host.view.read(cx).panel.project.clone(),
+                entries: host.state.entries.clone(),
+            };
+            match group {
+                Some(group) => *group = live,
+                None => groups.push(live),
+            }
+        }
+        let sessions = active.read(cx).view.read(cx).sessions.clone();
         sessions.update(cx, |s, cx| s.set_groups(groups, cx));
     }
 }
 
-impl Render for Folders {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(host) = self.hosts.get(self.active) {
-            return div().size_full().child(host.clone());
-        }
-        use crate::theme::*;
-        let mut welcome = div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_3()
-            .bg(rgb(PANEL))
-            .text_color(rgb(MUTED))
-            .child(heading().child("Agentor"))
-            .child(
-                div()
-                    .id("open-folder")
-                    .cursor_pointer()
-                    .p_3()
-                    .rounded_md()
-                    .bg(rgb(RAISED))
-                    .text_color(rgb(ACCENT))
-                    .child("Open folder")
-                    .on_click(cx.listener(|_, _, w, cx| pick(w, cx))),
-            );
-        for (i, path) in self.recent.iter().take(6).enumerate() {
-            let path = path.clone();
-            welcome = welcome.child(
-                div()
-                    .id(("folder", i))
-                    .cursor_pointer()
-                    .child(
-                        path.file_name()
-                            .unwrap_or(path.as_os_str())
-                            .to_string_lossy()
-                            .into_owned(),
-                    )
-                    .on_click(
-                        cx.listener(move |this, _, w, cx| this.activate(path.clone(), None, w, cx)),
-                    ),
-            );
-        }
-        welcome
+impl Folders {
+    fn active_host(&self) -> &Entity<Coordinator> {
+        self.active
+            .and_then(|index| self.hosts.get(index))
+            .unwrap_or(&self.empty)
     }
 }
-fn pick(w: &mut Window, cx: &mut Context<Folders>) {
-    let paths = cx.prompt_for_paths(PathPromptOptions {
-        files: false,
-        directories: true,
-        multiple: true,
-        prompt: None,
-    });
-    cx.spawn_in(w, async move |this, cx| {
-        if let Ok(Ok(Some(paths))) = paths.await {
-            let _ = this.update_in(cx, |this, w, cx| {
-                for path in paths {
-                    if let Ok(path) = path.canonicalize() {
-                        this.activate(path, None, w, cx);
-                    }
-                }
-            });
-        }
-    })
-    .detach();
+
+impl Render for Folders {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().child(self.active_host().clone())
+    }
 }

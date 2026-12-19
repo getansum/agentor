@@ -46,6 +46,11 @@ pub fn example() -> Activity {
             name: "read",
             arguments_json: r#"{"path":"Cargo.toml"}"#,
         },
+        Progress::ToolDetail {
+            id: "a",
+            result: r#"{"lines":["[workspace]"]}"#,
+            diff: None,
+        },
         Progress::ToolFinished {
             id: "a",
             name: "read",
@@ -55,6 +60,11 @@ pub fn example() -> Activity {
             id: "b",
             name: "shell",
             arguments_json: r#"{"script":"cargo check"}"#,
+        },
+        Progress::ToolDetail {
+            id: "b",
+            result: r#"{"exit_code":1,"stderr":"error: build failed"}"#,
+            diff: None,
         },
         Progress::ToolFinished {
             id: "b",
@@ -78,6 +88,21 @@ pub fn example() -> Activity {
                 id: Some(1),
                 elapsed_ms: 1,
             },
+        },
+        Progress::ToolStarted {
+            id: "edit-example",
+            name: "edit",
+            arguments_json: r#"{"path":"README.md"}"#,
+        },
+        Progress::ToolDetail {
+            id: "edit-example",
+            result: r#"{"path":"README.md","status":"edited"}"#,
+            diff: Some("File: README.md\n-Old title\n+Agentor Desktop\n"),
+        },
+        Progress::ToolFinished {
+            id: "edit-example",
+            name: "edit",
+            ok: true,
         },
     ] {
         cursor.record(&mut data, event, || 101, label);

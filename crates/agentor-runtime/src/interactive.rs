@@ -146,9 +146,16 @@ pub struct InteractiveSessions {
 
 #[derive(Clone)]
 struct CachedSettings {
-    encoded: String,
+    policy: Arc<std::sync::Mutex<(String, PermissionMode)>>,
     model_info: String,
-    mode: PermissionMode,
+}
+
+impl CachedSettings {
+    fn policy(&self) -> std::sync::MutexGuard<'_, (String, PermissionMode)> {
+        self.policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -574,8 +581,10 @@ impl InteractiveSessions {
                 view.clone(),
                 CachedSettings {
                     model_info,
-                    encoded: entry.settings.clone(),
-                    mode: choices.mode,
+                    policy: Arc::new(std::sync::Mutex::new((
+                        entry.settings.clone(),
+                        choices.mode,
+                    ))),
                 },
             ),
         );
@@ -656,12 +665,24 @@ impl InteractiveSessions {
     }
 
     async fn reconfigure(&mut self, choices: Choices) -> Result<ConfiguredSession> {
-        let prepared = self.prepare(self.current.clone(), choices)?;
-        let previous = &self
+        let (previous, cache) = self
             .open
             .get(&self.current.number)
-            .ok_or(crate::RuntimeError::Closed)?
-            .0;
+            .ok_or(crate::RuntimeError::Closed)?;
+        let previous = previous.session.clone();
+        let expected = cache.policy().clone();
+        let entry = self
+            .list()?
+            .into_iter()
+            .find(|entry| entry.id == self.current.id && entry.settings == expected.0)
+            .ok_or("Session settings changed; reopen the session")?;
+        let prepared = self.prepare(
+            entry,
+            Choices {
+                mode: expected.1,
+                ..choices
+            },
+        )?;
         let name = prepared
             .choices
             .model
@@ -672,7 +693,7 @@ impl InteractiveSessions {
         let changed = prepared
             .view
             .session
-            .adapt_model(&previous.session, model.vision)
+            .adapt_model(&previous, model.vision)
             .await?;
         self.publish(prepared, false, Some(changed))
     }
@@ -759,6 +780,70 @@ impl InteractiveSessions {
         self.catalog.mode_key.is_some()
     }
 
+    pub fn mode(&self) -> PermissionMode {
+        self.open
+            .get(&self.current.number)
+            .map_or(self.choices.mode, |(_, cache)| cache.policy().1)
+    }
+
+    /// Submit against the current model/profile and persist the selected mode only
+    /// when the new turn starts, so a paused turn reopens with its own policy.
+    pub fn submit_with_mode(
+        &self,
+        command: agentor_protocol::SessionCommand,
+        mode: Option<PermissionMode>,
+        progress: impl for<'a> FnMut(agentor_protocol::Progress<'a>) -> std::io::Result<()>
+        + Send
+        + 'static,
+    ) -> Result<crate::RunningTurn> {
+        let (view, cache) = self
+            .open
+            .get(&self.current.number)
+            .ok_or(crate::RuntimeError::Closed)?;
+        let session = &view.session;
+        let mode = mode
+            .map(|mode| -> Result<_> {
+                let number = self.current.number;
+                let id = self.current.id.clone();
+                let encoded = Choices {
+                    mode,
+                    ..self.choices.clone()
+                }
+                .encode(self.catalog.mode_key.as_ref(), id.as_str())?;
+                let database = self.catalog.database.clone();
+                let key = self.catalog.key.clone();
+                let cache = cache.policy.clone();
+                let save = move || {
+                    let save = || -> Result<()> {
+                        let mut store = SessionStore::open(&database)?;
+                        let mut entry = store
+                            .catalog(&key)?
+                            .into_iter()
+                            .find(|entry| entry.number == number && entry.id == id)
+                            .ok_or("Session no longer exists")?;
+                        let mut cached = cache
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if entry.settings != cached.0 {
+                            return Err("Session settings changed; reopen the session".into());
+                        }
+                        entry.settings.clone_from(&encoded);
+                        store.update_session(&key, &mut entry, false)?;
+                        *cached = (encoded, mode);
+                        Ok(())
+                    };
+                    save().map_err(|error| crate::RuntimeError::Persistence(error.to_string()))
+                };
+                Ok((
+                    mode,
+                    Box::new(save)
+                        as Box<dyn FnOnce() -> std::result::Result<(), crate::RuntimeError> + Send>,
+                ))
+            })
+            .transpose()?;
+        Ok(session.submit_with_mode_and_progress(command, mode, progress)?)
+    }
+
     /// Update the active tool policy and saved setting under the same session lock.
     pub fn change_mode(&mut self, mode: PermissionMode) -> Result<()> {
         let number = self.current.number;
@@ -791,8 +876,7 @@ impl InteractiveSessions {
             e.settings = choices.encode(c.mode_key.as_ref(), e.id.as_str())?;
             c.store.update_session(&c.key, &mut e, false)?;
             if let Some((_, settings)) = self.open.get_mut(&e.number) {
-                settings.encoded.clone_from(&e.settings);
-                settings.mode = mode;
+                *settings.policy() = (e.settings.clone(), mode);
             }
             self.current = e;
         }
@@ -886,9 +970,11 @@ impl InteractiveSessions {
         // Another process may have changed the provider or permissions while
         // this view was in the background. Never pair stale tools with new choices.
         if let Some((view, settings)) = self.open.get(&number).cloned()
-            && settings.encoded == e.settings
-            // Removing the user key invalidates elevated modes even for an unchanged row.
-            && settings.mode == choices.mode
+            && {
+                let policy = settings.policy();
+                // A removed user key invalidates elevated modes even for unchanged metadata.
+                policy.0 == e.settings && policy.1 == choices.mode
+            }
             && view.session.snapshot().session_id.as_deref() == Some(e.id.as_str())
         {
             if self.workspace_trusted()
@@ -952,11 +1038,22 @@ impl InteractiveSessions {
         result
     }
     pub fn rename(&mut self, title: &str) -> Result<()> {
-        let mut e = self.current.clone();
-        e.title = title.into();
+        self.rename_number(self.current.number, title)
+    }
+
+    /// Rename a catalogue entry without activating it or interrupting its work.
+    pub fn rename_number(&mut self, number: i64, title: &str) -> Result<()> {
+        let mut entry = self
+            .list()?
+            .into_iter()
+            .find(|entry| entry.number == number)
+            .ok_or("Session no longer exists")?;
+        entry.title = title.into();
         let c = &mut self.catalog;
-        c.store.rename_session(&c.key, &mut e)?;
-        self.current = e;
+        c.store.rename_session(&c.key, &mut entry)?;
+        if self.current.number == number {
+            self.current = entry;
+        }
         Ok(())
     }
     /// After explicit confirmation, stop only this session's work. Keep the

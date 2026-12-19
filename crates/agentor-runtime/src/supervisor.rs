@@ -53,6 +53,7 @@ struct Entry {
     next_review: Instant,
     interval: Duration,
     output: Option<crate::process::watchdog::Output>,
+    tool_call: Option<String>,
 }
 
 impl Registry {
@@ -78,6 +79,21 @@ pub(crate) struct Operation {
 }
 
 impl Supervisor {
+    pub(crate) fn tool_output(&self) -> Vec<(String, [String; 2])> {
+        self.0
+            .lock()
+            .values()
+            .filter_map(|entry| {
+                let id = entry.tool_call.clone()?;
+                let output = entry.output.as_ref()?.summary(true);
+                Some((
+                    id,
+                    ["stdout_tail", "stderr_tail"]
+                        .map(|key| output[key].as_str().unwrap_or_default().to_owned()),
+                ))
+            })
+            .collect()
+    }
     pub(crate) fn progress(&self) -> serde_json::Value {
         let live = self.0.lock();
         serde_json::Value::Array(live.iter().map(|(id,e)| serde_json::json!({
@@ -129,6 +145,7 @@ impl Supervisor {
                 next_review: now + QUIET,
                 interval: QUIET,
                 output: None,
+                tool_call: None,
             },
         );
         self.0.changed.send_replace(());
@@ -203,9 +220,10 @@ impl Supervisor {
 }
 
 impl Operation {
-    pub(crate) fn attach(&self, output: crate::process::watchdog::Output) {
+    pub(crate) fn attach(&self, call: String, output: crate::process::watchdog::Output) {
         if let Some(entry) = self.registry.0.lock().get_mut(&self.id) {
             entry.output = Some(output);
+            entry.tool_call = Some(call);
         }
     }
     pub(crate) fn activity(&self) {
@@ -234,7 +252,10 @@ async fn supervisor_reviews_live_work_with_backoff_and_releases_cancelled_entrie
     let output = crate::process::watchdog::Output::new(true);
     output.bind(3);
     output.observe(0, b"private\nprivate\n");
-    operation.attach(output);
+    operation.attach("test-call".into(), output.clone());
+    assert_eq!(registry.tool_output()[0].1[0], "private\nprivate\n");
+    output.observe(1, b"later\n");
+    assert_eq!(registry.tool_output()[0].1[1], "later\n");
     tokio::time::advance(QUIET).await;
     let notice = review.await;
     assert_eq!(notice["event"], "review_progress");

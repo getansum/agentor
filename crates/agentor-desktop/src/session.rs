@@ -20,6 +20,12 @@ use crate::contracts::{Attachment, Entry};
 
 pub enum Action {
     Agent(agentor_desktop_model::agents::Event),
+    WatchAgent(crate::agent_chat::Key, bool),
+    SendAgent(
+        crate::agent_chat::Key,
+        agentor_protocol::SessionInstanceId,
+        String,
+    ),
     Answer(agentor_protocol::AnswerQuestion),
     Send(String, Vec<Attachment>),
     Mode(agentor_runtime::PermissionMode),
@@ -31,7 +37,7 @@ pub enum Action {
     Preview(i64),
     Create(String),
     Fork(i64, usize),
-    Rename(String),
+    Rename(i64, String),
     Delete(i64),
     Resolve(
         agentor_protocol::PermissionRequestId,
@@ -45,7 +51,9 @@ pub struct State {
     pub snapshot: Option<SessionSnapshot>,
     pub preview: Option<(i64, Arc<agentor_runtime::interactive::SavedDialoguePage>)>,
     pub agents: agentor_desktop_model::agents::Props,
+    pub agent_chats: HashMap<crate::agent_chat::Key, SessionSnapshot>,
     pub activity: agentor_desktop_model::activity::Activity,
+    pub live_tools: HashMap<String, [String; 2]>,
     pub context: agentor_desktop_model::context::Props,
     pub busy: bool,
     pub error: Option<String>,
@@ -117,6 +125,7 @@ struct Project {
     media: agentor_runtime::media::MediaStore,
     current: SessionHandle,
     turns: HashMap<i64, HashMap<CommandId, Receipt>>,
+    selected_modes: HashMap<i64, agentor_runtime::PermissionMode>,
     errors: HashMap<i64, String>,
     state: State,
     catalog_stamp: Option<(i64, u64)>,
@@ -144,12 +153,20 @@ impl Project {
             current: view.session,
             activity: HashMap::new(),
             turns: HashMap::new(),
+            selected_modes: HashMap::new(),
             errors: HashMap::new(),
             state: State::default(),
             catalog_stamp: None,
         };
         project.refresh()?;
         Ok(project)
+    }
+
+    fn selected_mode(&self, number: i64) -> agentor_runtime::PermissionMode {
+        self.selected_modes
+            .get(&number)
+            .copied()
+            .unwrap_or_else(|| self.sessions.mode())
     }
 
     fn refresh(&mut self) -> Result<()> {
@@ -206,14 +223,11 @@ impl Project {
         let current = self.sessions.current().number;
         if self.state.current != Some(current) {
             self.state.agents = Default::default();
+            self.state.live_tools = self.current.live_tool_output().into_iter().collect();
         }
         self.state.current = Some(current);
         crate::team_bridge::refresh(&self.current, &mut self.state.agents);
-        self.state.mode = self
-            .current
-            .permission_policy()
-            .map(|p| format!("{:?}", p.mode()))
-            .unwrap_or_default();
+        self.state.mode = format!("{:?}", self.selected_mode(current));
         self.state.model = self.sessions.model().map(str::to_owned);
         self.state.profile = self.sessions.profile().map(str::to_owned);
         self.state.busy = self.turns.contains_key(&current);
@@ -265,10 +279,50 @@ impl Project {
         updates.send_replace(state);
     }
 
+    fn agent_owner(&self, owner: i64) -> Result<SessionHandle> {
+        if self.sessions.current().number == owner {
+            return Ok(self.current.clone());
+        }
+        self.sessions
+            .background_sessions()
+            .into_iter()
+            .find_map(|(n, session)| (owner == n).then_some(session))
+            .ok_or_else(|| "Agent owner is no longer open".into())
+    }
+
+    fn refresh_agent_chats(&mut self) -> bool {
+        let mut changed = false;
+        for key in self.state.agent_chats.keys().cloned().collect::<Vec<_>>() {
+            let snapshot = self.agent_owner(key.owner).ok().and_then(|owner| {
+                owner
+                    .coordination()
+                    .agent_snapshot(&agentor_runtime::team::AgentInstanceId(key.id.clone()))
+                    .ok()
+            });
+            let previous = &self.state.agent_chats[&key];
+            match snapshot {
+                Some(snapshot) if snapshot.instance_id == previous.instance_id => {
+                    if snapshot.revision != previous.revision {
+                        self.state.agent_chats.insert(key, snapshot);
+                        changed = true;
+                    }
+                }
+                _ => {
+                    self.state.agent_chats.remove(&key);
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
     async fn handle(&mut self, action: Action, notices: &mpsc::Sender<Notice>) -> Result<()> {
         let number = self.sessions.current().number;
         match action {
-            Action::Mode(mode) => self.sessions.change_mode(mode)?,
+            Action::Mode(mode) => {
+                self.selected_modes.insert(number, mode);
+                return Ok(());
+            }
             Action::Model(model) => {
                 self.current = self.sessions.change_model(model.as_deref()).await?.session
             }
@@ -282,6 +336,33 @@ impl Project {
             Action::Agent(event) => {
                 return crate::team_bridge::handle(&self.current, &mut self.state.agents, event)
                     .await;
+            }
+            Action::WatchAgent(key, watch) => {
+                if watch {
+                    let snapshot = self
+                        .agent_owner(key.owner)?
+                        .coordination()
+                        .agent_snapshot(&agentor_runtime::team::AgentInstanceId(key.id.clone()))?;
+                    self.state.agent_chats.insert(key, snapshot);
+                } else {
+                    self.state.agent_chats.remove(&key);
+                }
+                return Ok(());
+            }
+            Action::SendAgent(key, instance, text) => {
+                let coordination = self.agent_owner(key.owner)?.coordination();
+                let id = agentor_runtime::team::AgentInstanceId(key.id);
+                let snapshot = coordination.agent_snapshot(&id)?;
+                if snapshot.instance_id != instance {
+                    return Err("Agent changed".into());
+                }
+                match snapshot.phase {
+                    SessionPhase::WaitingForAnswer(question) => {
+                        coordination.answer(&id, question.id, &text)?
+                    }
+                    phase => coordination.start(&id, command(&phase, text))?,
+                }
+                return Ok(());
             }
             Action::Queue(change) => {
                 use crate::conversation::QueueAction::*;
@@ -347,22 +428,6 @@ impl Project {
                     }
                     _ => unreachable!(),
                 };
-                let guidance = match &request {
-                    SessionCommand::Send(text) => Some(text),
-                    SessionCommand::SendImages { text, images } if images.is_empty() => Some(text),
-                    _ => None,
-                };
-                if let Some(text) = guidance
-                    && self.turns.contains_key(&number)
-                    && !self.turns[&number]
-                        .values()
-                        .any(|r| r.message.as_ref().is_some_and(|m| m.images > 0))
-                {
-                    self.current
-                        .pending_input()
-                        .push(agentor_runtime::InputKind::Steer, text.clone())?;
-                    return Ok(());
-                }
                 let body = match &request {
                     SessionCommand::Send(text) => Some((text.clone(), 0)),
                     SessionCommand::SendImages { text, images } => {
@@ -378,10 +443,10 @@ impl Project {
                     _ => "Answer".into(),
                 };
                 let owner = self.current.clone();
-                let turn = owner.submit_with_progress(
-                    request,
-                    self.progress(number, owner.clone(), notices.clone()),
-                )?;
+                // The owner pins model and profile; capture the permission mode with the message.
+                let mode = body.as_ref().map(|_| self.selected_mode(number));
+                let progress = self.progress(number, owner.clone(), notices.clone());
+                let turn = self.sessions.submit_with_mode(request, mode, progress)?;
                 self.track(number, owner, turn, preview, body, notices);
                 return Ok(());
             }
@@ -464,12 +529,13 @@ impl Project {
                 self.current = self.sessions.fork_at(source, index)?.session
             }
             Action::Create(title) => self.current = self.sessions.create(&title, false)?.session,
-            Action::Rename(title) => self.sessions.rename(&title)?,
+            Action::Rename(target, title) => self.sessions.rename_number(target, &title)?,
             Action::Delete(target) => {
                 if let Some(next) = self.sessions.delete_confirmed(target).await? {
                     self.current = next;
                 }
                 self.turns.remove(&target);
+                self.selected_modes.remove(&target);
                 self.activity.remove(&target);
                 self.errors.remove(&target);
             }
@@ -565,8 +631,10 @@ impl Project {
                     let mut next = self.state.agents.clone();
                     crate::team_bridge::refresh(&self.current, &mut next);
                     // Other clients can change the catalog while this folder is idle.
-                    let changed = self.refresh_catalog().unwrap_or(false);
-                    if !changed && next == self.state.agents { continue; }
+                    let changed = self.refresh_catalog().unwrap_or(false) | self.refresh_agent_chats();
+                    let live_tools = self.current.live_tool_output().into_iter().collect();
+                    if !changed && next == self.state.agents && live_tools == self.state.live_tools { continue; }
+                    self.state.live_tools = live_tools;
                     self.state.agents = next;
                 }
                 Some(requests) = permissions.changed()=> self.state.requests=requests,
@@ -658,7 +726,13 @@ mod tests {
         let (release, gate) = std::sync::mpsc::channel();
         let fixture = std::thread::spawn(move || -> std::io::Result<()> {
             use std::io::{BufRead, BufReader, Read, Write};
-            for reply in ["tools", "from-cli", "desktop-tools", "from-desktop"] {
+            for reply in [
+                "tools",
+                "from-cli",
+                "desktop-tools",
+                "first-desktop-reply",
+                "from-desktop",
+            ] {
                 let (mut stream, _) = server.accept()?;
                 let mut reader = BufReader::new(&stream);
                 let mut len = 0;
@@ -676,6 +750,9 @@ mod tests {
                 if reply == "desktop-tools" {
                     gate.recv_timeout(std::time::Duration::from_secs(10))
                         .unwrap();
+                }
+                if reply == "first-desktop-reply" {
+                    assert!(!String::from_utf8_lossy(&request).contains("edited follow-up"));
                 }
                 if reply == "from-desktop" {
                     let body = String::from_utf8_lossy(&request);
@@ -736,6 +813,18 @@ mod tests {
         let first = original.current().number;
         let initial = original.current().settings.clone();
         drop(original);
+
+        let dir = crate::projects::canonical_project(root)?;
+        let registry = crate::projects::Registry::open(&config).map_err(|e| e.to_string())?;
+        registry.register(&dir).map_err(|e| e.to_string())?;
+        drop(registry);
+        let paths = crate::projects::Registry::open(&config)
+            .and_then(|mut db| db.restore(&config))
+            .map_err(|e| e.to_string())?;
+        assert_eq!(paths, [dir]);
+        let group = crate::projects::group(paths.into_iter().next().unwrap());
+        assert_eq!(group.entries.len(), 1);
+        assert_eq!(group.entries[0].number, first);
 
         let mut desktop = Project::open(root, home)?;
         assert_eq!(desktop.current.permission_policy()?.mode(), elevated);
@@ -877,7 +966,8 @@ mod tests {
                     .len(),
                 1
             );
-            assert_eq!(owner.pending_input().snapshot().1.len(), 1);
+            assert!(owner.pending_input().snapshot().1.is_empty());
+            assert!(matches!(id, QueueId::Command(_)));
             release.send(()).unwrap();
             state
                 .wait_for(|s| s.ack == 5 && !s.busy)
@@ -890,9 +980,9 @@ mod tests {
         assert!(final_state.error.is_none(), "{:?}", final_state.error);
         assert!(final_state.activity.queued.is_empty());
         let messages = final_state.snapshot.unwrap().messages;
-        assert_eq!(messages.len(), 5);
+        assert_eq!(messages.len(), 6);
         assert_eq!(
-            messages[3],
+            messages[4],
             agentor_protocol::DialogueMessage::User("edited follow-up".into())
         );
         let mut desktop = Project::open(root, home)?;
@@ -933,9 +1023,9 @@ mod tests {
         assert_eq!(desktop.sessions.profile(), Some("reviewer"));
         assert_eq!(desktop.sessions.model(), Some("fixture/second"));
         let saved = desktop.sessions.current().settings.clone();
-        assert_eq!(desktop.current.snapshot().messages.len(), 5);
+        assert_eq!(desktop.current.snapshot().messages.len(), 6);
         desktop
-            .handle(Action::Rename("Источник".into()), &tx)
+            .handle(Action::Rename(first, "Источник".into()), &tx)
             .await?;
         let original_messages = desktop.current.snapshot().messages;
         assert!(original_messages.len() > 2);
@@ -964,7 +1054,7 @@ mod tests {
             .handle(Action::Mode(agentor_runtime::PermissionMode::ReadOnly), &tx)
             .await?;
         assert_eq!(
-            desktop.current.permission_policy()?.mode(),
+            desktop.selected_mode(first),
             agentor_runtime::PermissionMode::ReadOnly
         );
         desktop.handle(Action::Mode(elevated), &tx).await?;

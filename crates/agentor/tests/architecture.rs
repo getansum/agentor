@@ -73,6 +73,7 @@ fn allowed(from: &str, dependency: &Dependency, packages: &[Package]) -> bool {
                 "gpui-component",
                 "gpui-component-assets",
                 "pulldown-cmark",
+                "rusqlite",
                 "serde",
                 "serde_json",
                 "tempfile",

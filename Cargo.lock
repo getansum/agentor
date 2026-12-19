@@ -137,6 +137,7 @@ dependencies = [
  "gpui-component",
  "gpui-component-assets",
  "pulldown-cmark",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

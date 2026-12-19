@@ -55,7 +55,6 @@ pub struct Inspector {
     agents: Entity<Agents>,
     work: ListState,
     agent_rows: usize,
-    editor_focus: Option<(usize, FocusHandle)>,
     #[cfg(test)]
     built_rows: Vec<usize>,
 }
@@ -77,11 +76,6 @@ impl Inspector {
             cx.emit(Event::Agent(e.clone()))
         })
         .detach();
-        cx.observe(&agents, |this, _, cx| {
-            this.sync_editor_focus(cx);
-            cx.notify();
-        })
-        .detach();
         Self {
             props: Props::default(),
             pending: false,
@@ -91,7 +85,6 @@ impl Inspector {
             // Agents heading, empty agents, Tasks heading, empty tasks.
             work: ListState::new(4, ListAlignment::Top, px(120.)),
             agent_rows: 1,
-            editor_focus: None,
             #[cfg(test)]
             built_rows: Vec::new(),
         }
@@ -124,8 +117,6 @@ impl Inspector {
         });
         let agent_rows = self.agents.read(cx).row_count();
         if self.agent_rows != agent_rows {
-            // Remove the old focus registration before changing the list indices.
-            self.update_editor_focus(None);
             let shared = self.agent_rows.min(agent_rows);
             self.work
                 .splice(1 + shared..1 + self.agent_rows, agent_rows - shared);
@@ -140,29 +131,7 @@ impl Inspector {
                 .splice(start + shared..start + old_tasks, new_tasks - shared);
         }
         self.props = props;
-        self.sync_editor_focus(cx);
         cx.notify();
-    }
-
-    fn sync_editor_focus(&mut self, cx: &App) {
-        self.update_editor_focus(self.agents.read(cx).editor_focus(cx));
-    }
-
-    fn update_editor_focus(&mut self, focus: Option<(usize, FocusHandle)>) {
-        if self.editor_focus == focus {
-            return;
-        }
-        // GPUI keeps the focused input mounted when its card scrolls offscreen.
-        let top = self.work.logical_scroll_top();
-        if let Some((index, _)) = self.editor_focus.take() {
-            self.work.splice(index + 1..index + 2, 1);
-        }
-        if let Some((index, handle)) = &focus {
-            self.work
-                .splice_focusable(index + 1..index + 2, [Some(handle.clone())]);
-        }
-        self.editor_focus = focus;
-        self.work.scroll_to(top);
     }
 
     fn work_row(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -254,7 +223,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn work_lists_build_only_a_window_and_keep_the_agent_editor(cx: &mut TestAppContext) {
+    fn work_lists_build_only_a_window_and_open_the_selected_agent(cx: &mut TestAppContext) {
         const AGENTS: usize = 5_000;
         const TASKS: usize = 10_000;
         cx.update(gpui_component::init);
@@ -327,9 +296,9 @@ mod tests {
             window.simulate_mouse_up(point, MouseButton::Left, Modifiers::default());
             window.run_until_parked();
         };
-        click(window, "Start turn");
+        click(window, "agent-review");
+        assert_eq!(*events.borrow(), [agents::Event::Inspect("review".into())]);
         view.update(window, |v, cx| {
-            assert_eq!(v.editor_focus.as_ref().map(|(i, _)| *i), Some(AGENTS - 1));
             v.built_rows.clear();
             v.work.scroll_to(ListOffset {
                 item_ix: AGENTS + TASKS - 3,
@@ -345,32 +314,9 @@ mod tests {
                 v.built_rows.len()
             );
             assert!(
-                v.built_rows.contains(&AGENTS),
-                "focused card stays mounted offscreen"
-            );
-            assert!(
                 v.built_rows.contains(&(AGENTS + TASKS + 1)),
                 "last task is reachable"
             );
         });
-        window.simulate_keystrokes("h i");
-        view.update(window, |v, cx| {
-            v.work.scroll_to(ListOffset {
-                item_ix: AGENTS,
-                offset_in_item: px(0.),
-            });
-            cx.notify();
-        });
-        window.run_until_parked();
-        click(window, "Send");
-        assert_eq!(
-            *events.borrow(),
-            [agents::Event::Start {
-                id: "review".into(),
-                prompt: "hi".into()
-            }]
-        );
-        click(window, "Dismiss");
-        view.update(window, |v, _| assert!(v.editor_focus.is_none()));
     }
 }

@@ -125,6 +125,11 @@ pub(crate) fn recorded_result(
     mut emit: impl FnMut(Progress<'_>),
 ) {
     use crate::journal::ExternalActionStatus;
+    emit(Progress::ToolDetail {
+        id: &call.id,
+        result: content,
+        diff: None,
+    });
     let Ok(data) = serde_json::from_str::<Value>(content) else {
         return;
     };
@@ -514,6 +519,7 @@ where
     ) -> io::Result<ToolOutcome> {
         tracing::info!(event = "tool_started");
         let mut changes = None;
+        let mut diff = String::new();
         let mut published = false;
         let mut updates = self.dispatcher.mcp_progress.subscribe();
         let tracking = (!matches!(call.name.as_str(), "exec" | "shell"))
@@ -540,7 +546,7 @@ where
                         call.name.as_str(),
                         "edit" | "write" | "apply_patch" | "apply_rename_symbol"
                     ) {
-                        changes = Some(change_summary(files));
+                        changes = Some(change_summary(files, &mut diff));
                     }
                 },
             );
@@ -624,6 +630,11 @@ where
                 has_report=data["reply"].is_string(), stale=data["stale"].as_bool(), phase=data["phase"].as_str(), status=data["status"].as_str());
         }
         let content = data.to_string();
+        (self.progress)(Progress::ToolDetail {
+            id: &call.id,
+            result: &content,
+            diff: (!diff.is_empty()).then_some(&diff),
+        })?;
         tracing::info!(
             event = "tool_finished",
             ok,
@@ -651,7 +662,10 @@ where
     }
 }
 
-fn change_summary(files: &mut [agentor_tools::builtin::FileMutation]) -> ToolSummary<'static> {
+fn change_summary(
+    files: &mut [agentor_tools::builtin::FileMutation],
+    preview: &mut String,
+) -> ToolSummary<'static> {
     use agentor_tools::builtin::Versions;
     let deadline = Instant::now() + std::time::Duration::from_millis(100);
     let mut total = Some((0, 0));
@@ -661,6 +675,7 @@ fn change_summary(files: &mut [agentor_tools::builtin::FileMutation]) -> ToolSum
             continue;
         }
         changed += 1;
+        append_diff(preview, file, deadline);
         total = total.and_then(|(added, removed)| {
             let (inserted, deleted) = match &mut file.versions {
                 Versions::Created(text) => (text.lines().count(), 0),
@@ -677,6 +692,67 @@ fn change_summary(files: &mut [agentor_tools::builtin::FileMutation]) -> ToolSum
     ToolSummary::Changes {
         files: changed,
         lines: total,
+    }
+}
+
+fn append_diff(
+    preview: &mut String,
+    file: &mut agentor_tools::builtin::FileMutation,
+    deadline: Instant,
+) {
+    use agentor_tools::builtin::Versions;
+    use std::fmt::Write;
+    const LIMIT: usize = 24 * 1024;
+    if preview.len() >= LIMIT || Instant::now() >= deadline {
+        return;
+    }
+    let _ = writeln!(preview, "File: {}", file.path.display());
+    let mut append = |before: &str, after: &str| {
+        if before.len().max(after.len()) > 1024 * 1024 {
+            preview.push_str("Diff unavailable for large file\n");
+            return;
+        }
+        let changes = similar::TextDiff::configure()
+            .deadline(deadline)
+            .diff_lines(before, after);
+        for change in changes
+            .iter_all_changes()
+            .filter(|c| c.tag() != similar::ChangeTag::Equal)
+        {
+            if preview.len() >= LIMIT || Instant::now() >= deadline {
+                preview.push_str("… diff truncated\n");
+                break;
+            }
+            let marker = if change.tag() == similar::ChangeTag::Insert {
+                '+'
+            } else {
+                '-'
+            };
+            let value = change.value();
+            let end = value.floor_char_boundary(value.len().min(2048));
+            let _ = writeln!(
+                preview,
+                "{marker}{}{}",
+                value[..end].trim_end_matches(['\r', '\n']),
+                if end < value.len() { " …" } else { "" }
+            );
+        }
+    };
+    match &mut file.versions {
+        Versions::Created(text) => append("", text),
+        Versions::Edited { before, after } => append(before, after),
+        Versions::Deleted(file) => match version_text(file) {
+            Some(text) => append(&text, ""),
+            None => preview.push_str("Text diff unavailable\n"),
+        },
+        Versions::Streamed(before, after) => match (version_text(before), version_text(after)) {
+            (Some(before), Some(after)) => append(&before, &after),
+            _ => preview.push_str("Text diff unavailable\n"),
+        },
+        Versions::Moved { destination, .. } => {
+            let _ = writeln!(preview, "Moved to {}", destination.display());
+        }
+        Versions::Unchanged => (),
     }
 }
 

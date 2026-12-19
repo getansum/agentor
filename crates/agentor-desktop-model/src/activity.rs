@@ -18,8 +18,18 @@ pub struct Step {
     pub label: String,
     pub status: Status,
     id: Option<String>,
+    pub tool: Option<Arc<ToolDetail>>,
     // A background process can outlive the tool call and the turn.
     pub(crate) process: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolDetail {
+    pub key: usize,
+    pub id: String,
+    pub arguments: String,
+    pub result: Option<String>,
+    pub diff: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,6 +121,7 @@ impl Cursor {
         after: usize,
         label: impl FnOnce(&str, &str) -> String,
     ) {
+        let mut tool = None;
         let (label, status, id) = match event {
             Progress::TextDelta(text) => {
                 self.text_bytes += text.len();
@@ -126,11 +137,28 @@ impl Cursor {
                 id,
                 name,
                 arguments_json,
-            } => (
-                label(name, arguments_json),
-                Status::Running,
-                Some(id.to_owned()),
-            ),
+            } => {
+                tool = Some(Arc::new(ToolDetail {
+                    key: log.steps.len(),
+                    id: id.to_owned(),
+                    arguments: bounded(arguments_json),
+                    result: None,
+                    diff: None,
+                }));
+                (
+                    label(name, arguments_json),
+                    Status::Running,
+                    Some(id.to_owned()),
+                )
+            }
+            Progress::ToolDetail { id, result, diff } => {
+                if let Some(detail) = log.live_step_mut(id).and_then(|s| s.tool.as_mut()) {
+                    let detail = Arc::make_mut(detail);
+                    detail.result = Some(bounded(result));
+                    detail.diff = diff.map(bounded);
+                }
+                return;
+            }
             Progress::ToolFinished { id, ok, .. } => {
                 if let Some(step) = log.live_step_mut(id) {
                     step.status = if ok { Status::Done } else { Status::Failed };
@@ -162,9 +190,18 @@ impl Cursor {
             label,
             status,
             id,
+            tool,
             process: None,
         });
     }
+}
+
+fn bounded(text: &str) -> String {
+    const LIMIT: usize = 32 * 1024;
+    if text.len() <= LIMIT {
+        return text.to_owned();
+    }
+    format!("{}\n… truncated", &text[..text.floor_char_boundary(LIMIT)])
 }
 
 fn describe(summary: ToolSummary<'_>) -> Option<String> {
