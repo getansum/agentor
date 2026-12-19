@@ -50,14 +50,11 @@ async fn lists_metadata_and_loads_the_chosen_skill_by_its_existing_id() {
     assert_eq!(tools["tools"][0]["name"], "skills_list");
     assert_eq!(tools["tools"][1]["name"], "skill_read");
     let page = invoke(&mut dispatcher, "skills_list", json!({})).await;
-    assert_eq!(
-        page,
-        json!({
-            "skills":["Testing_v2", "legacy"],
-            "metadata":[{"id":"Testing_v2","name":"Rust testing","description":"Run tests: проверка"}],
-            "next_after":null
-        })
-    );
+    assert_eq!(page["skills"], json!(["Testing_v2", "legacy"]));
+    assert_eq!(page["metadata"][0]["name"], "Rust testing");
+    assert_eq!(page["metadata"][0]["description"], "Run tests: проверка");
+    assert_eq!(page["metadata"][0]["provenance"]["source"], "agentor");
+    assert!(page["next_after"].is_null());
     let chosen = invoke(
         &mut dispatcher,
         "skill_read",
@@ -65,7 +62,7 @@ async fn lists_metadata_and_loads_the_chosen_skill_by_its_existing_id() {
     )
     .await;
     assert_eq!(chosen["id"], "Testing_v2");
-    assert!(chosen["text"].as_str().unwrap().ends_with("\nDETAILS"));
+    assert_eq!(chosen["text"], "DETAILS");
     assert!(
         dispatcher
             .invoke(&call("skill_read", json!({"id":"../Testing_v2"})))
@@ -132,13 +129,16 @@ async fn bounds_metadata_and_paginates_without_reading_skill_bodies() {
     )
     .await;
     assert_eq!(
-        second,
-        json!({
-            "skills":["z0-oversize", "z1-duplicate", "z2-long-name", "z3-long-description", "z4-control", "z5-unclosed", "z6-body"],
-            "metadata":[{"id":"z6-body","name":"test","description":"usable"}],
-            "next_after":null
-        })
+        second["skills"],
+        json!([
+            "z2-long-name",
+            "z3-long-description",
+            "z4-control",
+            "z6-body"
+        ])
     );
+    assert_eq!(second["metadata"][3]["description"], "usable");
+    assert!(second["next_after"].is_null());
 }
 
 #[cfg(unix)]

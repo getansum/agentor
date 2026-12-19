@@ -49,6 +49,7 @@ pub struct State {
     pub context: agentor_desktop_model::context::Props,
     pub busy: bool,
     pub error: Option<String>,
+    pub notice: Option<String>,
     pub current: Option<i64>,
     pub entries: Vec<Entry>,
     pub ack: u64,
@@ -332,7 +333,20 @@ impl Project {
                 let request = match action {
                     Action::Answer(answer) => SessionCommand::Answer(answer),
                     Action::Send(text, attachments) => {
-                        if attachments.is_empty() {
+                        if attachments.is_empty()
+                            && !matches!(phase, SessionPhase::WaitingForAnswer(_))
+                            && text.trim() == "/skills"
+                        {
+                            self.state.notice =
+                                Some(agentor_runtime::format_skill_list(&self.current.skills()?));
+                            return Ok(());
+                        }
+                        if attachments.is_empty()
+                            && !matches!(phase, SessionPhase::WaitingForAnswer(_))
+                            && let Some(request) = agentor_runtime::parse_skill_command(&text)
+                        {
+                            request?
+                        } else if attachments.is_empty() {
                             command(&phase, text)
                         } else {
                             if matches!(phase, SessionPhase::WaitingForAnswer(_)) {

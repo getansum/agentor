@@ -33,6 +33,7 @@ pub struct Panel {
     pub layout: Layout,
     pub notification: Option<agentor_desktop_model::notifications::Banner>,
     pub error: Option<String>,
+    pub notice: Option<String>,
     pub show_dialog: bool,
 }
 pub struct Workspace {
@@ -57,6 +58,16 @@ impl Workspace {
             .bg(rgb(CANVAS))
             .child(Sessions::tabs(&self.sessions, cx));
 
+        if let Some(notice) = &self.panel.notice {
+            center = center.child(
+                div()
+                    .id("session-notice")
+                    .max_h(px(120.))
+                    .overflow_y_scroll()
+                    .p_2()
+                    .child(notice.clone()),
+            );
+        }
         if let Some(error) = &self.panel.error {
             center = center.child(
                 div()

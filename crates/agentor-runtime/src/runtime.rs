@@ -144,6 +144,8 @@ pub enum RuntimeError {
     InstallCompaction(#[from] crate::compaction::CompactionInstallError),
     #[error("could not persist session: {0}")]
     Persistence(String),
+    #[error("skill: {0}")]
+    Skill(String),
     #[error("turn cancelled")]
     Cancelled,
     #[error("runtime worker stopped: {0}")]
@@ -237,6 +239,7 @@ impl Runtime {
         mailbox: Option<AgentMailbox>,
         register: impl FnOnce() -> Result<(), E>,
     ) -> Result<SessionHandle, E> {
+        dispatcher.set_skill_home(setup.skill_home);
         let key = (setup.root.as_path().to_path_buf(), id);
         let mut sessions = self.sessions.lock().map_err(|_| RuntimeError::Closed)?;
         if sessions.contains_key(&key) {
@@ -405,6 +408,20 @@ impl SessionLocalCommand {
 }
 
 impl SessionHandle {
+    /// List skills eligible for explicit user invocation.
+    pub fn skills(&self) -> Result<serde_json::Value, RuntimeError> {
+        let state = self
+            .inner
+            .state
+            .try_lock()
+            .map_err(|_| RuntimeError::Busy)?;
+        Ok(state
+            .as_ref()
+            .ok_or(RuntimeError::Closed)?
+            .dispatcher
+            .user_skills())
+    }
+
     /// Editable user input is independent of the lock held by a running turn.
     pub fn pending_input(&self) -> &crate::PendingInput {
         &self.inner.view.input
@@ -1079,7 +1096,7 @@ impl SessionHandle {
 
     pub(crate) fn trust_session(
         &self,
-        project: Option<&[(PathBuf, String)]>,
+        project: &Arc<crate::instructions::WorkspaceInstructions>,
         save: impl FnOnce() -> Result<(), RuntimeError>,
     ) -> Result<(), RuntimeError> {
         self.with_idle(|state| {
@@ -1430,11 +1447,12 @@ impl LiveSession {
             return Err(RuntimeError::ReopenRequired);
         }
         match (command, &self.pending) {
-            (SessionCommand::Send(_) | SessionCommand::SendImages { .. }, Some(checkpoint))
-                if checkpoint.answer.is_none() =>
-            {
-                Err(RuntimeError::WaitingForAnswer)
-            }
+            (
+                SessionCommand::Send(_)
+                | SessionCommand::SendImages { .. }
+                | SessionCommand::UseSkill { .. },
+                Some(checkpoint),
+            ) if checkpoint.answer.is_none() => Err(RuntimeError::WaitingForAnswer),
             (SessionCommand::Answer(answer), Some(checkpoint)) if checkpoint.answer.is_none() => {
                 Ok(checkpoint.question.validate_answer(answer)?)
             }
@@ -1442,7 +1460,12 @@ impl LiveSession {
             (SessionCommand::Answer(_) | SessionCommand::Resume, _) => {
                 Err(RuntimeError::NoRecordedAnswer)
             }
-            (SessionCommand::Send(_) | SessionCommand::SendImages { .. }, _) => Ok(()),
+            (
+                SessionCommand::Send(_)
+                | SessionCommand::SendImages { .. }
+                | SessionCommand::UseSkill { .. },
+                _,
+            ) => Ok(()),
         }
     }
 
@@ -1589,15 +1612,18 @@ impl LiveSession {
         mut progress: impl for<'event> FnMut(Progress<'event>) -> io::Result<()> + Send,
     ) -> Result<CommandResult, RuntimeError> {
         match command {
-            SessionCommand::Send(ref message)
-            | SessionCommand::SendImages {
-                text: ref message, ..
-            } => {
-                let message = message.clone();
-                let images = if let SessionCommand::SendImages { images, .. } = command {
-                    images
-                } else {
-                    vec![]
+            SessionCommand::Send(_)
+            | SessionCommand::SendImages { .. }
+            | SessionCommand::UseSkill { .. } => {
+                let (message, images, activation) = match command {
+                    SessionCommand::Send(message) => (message, vec![], None),
+                    SessionCommand::SendImages { text, images } => (text, images, None),
+                    SessionCommand::UseSkill { id, arguments } => (
+                        format!("/skill {id} {arguments}").trim_end().to_owned(),
+                        vec![],
+                        Some(self.dispatcher.prepare_skill(&id, &arguments)?),
+                    ),
+                    _ => unreachable!(),
                 };
                 if let Some(checkpoint) = &self.pending {
                     crate::execution::recover_question(
@@ -1612,13 +1638,16 @@ impl LiveSession {
                     self.pending = None;
                 }
                 self.session.start_with_images(message.clone(), images)?;
+                self.dispatcher.reset_turn();
+                if let Some(activation) = activation {
+                    self.dispatcher.activate_skill(activation);
+                }
                 let guidance =
                     handoff.map_or_else(Vec::new, |id| view.input.replacement_guidance(id));
                 for item in &guidance {
                     self.session.steer(item.text.clone())?;
                 }
                 self.execution = Execution::default();
-                self.dispatcher.reset_turn();
                 self.restored = false;
                 view.publish(SessionEventKind::Started, |snapshot| {
                     let messages = Arc::make_mut(&mut snapshot.messages);
@@ -1668,6 +1697,9 @@ impl LiveSession {
                     ContinueError::Session(error) => RuntimeError::Session(error),
                     error => RuntimeError::Persistence(error.to_string()),
                 })?;
+                if let Some(activation) = &checkpoint.skill_activation {
+                    self.dispatcher.activate_skill(activation.clone());
+                }
                 self.execution.resume_assignment(&self.session, checkpoint);
                 self.restored = false;
                 view.publish(SessionEventKind::QuestionAnswered, |snapshot| {
@@ -1758,6 +1790,7 @@ impl LiveSession {
                     call_id,
                     question,
                     self.execution.assignment_attached(),
+                    self.dispatcher.skill_activation(),
                 )
                 .map_err(|error| RuntimeError::Persistence(error.to_string()))?;
                 let question = checkpoint.question.clone();

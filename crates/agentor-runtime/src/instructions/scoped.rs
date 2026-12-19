@@ -2,6 +2,7 @@ use std::{
     collections::BTreeSet,
     io,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use agentor_core::Session;
@@ -15,16 +16,11 @@ mod tests;
 pub(crate) fn attach_scoped(
     session: &mut Session,
     workspace: &Workspace,
-    startup: &[(PathBuf, String)],
-    startup_paths_are_workspace_relative: bool,
+    startup: &Arc<super::WorkspaceInstructions>,
+    rebase: bool,
 ) {
     let workspace = workspace.clone();
-    let startup_bytes = startup.iter().map(|(_, text)| text.len() as u64).sum();
-    let startup_dirs: BTreeSet<_> = startup
-        .iter()
-        .filter(|_| startup_paths_are_workspace_relative)
-        .filter_map(|(path, _)| path.parent().map(Path::to_path_buf))
-        .collect();
+    let startup = Arc::clone(startup);
     session.set_scoped_instructions(move |current| {
         // Pair only host-produced tool results with their original calls, including
         // the completed prefix restored from a question checkpoint.
@@ -56,26 +52,17 @@ pub(crate) fn attach_scoped(
                 _ => (),
             }
         }
-        let rules = agentor_config::read_project_instructions(
-            workspace.root(),
-            directories.difference(&startup_dirs),
-            startup_bytes,
-        )
-        .map_err(io::Error::other)?;
+        let rules = startup.scoped(workspace.root(), directories, rebase).map_err(io::Error::other)?;
         if rules.is_empty() {
             return Ok(String::new());
         }
 
         let blocks = rules
             .iter()
-            .map(|(path, text)| super::Block {
-                source: super::PromptSource::Project,
-                name: path.to_string_lossy(),
-                text,
-            })
+            .map(super::instruction_block)
             .collect::<Vec<_>>();
         Ok(format!(
-            "Apply each of these project instructions only within the directory containing its AGENTS.md and that directory's descendants. More specific instructions take precedence within their scope.\n\n{}",
+            "Apply each of these project instructions only within its scope and that directory's descendants. For AGENTS.md, the scope is the containing directory. More specific instructions take precedence within their scope.\n\n{}",
             super::render(&blocks)
         ))
     });

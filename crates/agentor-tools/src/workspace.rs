@@ -208,7 +208,7 @@ pub fn is_private_state(path: &Path) -> bool {
 }
 
 #[cfg(windows)]
-fn ordinary_windows_name(name: &std::ffi::OsStr) -> bool {
+pub(crate) fn ordinary_windows_name(name: &std::ffi::OsStr) -> bool {
     let bytes = name.as_encoded_bytes();
     // Исключаем потоки NTFS и имена, которые Win32 нормализует перед открытием.
     if bytes.ends_with(b".")

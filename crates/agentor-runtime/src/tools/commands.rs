@@ -249,11 +249,15 @@ impl Processes {
                 // Drain an opened PTY immediately, independently of queued pipes.
                 info.kind = TaskKind::Tool;
                 let attempt = begin()?;
-                let terminal = match command.open_terminal().await {
+                let terminal = match command
+                    .open_terminal()
+                    .await
+                    .map_err(|error| io::Error::other(error.to_string()))
+                {
                     Ok(terminal) => Arc::new(terminal),
                     Err(error) => {
-                        finish(attempt, ExternalActionStatus::Failed, None)?;
-                        return Err(error);
+                        finish(attempt, ExternalActionStatus::Failed, None).await?;
+                        return Err(error.into());
                     }
                 };
                 let running = Arc::clone(&terminal);
@@ -279,7 +283,7 @@ impl Processes {
                     let status = outcome.as_ref().map_or(ExternalActionStatus::Failed, |&(termination, code)| {
                         ExternalActionStatus::from_termination(termination, code.map(i64::from), code == Some(0))
                     });
-                    if let Err(error) = finish(attempt, status, monitor.reason()) {
+                    if let Err(error) = finish(attempt, status, monitor.reason()).await {
                         return failed(error);
                     }
                     match outcome {
@@ -412,13 +416,13 @@ fn finished(data: Value) -> TaskOutcome<Value, Value> {
     }
 }
 
-fn finish(
+async fn finish(
     attempt: Option<ExternalActionAttempt>,
     status: ExternalActionStatus,
     reason: Option<&str>,
 ) -> Result<(), crate::journal::ExternalActionError> {
-    if let Some(attempt) = attempt {
-        attempt.finish_command(status, reason)?;
+    if let Some(mut attempt) = attempt {
+        attempt.persist_command(status, reason).await?;
     }
     Ok(())
 }

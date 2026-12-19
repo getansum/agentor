@@ -168,6 +168,7 @@ impl Coordinator {
             layout: layout.clone(),
             notification: None,
             error: None,
+            notice: None,
             show_dialog: false,
         };
         let inspector = cx.new(|cx| crate::inspector::Inspector::new(w, cx));
@@ -424,6 +425,7 @@ impl Coordinator {
             let panel = &mut view.panel;
             panel.layout.clone_from(&self.layout);
             panel.notification = state.inbox.banner().filter(|_| self.layout.notifications);
+            panel.notice.clone_from(&state.notice);
             panel.error = self.notice.clone().or_else(|| state.error.clone());
             panel.show_dialog = state.current.is_some() && !self.layout.tabs.is_empty();
 

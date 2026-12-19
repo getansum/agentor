@@ -153,6 +153,8 @@ impl Runtime {
         let mut state = setup.session;
         let mut dispatcher =
             crate::tools::Dispatcher::new(&workspace, policy).with_editing(setup.editing);
+        dispatcher.set_skill_home(setup.skill_home);
+        dispatcher.set_skill_directory(setup.skill_directory);
         if let Some((endpoint, model)) = services.embeddings {
             let cache = services
                 .embeddings_database

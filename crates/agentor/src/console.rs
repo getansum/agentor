@@ -829,34 +829,52 @@ async fn run_loop(
                 if commands::handle(command_line, &session, memory.as_deref(), &mut output)? {
                     continue;
                 }
-                let resume = recorded && command_line.trim() == "/continue";
-                if !resume && catalog::is_command(command_line) {
-                    if interactive {
-                        input.restore_draft(command_line.to_owned());
+                if let Some(request) = agentor_runtime::parse_skill_command(command_line) {
+                    let request = match request {
+                        Ok(request) if !turns.running(instance) => request,
+                        other => {
+                            let message = other.err().map_or_else(
+                                || "Wait for the current turn before activating a skill.".into(),
+                                |error| error.to_string(),
+                            );
+                            TerminalRenderer::new(&mut output)
+                                .render(TerminalEvent::Error(&message))?;
+                            continue;
+                        }
+                    };
+                    Some(request)
+                } else {
+                    let resume = recorded && command_line.trim() == "/continue";
+                    if !resume && catalog::is_command(command_line) {
+                        if interactive {
+                            input.restore_draft(command_line.to_owned());
+                        }
+                        TerminalRenderer::new(&mut output).render(TerminalEvent::Error(
+                            &format!("Unknown command {command}. Use /help."),
+                        ))?;
+                        continue;
                     }
-                    TerminalRenderer::new(&mut output).render(TerminalEvent::Error(&format!(
-                        "Unknown command {command}. Use /help."
-                    )))?;
-                    continue;
-                }
-                let message = if interactive {
-                    line.strip_suffix('\n').unwrap_or(&line)
-                } else {
-                    line.trim_end_matches(['\r', '\n'])
-                };
-                if interactive && turns.running(instance) {
-                    pending.push(agentor_runtime::InputKind::Steer, message.to_owned())?;
-                    continue;
-                }
-                if resume {
-                    Some(SessionCommand::Resume)
-                } else {
-                    match attachments.remove(&instance) {
-                        Some(images) if !images.is_empty() => Some(SessionCommand::SendImages {
-                            text: message.into(),
-                            images,
-                        }),
-                        _ => Some(SessionCommand::Send(message.to_owned())),
+                    let message = if interactive {
+                        line.strip_suffix('\n').unwrap_or(&line)
+                    } else {
+                        line.trim_end_matches(['\r', '\n'])
+                    };
+                    if interactive && turns.running(instance) {
+                        pending.push(agentor_runtime::InputKind::Steer, message.to_owned())?;
+                        continue;
+                    }
+                    if resume {
+                        Some(SessionCommand::Resume)
+                    } else {
+                        match attachments.remove(&instance) {
+                            Some(images) if !images.is_empty() => {
+                                Some(SessionCommand::SendImages {
+                                    text: message.into(),
+                                    images,
+                                })
+                            }
+                            _ => Some(SessionCommand::Send(message.to_owned())),
+                        }
                     }
                 }
             }

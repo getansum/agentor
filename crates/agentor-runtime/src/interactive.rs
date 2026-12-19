@@ -132,8 +132,9 @@ pub struct InteractiveSessions {
     // Changing focus must not drop the task service or the manual workflow.
     open: HashMap<i64, (ConfiguredSession, CachedSettings)>,
     directory: PathBuf,
+    launch_directory: PathBuf,
     home: Option<PathBuf>,
-    project_instructions: Arc<[(PathBuf, String)]>,
+    project_instructions: Arc<crate::instructions::WorkspaceInstructions>,
     config: Arc<Config>,
     models: crate::model_catalog::Catalog,
     services: SessionServices,
@@ -221,16 +222,19 @@ impl InteractiveSessions {
         if delegation {
             AutomaticDelegation::authorize(options.policy)?;
         }
-        let config = match options.config_path {
-            Some(path) => Config::load(options.directory.join(path))?,
+        let config_path = options.config_path.map(|path| options.directory.join(path));
+        let config = match &config_path {
+            Some(path) => Config::load(path)?,
             None => Config::discover(options.home, options.directory)?,
         };
         let root = project_data::workspace(options.directory, services.journal.is_some())?;
-        let project_instructions = if config.agents_md() {
-            agentor_config::project_instructions(root.as_path(), options.directory)?
-        } else {
-            Vec::new()
-        };
+        let project_instructions = crate::instructions::WorkspaceInstructions::load(
+            &config,
+            root.as_path(),
+            options.directory,
+            options.home,
+            config_path.as_deref(),
+        )?;
         let implicit_memory = services.journal.is_none() && services.memory.is_none();
         let (mut catalog, id) = if let Some(j) = &services.journal {
             let database = options.directory.join(&j.database);
@@ -376,6 +380,7 @@ impl InteractiveSessions {
             runtime: Runtime::default(),
             open: HashMap::new(),
             directory: root.as_path().to_owned(),
+            launch_directory: options.directory.canonicalize()?,
             home: options.home.map(ToOwned::to_owned),
             project_instructions: project_instructions.into(),
             config: Arc::new(config),
@@ -468,6 +473,7 @@ impl InteractiveSessions {
             choices.model.as_deref(),
             &self.project_instructions,
         )?;
+        setup.skill_directory = Some(self.launch_directory.clone());
         if choices.model.is_none() {
             let model = profile
                 .and_then(|name| self.config.agent_profile(name))
@@ -703,12 +709,8 @@ impl InteractiveSessions {
             .open
             .get(&self.current.number)
             .ok_or(crate::RuntimeError::Closed)?;
-        view.session.trust_session(
-            self.config
-                .agents_md()
-                .then_some(&self.project_instructions),
-            || Ok(()),
-        )?;
+        view.session
+            .trust_session(&self.project_instructions, || Ok(()))?;
         Ok(())
     }
 
@@ -727,23 +729,18 @@ impl InteractiveSessions {
             .open
             .get(&self.current.number)
             .ok_or(crate::RuntimeError::Closed)?;
-        view.session.trust_session(
-            self.config
-                .agents_md()
-                .then_some(&self.project_instructions),
-            || {
-                if let Some(parent) = database.parent().filter(|p| !p.as_os_str().is_empty()) {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|e| crate::RuntimeError::Persistence(e.to_string()))?;
-                }
-                if !agentor_storage::WorkspaceTrustStore::grant(database, &root)
-                    .map_err(|e| crate::RuntimeError::Persistence(e.to_string()))?
-                {
-                    return Err(crate::RuntimeError::UntrustedWorkspace);
-                }
-                Ok(())
-            },
-        )?;
+        view.session.trust_session(&self.project_instructions, || {
+            if let Some(parent) = database.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| crate::RuntimeError::Persistence(e.to_string()))?;
+            }
+            if !agentor_storage::WorkspaceTrustStore::grant(database, &root)
+                .map_err(|e| crate::RuntimeError::Persistence(e.to_string()))?
+            {
+                return Err(crate::RuntimeError::UntrustedWorkspace);
+            }
+            Ok(())
+        })?;
         self.policy = self
             .policy
             .with_workspace_trust(crate::WorkspaceTrust::Trusted);
@@ -897,12 +894,8 @@ impl InteractiveSessions {
                     .permission_policy()
                     .is_ok_and(|p| p.workspace_trust() == crate::WorkspaceTrust::Undecided)
             {
-                view.session.trust_session(
-                    self.config
-                        .agents_md()
-                        .then_some(&self.project_instructions),
-                    || Ok(()),
-                )?;
+                view.session
+                    .trust_session(&self.project_instructions, || Ok(()))?;
             }
             let catalog = &mut self.catalog;
             catalog.store.update_session(&catalog.key, &mut e, true)?;

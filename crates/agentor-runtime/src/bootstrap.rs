@@ -1,6 +1,7 @@
 use std::{
     io,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use agentor_config::{AgentProfile, Config, ConfigError, EditFormat, ModelConfig};
@@ -33,6 +34,9 @@ pub struct Setup {
     pub workspace: Workspace,
     pub root: WorkspaceRoot,
     pub editing: tools::Editing,
+    /// Explicit home for the skill catalog, if one was supplied by the host.
+    pub(crate) skill_home: Option<PathBuf>,
+    pub(crate) skill_directory: Option<PathBuf>,
 }
 
 /// A failure while preparing the workspace, provider, or session.
@@ -64,11 +68,11 @@ pub fn bootstrap(options: BootstrapOptions<'_>) -> Result<Setup, SetupError> {
     prepare_catalog(options, catalog, &project)
 }
 
-type StartupConfig = (Config, Vec<(PathBuf, String)>);
+type StartupConfig = (Config, Arc<instructions::WorkspaceInstructions>);
 fn startup(options: &BootstrapOptions<'_>) -> Result<StartupConfig, SetupError> {
     tracing::info!(event = "setup_started", workspace = %options.directory.display(), config = ?options.config_path, profile = options.profile, mode = ?options.policy.mode());
     let config = load_config(options.directory, options.home, options.config_path)?;
-    let project = load_project(&config, options.directory)?;
+    let project = load_project(&config, options)?;
     select_profile(&config, options.profile)?;
     Ok((config, project))
 }
@@ -82,7 +86,7 @@ pub(super) async fn bootstrap_async(options: BootstrapOptions<'_>) -> Result<Set
 fn prepare_catalog(
     options: BootstrapOptions<'_>,
     catalog: crate::model_catalog::Catalog,
-    project: &[(PathBuf, String)],
+    project: &Arc<instructions::WorkspaceInstructions>,
 ) -> Result<Setup, SetupError> {
     let config = catalog.config();
     let mut setup = prepare(
@@ -95,7 +99,7 @@ fn prepare_catalog(
     )?;
     let (model, _) = select_model(&config, select_profile(&config, options.profile)?, None)?;
     catalog.observe(&mut setup.session, &model.provider_name);
-    if config.agents_md()
+    if project.enabled()
         && options.policy.workspace_trust() == agentor_core::WorkspaceTrust::Trusted
     {
         // Standalone startup finds rules from the project marker, which may be
@@ -113,7 +117,7 @@ pub fn inspect_prompt(
     options: BootstrapOptions<'_>,
 ) -> Result<instructions::PromptInspection, SetupError> {
     let config = load_config(options.directory, options.home, options.config_path)?;
-    let project = load_project(&config, options.directory)?;
+    let project = load_project(&config, &options)?;
     let profile = select_profile(&config, options.profile)?;
     let (model, _) = select_model(&config, profile, None)?;
     Ok(instructions::inspect(
@@ -138,12 +142,25 @@ fn load_config(
     )
 }
 
-fn load_project(config: &Config, directory: &Path) -> Result<Vec<(PathBuf, String)>, ConfigError> {
-    if config.agents_md() {
-        agentor_config::project_instructions(agentor_config::project_root(directory)?, directory)
+fn load_project(
+    config: &Config,
+    options: &BootstrapOptions<'_>,
+) -> Result<Arc<instructions::WorkspaceInstructions>, ConfigError> {
+    let directory = options.directory;
+    let root = if config.agents_md() || config.claude_md() {
+        agentor_config::project_root(directory)?
     } else {
-        Ok(Vec::new())
-    }
+        directory
+    };
+    let config_path = options.config_path.map(|path| directory.join(path));
+    instructions::WorkspaceInstructions::load(
+        config,
+        root,
+        directory,
+        options.home,
+        config_path.as_deref(),
+    )
+    .map(Arc::new)
 }
 
 fn select_profile<'a>(
@@ -188,16 +205,16 @@ fn select_model<'a>(
 }
 
 /// Rebuild provider, editing tools and model limits together on model changes.
-pub fn bootstrap_configured(
+pub(crate) fn bootstrap_configured(
     directory: &Path,
     config: &Config,
     profile: Option<&str>,
     policy: PermissionPolicy,
     selected: Option<&str>,
-    project: &[(PathBuf, String)],
+    project: &Arc<instructions::WorkspaceInstructions>,
 ) -> Result<Setup, SetupError> {
     let mut setup = prepare(directory, config, profile, policy, selected, project)?;
-    if config.agents_md() && policy.workspace_trust() == agentor_core::WorkspaceTrust::Trusted {
+    if project.enabled() && policy.workspace_trust() == agentor_core::WorkspaceTrust::Trusted {
         instructions::attach_scoped(&mut setup.session, &setup.workspace, project, true);
     }
     Ok(setup)
@@ -209,7 +226,7 @@ fn prepare(
     profile: Option<&str>,
     policy: PermissionPolicy,
     selected: Option<&str>,
-    project: &[(PathBuf, String)],
+    project: &instructions::WorkspaceInstructions,
 ) -> Result<Setup, SetupError> {
     let profile = select_profile(config, profile)?;
     let (model, format) = select_model(config, profile, selected)?;
@@ -243,6 +260,8 @@ fn prepare(
         workspace,
         root,
         editing,
+        skill_home: project.home().map(Path::to_owned),
+        skill_directory: None,
     })
 }
 
@@ -321,6 +340,93 @@ instructions = "Private profile"
             ]})
         );
         assert!(!root.join(".agentor/local").exists());
+    }
+
+    #[test]
+    fn inspects_claude_sources_with_explicit_home_and_independent_flags() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("home");
+        let root = directory.path().join("project");
+        let nested = root.join("module");
+        for (parent, path, text) in [
+            (&home, ".claude/CLAUDE.md", "Home rules @~/home-rules.md"),
+            (&home, "home-rules.md", "Home import"),
+            (&root, "AGENTS.md", "Agentor rules"),
+            (&root, "CLAUDE.md", "Project rules @AGENTS.md"),
+            (&root, ".claude/CLAUDE.md", "Alternate project rules"),
+            (&root, "CLAUDE.local.md", "Local rules"),
+            (&nested, "CLAUDE.md", "Module rules"),
+        ] {
+            let path = parent.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        fs::create_dir(root.join(".agentor")).unwrap();
+        let config = root.join("config.toml");
+        let contents = r#"
+[providers.fixture]
+type = "openai-compatible"
+base_url = "http://localhost/v1"
+api_key = "fixture"
+[providers.fixture.models.model]
+id = "test"
+"#;
+        let inspect = |home: Option<&Path>| {
+            inspect_prompt(BootstrapOptions {
+                directory: &nested,
+                home,
+                config_path: Some(&config),
+                profile: None,
+                policy: tools::read_only_policy(),
+            })
+            .unwrap()
+        };
+        fs::write(&config, contents).unwrap();
+        let inspection = inspect(Some(&home));
+        let text = inspection.system_text();
+        for (left, right) in [
+            ("Home rules", "Home import"),
+            ("Home import", "Agentor rules"),
+            ("Agentor rules", "Project rules"),
+            ("Project rules", "Alternate project rules"),
+            ("Alternate project rules", "Local rules"),
+            ("Local rules", "Module rules"),
+        ] {
+            assert!(text.find(left).unwrap() < text.find(right).unwrap());
+        }
+        assert_eq!(text.matches("Agentor rules").count(), 1);
+        let metadata = serde_json::to_string(&inspection)
+            .unwrap()
+            .replace("\\\\", "/");
+        assert!(metadata.contains("\"source\":\"user\",\"name\":\"~/.claude/CLAUDE.md\""));
+        assert!(!metadata.contains("Home rules"));
+        assert!(!inspect(None).system_text().contains("Home rules"));
+        assert!(
+            !inspect(Some(Path::new("home")))
+                .system_text()
+                .contains("Home rules")
+        );
+
+        fs::write(
+            &config,
+            format!("{contents}\n[prompts]\nclaude_md = false\n"),
+        )
+        .unwrap();
+        let inspection = inspect(Some(&home));
+        assert!(inspection.system_text().contains("Agentor rules"));
+        assert!(!inspection.system_text().contains("Home rules"));
+        assert!(!inspection.system_text().contains("Project rules"));
+
+        fs::write(
+            &config,
+            format!("{contents}\n[prompts]\nagents_md = false\n"),
+        )
+        .unwrap();
+        fs::write(root.join("CLAUDE.md"), "Project rules").unwrap();
+        let inspection = inspect(Some(&home));
+        assert!(inspection.system_text().contains("Home rules"));
+        assert!(inspection.system_text().contains("Project rules"));
+        assert!(!inspection.system_text().contains("Agentor rules"));
     }
 
     #[test]

@@ -1,22 +1,12 @@
-use std::{
-    collections::BTreeMap,
-    error::Error,
-    fs::File,
-    io::{self, BufRead, BufReader, Read},
-    path::Path,
-};
+use std::{collections::BTreeMap, error::Error, io};
 
-use crate::{DirectoryEntryKind, OutputLimits, ReadOptions, Workspace};
+use crate::Workspace;
 use agentor_model::ToolDefinition;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::Tool;
 
-const SKILLS: &str = ".agentor/skills";
-const MAX_SKILL_HEADER_BYTES: u64 = 4 * 1024;
-const MAX_SKILL_NAME_BYTES: usize = 80;
-const MAX_SKILL_DESCRIPTION_BYTES: usize = 512;
 const MAX_ARTIFACT_BYTES: usize = 32 * 1024;
 
 const PAGE_SIZE: usize = 16;
@@ -33,14 +23,16 @@ pub(super) fn definitions() -> [Value; 7] {
         json!({"name":Tool::ToolList.name(),"description":"List tools available in this session without loading schemas. Pass next_after as after to continue; use tool_search with names to load schemas.","parameters":{
             "type":"object","additionalProperties":false,"properties":{"after":{"type":"string"}}
         }}),
-        json!({"name":Tool::SkillsList.name(),"description":"Discover project skills by ID and available names and descriptions. Pass next_after as after to continue. Use skill_read with a listed ID to load its instructions.","parameters":{
+        json!({"name":Tool::SkillsList.name(),"description":"List model-invocable Agent Skills and Claude commands, with their IDs and descriptions. Pass next_after as after to continue. Use skill_read with a listed ID to load its instructions.","parameters":{
             "type":"object","additionalProperties":false,"properties":{"after":{"type":"string"}}
         }}),
-        super::path_definition(
-            Tool::SkillRead.name(),
-            "Read the SKILL.md of a project skill by directory ID from skills_list, without executing it.",
-            &["id"],
-        ),
+        json!({"name":Tool::SkillRead.name(),"description":"Load instructions by a listed skill ID, or read a text resource relative to its skill directory. Does not execute commands or grant permissions.","parameters":{
+            "type":"object","additionalProperties":false,"required":["id"],"properties":{
+                "id":{"type":"string"},
+                "path":{"type":"string","description":"Optional path relative to the skill directory"},
+                "arguments":{"type":"string","description":"Optional arguments for the skill instructions, not for resources"}
+            }
+        }}),
         super::path_definition(
             Tool::ArtifactWrite.name(),
             "Save a named text artifact for this session, without replacing an existing artifact.",
@@ -74,12 +66,6 @@ struct Find {
 #[serde(deny_unknown_fields)]
 struct Id {
     id: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SkillsList {
-    after: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -193,146 +179,12 @@ pub(super) fn skills(
     name: &str,
     args: Value,
 ) -> Result<Value, Box<dyn Error>> {
-    if name == "skill_read" {
-        let args: Id = super::decode(args)?;
-        validate_id(&args.id)?;
-        let path = Path::new(SKILLS).join(&args.id).join("SKILL.md");
-        let result = workspace.read(
-            path,
-            ReadOptions {
-                limits: OutputLimits {
-                    max_items: 2000,
-                    max_bytes: 48 * 1024,
-                },
-                ..ReadOptions::default()
-            },
-        )?;
-        if result.next_line.is_some() || result.lines.iter().any(|line| line.truncated) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "skill instructions exceed the tool output budget",
-            )
-            .into());
-        }
-        let text = result
-            .lines
-            .into_iter()
-            .map(|line| line.text)
-            .collect::<Vec<_>>()
-            .join("\n");
-        return Ok(json!({"id":args.id,"text":text}));
-    }
-    let args: SkillsList = super::decode(args)?;
-    let page = match workspace.read_directory(Path::new(SKILLS), args.after.as_deref()) {
-        Ok(Some(page)) => page,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Ok(json!({"skills":[],"metadata":[],"next_after":null}));
-        }
-        Ok(None) => {
-            return Err(io::Error::new(
-                io::ErrorKind::NotADirectory,
-                "skill root is not a directory",
-            )
-            .into());
-        }
-        Err(error) => return Err(error.into()),
-    };
-    let mut candidates = page.entries.into_iter().filter_map(|(id, kind)| {
-        if kind != DirectoryEntryKind::Directory || validate_id(&id).is_err() {
-            return None;
-        }
-        let path = Path::new(SKILLS).join(&id).join("SKILL.md");
-        workspace.resolve_file(&path).ok().map(|path| (id, path))
-    });
-    let mut ids = Vec::new();
-    let mut metadata = Vec::new();
-    for (id, path) in candidates.by_ref().take(PAGE_SIZE) {
-        if let Some(summary) = skill_metadata(&id, &path) {
-            metadata.push(summary);
-        }
-        ids.push(id);
-    }
-    let next_after = if candidates.next().is_some() {
-        ids.last().cloned()
+    let catalog = crate::skills::Catalog::discover(workspace.root(), workspace.root(), None);
+    if name == Tool::SkillRead.name() {
+        catalog.read(args)
     } else {
-        page.next_after
-    };
-    Ok(json!({"skills":ids,"metadata":metadata,"next_after":next_after}))
-}
-
-#[derive(Serialize)]
-struct SkillMetadata {
-    id: String,
-    name: String,
-    description: String,
-}
-
-/// Inspect only the opening front matter of an already resolved regular file.
-/// Missing or unusable metadata does not make a skill unavailable by ID.
-fn skill_metadata(id: &str, path: &Path) -> Option<SkillMetadata> {
-    let file = File::open(path).ok()?.take(MAX_SKILL_HEADER_BYTES + 1);
-    let mut reader = BufReader::new(file);
-    let mut line = String::new();
-    let mut bytes = reader.read_line(&mut line).ok()? as u64;
-    let opening = line.lines().next()?;
-    if opening.strip_prefix('\u{feff}').unwrap_or(opening) != "---" {
-        return None;
+        catalog.list(args)
     }
-
-    let (mut name, mut description) = (None, None);
-    loop {
-        line.clear();
-        let read = reader.read_line(&mut line).ok()? as u64;
-        bytes += read;
-        if read == 0 || bytes > MAX_SKILL_HEADER_BYTES || line.contains('\0') {
-            return None;
-        }
-        let line = line.lines().next()?;
-        if line == "---" {
-            return Some(SkillMetadata {
-                id: id.to_owned(),
-                name: name?,
-                description: description?,
-            });
-        }
-        if line.trim().is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let (key, value) = line.split_once(':')?;
-        let (field, limit) = match key {
-            "name" => (&mut name, MAX_SKILL_NAME_BYTES),
-            "description" => (&mut description, MAX_SKILL_DESCRIPTION_BYTES),
-            _ if !key.is_empty()
-                && key
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')) =>
-            {
-                continue;
-            }
-            _ => return None,
-        };
-        if field.is_some() {
-            return None;
-        }
-        *field = Some(skill_metadata_value(value, limit)?);
-    }
-}
-
-fn skill_metadata_value(value: &str, limit: usize) -> Option<String> {
-    let value = value.trim_matches(' ');
-    let value = match value.chars().next()? {
-        '"' => serde_json::from_str::<String>(value).ok()?,
-        '\'' | '|' | '>' | '[' | '{' | '&' | '*' | '!' | '#' => return None,
-        _ => value.to_owned(),
-    };
-    if value
-        .chars()
-        .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
-    {
-        return None;
-    }
-    let value = value.trim();
-    (!value.is_empty() && value.len() <= limit).then(|| value.to_owned())
 }
 
 #[derive(Default)]

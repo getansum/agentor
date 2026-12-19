@@ -9,8 +9,14 @@ pub(super) fn eligibility(
     let goal = goal.ok_or("no active goal")?;
     let mut eligible = vec![];
     let mut stale = vec![];
+    let mut unknown = vec![];
     for action in page {
-        if goal.checks_after.is_some_and(|floor| action.id <= floor) {
+        if action.status == ExternalActionStatus::OutcomeUnknown {
+            unknown.push(action.id);
+        }
+        if action.goal != Some((goal.id, goal.revision))
+            || goal.checks_after.is_some_and(|floor| action.id <= floor)
+        {
             stale.push(action.id);
         } else if matches!(
             action.status,
@@ -24,6 +30,7 @@ pub(super) fn eligibility(
     }
     data["eligible_check_ids"] = json!(eligible);
     data["stale_check_ids"] = json!(stale);
+    data["unknown_check_ids"] = json!(unknown);
     Ok(())
 }
 

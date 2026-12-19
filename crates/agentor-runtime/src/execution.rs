@@ -216,6 +216,7 @@ where
         for item in guidance {
             (self.progress)(Progress::Steering(&item.text))?;
         }
+        self.dispatcher.refresh_skills(session);
         Ok(())
     }
 
@@ -1497,6 +1498,7 @@ pub fn checkpoint_question(
     call_id: String,
     mut question: agentor_protocol::Question,
     assignment_attached: bool,
+    skill_activation: Option<(String, String)>,
 ) -> Result<(QuestionCheckpoint, bool), QuestionCheckpointError> {
     let id = QuestionId(
         checkpoints
@@ -1510,6 +1512,7 @@ pub fn checkpoint_question(
         question,
         answer: None,
         assignment_attached: Some(assignment_attached),
+        skill_activation,
     };
     let saved = checkpoints.save(session, Some(&checkpoint))?;
     tracing::info!(
@@ -1545,6 +1548,7 @@ pub fn record_answer(
         question: checkpoint.question.clone(),
         answer: Some(SavedAnswer::from(response.answer)),
         assignment_attached: checkpoint.assignment_attached,
+        skill_activation: checkpoint.skill_activation.clone(),
     };
     let saved = checkpoints.save(session, Some(&answered))?;
     tracing::info!(
@@ -1739,6 +1743,7 @@ pub async fn run_once(
                 error => OneShotError::Continue(error),
             })?;
         }
+        let continuing = new_prompt.is_none();
         if let Some((prompt, images)) = new_prompt {
             check_cancellation(cancellation)?;
             if checkpoint.is_some() {
@@ -1749,6 +1754,11 @@ pub async fn run_once(
                 .save(&session, None)
                 .map_err(OneShotError::Save)?;
             check_cancellation(cancellation)?;
+        }
+        if continuing
+            && let Some(activation) = checkpoint.as_ref().and_then(|c| c.skill_activation.clone())
+        {
+            dispatcher.activate_skill(activation);
         }
         let mut execution = Execution::default();
         if let Some(checkpoint) = &checkpoint {
@@ -1795,6 +1805,7 @@ pub async fn run_once(
                     call_id,
                     question,
                     execution.assignment_attached(),
+                    dispatcher.skill_activation(),
                 )
                 .map_err(OneShotError::Checkpoint)?;
                 Ok(CommandResult::WaitingForAnswer(checkpoint.question))

@@ -118,6 +118,7 @@ impl Gate {
                     | "evidence"
                     | "coverage"
                     | "check_ids"
+                    | "check_replacements"
                     | "sources"
                     | "timeout_ms"
                     | "for_edit"
@@ -322,19 +323,37 @@ pub(crate) fn eligible(
     {
         return Err("original acceptance criteria are not covered".into());
     }
+    tool::validate_verification(journal, report_workspace, goal, verification)?;
     if let Some(journal) = journal {
         let actions = journal
             .unresolved_for_goal(goal.id)
             .map_err(|_| "cannot inspect operation journal")?;
-        if let Some(action) = actions.first() {
+        if let Some(action) = actions.iter().find(|action| {
+            action.status != crate::journal::ExternalActionStatus::OutcomeUnknown
+                || !verification
+                    .check_replacements
+                    .iter()
+                    .any(|replacement| replacement.unknown_id == action.id)
+        }) {
+            let retry_hint = if action.status
+                == crate::journal::ExternalActionStatus::OutcomeUnknown
+                && matches!(
+                    action.kind,
+                    crate::journal::ExternalActionKind::Exec
+                        | crate::journal::ExternalActionKind::Shell
+                ) {
+                " If this was a repeatable check, establish that it stopped and is safe to rerun. Then verify with the new passing check ID and a check_replacements entry for the old ID."
+            } else {
+                ""
+            };
             return Err(format!(
-                "dependent operation {}: {}",
+                "dependent operation {}: {}{retry_hint}",
                 action.id,
                 action.reconciliation_hint()
             ));
         }
     }
-    tool::validate_verification(journal, report_workspace, goal, verification)
+    Ok(())
 }
 
 #[cfg(test)]

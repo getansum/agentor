@@ -56,6 +56,7 @@ pub mod saved_sessions;
 pub mod snapshot_preview;
 mod supervisor;
 pub use supervisor::{OperationSnapshot, OperationState};
+mod skill_commands;
 pub mod task_control;
 pub mod tasks;
 pub mod team;
@@ -82,4 +83,5 @@ pub use runtime::{
     SessionInstanceId, SessionLocalCommand, SessionOptions, SessionQuery, SessionSubscription,
     SessionUpdate, WorkspaceTrust,
 };
+pub use skill_commands::{format_skill_list, parse_skill_command};
 pub use tools::{ParseAnswerError, parse_answer, read_only_policy};

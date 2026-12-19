@@ -16,6 +16,7 @@ pub struct CommandId(pub u64);
 pub enum SessionCommand {
     Send(String),
     SendImages { text: String, images: Vec<ImageRef> },
+    UseSkill { id: String, arguments: String },
     Answer(AnswerQuestion),
     Resume,
 }

@@ -70,3 +70,11 @@ pub enum StorageError {
     #[error("session database error: {0}")]
     Sqlite(#[from] rusqlite::Error),
 }
+
+impl StorageError {
+    /// Only retry an unchanged, conditional write after transient contention or disk exhaustion.
+    pub fn retryable_write(&self) -> bool {
+        matches!(self, Self::Sqlite(rusqlite::Error::SqliteFailure(error, _)) if matches!(error.code,
+            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked | rusqlite::ErrorCode::DiskFull))
+    }
+}

@@ -28,7 +28,7 @@ pub(crate) fn definition(source_reports: bool) -> ToolDefinition {
     let evidence = if source_reports {
         "Passing reports require sources instead of check_ids."
     } else {
-        "Command evidence is optional. Use checks to inspect journal results."
+        "Use checks to inspect journal results. If a repeatable check has an unknown outcome, first confirm it is no longer running and safe to repeat, rerun it, then include the new passing ID in check_ids and link the old ID with check_replacements. Never use this for unconfirmed side effects."
     };
     let mut tool = ToolDefinition {
         name: NAME.into(),
@@ -50,6 +50,7 @@ pub(crate) fn definition(source_reports: bool) -> ToolDefinition {
                     "revision": {"type": "integer", "minimum": 1},
                     "outcome": {"type": "string", "minLength":1, "maxLength":OUTCOME_CHARS, "description": "Requested result in user's language."},
                     "check_ids": {"type":"array","maxItems":16,"uniqueItems":true,"items":{"type":"integer","minimum":1},"description":"Journal IDs: progress, verify or exact checks lookup."},
+                    "check_replacements": {"type":"array","maxItems":16,"items":{"type":"object","additionalProperties":false,"required":["unknown_id","passed_id","evidence"],"properties":{"unknown_id":{"type":"integer","minimum":1},"passed_id":{"type":"integer","minimum":1},"evidence":{"type":"string","maxLength":512,"description":"Explain how you know the old attempt stopped and this rerun safely verifies the same result."}}}},
                     "before_check_id": {"type":"integer","minimum":1},
                     "sources": {"type":"array", "description":"Exact nonblank full lines including indentation; relative path and quote up to 512 bytes each.", "minItems":1, "maxItems":8, "uniqueItems":true, "items":{
                         "type":"object", "additionalProperties":false, "required":["path","line","quote"],
@@ -121,6 +122,8 @@ enum Request {
         evidence: String,
         #[serde(default)]
         coverage: Vec<String>,
+        #[serde(default)]
+        check_replacements: Vec<agentor_core::CheckReplacement>,
         #[serde(default)]
         check_ids: Vec<i64>,
         #[serde(default)]
@@ -199,7 +202,7 @@ pub(crate) fn invoke(
                 "Use next_before_check_id from checks.",
             );
         }
-        let result = checks(journal, before.as_ref()).and_then(|actions| {
+        let result = check_history(journal, before.as_ref()).and_then(|actions| {
             let (page, next) = check_page(&actions, *before_check_id, check_ids);
             let mut data = json!({"goal":before, "checks":page, "next_before_check_id":next});
             diagnostics::eligibility(&mut data, before.as_ref(), &page)?;
@@ -334,6 +337,7 @@ fn apply(
                         evidence: evidence.clone(),
                         coverage: vec![],
                         check_ids: check_ids.clone(),
+                        check_replacements: vec![],
                         sources: sources.clone(),
                     },
                 )?;
@@ -358,6 +362,7 @@ fn apply(
             passed,
             evidence,
             coverage,
+            check_replacements,
             check_ids,
             sources,
         } => {
@@ -394,6 +399,7 @@ fn apply(
                 evidence: evidence.into(),
                 coverage,
                 check_ids,
+                check_replacements,
                 sources,
             };
             validate_verification(journal, report_workspace, snapshot, &verification)?;
@@ -441,17 +447,30 @@ fn checks(
     journal: Option<&ExternalActions>,
     goal: Option<&GoalSnapshot>,
 ) -> Result<Vec<ExternalAction>, String> {
+    let mut actions = check_history(journal, goal)?;
+    actions.retain(|action| action.goal == goal.map(|goal| (goal.id, goal.revision)));
+    Ok(actions)
+}
+
+fn check_history(
+    journal: Option<&ExternalActions>,
+    goal: Option<&GoalSnapshot>,
+) -> Result<Vec<ExternalAction>, String> {
     let goal = goal
         .filter(|goal| goal.status == GoalStatus::Active)
         .ok_or("no active goal")?;
     let journal = journal.ok_or("this session has no operation journal")?;
     let mut actions = journal.actions().map_err(|error| error.to_string())?;
     actions.retain(|action| {
-        action.goal == Some((goal.id, goal.revision))
-            && matches!(
-                action.kind,
-                ExternalActionKind::Exec | ExternalActionKind::Shell
-            )
+        action.goal.is_some_and(|(id, revision)| {
+            id == goal.id
+                && (revision == goal.revision
+                    || (revision.0 < goal.revision.0
+                        && action.status == ExternalActionStatus::OutcomeUnknown))
+        }) && matches!(
+            action.kind,
+            ExternalActionKind::Exec | ExternalActionKind::Shell
+        )
     });
     Ok(actions)
 }
@@ -462,6 +481,7 @@ pub(super) fn validate_verification(
     goal: &GoalSnapshot,
     verification: &GoalVerification,
 ) -> Result<(), String> {
+    validate_replacements(journal, goal, verification)?;
     let sources = &verification.sources;
     if sources.is_empty() {
         if report_workspace.is_some() && verification.passed {
@@ -517,6 +537,71 @@ pub(super) fn validate_verification(
             return Err(format!(
                 "source does not match {}:{}; read the current file",
                 source.path, source.line
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Replacements affect this verification only; they never attest to the old exit.
+fn validate_replacements(
+    journal: Option<&ExternalActions>,
+    goal: &GoalSnapshot,
+    verification: &GoalVerification,
+) -> Result<(), String> {
+    let replacements = &verification.check_replacements;
+    if replacements.is_empty() {
+        return Ok(());
+    }
+    if !verification.passed || !verification.sources.is_empty() {
+        return Err("check replacements require passing command verification".into());
+    }
+    distinct_ids(&verification.check_ids)?;
+    distinct_ids(
+        &replacements
+            .iter()
+            .map(|r| r.unknown_id)
+            .collect::<Vec<_>>(),
+    )?;
+    let journal = journal.ok_or("this session has no operation journal")?;
+    let actions = journal.actions().map_err(|error| error.to_string())?;
+    for replacement in replacements {
+        let old_id = replacement.unknown_id;
+        let new_id = replacement.passed_id;
+        let evidence = replacement.evidence.trim();
+        if evidence.is_empty() || evidence.chars().count() > COVERAGE_CHARS {
+            return Err(format!(
+                "check #{old_id}: explain why the stopped check was safe to repeat and how the rerun verifies the same result"
+            ));
+        }
+        let old = actions
+            .iter()
+            .find(|action| {
+                action.id == old_id
+                    && action.goal.is_some_and(|(id, revision)| {
+                        id == goal.id && revision.0 <= goal.revision.0
+                    })
+                    && action.status == ExternalActionStatus::OutcomeUnknown
+                    && matches!(
+                        action.kind,
+                        ExternalActionKind::Exec | ExternalActionKind::Shell
+                    )
+            })
+            .ok_or_else(|| {
+                format!("check #{old_id} is not an unknown command attempt of this goal")
+            })?;
+        if new_id <= old_id || !verification.check_ids.contains(&new_id) {
+            return Err(format!(
+                "check #{old_id}: cite a later passing check in check_ids"
+            ));
+        }
+        // Full exit and freshness checks are applied by validate_checks below.
+        if !actions
+            .iter()
+            .any(|new| new.id == new_id && new.executor == old.executor)
+        {
+            return Err(format!(
+                "check #{new_id} must have the same executor as #{old_id}"
             ));
         }
     }

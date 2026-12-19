@@ -668,8 +668,24 @@ impl ExternalActionAttempt {
         self.record(status, reply, opened_question_id, None)
     }
 
-    pub(crate) fn finish_command(
-        self,
+    pub(crate) async fn persist_command(
+        &mut self,
+        status: ExternalActionStatus,
+        reason: Option<&str>,
+    ) -> Result<(), ExternalActionError> {
+        for delay in [50, 200, 750] {
+            match self.finish_command(status, reason) {
+                Err(ExternalActionError::OutcomeStorage(error)) if error.retryable_write() => {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                }
+                result => return result,
+            }
+        }
+        self.finish_command(status, reason)
+    }
+
+    fn finish_command(
+        &self,
         status: ExternalActionStatus,
         reason: Option<&str>,
     ) -> Result<(), ExternalActionError> {
@@ -678,7 +694,7 @@ impl ExternalActionAttempt {
     }
 
     fn record(
-        self,
+        &self,
         status: ExternalActionStatus,
         reply: Option<String>,
         opened_question_id: Option<agentor_protocol::QuestionId>,

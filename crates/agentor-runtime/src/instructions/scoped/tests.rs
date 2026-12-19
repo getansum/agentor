@@ -1,4 +1,7 @@
-use std::{fs, sync::Mutex};
+use std::{
+    fs,
+    sync::{Arc, Mutex},
+};
 
 use agentor_core::{
     DeletionPolicy, PermissionMode, PermissionPolicy, SessionError, WorkspaceTrust,
@@ -63,6 +66,16 @@ async fn scoped_instructions_follow_successful_reads_and_searches_and_stay_out_o
     for (path, text) in [
         ("AGENTS.md", "root fixture"),
         ("module/AGENTS.md", "module fixture"),
+        (
+            "module/.claude/CLAUDE.md",
+            "module Claude fixture @../shared.md",
+        ),
+        ("module/shared.md", "shared Claude fixture"),
+        (
+            "module/sub/CLAUDE.local.md",
+            "submodule Claude local fixture",
+        ),
+        ("unread/CLAUDE.md", "unread Claude fixture"),
         ("module/sub/AGENTS.md", "submodule fixture"),
         ("module/sub/lib.rs", "module source"),
         ("other/AGENTS.md", "other fixture"),
@@ -94,7 +107,6 @@ async fn scoped_instructions_follow_successful_reads_and_searches_and_stay_out_o
         fs::write(path, text).unwrap();
     }
     let config_path = root.join("config.toml");
-    let project = agentor_config::project_instructions(root, root).unwrap();
     let cancellation = CancellationToken::new();
     for (trust, enabled, over_budget) in [
         (WorkspaceTrust::Trusted, true, false),
@@ -118,21 +130,24 @@ id = "test"
 context_window = 32000
 [prompts]
 agents_md = {enabled}
+claude_md = {enabled}
 "#
             ),
         )
         .unwrap();
         let config = agentor_config::Config::load(&config_path).unwrap();
         let policy = PermissionPolicy::new(PermissionMode::ReadOnly, DeletionPolicy::Deny, trust);
-        let setup = bootstrap_configured(
-            root,
-            &config,
-            None,
-            policy,
-            None,
-            if enabled { &project } else { &[] },
-        )
-        .unwrap();
+        let project = Arc::new(
+            crate::instructions::WorkspaceInstructions::load(
+                &config,
+                root,
+                root,
+                None,
+                Some(&config_path),
+            )
+            .unwrap(),
+        );
+        let setup = bootstrap_configured(root, &config, None, policy, None, &project).unwrap();
         let mut session = setup.session;
         let mut dispatcher = Dispatcher::new(&setup.workspace, policy);
         let model = Model::default();
@@ -161,6 +176,7 @@ agents_md = {enabled}
         ));
         let history = session.history().unwrap();
         let serialized = serde_json::to_string(history).unwrap();
+        assert!(!serialized.contains("shared Claude fixture"));
         assert!(!serialized.contains("module fixture"));
         assert!(serialized.contains("module source"));
         assert!(!serialized.contains("glob child fixture"));
@@ -210,6 +226,7 @@ agents_md = {enabled}
         let initial = requests[0].instructions.as_deref().unwrap();
         let after_tools = requests[1].instructions.as_deref().unwrap();
         assert_eq!(requests[2].instructions.as_deref(), Some(initial));
+        assert!(!initial.contains("module Claude fixture"));
         assert!(!initial.contains("module fixture"));
         assert_eq!(initial.contains("root fixture"), enabled);
         if enabled && trust == WorkspaceTrust::Trusted {
@@ -218,6 +235,9 @@ agents_md = {enabled}
                 "\nmodule fixture\n",
                 "submodule fixture",
                 "other fixture",
+                "module Claude fixture",
+                "shared Claude fixture",
+                "submodule Claude local fixture",
                 "glob parent fixture",
                 "glob child fixture",
                 "grep fixture",
@@ -227,12 +247,18 @@ agents_md = {enabled}
             ] {
                 assert_eq!(after_tools.matches(text).count(), 1, "{text}");
             }
+            let scope = std::path::Path::new("module").join(".claude/CLAUDE.md");
+            assert!(after_tools.contains(&format!(
+                "{} (apply only within module and its descendants)",
+                scope.display()
+            )));
             assert!(after_tools.find("\nmodule fixture") < after_tools.find("\nsubmodule fixture"));
             assert!(
                 after_tools.find("glob parent fixture") < after_tools.find("glob child fixture")
             );
             for text in [
                 "unread fixture",
+                "unread Claude fixture",
                 "off-page fixture",
                 "private fixture",
                 "failed search fixture",

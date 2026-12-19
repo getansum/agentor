@@ -58,6 +58,7 @@ pub(crate) struct Prompts {
     pub files: Vec<String>,
     pub models: BTreeMap<String, String>,
     pub agents_md: bool,
+    pub claude_md: bool,
 }
 
 impl fmt::Debug for Prompts {

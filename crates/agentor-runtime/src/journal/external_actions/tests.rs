@@ -375,6 +375,63 @@ async fn failure_to_record_intent_prevents_launch() -> Result<(), Box<dyn Error>
 }
 
 #[tokio::test]
+async fn command_exit_survives_a_diagnostic_storage_failure() -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let path = root.join("sessions.db");
+    let journal = Journal::open(path.clone(), "owner", WorkspaceRoot::new(root)?)?;
+    let mut scope = journal.operation_scope();
+    scope.set_goal(GoalId(1), GoalRevision(1));
+    let workspace = Workspace::new(root)?;
+    let mut dispatcher = Dispatcher::new(&workspace, policy());
+    dispatcher.attach_permissions(PermissionRequests::default());
+    dispatcher.set_external_actions(Some(scope.clone()));
+
+    // Force a diagnostic write failure unless the command's outcome is already
+    // durable; then force a full-disk failure even for correctly ordered writes.
+    let connection = rusqlite::Connection::open(&path)?;
+    connection.execute_batch(
+        "CREATE TABLE action_diagnostics (
+            attempt INTEGER NOT NULL, stream TEXT NOT NULL, expires INTEGER NOT NULL,
+            complete INTEGER NOT NULL, bytes INTEGER NOT NULL, PRIMARY KEY (attempt, stream)
+        ) STRICT;
+        CREATE TRIGGER reject_diagnostic BEFORE INSERT ON action_diagnostics
+        BEGIN
+            SELECT CASE WHEN (SELECT outcome IS NULL FROM external_actions WHERE id = NEW.attempt)
+                THEN RAISE(ABORT, 'outcome missing before diagnostics')
+                ELSE RAISE(ABORT, 'simulated disk exhaustion') END;
+        END;",
+    )?;
+    let ToolOutput::Data(outcome) = dispatcher
+        .invoke(&ToolCall {
+            id: "check".into(),
+            name: "shell".into(),
+            arguments: serde_json::from_value(json!({"script": "echo run >>effect.txt; exit 7"}))?,
+        })
+        .await?
+    else {
+        panic!("expected an observed process result")
+    };
+    assert_eq!(outcome["exit_code"], 7);
+    assert!(
+        outcome["diagnostics"]["stdout"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("simulated disk exhaustion")
+    );
+    assert_eq!(
+        scope.actions()?[0].status,
+        ExternalActionStatus::Exited {
+            exit_code: Some(7),
+            success: false
+        }
+    );
+    assert!(scope.unresolved_for_goal(GoalId(1))?.is_empty());
+    assert_eq!(fs::read_to_string(root.join("effect.txt"))?.trim(), "run");
+    Ok(())
+}
+
+#[tokio::test]
 async fn retained_diagnostics_reopen_without_relaunch() -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();

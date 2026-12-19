@@ -108,6 +108,7 @@ struct AgentInput {
 struct PromptsInput {
     system: Option<String>,
     agents_md: Option<bool>,
+    claude_md: Option<bool>,
     #[serde(default)]
     files: Vec<String>,
     #[serde(default)]
@@ -411,6 +412,7 @@ impl ConfigInput {
                 files,
                 models: model_prompts,
                 agents_md: self.prompts.agents_md.unwrap_or(true),
+                claude_md: self.prompts.claude_md.unwrap_or(true),
             },
             self.defaults.edit_conflict_strategy,
             providers

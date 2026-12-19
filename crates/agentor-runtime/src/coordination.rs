@@ -671,6 +671,12 @@ impl Coordination {
                 _ => return Err(CoordinationError::NotWaiting(id.clone())),
             },
             SessionCommand::Send(_) | SessionCommand::SendImages { .. } => None,
+            SessionCommand::UseSkill { .. } => {
+                return Err(RuntimeError::Skill(
+                    "manual skill commands belong to the foreground conversation".into(),
+                )
+                .into());
+            }
         };
         let attempt = self
             .1
@@ -876,7 +882,7 @@ fn worker_journal(
 pub(crate) struct AutomaticDelegation {
     pub(crate) project_journal: bool,
     pub(crate) config: Arc<Config>,
-    pub(crate) instructions: Arc<[(PathBuf, String)]>,
+    pub(crate) instructions: Arc<crate::instructions::WorkspaceInstructions>,
     pub(crate) profile: Option<String>,
     pub(crate) model: String,
 }

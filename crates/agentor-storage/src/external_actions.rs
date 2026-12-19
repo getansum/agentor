@@ -32,7 +32,7 @@ impl PendingExternalAction {
         self.id
     }
 
-    pub fn finish(self, outcome: &[u8]) -> Result<(), StorageError> {
+    pub fn finish(&self, outcome: &[u8]) -> Result<(), StorageError> {
         let updated = self.connection.execute(
             "UPDATE external_actions SET outcome = ?1 WHERE id = ?2 AND outcome IS NULL",
             params![outcome, self.id],

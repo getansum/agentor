@@ -13,6 +13,7 @@ mod mutation;
 mod read_batch;
 mod replacement;
 mod search;
+pub mod skills;
 mod snapshot_merge;
 mod snapshot_publication;
 mod text;

@@ -196,6 +196,7 @@ mod tests {
                 multiple: false,
             },
             assignment_attached: None,
+            skill_activation: None,
             answer: None,
         });
         writer.save(&entry.id, &payload(&snapshot)).unwrap();

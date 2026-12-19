@@ -285,6 +285,11 @@ impl Config {
         self.prompts.agents_md
     }
 
+    /// Whether workspace sessions should discover Claude instruction files.
+    pub fn claude_md(&self) -> bool {
+        self.prompts.claude_md
+    }
+
     /// Возвращает `[defaults].edit_conflict_strategy` или `Strict`, если поле не задано.
     pub fn edit_conflict_strategy(&self) -> EditConflictStrategy {
         self.edit_conflict_strategy

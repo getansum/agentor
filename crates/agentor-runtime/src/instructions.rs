@@ -1,12 +1,14 @@
-use std::{borrow::Cow, path::PathBuf};
+use std::{borrow::Cow, path::Path};
 
 use agentor_config::{Config, ModelConfig, PromptOverride, PromptSection};
 use agentor_model::ToolDefinition;
 use serde::Serialize;
 
 mod scoped;
+mod workspace;
 
 pub(crate) use scoped::attach_scoped;
+pub(crate) use workspace::WorkspaceInstructions;
 
 const CODING: &[(PromptSection, &str, &str)] = &[
     (
@@ -74,6 +76,7 @@ pub enum PromptSource {
     /// `prompts.files` in configuration order, followed by the selected model's instructions.
     ConfiguredAddition,
     AgentProfile,
+    User,
     Project,
 }
 
@@ -110,6 +113,7 @@ impl PromptInspection {
 struct Block<'a> {
     source: PromptSource,
     name: Cow<'a, str>,
+    scope: Option<&'a Path>,
     text: &'a str,
 }
 
@@ -119,6 +123,7 @@ fn base(override_text: Option<&PromptOverride>) -> Vec<Block<'_>> {
             return vec![Block {
                 source: PromptSource::Override,
                 name: "system".into(),
+                scope: None,
                 text,
             }];
         }
@@ -143,6 +148,7 @@ fn base(override_text: Option<&PromptOverride>) -> Vec<Block<'_>> {
             blocks.push(Block {
                 source: PromptSource::Override,
                 name: name.into(),
+                scope: None,
                 text,
             });
             continue;
@@ -155,6 +161,7 @@ fn base(override_text: Option<&PromptOverride>) -> Vec<Block<'_>> {
             blocks.push(Block {
                 source,
                 name: (*name).into(),
+                scope: None,
                 text,
             });
         }
@@ -166,13 +173,13 @@ pub(crate) fn build(
     config: &Config,
     model: &ModelConfig,
     profile: Option<&str>,
-    project: &[(PathBuf, String)],
+    project: &WorkspaceInstructions,
 ) -> (String, usize) {
     render_with_boundary(&assemble(
         config,
         model,
         profile.map(|text| ("profile", text)),
-        project,
+        project.entries(),
     ))
 }
 
@@ -191,9 +198,9 @@ pub(crate) fn inspect(
     config: &Config,
     model: &ModelConfig,
     profile: Option<(&str, &str)>,
-    project: &[(PathBuf, String)],
+    project: &WorkspaceInstructions,
 ) -> PromptInspection {
-    let blocks = assemble(config, model, profile, project);
+    let blocks = assemble(config, model, profile, project.entries());
     PromptInspection {
         system_text: render(&blocks),
         sections: blocks
@@ -211,7 +218,7 @@ fn assemble<'a>(
     config: &'a Config,
     model: &ModelConfig,
     profile: Option<(&'a str, &'a str)>,
-    project: &'a [(PathBuf, String)],
+    project: &'a [workspace::Entry],
 ) -> Vec<Block<'a>> {
     let mut blocks = base(config.prompt_override());
     blocks.extend(
@@ -221,6 +228,7 @@ fn assemble<'a>(
             .map(|(index, text)| Block {
                 source: PromptSource::ConfiguredAddition,
                 name: (index + 1).to_string().into(),
+                scope: None,
                 text,
             }),
     );
@@ -228,15 +236,25 @@ fn assemble<'a>(
         blocks.push(Block {
             source: PromptSource::AgentProfile,
             name: name.into(),
+            scope: None,
             text,
         });
     }
-    blocks.extend(project.iter().map(|(path, text)| Block {
-        source: PromptSource::Project,
-        name: path.to_string_lossy(),
-        text,
-    }));
+    blocks.extend(project.iter().map(instruction_block));
     blocks
+}
+
+fn instruction_block(entry: &workspace::Entry) -> Block<'_> {
+    Block {
+        source: if entry.scope.is_some() {
+            PromptSource::Project
+        } else {
+            PromptSource::User
+        },
+        name: entry.name.to_string_lossy(),
+        text: &entry.text,
+        scope: entry.scope.as_deref().filter(|_| entry.claude),
+    }
 }
 
 fn render(blocks: &[Block<'_>]) -> String {
@@ -255,6 +273,19 @@ fn render_with_boundary(blocks: &[Block<'_>]) -> (String, usize) {
         }
         if block.source == PromptSource::Project {
             system.push_str("Project instructions from ");
+            system.push_str(&block.name);
+            if let Some(scope) = block.scope {
+                system.push_str(" (apply only within ");
+                if scope.as_os_str().is_empty() {
+                    system.push_str("the project root");
+                } else {
+                    system.push_str(&scope.to_string_lossy());
+                }
+                system.push_str(" and its descendants)");
+            }
+            system.push_str(":\n");
+        } else if block.source == PromptSource::User {
+            system.push_str("User instructions from ");
             system.push_str(&block.name);
             system.push_str(":\n");
         }

@@ -20,6 +20,17 @@ pub(super) fn handle(
             help::handle(argument, output)?;
             Ok(true)
         }
+        "/skills" if argument.trim().is_empty() => {
+            use agentor_tui::{TerminalEvent, TerminalRenderer};
+            let mut renderer = TerminalRenderer::new(output);
+            match session.skills() {
+                Ok(skills) => renderer.render(TerminalEvent::Result(
+                    &agentor_runtime::format_skill_list(&skills),
+                ))?,
+                Err(error) => renderer.render(TerminalEvent::Error(&error.to_string()))?,
+            }
+            Ok(true)
+        }
         "/goal" if argument.trim().is_empty() => {
             goal::show(session, output)?;
             Ok(true)

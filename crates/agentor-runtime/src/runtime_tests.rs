@@ -1771,6 +1771,70 @@ async fn a_running_session_can_be_cancelled_without_blocking_another_session() {
 }
 
 #[tokio::test]
+async fn manual_skill_survives_a_question_checkpoint_and_rejected_replacement() {
+    struct CheckSkill;
+    impl ModelProvider for CheckSkill {
+        fn stream(&self, request: ModelRequest, _: CancellationToken) -> ModelStream {
+            assert!(
+                request
+                    .instructions
+                    .unwrap()
+                    .contains("Use frozen instructions for crates.")
+            );
+            Box::pin(futures_util::stream::iter([Ok(ModelEvent::Completed(
+                reply(),
+            ))]))
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = WorkspaceRoot::new(directory.path()).unwrap();
+    let database = directory.path().join("sessions.sqlite");
+    let skill = directory.path().join(".claude/skills/verify");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\ndisable-model-invocation: true\n---\nUse frozen instructions for $ARGUMENTS.\n",
+    )
+    .unwrap();
+    let handle = open(&root, &database, [question()].into());
+    let command = crate::parse_skill_command("/skill verify crates")
+        .unwrap()
+        .unwrap();
+    let CommandResult::WaitingForAnswer(question) =
+        handle.try_submit(command).unwrap().wait().await.unwrap()
+    else {
+        panic!("expected a question");
+    };
+    let command = crate::parse_skill_command("/skill missing")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        handle.try_submit(command),
+        Err(RuntimeError::WaitingForAnswer)
+    ));
+    assert!(matches!(
+        handle.snapshot().phase,
+        SessionPhase::WaitingForAnswer(_)
+    ));
+    drop(handle);
+
+    std::fs::remove_file(skill.join("SKILL.md")).unwrap();
+    let handle = open_with_provider(&root, Arc::new(CheckSkill), Some(&database));
+    let answer = AnswerQuestion {
+        question_id: question.id,
+        answer: QuestionAnswer::Text("Yes".into()),
+    };
+    let result = handle
+        .answer_question(answer)
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert!(matches!(result, CommandResult::Completed { .. }));
+}
+
+#[tokio::test]
 async fn restore_question_without_ui_and_reject_a_stale_answer_to_the_next_question() {
     let directory = tempfile::tempdir().unwrap();
     let root = WorkspaceRoot::new(directory.path()).unwrap();

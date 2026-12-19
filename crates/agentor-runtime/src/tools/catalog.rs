@@ -200,7 +200,7 @@ pub(super) fn install_catalog(
         && definitions.iter().any(|tool| tool.name == "shell");
     let (mut core, deferred): (Vec<_>, Vec<_>) = definitions.into_iter().partition(|tool| {
         if let Some(builtin) = Tool::from_name(&tool.name) {
-            return builtin.is_eager();
+            return builtin.is_eager() || matches!(builtin, Tool::SkillRead | Tool::SkillsList);
         }
         if tool.name == "exec" {
             return !defer_exec;

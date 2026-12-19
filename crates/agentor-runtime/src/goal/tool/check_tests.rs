@@ -122,3 +122,5 @@ fn older_checks_are_discoverable_but_not_implicitly_included() -> Result<(), Box
     assert!(completed["error"].is_null(), "{completed}");
     Ok(())
 }
+
+mod replacement;

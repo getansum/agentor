@@ -193,6 +193,8 @@ pub(super) static COMMANDS: &[Spec] = &[
         ]),
     ),
     action("/context", "Show context and token usage"),
+    action("/skills", "List available skills"),
+    spec("/skill", "<id> [arguments]", "Activate a skill", Text),
     spec(
         "/goal",
         "[outcome]",

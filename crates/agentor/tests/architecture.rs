@@ -94,6 +94,12 @@ fn allowed(from: &str, dependency: &Dependency, packages: &[Package]) -> bool {
         ),
         "agentor-protocol" => (&[], &["serde"]),
         _ => {
+            // Runtime parses Markdown to distinguish instruction imports from code spans.
+            if from == "agentor-runtime" && to == "pulldown-cmark" {
+                return dependency.path.is_none()
+                    && dependency.source.as_deref()
+                        == Some("registry+https://github.com/rust-lang/crates.io-index");
+            }
             return !matches!(
                 to,
                 "agentor"

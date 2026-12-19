@@ -46,9 +46,21 @@ pub struct GoalVerification {
     /// Operation journal IDs in the owning conversation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub check_ids: Vec<i64>,
+    /// Unknown check attempts replaced by fresh, recorded passing checks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub check_replacements: Vec<CheckReplacement>,
     /// Rechecked against the worker workspace at completion.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<GoalSource>,
+}
+
+/// The old journal entry is preserved; only its role in verification changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckReplacement {
+    pub unknown_id: i64,
+    pub passed_id: i64,
+    pub evidence: String,
 }
 
 /// Original task and acceptance criteria, distinct from its mutable execution plan.

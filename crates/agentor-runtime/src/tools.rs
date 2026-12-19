@@ -6,6 +6,7 @@ mod mcp_host;
 mod mcp_results;
 mod memory;
 pub(crate) mod session_actions;
+mod skills;
 mod wait;
 use mcp_results::McpResults;
 
@@ -101,6 +102,7 @@ pub struct Dispatcher {
     policy: PermissionPolicy,
     editing: Editing,
     builtins: State,
+    skills: skills::Skills,
     mailbox: Option<AgentMailbox>,
     memory: Option<crate::memory::LocalMemory>,
     mcp: Option<agentor_mcp::McpClient>,
@@ -295,6 +297,7 @@ impl Dispatcher {
             policy,
             editing: Editing::default(),
             builtins: State::default(),
+            skills: skills::Skills::default(),
             mailbox: None,
             memory: None,
             mcp: None,
@@ -318,6 +321,40 @@ impl Dispatcher {
     pub fn with_editing(mut self, editing: Editing) -> Self {
         self.editing = editing;
         self
+    }
+
+    pub(crate) fn set_skill_home(&mut self, home: Option<std::path::PathBuf>) {
+        self.skills = skills::Skills::with_home(home);
+    }
+
+    pub(crate) fn set_skill_directory(&mut self, directory: Option<std::path::PathBuf>) {
+        self.skills.set_directory(directory);
+    }
+
+    pub(crate) fn refresh_skills(&mut self, session: &mut Session) {
+        self.skills.refresh(&self.workspace, session);
+    }
+
+    pub(crate) fn user_skills(&self) -> Value {
+        self.skills.user_catalog(&self.workspace)
+    }
+
+    pub(crate) fn prepare_skill(
+        &self,
+        id: &str,
+        arguments: &str,
+    ) -> Result<(String, String), crate::RuntimeError> {
+        self.skills
+            .prepare_activation(&self.workspace, id, arguments)
+            .map_err(|error| crate::RuntimeError::Skill(error.to_string()))
+    }
+
+    pub(crate) fn activate_skill(&mut self, activation: (String, String)) {
+        self.skills.activate(activation);
+    }
+
+    pub(crate) fn skill_activation(&self) -> Option<(String, String)> {
+        self.skills.activation().cloned()
     }
 
     pub(crate) fn local_only(mut self) -> Self {
@@ -405,7 +442,7 @@ impl Dispatcher {
     pub(crate) fn trust_session(
         &mut self,
         session: &mut Session,
-        project: Option<&[(std::path::PathBuf, String)]>,
+        project: &std::sync::Arc<crate::instructions::WorkspaceInstructions>,
         save: impl FnOnce() -> Result<(), crate::RuntimeError>,
     ) -> Result<(), crate::RuntimeError> {
         if self.local_only {
@@ -434,7 +471,7 @@ impl Dispatcher {
             self.mcp = Some(client);
         }
         self.pending_mcp = None;
-        if let Some(project) = project {
+        if project.enabled() {
             crate::instructions::attach_scoped(session, &self.workspace, project, true);
         }
         self.policy = updated;
@@ -688,6 +725,7 @@ impl Dispatcher {
 
     pub(crate) fn reset_turn(&mut self) {
         self.builtins.reset_turn();
+        self.skills.reset();
     }
 
     pub(crate) fn attach_permissions(&mut self, permissions: PermissionRequests) {
@@ -1209,6 +1247,13 @@ impl Dispatcher {
             }
             Access::Delete => authorize(self.policy, PermissionAction::DeleteProject)?,
             Access::Question => (),
+        }
+        if matches!(tool, Tool::SkillsList | Tool::SkillRead)
+            && let Some(result) = self
+                .skills
+                .invoke(tool.name(), Value::Object(call.arguments.clone()))
+        {
+            return Ok(Dispatched::Output(ToolOutput::Data(result?)));
         }
         let policy = self.policy;
         let editing = self.editing;

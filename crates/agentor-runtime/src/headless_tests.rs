@@ -66,6 +66,104 @@ fn response(text: &str, finish_reason: FinishReason, tool_calls: Vec<ToolCall>) 
     })
 }
 
+#[tokio::test]
+async fn skills_are_discovered_before_activation_and_nested_skills_follow_file_access() {
+    let project = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    for (root, path, text) in [
+        (
+            home.path(),
+            ".claude/skills/global-skill/SKILL.md",
+            "---\nname: global-skill\ndescription: global fixture summary\n---\nGLOBAL BODY",
+        ),
+        (
+            project.path(),
+            ".agents/skills/project-skill/SKILL.md",
+            "---\nname: project-skill\ndescription: project fixture summary\n---\nPROJECT BODY",
+        ),
+        (
+            project.path(),
+            ".claude/skills/manual/SKILL.md",
+            "---\ndescription: manual fixture summary\ndisable-model-invocation: true\n---\nMANUAL BODY",
+        ),
+        (
+            project.path(),
+            "src/.claude/skills/nested/SKILL.md",
+            "---\ndescription: nested fixture summary\npaths: ['*.rs']\n---\nNESTED BODY",
+        ),
+        (project.path(), "src/lib.rs", "// fixture"),
+    ] {
+        let file = root.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
+    }
+    let workspace = Workspace::new(project.path()).unwrap();
+    let provider = FakeModel::new(vec![
+        vec![Ok(response(
+            "",
+            FinishReason::ToolCalls,
+            vec![call("scan", "read", json!({"path":"src/lib.rs"}))],
+        ))],
+        vec![Ok(response(
+            "",
+            FinishReason::ToolCalls,
+            vec![
+                call("activate", "skill_read", json!({"id":"project-skill"})),
+                call("blocked", "skill_read", json!({"id":"manual"})),
+            ],
+        ))],
+        vec![Ok(response("Done", FinishReason::Stop, vec![]))],
+    ]);
+    let outcome = execute(
+        fixture_session(),
+        &provider,
+        (&workspace, Some(home.path().to_owned())),
+        OneShot::Send {
+            images: vec![],
+            prompt: "Inspect".into(),
+            journal: None,
+        },
+        &CancellationToken::new(),
+        |_| Ok(()),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(outcome, Outcome::Completed { .. }));
+    let requests = provider.requests.lock().unwrap();
+    let first = requests[0].instructions.as_deref().unwrap();
+    assert!(first.contains("global fixture summary") && first.contains("project fixture summary"));
+    assert!(
+        !first.contains("BODY")
+            && !first.contains("manual fixture")
+            && !first.contains("nested fixture")
+    );
+    assert!(
+        requests[0]
+            .tools
+            .iter()
+            .any(|tool| tool.name == "skill_read")
+    );
+    assert!(
+        requests[1]
+            .instructions
+            .as_deref()
+            .unwrap()
+            .contains("nested fixture summary")
+    );
+    let tool_data: Vec<Value> = requests[2]
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::Tool(result) if result.tool_call_id != "scan" => {
+                serde_json::from_str(&result.content).ok()
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tool_data[0]["text"], "PROJECT BODY");
+    assert!(tool_data[1]["error"].is_string());
+}
+
 async fn inspect(provider: &FakeModel) -> (Vec<Value>, Outcome) {
     let directory = tempfile::tempdir().unwrap();
     std::fs::write(directory.path().join("notes.txt"), "notes").unwrap();
@@ -74,7 +172,7 @@ async fn inspect(provider: &FakeModel) -> (Vec<Value>, Outcome) {
     let outcome = execute(
         fixture_session(),
         provider,
-        &workspace,
+        (&workspace, None),
         OneShot::Send {
             images: vec![],
             prompt: "Inspect".into(),
@@ -253,7 +351,7 @@ async fn execute_with_journal(
     execute(
         fixture_session(),
         provider,
-        workspace,
+        (workspace, None),
         OneShot::Send {
             images: vec![],
             prompt: prompt.into(),
@@ -290,7 +388,7 @@ async fn progress_failure_preserves_only_the_prompt() {
     let error = execute(
         fixture_session(),
         &provider,
-        &fixture.workspace,
+        (&fixture.workspace, None),
         OneShot::Send {
             images: vec![],
             prompt: "Inspect".into(),
@@ -384,6 +482,8 @@ async fn reports_progress_and_reuses_the_read_only_dispatcher() {
             "symbols",
             "tool_search",
             "tool_list",
+            "skills_list",
+            "skill_read",
             "question",
             "session_goal"
         ]
@@ -640,7 +740,7 @@ async fn saves_the_pending_question_and_earlier_tool_result_before_reporting_nee
     let outcome = execute(
         fixture_session(),
         &provider,
-        &workspace,
+        (&workspace, None),
         OneShot::Send {
             images: vec![],
             prompt: "Inspect".into(),
@@ -719,7 +819,7 @@ async fn question_save_failure_returns_a_session_failure_and_preserves_the_previ
     let outcome = execute(
         fixture_session(),
         &provider,
-        &workspace,
+        (&workspace, None),
         OneShot::Send {
             images: vec![],
             prompt: "Second".into(),
@@ -785,6 +885,7 @@ async fn new_prompt_requires_and_preserves_the_saved_answer() {
                 multiple: false,
             },
             assignment_attached: None,
+            skill_activation: None,
             answer,
         };
         journal.save_question(&session, &checkpoint).unwrap();
@@ -909,7 +1010,7 @@ impl ResumeFixture {
         execute(
             fixture_session(),
             provider,
-            &self.workspace,
+            (&self.workspace, None),
             OneShot::Resume(&self.existing_journal()),
             &CancellationToken::new(),
             |_| Ok(()),
@@ -1104,7 +1205,7 @@ async fn assert_no_project_context(workspace: &Workspace) {
     let outcome = execute(
         fixture_session(),
         &provider,
-        workspace,
+        (workspace, None),
         OneShot::Send {
             images: vec![],
             prompt: "Inspect".into(),
@@ -1160,7 +1261,7 @@ async fn cancelled_run_preserves_only_admitted_prompts() {
         let outcome = execute(
             fixture_session(),
             &provider,
-            &fixture.workspace,
+            (&fixture.workspace, None),
             OneShot::Send {
                 images: vec![],
                 prompt: "Second".into(),
@@ -1197,7 +1298,7 @@ async fn cancellation_on_tool_start_prevents_saving_the_question() {
     let outcome = execute(
         fixture_session(),
         &provider,
-        &fixture.workspace,
+        (&fixture.workspace, None),
         OneShot::Send {
             images: vec![],
             prompt: "Inspect".into(),
@@ -1325,7 +1426,7 @@ async fn continuation_cancelled_after_a_tool_is_not_replayed() {
     let outcome = execute(
         fixture_session(),
         &provider,
-        &fixture.workspace,
+        (&fixture.workspace, None),
         OneShot::Resume(&fixture.existing_journal()),
         &cancel,
         |event| {
@@ -1395,7 +1496,7 @@ async fn cancelling_resume_wakes_a_pending_model_and_keeps_the_recorded_skip() {
             execute(
                 fixture_session(),
                 &provider,
-                &fixture.workspace,
+                (&fixture.workspace, None),
                 OneShot::Resume(&journal),
                 &cancellation,
                 |_| Ok(()),
@@ -1594,7 +1695,7 @@ async fn resume_does_not_overwrite_a_concurrent_save() {
     let outcome = execute(
         fixture_session(),
         &provider,
-        &fixture.workspace,
+        (&fixture.workspace, None),
         OneShot::Resume(&fixture.existing_journal()),
         &CancellationToken::new(),
         |_| {

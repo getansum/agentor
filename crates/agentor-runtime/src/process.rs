@@ -93,8 +93,17 @@ pub enum ProcessError {
     Execute(#[from] LocalExecError),
     #[error(transparent)]
     ExternalAction(#[from] ExternalActionError),
-    #[error("diagnostic persistence task was interrupted; command outcome not recorded")]
+    #[error("diagnostic capture was interrupted after the command finished")]
     DiagnosticTask(#[source] tokio::task::JoinError),
+    #[error(
+        "attempt #{attempt}: observed {observed:?}, but could not save the outcome; do not rerun the command"
+    )]
+    UnrecordedOutcome {
+        attempt: i64,
+        observed: ExternalActionStatus,
+        #[source]
+        source: ExternalActionError,
+    },
 }
 
 #[derive(Debug, Error)]
@@ -263,7 +272,7 @@ pub(crate) async fn run_authorized_retained(
     let monitor = command.output();
     // Anonymous temporary files spool pipes without growing RAM, exposing a
     // project path, or leaving named files behind after interrupted execution.
-    let (outcome, diagnostics) = match (tempfile::tempfile(), tempfile::tempfile()) {
+    match (tempfile::tempfile(), tempfile::tempfile()) {
         (Ok(stdout), Ok(stderr)) => {
             let mut stdout = tokio::fs::File::from_std(stdout);
             let mut stderr = tokio::fs::File::from_std(stderr);
@@ -276,6 +285,7 @@ pub(crate) async fn run_authorized_retained(
                 error: None,
             };
             let outcome = command.run(cancellation, Some((&mut out, &mut err))).await;
+            let recorded = record_command_result(&mut attempt, &outcome, monitor.reason()).await;
             let out_error = out.error;
             let err_error = err.error;
             let out_complete = outcome.as_ref().is_ok_and(|o| o.stdout.reached_eof);
@@ -290,45 +300,59 @@ pub(crate) async fn run_authorized_retained(
             let saved = tokio::task::spawn_blocking(move || {
                 let stdout = retain_spool(&mut attempt, "stdout", stdout, out_complete, out_error);
                 let stderr = retain_spool(&mut attempt, "stderr", stderr, err_complete, err_error);
-                (attempt, stdout, stderr)
+                (stdout, stderr)
             })
             .await;
-            let (returned, stdout, stderr) = match saved {
-                Ok(saved) => saved,
-                Err(error) => return (Err(ProcessError::DiagnosticTask(error).into()), None),
-            };
-            attempt = returned;
+            let (stdout, stderr) = saved.unwrap_or_else(|error| {
+                let error = ProcessError::DiagnosticTask(error).to_string();
+                (Err(error.clone()), Err(error))
+            });
             (
-                outcome,
-                RetainedDiagnostics {
+                recorded.and(outcome),
+                Some(RetainedDiagnostics {
                     attempt_id,
                     stdout,
                     stderr,
-                },
+                }),
             )
         }
         (Err(error), _) | (_, Err(error)) => {
             let reason = format!("cannot spool diagnostic output: {error}");
             let outcome = command.run(cancellation, None).await;
+            let recorded = record_command_result(&mut attempt, &outcome, monitor.reason()).await;
             (
-                outcome,
-                RetainedDiagnostics {
+                recorded.and(outcome),
+                Some(RetainedDiagnostics {
                     attempt_id,
                     stdout: Err(reason.clone()),
                     stderr: Err(reason),
-                },
+                }),
             )
         }
-    };
+    }
+}
+
+async fn record_command_result(
+    attempt: &mut ExternalActionAttempt,
+    outcome: &Result<ExecOutcome, PermissionError>,
+    reason: Option<&str>,
+) -> Result<(), PermissionError> {
     let status = outcome.as_ref().map_or(
         ExternalActionStatus::Failed,
         ExternalActionStatus::from_exec,
     );
-    let outcome = attempt
-        .finish_command(status, monitor.reason())
-        .map_err(|error| PermissionError::from(ProcessError::from(error)))
-        .and(outcome);
-    (outcome, Some(diagnostics))
+    // Retry only the journal update, never the already executed command.
+    attempt
+        .persist_command(status, reason)
+        .await
+        .map_err(|source| {
+            ProcessError::UnrecordedOutcome {
+                attempt: attempt.id(),
+                observed: status,
+                source,
+            }
+            .into()
+        })
 }
 
 fn retain_spool(

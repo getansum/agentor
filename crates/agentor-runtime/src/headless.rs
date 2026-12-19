@@ -209,7 +209,7 @@ pub async fn run(
     execute(
         setup.session,
         &setup.provider,
-        &setup.workspace,
+        (&setup.workspace, setup.skill_home),
         input,
         cancellation,
         progress,
@@ -220,7 +220,7 @@ pub async fn run(
 async fn execute(
     mut session: Session,
     provider: &dyn ModelProvider,
-    workspace: &Workspace,
+    (workspace, skill_home): (&Workspace, Option<PathBuf>),
     input: OneShot<'_>,
     cancellation: &CancellationToken,
     mut progress: impl FnMut(Event<'_>) -> io::Result<()> + Send,
@@ -239,6 +239,7 @@ async fn execute(
             .ok(),
     );
     let mut dispatcher = tools::Dispatcher::new(workspace, tools::read_only_policy());
+    dispatcher.set_skill_home(skill_home);
     let result = run_once(
         session,
         provider,
