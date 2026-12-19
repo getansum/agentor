@@ -2,16 +2,50 @@ use super::{Action, Coordinator, Folders, Layout};
 use gpui::AppContext;
 
 #[gpui::test]
+fn registered_folders_restore_without_opening_a_project(cx: &mut gpui::TestAppContext) {
+    cx.update(gpui_component::init);
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("config");
+    let root = super::projects::canonical_project(temp.path()).unwrap();
+    let missing = root.join("offline");
+    {
+        let registry = super::Registry::open(&config).unwrap();
+        registry.register(&root).unwrap();
+        registry.register(&root).unwrap();
+        registry.register(&missing).unwrap();
+    }
+    let (folders, cx) = cx.add_window_view(|w, cx| {
+        let folders = Folders::empty(Some(config.clone()), w, cx);
+        folders.restore(config, w, cx);
+        folders
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let folders = folders.read(cx);
+        assert!(folders.hosts.is_empty());
+        assert!(folders.active.is_none());
+        let host = folders.active_host().read(cx);
+        assert!(host.state.current.is_none());
+        assert!(host.state.preview.is_none());
+        assert_eq!(folders.saved.len(), 2);
+        assert_eq!(folders.saved[0].directory, root);
+        assert!(folders.saved[0].entries.is_empty());
+        assert_eq!(folders.saved[1].directory, missing);
+        assert!(folders.saved[1].label.contains("unavailable"));
+    });
+    assert!(!root.join(".agentor").exists());
+}
+
+#[gpui::test]
 fn session_number_is_local_to_folder(cx: &mut gpui::TestAppContext) {
     cx.update(gpui_component::init);
-    let (folders, cx) = cx.add_window_view(|_, _| Folders {
-        hosts: vec![],
-        active: 0,
-        recent: vec![],
-    });
+    let (folders, cx) = cx.add_window_view(|w, cx| Folders::empty(None, w, cx));
     let mut receivers = vec![];
     cx.update(|w, cx| {
         folders.update(cx, |folders, cx| {
+            assert!(folders.hosts.is_empty());
+            assert!(folders.empty.read(cx).actions.is_none());
+            assert!(folders.empty.read(cx).state.current.is_none());
             for path in ["first", "second"] {
                 let (send, recv) = tokio::sync::mpsc::channel(8);
                 receivers.push(recv);
@@ -31,7 +65,7 @@ fn session_number_is_local_to_folder(cx: &mut gpui::TestAppContext) {
                 folders.hosts.push(host);
             }
             folders.activate("second".into(), Some(1), w, cx);
-            assert_eq!(folders.active, 1);
+            assert_eq!(folders.active, Some(1));
         });
     });
     cx.run_until_parked();
@@ -40,7 +74,7 @@ fn session_number_is_local_to_folder(cx: &mut gpui::TestAppContext) {
     cx.update(|w, cx| {
         folders.update(cx, |folders, cx| {
             folders.activate("first".into(), Some(1), w, cx);
-            assert_eq!(folders.active, 0);
+            assert_eq!(folders.active, Some(0));
             assert_eq!(folders.hosts.len(), 2);
         });
     });

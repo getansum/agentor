@@ -19,6 +19,7 @@ pub enum Row {
     Message(usize, Role, String),
     OptionLabel(String),
     Progress(Status, String),
+    Tool(Status, String, Arc<crate::activity::ToolDetail>),
 }
 
 #[derive(Default)]
@@ -237,7 +238,10 @@ fn push_step(rows: &mut Vec<Row>, processes: &mut HashMap<usize, TaskState>, ste
         .and_then(|id| processes.remove(&id))
         .map(task_status)
         .unwrap_or(step.status);
-    rows.push(Row::Progress(status, step.label.clone()));
+    rows.push(match &step.tool {
+        Some(tool) => Row::Tool(status, step.label.clone(), tool.clone()),
+        None => Row::Progress(status, step.label.clone()),
+    });
     step.status == Status::Running
 }
 

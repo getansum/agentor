@@ -1,7 +1,9 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod activity;
+mod agent_chat;
 mod agents;
+mod assets;
 mod chrome;
 mod commands;
 mod composer;
@@ -14,6 +16,7 @@ mod inspector;
 mod layout;
 mod notification;
 mod permission;
+mod projects;
 mod questions;
 mod session;
 mod sessions;
@@ -51,30 +54,13 @@ fn main() -> std::io::Result<()> {
     } else {
         None
     };
-    let history = if arg.as_deref() == Some(std::ffi::OsStr::new("--history")) {
-        let invalid = || {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "usage: --history <project> <session-number>",
-            )
-        };
-        let path = PathBuf::from(args.next().ok_or_else(invalid)?).canonicalize()?;
-        let number = args
-            .next()
-            .and_then(|n| n.to_str()?.parse::<i64>().ok())
-            .filter(|n| *n > 0)
-            .ok_or_else(invalid)?;
-        Some((path, number))
-    } else {
-        None
-    };
-    let directory = if gallery || history.is_some() {
+    let directory = if gallery {
         None
     } else {
         arg.map(|p| PathBuf::from(p).canonicalize()).transpose()?
     };
     Application::new()
-        .with_assets(gpui_component_assets::Assets)
+        .with_assets(assets::Assets)
         .run(move |cx| {
             if let Err(error) = cx.text_system().add_fonts(vec![
                 std::borrow::Cow::Borrowed(include_bytes!("../fonts/ibmplexsans.ttf")),
@@ -97,8 +83,6 @@ fn main() -> std::io::Result<()> {
             .detach();
             if gallery {
                 gallery::open(cx, rows);
-            } else if let Some((directory, number)) = history {
-                saved_history::open(directory, number, cx);
             } else {
                 open_workspace(directory, cx);
             }

@@ -36,6 +36,7 @@ pub(super) enum Update {
         name: String,
         outcome: Option<(bool, String)>,
     },
+    Ignored,
     Error(String),
 }
 
@@ -94,6 +95,7 @@ impl From<Progress<'_>> for Update {
                     ToolSummary::Done => None,
                 },
             },
+            Progress::ToolDetail { .. } => Self::Ignored,
             Progress::HistoryFailure(error) => Self::Error(error.to_owned()),
         }
     }
@@ -237,6 +239,7 @@ impl ToolProgress {
                     None => renderer.render(TerminalEvent::Result(&format!("{name}: done"))),
                 }
             }
+            (Update::Ignored, _) => Ok(()),
             (Update::Error(message), _) => renderer.render(TerminalEvent::Error(&message)),
         }
     }

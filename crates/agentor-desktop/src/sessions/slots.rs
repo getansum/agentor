@@ -6,13 +6,13 @@ use gpui_component::IconName;
 use gpui_component::{button::Button, input::Input};
 
 trait Label {
-    fn label(self) -> &'static str;
+    fn label(&self) -> &'static str;
 }
 impl Label for Edit {
-    fn label(self) -> &'static str {
+    fn label(&self) -> &'static str {
         match self {
             Self::Create => "New session",
-            Self::Rename => "Rename",
+            Self::Rename(..) => "Rename",
         }
     }
 }
@@ -28,7 +28,7 @@ fn click(
 impl Sessions {
     pub(super) fn editor(&self, view: &Entity<Self>) -> Option<Div> {
         let this = self;
-        let edit = this.vm.edit?;
+        let edit = this.vm.edit.as_ref()?;
         let editor = view.clone();
         let content = div()
             .flex_1()
@@ -125,7 +125,8 @@ impl Sessions {
                         }
                     })
                     .cursor_pointer()
-                    .max_w(px(160.))
+                    .flex_1()
+                    .min_w_0()
                     .truncate()
                     .child(format!("#{n} {}", entry.title))
                     .on_click(click(view, move |this, _, cx| this.select(n, cx))),

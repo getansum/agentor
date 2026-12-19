@@ -185,16 +185,14 @@ fn committed_process_row_tracks_task_updates_and_suppresses_duplicate_tool() {
     };
     vm.sync(Some(1), Some(snapshot.clone()), false, 0.);
     assert_eq!(vm.rows.len(), 3);
-    assert_eq!(
-        vm.rows[0],
-        Row::Progress(Status::Running, "shell · Process #7".into())
+    assert!(
+        matches!(&vm.rows[0], Row::Tool(Status::Running, label, _) if label == "shell · Process #7")
     );
     snapshot.tasks[0].status = TaskState::Completed;
     vm.activity = activity;
     vm.sync(Some(1), Some(snapshot), false, 0.);
     assert_eq!(vm.rows.len(), 3);
-    assert_eq!(
-        vm.rows[0],
-        Row::Progress(Status::Done, "shell · Process #7".into())
+    assert!(
+        matches!(&vm.rows[0], Row::Tool(Status::Done, label, _) if label == "shell · Process #7")
     );
 }

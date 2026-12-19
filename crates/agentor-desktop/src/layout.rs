@@ -75,7 +75,7 @@ struct Settings {
     layouts: BTreeMap<PathBuf, Layout>,
 }
 
-fn directory() -> io::Result<PathBuf> {
+pub(crate) fn directory() -> io::Result<PathBuf> {
     env::home_dir()
         .filter(|home| home.is_absolute())
         .map(|home| home.join(".config/agentor"))
@@ -109,6 +109,18 @@ impl Settings {
     }
 }
 
+/// Previous releases tracked folders only as a side effect of saving layouts.
+pub(crate) fn legacy_folders(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let settings = Settings::read(dir)?;
+    let mut folders = settings.recent;
+    for path in settings.layouts.into_keys() {
+        if !folders.contains(&path) {
+            folders.push(path);
+        }
+    }
+    Ok(folders)
+}
+
 fn settings() -> Settings {
     directory()
         .and_then(|dir| Settings::read(&dir))
@@ -118,10 +130,6 @@ fn settings() -> Settings {
 /// Отсутствующий или нечитаемый файл не мешает открытию проекта.
 pub fn load(project: &Path) -> Layout {
     settings().layouts.remove(project).unwrap_or_default()
-}
-
-pub fn recent() -> Vec<PathBuf> {
-    settings().recent
 }
 
 /// Обновляет список недавних проектов, сохраняя раскладки и за пределами списка.

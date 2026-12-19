@@ -206,6 +206,14 @@ impl Sessions {
             };
             let entry = &entries[index - start - 1];
             let n = entry.number;
+            let rename = Edit::Rename(group.directory.clone(), n);
+            if self.vm.edit.as_ref() == Some(&rename) {
+                return div()
+                    .id(("folder", group_index))
+                    .w_full()
+                    .children(self.editor(&cx.entity()))
+                    .into_any_element();
+            }
             let active = active_group && props.current == Some(n);
             let path = group.directory.clone();
             let select = move |this: &mut Self, cx: &mut Context<Self>| {
@@ -220,6 +228,7 @@ impl Sessions {
             let title = entry.title.clone();
             row(SESSION)
                 .id(("session", n as usize))
+                .group("session-row")
                 .w_full()
                 .rounded(px(4.))
                 .px(px(6.))
@@ -253,18 +262,21 @@ impl Sessions {
                         .on_click(cx.listener(move |this, _, _, cx| select(this, cx))),
                 )
                 .child(activity(entry))
-                .child({
-                    let path = path.clone();
-                    control("Browse saved history", IconName::BookOpen, false).on_click(
-                        cx.listener(move |_, _, _, cx| {
-                            cx.emit(Event::BrowseHistory(path.clone(), n));
-                        }),
-                    )
-                })
                 .child(
-                    control("Delete session", IconName::Delete, false).on_click(cx.listener(
-                        move |this, _, w, cx| this.confirm_delete(path.clone(), n, &title, w, cx),
-                    )),
+                    div()
+                        .id("session-actions")
+                        .flex()
+                        .items_center()
+                        .invisible()
+                        .group_hover("session-row", |s| s.visible())
+                        .child(crate::assets::edit_button("Rename session").on_click(
+                            cx.listener(move |this, _, w, cx| this.begin(rename.clone(), w, cx)),
+                        ))
+                        .child(control("Delete session", IconName::Delete, false).on_click(
+                            cx.listener(move |this, _, w, cx| {
+                                this.confirm_delete(path.clone(), n, &title, w, cx)
+                            }),
+                        )),
                 )
                 .into_any_element()
         };
@@ -278,7 +290,6 @@ impl Sessions {
 
 impl Render for Sessions {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let props = &self.vm.props;
         let render_row = cx.processor(|this, index, _, cx| this.catalogue_row(index, cx));
         let list = list(self.catalogue.clone(), render_row).flex_1().min_h_0();
         div()
@@ -291,47 +302,40 @@ impl Render for Sessions {
             .child(
                 row(HEADER)
                     .child(heading().flex_1().min_w_0().truncate().child("Sessions"))
-                    .when(props.current.is_some(), |s| {
-                        s.child(
-                            div()
-                                .id("rename")
-                                .cursor_pointer()
-                                .child("Rename")
-                                .on_click(
-                                    cx.listener(|this, _, w, cx| this.begin(Edit::Rename, w, cx)),
-                                ),
-                        )
-                    })
                     .child(
                         control("Hide sessions", IconName::PanelLeft, false)
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(Event::Toggle))),
                     ),
             )
-            .child(
-                row(SESSION)
-                    .id("new-session")
-                    .focusable()
-                    .tab_index(0)
-                    .border_1()
-                    .border_color(transparent_black())
-                    .focus(|s| s.border_color(rgb(ACCENT)))
-                    .active(|s| s.bg(rgb(FOCUS)))
-                    .on_key_down(cx.listener(|this, key: &KeyDownEvent, w, cx| {
-                        if key.keystroke.key == "enter" {
-                            this.begin(Edit::Create, w, cx);
-                            cx.stop_propagation();
-                        }
-                    }))
-                    .cursor_pointer()
-                    .rounded(px(4.))
-                    .bg(rgb(RAISED))
-                    .hover(|s| s.bg(rgb(SELECTED)))
-                    .px(px(8.))
-                    .child(icon(IconName::Plus))
-                    .child("New session")
-                    .on_click(cx.listener(|this, _, w, cx| this.begin(Edit::Create, w, cx))),
-            )
-            .children(self.editor(&cx.entity()))
+            .when(!self.vm.props.directory.as_os_str().is_empty(), |s| {
+                s.child(
+                    row(SESSION)
+                        .id("new-session")
+                        .focusable()
+                        .tab_index(0)
+                        .border_1()
+                        .border_color(transparent_black())
+                        .focus(|s| s.border_color(rgb(ACCENT)))
+                        .active(|s| s.bg(rgb(FOCUS)))
+                        .on_key_down(cx.listener(|this, key: &KeyDownEvent, w, cx| {
+                            if key.keystroke.key == "enter" {
+                                this.begin(Edit::Create, w, cx);
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .cursor_pointer()
+                        .rounded(px(4.))
+                        .bg(rgb(RAISED))
+                        .hover(|s| s.bg(rgb(SELECTED)))
+                        .px(px(8.))
+                        .child(icon(IconName::Plus))
+                        .child("New session")
+                        .on_click(cx.listener(|this, _, w, cx| this.begin(Edit::Create, w, cx))),
+                )
+            })
+            .when(self.vm.edit == Some(Edit::Create), |s| {
+                s.children(self.editor(&cx.entity()))
+            })
             .child(
                 row(40.)
                     .px(px(6.))

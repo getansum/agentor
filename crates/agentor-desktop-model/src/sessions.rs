@@ -26,20 +26,19 @@ pub struct Props {
 pub enum Event {
     Switch(i64),
     Create(String),
-    Rename(String),
+    Rename(PathBuf, i64, String),
     Delete(PathBuf, i64),
     Toggle,
     PickFolder,
     Activate(PathBuf, Option<i64>),
-    BrowseHistory(PathBuf, i64),
     /// Local change to the editor or tab strip; no acknowledgement needed.
     Changed,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Edit {
     Create,
-    Rename,
+    Rename(PathBuf, i64),
 }
 
 pub struct ViewModel {
@@ -75,7 +74,7 @@ impl ViewModel {
                 self.edit = None;
             }
         }
-        if changed || self.edit.is_some_and(|edit| !self.allowed(edit)) {
+        if changed || self.edit.as_ref().is_some_and(|edit| !self.allowed(edit)) {
             self.edit = None;
         }
         self.reconcile(changed);
@@ -106,22 +105,37 @@ impl ViewModel {
             .unwrap_or_default()
     }
 
-    fn allowed(&self, edit: Edit) -> bool {
+    fn rename_entry(&self, path: &std::path::Path, number: i64) -> Option<&Entry> {
+        if path == self.props.directory {
+            self.entry(number)
+        } else {
+            self.props
+                .groups
+                .iter()
+                .find(|g| g.directory == path)?
+                .entries
+                .iter()
+                .find(|e| e.number == number)
+        }
+    }
+
+    fn allowed(&self, edit: &Edit) -> bool {
         match edit {
-            Edit::Rename => self.props.current.is_some(),
+            Edit::Rename(path, number) => self.rename_entry(path, *number).is_some(),
             Edit::Create => true,
         }
     }
 
     pub fn begin(&mut self, edit: Edit) -> Option<String> {
-        if self.props.pending || !self.allowed(edit) {
+        if self.props.pending {
             return None;
         }
+        let title = match &edit {
+            Edit::Rename(path, number) => self.rename_entry(path, *number)?.title.clone(),
+            Edit::Create => String::new(),
+        };
         self.edit = Some(edit);
-        Some(match edit {
-            Edit::Rename => self.title(),
-            _ => String::new(),
-        })
+        Some(title)
     }
 
     pub fn confirm(&self, title: &str) -> Option<Event> {
@@ -129,9 +143,9 @@ impl ViewModel {
             return None;
         }
         let title = title.trim();
-        Some(match self.edit? {
+        Some(match self.edit.as_ref()? {
             _ if title.is_empty() => return None,
-            Edit::Rename => Event::Rename(title.into()),
+            Edit::Rename(path, number) => Event::Rename(path.clone(), *number, title.into()),
             Edit::Create => Event::Create(title.into()),
         })
     }

@@ -1,5 +1,6 @@
 //! Conversation view. Queue actions go through the coordinator.
 mod queue;
+mod tool_detail;
 pub use queue::QueueAction;
 mod model;
 #[cfg(test)]
@@ -24,6 +25,8 @@ pub struct Conversation {
     has_loaded_older: bool,
     scroll: ListState,
     editing: Option<queue::Editor>,
+    expanded_tools: std::collections::HashSet<usize>,
+    pub(crate) live_tools: std::collections::HashMap<String, [String; 2]>,
     #[cfg(test)]
     rendered_rows: usize,
 }
@@ -38,6 +41,8 @@ impl Default for Conversation {
             has_loaded_older: false,
             scroll: ListState::new(0, ListAlignment::Bottom, px(240.)),
             editing: None,
+            expanded_tools: Default::default(),
+            live_tools: Default::default(),
             #[cfg(test)]
             rendered_rows: 0,
         }
@@ -64,6 +69,7 @@ impl Conversation {
             .as_ref()
             .map_or(0, |snapshot| snapshot.messages.len());
         if switched {
+            self.expanded_tools.clear();
             self.has_loaded_older = false;
             self.message_start = message_count.saturating_sub(PAGE_MESSAGES);
         } else {
@@ -156,7 +162,11 @@ impl Conversation {
                 message(*index, role, text.clone().into(), window, cx).into_any_element()
             }
             Row::Queued(position, item) => self.queue_card(*position, item, cx).into_any_element(),
-            Row::Progress(status, label) => {
+            Row::Progress(status, label) | Row::Tool(status, label, _) => {
+                let tool = match &self.vm.rows[row] {
+                    Row::Tool(_, _, tool) => Some(tool),
+                    _ => None,
+                };
                 use agentor_desktop_model::activity::Status;
                 let (mark, color) = match status {
                     Status::Running => (None, ACCENT),
@@ -166,7 +176,7 @@ impl Conversation {
                     Status::Info => (Some("·"), MUTED),
                     Status::Queued => (Some("Queued"), ACCENT),
                 };
-                div()
+                let header = div()
                     .flex()
                     .items_start()
                     .gap_2()
@@ -188,8 +198,30 @@ impl Conversation {
                                 None => s.child(crate::spinner::running(color)),
                             }),
                     )
-                    .child(div().min_w_0().child(label.clone()))
-                    .into_any_element()
+                    .child(div().min_w_0().child(label.clone()));
+                if let Some(tool) = tool {
+                    let key = tool.key;
+                    let expanded = self.expanded_tools.contains(&key);
+                    div()
+                        .child(
+                            header
+                                .id(("tool-toggle", key))
+                                .debug_selector(|| format!("tool-toggle-{key}"))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(RAISED)))
+                                .child(if expanded { "▾" } else { "▸" })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.expanded_tools.remove(&key) {
+                                        this.expanded_tools.insert(key);
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .when(expanded, |s| s.child(self.tool_detail(tool)))
+                        .into_any_element()
+                } else {
+                    header.into_any_element()
+                }
             }
             Row::OptionLabel(label) => div()
                 .pl(px(30.))

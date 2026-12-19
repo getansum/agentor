@@ -145,6 +145,7 @@ mod tests {
             after: 1,
             label: "read README.md".into(),
             outcome: None,
+            details: None,
         };
         let mut bytes = Vec::new();
         render_history(

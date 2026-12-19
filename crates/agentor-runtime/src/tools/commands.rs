@@ -236,6 +236,7 @@ impl Processes {
                     .is_some_and(|t| t.snapshot().outcome.is_none())
             });
             let monitor = output.clone();
+            let display_id = call.id.clone();
             let supervisor = self.supervisor.clone();
             let label = process_label(call);
             let mut info = TaskInfo {
@@ -267,7 +268,7 @@ impl Processes {
                     // queued cancellation would skip the terminal cleanup.
                     let _ = monitoring.send(());
                     let op = supervisor.start("terminal",None,attempt.as_ref().map(ExternalActionAttempt::id));
-                    op.attach(monitor.clone());
+                    op.attach(display_id, monitor.clone());
                     let stop = token.child_token();
                     let run = running.run_observed(stop.clone(), |bytes| monitor.observe(0, bytes));
                     tokio::pin!(run);
@@ -322,7 +323,7 @@ impl Processes {
                     None,
                     attempt.as_ref().map(ExternalActionAttempt::id),
                 );
-                op.attach(monitor.clone());
+                op.attach(display_id, monitor.clone());
                 let (outcome, diagnostics) = run_authorized_retained(command, token, attempt).await;
                 match outcome {
                     Ok(outcome) => finished(
@@ -347,7 +348,7 @@ impl Processes {
             None,
             attempt.as_ref().map(ExternalActionAttempt::id),
         );
-        op.attach(output.clone());
+        op.attach(call.id.clone(), output.clone());
         let (outcome, diagnostics) = run_authorized_retained(command, cancellation, attempt).await;
         Ok(output.annotate(with_diagnostics(outcome_data(&outcome?), diagnostics)))
     }

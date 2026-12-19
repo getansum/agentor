@@ -1,5 +1,6 @@
 //! Project worker adapter: display only a short target, not complete argument payloads.
-use agentor_desktop_model::activity::Activity;
+use agentor_desktop_model::activity::{Activity, Cursor};
+use agentor_protocol::Progress;
 
 pub fn label(name: &str, arguments: &str) -> String {
     let Ok(fields) = serde_json::from_str::<serde_json::Value>(arguments) else {
@@ -37,12 +38,86 @@ pub fn label(name: &str, arguments: &str) -> String {
 }
 
 pub fn example() -> Activity {
-    let mut data = Activity::from_restored([
-        (101, "read  Cargo.toml".into(), Some(true)),
-        (101, "shell  cargo check".into(), Some(false)),
-        (101, "shell  cargo test · Process #1".into(), Some(true)),
-        (101, "read  README.md".into(), None),
-    ]);
+    let mut data = Activity::default();
+    let mut cursor = Cursor::default();
+    for event in [
+        Progress::ToolStarted {
+            id: "a",
+            name: "read",
+            arguments_json: r#"{"path":"Cargo.toml"}"#,
+        },
+        Progress::ToolDetail {
+            id: "a",
+            result: r#"{"lines":["[workspace]"]}"#,
+            diff: None,
+        },
+        Progress::ToolFinished {
+            id: "a",
+            name: "read",
+            ok: true,
+        },
+        Progress::ToolStarted {
+            id: "b",
+            name: "shell",
+            arguments_json: r#"{"script":"cargo check"}"#,
+        },
+        Progress::ToolDetail {
+            id: "b",
+            result: r#"{"exit_code":1,"stderr":"error: build failed"}"#,
+            diff: None,
+        },
+        Progress::ToolFinished {
+            id: "b",
+            name: "shell",
+            ok: false,
+        },
+        Progress::ToolStarted {
+            id: "c",
+            name: "shell",
+            arguments_json: r#"{"script":"cargo test"}"#,
+        },
+        Progress::ToolFinished {
+            id: "c",
+            name: "shell",
+            ok: true,
+        },
+        Progress::ToolSummary {
+            id: "c",
+            name: "shell",
+            summary: agentor_protocol::ToolSummary::Process {
+                id: Some(1),
+                elapsed_ms: 1,
+            },
+        },
+        Progress::ToolStarted {
+            id: "edit-example",
+            name: "edit",
+            arguments_json: r#"{"path":"README.md"}"#,
+        },
+        Progress::ToolDetail {
+            id: "edit-example",
+            result: r#"{"path":"README.md","status":"edited"}"#,
+            diff: Some("File: README.md\n-Old title\n+Agentor Desktop\n"),
+        },
+        Progress::ToolFinished {
+            id: "edit-example",
+            name: "edit",
+            ok: true,
+        },
+    ] {
+        cursor.record(&mut data, event, || 101, label);
+    }
+    cursor.record_at(
+        &mut data,
+        Progress::ToolStarted {
+            id: "d",
+            name: "read",
+            arguments_json: r#"{"path":"README.md"}"#,
+        },
+        101,
+        label,
+    );
+    data.finish_restore();
     data.working = true;
     for (id, text) in [
         "Review the test results",

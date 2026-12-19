@@ -152,20 +152,34 @@ impl SessionHandle {
         command: SessionCommand,
         progress: impl for<'a> FnMut(Progress<'a>) -> io::Result<()> + Send + 'static,
     ) -> Result<RunningTurn, RuntimeError> {
+        self.submit_with_mode_and_progress(command, None, progress)
+    }
+
+    /// Capture the mode for a new user turn; continuations retain their existing policy.
+    pub(crate) fn submit_with_mode_and_progress(
+        &self,
+        command: SessionCommand,
+        mode: Option<(PermissionMode, SaveMode)>,
+        progress: impl for<'a> FnMut(Progress<'a>) -> io::Result<()> + Send + 'static,
+    ) -> Result<RunningTurn, RuntimeError> {
         self.enqueue(
             command,
             true,
             CancelRecovery::KeepCheckpoint,
-            None,
+            (None, mode),
             progress,
         )
     }
 
     /// Start immediately, returning `RuntimeError::Busy` instead of queuing.
     pub fn try_submit(&self, command: SessionCommand) -> Result<RunningTurn, RuntimeError> {
-        self.enqueue(command, false, CancelRecovery::KeepCheckpoint, None, |_| {
-            Ok(())
-        })
+        self.enqueue(
+            command,
+            false,
+            CancelRecovery::KeepCheckpoint,
+            (None, None),
+            |_| Ok(()),
+        )
     }
 
     /// Start immediately with a progress sink owned by the worker. Cancelling
@@ -177,7 +191,13 @@ impl SessionHandle {
         + Send
         + 'static,
     ) -> Result<RunningTurn, RuntimeError> {
-        self.enqueue(command, false, CancelRecovery::Abort, None, progress)
+        self.enqueue(
+            command,
+            false,
+            CancelRecovery::Abort,
+            (None, None),
+            progress,
+        )
     }
 
     /// Submit a claimed follow-up. On rejection it returns to the paused queue.
@@ -207,7 +227,7 @@ impl SessionHandle {
             SessionCommand::Send(message),
             false,
             cancellation,
-            Some(id),
+            (Some(id), None),
             progress,
         );
         if result.is_err() {
@@ -320,7 +340,7 @@ impl SessionHandle {
         command: SessionCommand,
         queue_if_busy: bool,
         cancellation: CancelRecovery,
-        handoff: Option<u64>,
+        (handoff, mode): (Option<u64>, Option<(PermissionMode, SaveMode)>),
         progress: impl for<'a> FnMut(agentor_protocol::Progress<'a>) -> std::io::Result<()>
         + Send
         + 'static,
@@ -333,6 +353,11 @@ impl SessionHandle {
         let task_handle = task.handle().clone();
         let queue = self.inner.queue.clone();
         let pending = handoff.map(|_| self.pending_input().clone());
+        let mode = mode.map(|(value, save)| QueuedMode {
+            value,
+            save,
+            coordination: self.coordination(),
+        });
         let worker = executor.spawn(
             async move {
                 let result = {
@@ -375,7 +400,11 @@ impl SessionHandle {
                                 &view,
                                 &token,
                                 cancellation,
-                                (attempt.as_ref().map(ExternalActionAttempt::id), handoff),
+                                (
+                                    attempt.as_ref().map(ExternalActionAttempt::id),
+                                    handoff,
+                                    mode,
+                                ),
                                 progress,
                             )
                             .await;

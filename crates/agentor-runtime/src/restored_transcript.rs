@@ -15,6 +15,24 @@ pub struct RestoredTool {
     pub label: String,
     /// `None` means no terminal outcome was recorded, not that the call is live.
     pub outcome: Option<bool>,
+    /// Bounded payload previews, only populated for the Desktop detail view.
+    pub details: Option<RestoredToolDetails>,
+}
+
+#[derive(Debug)]
+pub struct RestoredToolDetails {
+    pub id: String,
+    pub arguments: String,
+    pub result: Option<String>,
+}
+
+fn payload_preview(text: &str) -> String {
+    const LIMIT: usize = 32 * 1024;
+    if text.len() <= LIMIT {
+        text.to_owned()
+    } else {
+        format!("{}\n… truncated", &text[..text.floor_char_boundary(LIMIT)])
+    }
 }
 
 #[derive(Debug)]
@@ -60,6 +78,7 @@ impl RestoredTranscript {
     pub(crate) fn project(
         history: &[Message],
         outcomes: &HashMap<String, Option<ExternalActionStatus>>,
+        include_details: bool,
     ) -> Self {
         let mut entries = Vec::new();
         let mut after = 0;
@@ -86,6 +105,15 @@ impl RestoredTranscript {
                     after,
                     label: tool_label(&call.name, &call.arguments),
                     outcome: None,
+                    details: include_details.then(|| RestoredToolDetails {
+                        id: call.id.clone(),
+                        arguments: payload_preview(
+                            &serde_json::to_string(&call.arguments).unwrap_or_default(),
+                        ),
+                        result: results
+                            .get(&call.id)
+                            .map(|content| payload_preview(content)),
+                    }),
                 };
                 if let Some(content) = results.get(&call.id) {
                     recorded_result(
@@ -210,7 +238,7 @@ mod tests {
             result("a", json!({"content": "raw output"})),
             result("b", json!({"error": "missing\nfile"})),
         ];
-        let transcript = RestoredTranscript::project(&history, &HashMap::new());
+        let transcript = RestoredTranscript::project(&history, &HashMap::new(), true);
         let (omitted, tail) = transcript.tail(4);
         assert_eq!(omitted, 1);
         let [
@@ -229,6 +257,16 @@ mod tests {
             [Some(true), Some(false), None]
         );
         assert_eq!(first.label, "read  src/lib.rs");
+        assert!(
+            first
+                .details
+                .as_ref()
+                .unwrap()
+                .result
+                .as_ref()
+                .unwrap()
+                .contains("raw output")
+        );
         assert_eq!(second.label, "read  src/lib.rs · missing file");
         assert_eq!(transcript.tail(0).0, 5);
     }
@@ -249,7 +287,7 @@ mod tests {
             )
         }));
         let outcomes = HashMap::from([("79".to_owned(), Some(ExternalActionStatus::Completed))]);
-        let transcript = RestoredTranscript::project(&history, &outcomes);
+        let transcript = RestoredTranscript::project(&history, &outcomes, false);
         let (omitted, tail) = transcript.tail(40);
         assert_eq!(omitted, 40);
         assert_eq!(tail.len(), 40);

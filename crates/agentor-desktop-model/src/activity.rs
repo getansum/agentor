@@ -18,8 +18,18 @@ pub struct Step {
     pub label: String,
     pub status: Status,
     id: Option<String>,
+    pub tool: Option<Arc<ToolDetail>>,
     // A background process can outlive the tool call and the turn.
     pub(crate) process: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolDetail {
+    pub key: usize,
+    pub id: String,
+    pub arguments: String,
+    pub result: Option<String>,
+    pub diff: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,10 +58,13 @@ pub struct Activity {
 
 impl Activity {
     /// Seed the activity log with committed steps, outside the live turn cursor.
-    pub fn from_restored(steps: impl IntoIterator<Item = (usize, String, Option<bool>)>) -> Self {
+    pub fn from_restored(
+        steps: impl IntoIterator<Item = (usize, String, Option<bool>, Option<ToolDetail>)>,
+    ) -> Self {
         let steps: Vec<_> = steps
             .into_iter()
-            .map(|(after, mut label, outcome)| {
+            .enumerate()
+            .map(|(key, (after, mut label, outcome, tool))| {
                 let status = match outcome {
                     Some(true) => Status::Done,
                     Some(false) => Status::Failed,
@@ -65,6 +78,7 @@ impl Activity {
                     label,
                     status,
                     id: None,
+                    tool: tool.map(|tool| Arc::new(ToolDetail { key, ..tool })),
                     process: None,
                 }
             })
@@ -74,6 +88,18 @@ impl Activity {
             steps: Arc::new(steps),
             ..Self::default()
         }
+    }
+
+    /// Finish restoring synthetic gallery activity without live process links.
+    pub fn finish_restore(&mut self) {
+        for step in Arc::make_mut(&mut self.steps) {
+            step.process = None;
+            if step.status == Status::Running {
+                step.status = Status::Info;
+                step.label.push_str(" · No recorded result");
+            }
+        }
+        self.end_turn();
     }
 
     pub fn end_turn(&mut self) {
@@ -128,6 +154,7 @@ impl Cursor {
         after: usize,
         label: impl FnOnce(&str, &str) -> String,
     ) {
+        let mut tool = None;
         let (label, status, id) = match event {
             Progress::TextDelta(text) => {
                 self.text_bytes += text.len();
@@ -143,11 +170,28 @@ impl Cursor {
                 id,
                 name,
                 arguments_json,
-            } => (
-                label(name, arguments_json),
-                Status::Running,
-                Some(id.to_owned()),
-            ),
+            } => {
+                tool = Some(Arc::new(ToolDetail {
+                    key: log.steps.len(),
+                    id: id.to_owned(),
+                    arguments: bounded(arguments_json),
+                    result: None,
+                    diff: None,
+                }));
+                (
+                    label(name, arguments_json),
+                    Status::Running,
+                    Some(id.to_owned()),
+                )
+            }
+            Progress::ToolDetail { id, result, diff } => {
+                if let Some(detail) = log.live_step_mut(id).and_then(|s| s.tool.as_mut()) {
+                    let detail = Arc::make_mut(detail);
+                    detail.result = Some(bounded(result));
+                    detail.diff = diff.map(bounded);
+                }
+                return;
+            }
             Progress::ToolFinished { id, ok, .. } => {
                 if let Some(step) = log.live_step_mut(id) {
                     step.status = if ok { Status::Done } else { Status::Failed };
@@ -179,9 +223,18 @@ impl Cursor {
             label,
             status,
             id,
+            tool,
             process: None,
         });
     }
+}
+
+fn bounded(text: &str) -> String {
+    const LIMIT: usize = 32 * 1024;
+    if text.len() <= LIMIT {
+        return text.to_owned();
+    }
+    format!("{}\n… truncated", &text[..text.floor_char_boundary(LIMIT)])
 }
 
 fn describe(summary: ToolSummary<'_>) -> Option<String> {

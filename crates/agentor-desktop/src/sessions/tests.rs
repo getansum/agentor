@@ -71,9 +71,13 @@ fn restore_prunes_unknown_tabs_and_last_tab_can_be_reopened() {
 #[test]
 fn edits_validate_and_survive_failed_ack() {
     let mut vm = ViewModel::new(fixture());
-    assert_eq!(vm.begin(Edit::Rename).as_deref(), Some("Title 1"));
+    let target = Edit::Rename("example".into(), 2);
+    assert_eq!(vm.begin(target.clone()).as_deref(), Some("Title 2"));
     assert_eq!(vm.confirm(" \t"), None);
-    assert_eq!(vm.confirm(" name "), Some(Event::Rename("name".into())));
+    assert_eq!(
+        vm.confirm(" name "),
+        Some(Event::Rename("example".into(), 2, "name".into()))
+    );
     vm.sync(
         Props {
             pending: true,
@@ -84,7 +88,7 @@ fn edits_validate_and_survive_failed_ack() {
     assert_eq!(vm.confirm("duplicate"), None);
     assert_eq!(vm.begin(Edit::Create), None);
     vm.sync(fixture(), Some(false));
-    assert_eq!(vm.edit, Some(Edit::Rename));
+    assert_eq!(vm.edit, Some(target));
     assert_eq!(vm.begin(Edit::Create).as_deref(), Some(""));
     assert_eq!(vm.confirm("new"), Some(Event::Create("new".into())));
     vm.sync(fixture(), Some(true));
