@@ -8,6 +8,89 @@ use agentor_storage::{
 
 use super::*;
 
+#[test]
+fn team_snapshot_reads_once_per_step_and_keeps_distinct_revision_filters() {
+    use agentor_agents::{
+        AgentInstanceId, WorkGoal, WorkItem, WorkItemId, WorkItemSpec, WorkStatus,
+    };
+    use agentor_core::TeamWorkCounts;
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = Workspace::new(directory.path()).unwrap();
+    let mut dispatcher = Dispatcher::new(&workspace, policy(PermissionMode::Bypass));
+    let current = WorkGoal { id: 7, revision: 2 };
+    let old = WorkGoal {
+        revision: 1,
+        ..current
+    };
+    let worker = AgentInstanceId("worker".into());
+    let item = |id: &str, goal, status| WorkItem {
+        spec: WorkItemSpec {
+            id: WorkItemId(id.into()),
+            expected_result: "private".into(),
+            dependencies: Default::default(),
+        },
+        goal: Some(goal),
+        requirement: Default::default(),
+        status,
+        artifacts: Vec::new(),
+    };
+    let mut reads = 0;
+    let mut step = |status| {
+        dispatcher
+            .read_team_snapshot(Some(current), || {
+                reads += 1;
+                Ok(vec![
+                    item("task", current, status),
+                    item("open", current, WorkStatus::Open),
+                    item("failed", current, WorkStatus::Failed(worker.clone())),
+                    item("running", old, WorkStatus::Assigned(worker.clone())),
+                    item("stale", old, WorkStatus::Submitted(worker.clone())),
+                    item("other", WorkGoal { id: 8, ..current }, WorkStatus::Open),
+                ])
+            })
+            .unwrap()
+    };
+    let (before, first) = step(WorkStatus::Assigned(worker.clone()));
+    let (after, second) = step(WorkStatus::Submitted(worker.clone()));
+    assert_eq!(reads, 2);
+    assert_eq!(
+        before,
+        TeamWorkCounts {
+            open: 1,
+            assigned: 2,
+            failed: 1,
+            submitted: 0
+        }
+    );
+    assert_eq!(
+        after,
+        TeamWorkCounts {
+            assigned: 1,
+            submitted: 1,
+            ..before
+        }
+    );
+    assert_ne!(first, second);
+    for observation in [first, second] {
+        assert!(observation.contains("stale"));
+        assert!(!observation.contains("other"));
+        assert!(!observation.contains("private"));
+    }
+    assert_eq!(
+        dispatcher
+            .read_team_snapshot(Some(current), || Err("unavailable".into()))
+            .unwrap_err(),
+        "unavailable"
+    );
+    dispatcher.local_only = true;
+    assert_eq!(
+        dispatcher
+            .read_team_snapshot(Some(current), || panic!("unexpected board read"))
+            .unwrap(),
+        Default::default()
+    );
+}
+
 #[tokio::test]
 async fn wait_any_observes_first_ready_process_without_cancelling_the_other() {
     use agentor_tasks::{TaskInfo, TaskKind, TaskOutcome, TaskOwner};

@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use agentor_model::{Message, ModelRequest};
 use serde::Serialize;
 
+mod duplicates;
 mod reads;
 
 pub(super) struct Counter(Option<&'static tiktoken_rs::CoreBPE>);
@@ -79,6 +80,27 @@ impl Counter {
         for (index, replacement) in reads.replacements {
             if let Message::Tool(tool) = &mut projected.to_mut()[index] {
                 tool.content = replacement;
+            }
+        }
+        // Only reference a later result if the entire active turn fits intact.
+        // Otherwise let the pressure reducer work from the unreferenced originals.
+        let replacements = duplicates::project(&current[active..], latest - active);
+        if !replacements.is_empty() {
+            for (index, content) in &replacements {
+                if let Message::Tool(tool) = &mut projected.to_mut()[active + index] {
+                    tool.content.clone_from(content);
+                }
+            }
+            let cost = base.saturating_add(self.messages(&projected)?);
+            if cost <= available {
+                tracing::debug!(
+                    event = "duplicate_outputs_collapsed",
+                    omitted = replacements.len()
+                );
+                return Ok((projected, cost));
+            }
+            for (index, _) in replacements {
+                projected.to_mut()[active + index].clone_from(&current[active + index]);
             }
         }
         let mut cost = base.saturating_add(self.messages(projected.as_ref())?);

@@ -9,7 +9,7 @@ mod definition;
 mod graph;
 mod run;
 
-pub use definition::{InvalidStepId, StepId, StepSpec, WorkflowMetadata, WorkflowSpec};
+pub use definition::{InvalidStepId, McpStep, StepId, StepSpec, WorkflowMetadata, WorkflowSpec};
 pub use graph::{Workflow, WorkflowError};
 pub use run::{
     DependencyResultsError, OwnedWorkflowRun, ReadyStep, RunError, RunReplayError, RunTransition,

@@ -227,6 +227,9 @@ impl Gate {
                 }
             };
             let message = match self.last_observation {
+                _ if self.stops >= 4 => {
+                    "repeated incomplete reports; resume with the first unmet criterion and obtain fresh verification"
+                }
                 Some("source inspection") => {
                     "source inspection yielded no new findings; resume with a concrete change, check or missing decision"
                 }
@@ -250,10 +253,44 @@ impl Gate {
             );
         } else if !self.replanned && (self.repeats >= 4 || self.stops >= 2) {
             self.replanned = true;
-            session.set_control_notice(Some("Repeated observations or incomplete reports without progress. Do not repeat the same action. Choose an independent check or a materially different approach; report a concrete blocker only if no authorized action remains.".into()));
-            tracing::info!(event = "completion_gate", decision = "replan");
+            let (reason, hint) = self.replan_hint();
+            session.set_control_notice(Some(hint.into()));
+            tracing::info!(event = "completion_gate", decision = "replan", reason);
         }
         Ok(())
+    }
+
+    fn replan_hint(&self) -> (&'static str, &'static str) {
+        if self.stops >= 2 {
+            return (
+                "incomplete_stop",
+                "Act on the first unmet criterion instead of sending another interim report. Verify the full assignment before requesting complete.",
+            );
+        }
+        match self.last_observation {
+            Some("command diagnostics") => (
+                "unchanged_diagnostics",
+                "Use the recorded output to address the failure or test a different hypothesis. Do not repeat unchanged commands.",
+            ),
+            Some("team state") => (
+                "unchanged_team",
+                if self.unread > 0 {
+                    "Review pending reports with team_receive(batch:true) before verification."
+                } else if self.pending.1 > 0 {
+                    "Inspect submitted work on team_board. Check it before acceptance or return specific issues for rework."
+                } else {
+                    "Stop polling team state. Continue independent work or use agent_wait for a specific blocking worker."
+                },
+            ),
+            Some("source inspection") => (
+                "stalled",
+                "Test a hypothesis using an existing match or trace a missing caller instead of repeating the query.",
+            ),
+            _ => (
+                "stalled",
+                "Choose an independent check of the first unmet criterion. Report a precise blocker only if no authorized action remains.",
+            ),
+        }
     }
 
     pub fn retry_stop(&mut self, session: &mut Session, reason: &str) {

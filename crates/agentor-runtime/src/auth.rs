@@ -216,7 +216,9 @@ pub async fn login(options: Login<'_>) -> Result<Option<usize>> {
             );
         }
         if matches!(current.api_key, ApiKeySource::Inline(_)) {
-            return Err("Cannot replace an inline key until secure storage is available".into());
+            return Err(
+                "Cannot replace an inline key until credential storage is available".into(),
+            );
         }
         if !managed
             || !matches!(

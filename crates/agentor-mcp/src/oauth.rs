@@ -48,7 +48,7 @@ pub enum OAuthError {
     #[error("MCP sign-in required; run agentor mcp auth SERVER")]
     Required,
     #[error(
-        "could not access encrypted MCP credentials; check the system keyring and user profile"
+        "could not access encrypted MCP credentials; check profile permissions or sign in again"
     )]
     Storage,
     #[error("another process is updating these MCP credentials")]

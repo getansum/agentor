@@ -45,6 +45,8 @@ fn spec(steps: &[(&str, &[&str])]) -> Result<WorkflowSpec, Box<dyn Error>> {
                 agent: "developer".into(),
                 prompt: "Prepare a report".into(),
                 read_only_tools: false,
+                delegate: None,
+                mcp: None,
                 depends_on: dependencies
                     .iter()
                     .map(|id| StepId::new(*id))

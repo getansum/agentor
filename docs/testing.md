@@ -52,7 +52,21 @@
 
 На Windows, Linux и macOS проверить пути с пробелами и Unicode, переводы строк, потоки вывода, отмену дерева процессов, закрытие клиента и повторное открытие базы. Отдельно проверить интерактивный терминал и перенаправление stdout/stderr в headless. Контракт реального opencodex проверять [отдельным сценарием](providers.md).
 
-Команды для [проверки всего workspace](implementation-status.md#воспроизведение-проверки) запускайте на каждой целевой ОС. Кросс-проверка через `cargo check --target …` не линкует и не запускает тестовые бинарники.
+Из корня репозитория на каждой целевой ОС:
+
+```sh
+cargo fmt --all -- --check
+cargo lint
+cargo test --workspace --locked
+```
+
+`cargo check --target …` не линкует и не запускает тестовые бинарники. Для проверки делегирования через локальный HTTP-сервер и интеграции с установленным `rust-analyzer` в PowerShell:
+
+```powershell
+cargo test -p agentor --test cli --locked --offline interactive_model_delegates_read_only_without_manually_creating_a_team -- --ignored
+$env:AGENTOR_TEST_LSP = rustup which rust-analyzer
+cargo test -p agentor-index --test lsp --locked --offline -- --ignored
+```
 
 | Сценарий | Что проверить |
 |---|---|
@@ -60,6 +74,7 @@
 | `cargo test -p agentor-git` на Unix | Git сохраняет имена с табуляцией и переводом строки. На macOS файловые тесты используют допустимый для APFS Unicode. Парсер статуса получает невалидный UTF-8 напрямую на всех Unix. |
 | `cargo test -p agentor-memory --test memory_store` на Unix | После консолидации база открывается для чтения по каноническому пути временного каталога. SQLite с `NOFOLLOW` отклоняет ссылки на файл и родительский каталог. |
 | `cargo test -p agentor --test workspace_trust_cli` | Стартовый перенос копирует фактические рабочие байты в связанное detached worktree на точном коммите. При конфликте запись не начинается, оба индекса Git сохраняются. |
+| `cargo test -p agentor-runtime --locked continuation` | Продолжение восстанавливает записанный ответ без повторного запуска сохранённых вызовов и исключает одновременную попытку из другого клиента. |
 | `cargo test -p agentor --test workflow_save_next` | Проверить сохранение и продолжение workflow с локальной модельной фикстурой. |
 
 ## Оценка качества агента

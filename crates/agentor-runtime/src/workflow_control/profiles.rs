@@ -61,6 +61,14 @@ pub fn validate(
     let mut missing = Vec::new();
 
     for step in &workflow.spec().steps {
+        if let Some(profile) = &step.delegate
+            && config.agent_profile(profile).is_none()
+        {
+            missing.push(MissingStepProfile {
+                step_id: step.id.clone(),
+                profile: profile.clone(),
+            });
+        }
         match config.agent_profile(&step.agent) {
             Some(profile) => resolved.push(ResolvedStepProfile {
                 step_id: step.id.clone(),

@@ -1,5 +1,5 @@
-//! One encrypted record per (server ID, exact resource URL). Only the AES key
-//! goes in the OS keyring: refresh tokens can exceed Windows' credential size limit.
+//! Shared credential store. Only pre-migration records require the OS keyring.
+mod local;
 use std::{fs, io::Write, path::PathBuf};
 
 use StorageError as OAuthError;
@@ -11,7 +11,7 @@ use serde::{Serialize, de::DeserializeOwned};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
-    #[error("Cannot access encrypted credentials. Check the OS keyring and user profile.")]
+    #[error("Cannot access local credentials. Check profile permissions or sign in again.")]
     Storage,
     #[error("Another process is updating these credentials")]
     Busy,
@@ -63,44 +63,59 @@ impl Vault {
         .map_err(unavailable)?
     }
 
-    fn entry(&self) -> Result<keyring::Entry> {
-        keyring::Entry::new(self.service, &self.id).map_err(unavailable)
+    fn legacy_key(&self) -> Result<Vec<u8>> {
+        keyring::Entry::new(self.service, &self.id)
+            .and_then(|entry| entry.get_secret())
+            .map_err(unavailable)
     }
 
-    fn key(&self, create: bool) -> Result<LessSafeKey> {
-        let entry = self.entry()?;
-        let bytes = match entry.get_secret() {
-            Ok(bytes) => bytes,
-            Err(keyring::Error::NoEntry) if create => {
-                let mut bytes = vec![0; 32];
-                SystemRandom::new().fill(&mut bytes).map_err(unavailable)?;
-                entry.set_secret(&bytes).map_err(unavailable)?;
-                bytes
-            }
-            Err(_) => return Err(OAuthError::Storage),
-        };
+    fn write_key(&self) -> Result<LessSafeKey> {
+        if let Some(key) = self.local_key()? {
+            return Self::aes(&key);
+        }
+        let mut key = [0; 32];
+        SystemRandom::new().fill(&mut key).map_err(unavailable)?;
+        self.persist_key(&key)?;
+        Self::aes(&key)
+    }
+
+    fn aes(bytes: &[u8]) -> Result<LessSafeKey> {
         Ok(LessSafeKey::new(
-            UnboundKey::new(&AES_256_GCM, &bytes).map_err(unavailable)?,
+            UnboundKey::new(&AES_256_GCM, bytes).map_err(unavailable)?,
         ))
     }
 
     pub async fn read<T: DeserializeOwned + Send + 'static>(&self) -> Result<T> {
         let vault = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut data = fs::read(&vault.path).map_err(unavailable)?;
-            let (nonce, body) = data.split_at_mut_checked(12).ok_or(OAuthError::Storage)?;
-            let plaintext = vault
-                .key(false)?
-                .open_in_place(
-                    Nonce::try_assume_unique_for_key(nonce).map_err(unavailable)?,
-                    Aad::from(vault.id.as_bytes()),
-                    body,
-                )
-                .map_err(unavailable)?;
-            serde_json::from_slice(plaintext).map_err(unavailable)
-        })
-        .await
-        .map_err(unavailable)?
+        tokio::task::spawn_blocking(move || vault.read_with(|| vault.legacy_key()))
+            .await
+            .map_err(unavailable)?
+    }
+
+    fn read_with<T: DeserializeOwned>(
+        &self,
+        legacy: impl FnOnce() -> Result<Vec<u8>>,
+    ) -> Result<T> {
+        let mut data = fs::read(&self.path).map_err(unavailable)?;
+        let (nonce, body) = data.split_at_mut_checked(12).ok_or(OAuthError::Storage)?;
+        let local = self.local_key()?;
+        let migrate = local.is_none();
+        let bytes = match local {
+            Some(key) => key,
+            None => legacy()?,
+        };
+        let plaintext = Self::aes(&bytes)?
+            .open_in_place(
+                Nonce::try_assume_unique_for_key(nonce).map_err(unavailable)?,
+                Aad::from(self.id.as_bytes()),
+                body,
+            )
+            .map_err(unavailable)?;
+        let record = serde_json::from_slice(plaintext).map_err(unavailable)?;
+        if migrate {
+            self.persist_key(&bytes)?;
+        }
+        Ok(record)
     }
 
     pub async fn write(&self, record: impl Serialize + Send + 'static) -> Result<()> {
@@ -110,7 +125,7 @@ impl Vault {
             SystemRandom::new().fill(&mut nonce).map_err(unavailable)?;
             let mut body = serde_json::to_vec(&record).map_err(unavailable)?;
             vault
-                .key(true)?
+                .write_key()?
                 .seal_in_place_append_tag(
                     Nonce::assume_unique_for_key(nonce),
                     Aad::from(vault.id.as_bytes()),
@@ -137,14 +152,10 @@ impl Vault {
     pub(crate) async fn remove_locked(self, lock: fs::File) -> Result<()> {
         tokio::task::spawn_blocking(move || {
             let _lock = lock;
-            match self.entry()?.delete_credential() {
-                Ok(()) | Err(keyring::Error::NoEntry) => (),
-                Err(_) => return Err(OAuthError::Storage),
-            }
             if self.exists()? {
-                fs::remove_file(self.path).map_err(unavailable)?;
+                fs::remove_file(&self.path).map_err(unavailable)?;
             }
-            Ok(())
+            self.remove_local_key()
         })
         .await
         .map_err(unavailable)?
@@ -156,7 +167,6 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    #[ignore = "uses the operating system credential manager"]
     async fn encrypted_record_round_trip_and_logout()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
@@ -172,6 +182,7 @@ mod tests {
         let tampered = vault.read::<String>().await;
         vault.clone().logout().await?;
         assert!(!vault.exists()? && !plaintext && tampered.is_err());
+        assert!(vault.local_key()?.is_none());
         assert_eq!(result?, "test-data".repeat(1024));
         Ok(())
     }

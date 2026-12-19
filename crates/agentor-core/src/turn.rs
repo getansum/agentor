@@ -143,6 +143,7 @@ impl Turn {
                                 io::Error::other("a batched read requested user input").into()
                             );
                         };
+                        record_step_tool(self.requests, call, ok, content.len());
                         host.event(TurnEvent::ToolFinished { call, ok })?;
                         session.submit_result(ToolResult {
                             images: vec![],
@@ -178,6 +179,7 @@ impl Turn {
                     } => (content, ok, images),
                     ToolOutcome::Result { content, ok } => (content, ok, vec![]),
                 };
+                record_step_tool(self.requests, &call, ok, content.len());
                 host.event(TurnEvent::ToolFinished { call: &call, ok })?;
                 check_cancellation(cancellation)?;
                 session.submit_result(ToolResult {
@@ -225,6 +227,46 @@ impl Turn {
             }
         }
     }
+}
+
+// Emit in submission order, including parallel batches and host-managed goal calls.
+// Never forward arbitrary provider-supplied tool names or arguments.
+fn record_step_tool(request_index: usize, call: &ToolCall, ok: bool, result_bytes: usize) {
+    let kind = match call.name.as_str() {
+        "read" | "read_batch" | "grep" | "glob" | "symbols" | "write" | "edit" | "apply_patch"
+        | "tool_search" | "tool_list" | "shell" | "exec" | "process_wait" | "process_output"
+        | "agent_start" | "agent_wait" | "agent_status" | "team_board" | "team_receive"
+        | "session_goal" | "question" => call.name.as_str(),
+        _ => "other",
+    };
+    let action = (kind == "session_goal").then(|| {
+        call.arguments
+            .get("action")
+            .and_then(|v| v.as_str())
+            .filter(|a| {
+                matches!(
+                    *a,
+                    "get"
+                        | "checks"
+                        | "start"
+                        | "revise"
+                        | "progress"
+                        | "verify"
+                        | "complete"
+                        | "continue"
+                        | "blocked"
+                )
+            })
+            .unwrap_or("other")
+    });
+    tracing::debug!(
+        event = "step_tool",
+        request_index,
+        kind,
+        action,
+        ok,
+        result_bytes
+    );
 }
 
 fn check_cancellation(cancellation: &CancellationToken) -> Result<(), SessionError> {

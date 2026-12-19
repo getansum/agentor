@@ -111,6 +111,12 @@ pub fn discover(home: Option<&Path>, root: &Path) -> Result<McpSummary, McpCheck
     Ok(McpSummary(merged))
 }
 
+impl McpSummary {
+    pub(crate) fn into_client(self, root: &Path) -> agentor_mcp::McpClient {
+        agentor_mcp::McpClient::new(root, self.0)
+    }
+}
+
 pub fn check(path: &Path) -> Result<McpSummary, McpCheckError> {
     tracing::info!(event = "mcp_check_started", path = %path.display());
     let input = read_source(path)

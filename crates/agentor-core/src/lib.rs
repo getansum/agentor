@@ -19,6 +19,6 @@ pub use questions::{PendingQuestions, QuestionResolutionError};
 pub use session::{
     CompactionCandidate, CompactionClearOutcome, CompactionSnapshot, ContextInputEstimate,
     ContextReport, ContextReportBudget, RequestBudgetError, Session, SessionError, SessionProgress,
-    validate_request_budget,
+    TeamWorkCounts, validate_request_budget,
 };
 pub use turn::{ToolOutcome, Turn, TurnEvent, TurnHost, TurnOutcome};

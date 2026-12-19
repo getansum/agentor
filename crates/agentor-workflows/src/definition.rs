@@ -93,7 +93,22 @@ pub struct StepSpec {
     /// Автор допускает повтор запроса и чтений, если результат шага не сохранён.
     #[serde(default, skip_serializing_if = "is_false")]
     pub read_only_tools: bool,
+    /// Independent helper profile, without tools or recursive delegation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegate: Option<String>,
+    /// One fixed operator-approved call, never constructed by a model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<McpStep>,
     /// ID шагов, которые должны успешно завершиться до начала этого шага.
     #[serde(default)]
     pub depends_on: Vec<StepId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpStep {
+    pub server: String,
+    pub tool: String,
+    /// Static JSON object (also works in TOML workflows).
+    pub arguments: String,
 }

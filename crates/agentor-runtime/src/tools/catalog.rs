@@ -194,28 +194,32 @@ pub(super) fn install_catalog(
     format: EditFormat,
     extensions: Extensions,
 ) -> Result<(), SetPermissionModeError> {
-    let (mut core, deferred): (Vec<_>, Vec<_>) = session_definitions(policy, format, extensions)?
-        .into_iter()
-        .partition(|tool| {
-            if let Some(builtin) = Tool::from_name(&tool.name) {
-                return builtin.is_eager();
-            }
-            matches!(
+    let definitions = session_definitions(policy, format, extensions)?;
+    // Keep direct execution visible if the session cannot discover it or lacks a shell.
+    let defer_exec = definitions.iter().any(|tool| tool.name == "tool_search")
+        && definitions.iter().any(|tool| tool.name == "shell");
+    let (mut core, deferred): (Vec<_>, Vec<_>) = definitions.into_iter().partition(|tool| {
+        if let Some(builtin) = Tool::from_name(&tool.name) {
+            return builtin.is_eager();
+        }
+        if tool.name == "exec" {
+            return !defer_exec;
+        }
+        matches!(
+            tool.name.as_str(),
+            "symbols" | "shell" | crate::goal::tool::NAME
+        ) || extensions.mailbox
+            && matches!(
                 tool.name.as_str(),
-                "symbols" | "exec" | "shell" | crate::goal::tool::NAME
-            ) || extensions.mailbox
+                "team_send" | "team_receive" | "team_board" | "agent_status"
+            )
+            || extensions.local_only && matches!(tool.name.as_str(), "team_claim" | "team_submit")
+            || extensions.automatic_delegation
                 && matches!(
                     tool.name.as_str(),
-                    "team_send" | "team_receive" | "team_board" | "agent_status"
+                    "agent_start" | "agent_status" | "agent_wait"
                 )
-                || extensions.local_only
-                    && matches!(tool.name.as_str(), "team_claim" | "team_submit")
-                || extensions.automatic_delegation
-                    && matches!(
-                        tool.name.as_str(),
-                        "agent_start" | "agent_status" | "agent_wait"
-                    )
-        });
+    });
     crate::instructions::guide_tool_discovery(&mut core, &deferred);
     tracing::info!(event="tool_catalog", mode=?policy.mode(), trust=?policy.workspace_trust(), worker=extensions.local_only, automatic=extensions.automatic_delegation, project_journal=extensions.project_journal,
         eager=?core.iter().map(|tool| &tool.name).collect::<Vec<_>>(),

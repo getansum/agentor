@@ -33,7 +33,7 @@ pub(crate) fn definition(source_reports: bool) -> ToolDefinition {
     let mut tool = ToolDefinition {
         name: NAME.into(),
         description: Some(format!(
-            "get/checks: no required arguments; start: outcome and a short session title; refine title during progress if needed. Other actions need id + revision. revise: outcome + constraints (plan only); progress: criterion_id + status, explain verified/failed/blocked in evidence; verify: passed + evidence, on success include coverage; blocked: evidence; continue/complete: no extras. Verify before complete. {evidence} Only the operator cancels."
+            "get/checks: no extras needed; start: outcome + title. Others need id + revision. revise: outcome + constraints (plan only); progress: criterion_id + status, evidence for verified/failed/blocked, optional title; blocked: evidence; verify before complete: passed + evidence + coverage on success. {evidence} Only the operator cancels."
         )),
         parameters: Map::from_iter([
             ("type".into(), json!("object")),
@@ -43,13 +43,13 @@ pub(crate) fn definition(source_reports: bool) -> ToolDefinition {
                 "properties".into(),
                 json!({
                     "action": {"enum": ["get", "checks", "start", "revise", "progress", "verify", "complete", "continue", "blocked"]},
-                    "title": {"type":"string","maxLength":72,"description":"Concise session topic in the user's language, no secrets. Manual names take priority."},
+                    "title": {"type":"string","maxLength":72,"description":"Topic in user's language; no secrets. Manual titles win."},
                     "criterion_id": {"type":"integer", "minimum":1,"description":"One-based original constraint index."},
                     "status": {"enum":["pending","in_progress","verified","failed","blocked"]},
                     "id": {"type": "integer", "minimum": 1},
                     "revision": {"type": "integer", "minimum": 1},
-                    "outcome": {"type": "string", "minLength":1, "maxLength":OUTCOME_CHARS, "description": format!("Requested result in the user's language, up to {OUTCOME_CHARS} characters.")},
-                    "check_ids": {"type":"array","maxItems":16,"uniqueItems":true,"items":{"type":"integer","minimum":1},"description":"Optional journal IDs for progress or verify, or exact lookups with checks."},
+                    "outcome": {"type": "string", "minLength":1, "maxLength":OUTCOME_CHARS, "description": "Requested result in user's language."},
+                    "check_ids": {"type":"array","maxItems":16,"uniqueItems":true,"items":{"type":"integer","minimum":1},"description":"Journal IDs: progress, verify or exact checks lookup."},
                     "before_check_id": {"type":"integer","minimum":1},
                     "sources": {"type":"array", "description":"Exact nonblank full lines including indentation; relative path and quote up to 512 bytes each.", "minItems":1, "maxItems":8, "uniqueItems":true, "items":{
                         "type":"object", "additionalProperties":false, "required":["path","line","quote"],
@@ -60,8 +60,8 @@ pub(crate) fn definition(source_reports: bool) -> ToolDefinition {
                         }
                     }},
                     "passed": {"type": "boolean"},
-                    "evidence": {"type": "string", "maxLength": EVIDENCE_CHARS, "description":format!("Progress: {COVERAGE_CHARS} characters; verify/blocked: {EVIDENCE_CHARS}.")},
-                    "coverage": {"type": "array", "description":"One observation per original criterion in order, outcome first.", "maxItems": MAX_CRITERIA + 1, "items": {"type": "string", "maxLength": COVERAGE_CHARS}},
+                    "evidence": {"type": "string", "maxLength": EVIDENCE_CHARS, "description":format!("Progress: max {COVERAGE_CHARS} characters.")},
+                    "coverage": {"type": "array", "description":"Observations in original order, outcome first.", "maxItems": MAX_CRITERIA + 1, "items": {"type": "string", "maxLength": COVERAGE_CHARS}},
                     "constraints": {"type": "array", "maxItems": MAX_CRITERIA, "description":format!("User requirements only; {CONSTRAINT_CHARS} characters total."),"items": {"type": "string", "minLength":1, "maxLength":CONSTRAINT_CHARS}}
                 }),
             ),

@@ -116,7 +116,6 @@ fn opencodex_first_connection_validates_and_seeds_models() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires OS credential manager"]
 fn automatic_key_upgrade_switch_and_logout() -> Result<()> {
     let (home, url) = fixture()?;
     let dir = home.path().join(".config/agentor");

@@ -7,6 +7,8 @@ use std::{
 
 use serde_json::{Value, json};
 mod support;
+#[path = "support/workflow_actions.rs"]
+mod workflow_actions;
 use support::{FixtureChild as Child, FixtureCommand, accept_request, wait_without_model_request};
 
 const SOURCE: &str = "runs/source state.json";

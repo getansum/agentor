@@ -191,6 +191,40 @@ async fn pre_stream_overflow_retries_once_without_reexecuting_a_command() {
 }
 
 #[tokio::test]
+async fn deferred_schema_order_is_independent_of_search_recency() {
+    let provider = Provider::new([done_response(), done_response()]);
+    let tool = |name: &str| ToolDefinition {
+        name: name.into(),
+        description: None,
+        parameters: Default::default(),
+    };
+    let mut session = Session::new("model".into(), "instructions".into(), vec![]);
+    session
+        .replace_tool_catalog(vec![tool("z")], vec![tool("b"), tool("a")])
+        .unwrap();
+    for last in ["a", "b"] {
+        session.start_turn("test".into()).unwrap();
+        session.select_tools(vec!["a".into(), "b".into()]);
+        session.select_tools(vec![last.into()]);
+        session
+            .step(&provider, CancellationToken::new(), |_| Ok(()))
+            .await
+            .unwrap();
+    }
+    let requests = provider.requests.lock().unwrap();
+    for request in requests.iter() {
+        assert_eq!(
+            request
+                .tools
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            ["z", "a", "b"]
+        );
+    }
+}
+
+#[tokio::test]
 async fn deferred_schemas_yield_to_the_required_context_budget() {
     let provider = Provider::new([done_response(), done_response()]);
     let mut session = Session::new("model".into(), "instructions".into(), Vec::new())

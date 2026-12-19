@@ -230,12 +230,10 @@ async fn run_loop(
         input.select_chat(agents.sessions.as_ref().map_or(0, |s| s.current().number));
         if let Some(status) = &status {
             pending.enable_deferred_questions();
-            input.suggestions(completion::provider(
-                &session,
-                agents.sessions.as_ref(),
-                turns,
-                &recent,
-            ));
+            let (suggestions, label) =
+                completion::provider(&session, agents.sessions.as_ref(), turns, &recent);
+            input.suggestions(suggestions);
+            status.session_label(label)?;
             pending_input::display(pending, status)?;
         }
         let detached_question = turns.owns_question(instance, &phase);

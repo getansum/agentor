@@ -132,53 +132,56 @@ impl Dispatcher {
         self.mailbox.as_ref().map_or(Ok(0), AgentMailbox::unread)
     }
 
-    pub(crate) fn pending_work(
+    pub(crate) fn team_snapshot(
         &self,
         session: &Session,
-    ) -> Result<(usize, usize), agentor_agents::TeamError> {
-        use agentor_agents::WorkStatus;
-        let mut counts = (0, 0);
-        if !self.local_only
-            && let Some(mailbox) = &self.mailbox
-        {
-            let current = session.goal().map(|goal| (goal.id().0, goal.revision().0));
-            for item in mailbox.work_items()? {
-                if item.goal.map(|g| (g.id, g.revision)) != current
-                    && !(matches!(item.status, WorkStatus::Assigned(_))
-                        && item.goal.map(|g| g.id) == current.map(|(id, _)| id))
-                {
-                    continue;
-                }
-                match item.status {
-                    WorkStatus::Open | WorkStatus::Assigned(_) | WorkStatus::Failed(_) => {
-                        counts.0 += 1
-                    }
-                    WorkStatus::Submitted(_) => counts.1 += 1,
-                    _ => (),
-                }
-            }
-        }
-        Ok(counts)
+    ) -> Result<(agentor_core::TeamWorkCounts, String), String> {
+        let Some(mailbox) = &self.mailbox else {
+            return Ok(Default::default());
+        };
+        let current = session.goal().map(|goal| agentor_agents::WorkGoal {
+            id: goal.id().0,
+            revision: goal.revision().0,
+        });
+        self.read_team_snapshot(current, || mailbox.work_items().map_err(|e| e.to_string()))
     }
 
-    pub(crate) fn team_observation(&self, session: &Session) -> Result<String, String> {
-        let (Some(mailbox), Some(goal)) = (&self.mailbox, session.goal()) else {
-            return Ok(String::new());
-        };
+    fn read_team_snapshot(
+        &self,
+        current: Option<agentor_agents::WorkGoal>,
+        read: impl FnOnce() -> Result<Vec<agentor_agents::WorkItem>, String>,
+    ) -> Result<(agentor_core::TeamWorkCounts, String), String> {
+        use agentor_agents::WorkStatus;
         if self.local_only {
-            return Ok(String::new());
+            return Ok(Default::default());
         }
-        let items: Vec<_> = mailbox
-            .work_items()
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .filter(|item| item.goal.is_some_and(|g| g.id == goal.id().0))
-            .map(|item| (item.spec.id.0, item.status))
-            .collect();
+        let mut counts = agentor_core::TeamWorkCounts::default();
+        let mut items = Vec::new();
+        for item in read()? {
+            if item.goal.map(|g| g.id) != current.map(|g| g.id) {
+                continue;
+            }
+            // Older assignments still block completion. Observe all revisions for progress.
+            if item.goal == current || matches!(item.status, WorkStatus::Assigned(_)) {
+                match item.status {
+                    WorkStatus::Open => counts.open += 1,
+                    WorkStatus::Assigned(_) => counts.assigned += 1,
+                    WorkStatus::Failed(_) => counts.failed += 1,
+                    WorkStatus::Submitted(_) => counts.submitted += 1,
+                    WorkStatus::Completed(_) => (),
+                }
+            }
+            if current.is_some() {
+                items.push((item.spec.id.0, item.status));
+            }
+        }
+        let Some(goal) = current else {
+            return Ok((counts, String::new()));
+        };
         let unresolved = self
             .external_actions
             .as_ref()
-            .map(|scope| scope.unresolved_for_goal(goal.id()))
+            .map(|scope| scope.unresolved_for_goal(agentor_core::GoalId(goal.id)))
             .transpose()
             .map_err(|e| e.to_string())?
             .unwrap_or_default();
@@ -187,7 +190,7 @@ impl Dispatcher {
             .filter(|action| action.kind == crate::journal::ExternalActionKind::AgentTurn)
             .map(|action| (action.executor.as_deref(), format!("{:?}", action.status)))
             .collect::<std::collections::BTreeSet<_>>();
-        Ok(json!([items, workers]).to_string())
+        Ok((counts, json!([items, workers]).to_string()))
     }
 
     pub(crate) fn settle_mail(&self, session: &Session) -> Result<(), crate::RuntimeError> {
@@ -1312,7 +1315,7 @@ impl PendingMcp {
     }
 }
 
-fn mcp_available(policy: PermissionPolicy) -> bool {
+pub(crate) fn mcp_available(policy: PermissionPolicy) -> bool {
     policy.mode() != PermissionMode::ReadOnly
         && allows(policy, PermissionAction::ActivateExecutableSettings)
 }

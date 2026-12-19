@@ -68,6 +68,10 @@ fn stalled_observations_emit_one_pause_with_only_the_reason_code() {
             for i in 0..=8 {
                 observe(&mut gate, tool, json!({"path":"private"}), result.clone());
                 assert_eq!(gate.before_model(&mut session).is_err(), i == 8);
+                assert_eq!(gate.replanned, i >= 4);
+                if i == 4 && tool != "read" {
+                    assert_eq!(gate.replan_hint().0, reason);
+                }
             }
         });
     }
@@ -82,8 +86,21 @@ fn incomplete_stop_takes_priority_over_the_previous_observation() {
         for i in 1..=4 {
             gate.retry_stop(&mut session, "interim report");
             assert_eq!(gate.before_model(&mut session).is_err(), i == 4);
+            assert_eq!(gate.replanned, i >= 2);
         }
     });
+}
+
+#[test]
+fn team_hint_prioritizes_unread_then_submitted_work() {
+    let (mut gate, _) = fixture();
+    observe(&mut gate, "team_board", json!({}), json!({}));
+    gate.observe_pending(1, (0, 1));
+    assert!(gate.replan_hint().1.contains("team_receive"));
+    gate.observe_pending(0, (0, 1));
+    assert!(gate.replan_hint().1.contains("submitted work"));
+    gate.observe_pending(0, (0, 0));
+    assert!(gate.replan_hint().1.contains("agent_wait"));
 }
 
 #[test]

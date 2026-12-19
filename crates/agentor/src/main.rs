@@ -91,7 +91,7 @@ async fn run(
     };
     if global_providers && agentor_runtime::auth::secure_inline_keys().await.is_err() {
         eprintln!(
-            "Could not move provider keys to secure storage. Check the OS keyring and global config permissions. Agentor will retry automatically."
+            "Could not save provider keys. Check profile and global config permissions. Agentor will retry automatically."
         );
     }
     match command {
@@ -179,6 +179,8 @@ async fn run(
             output,
             checkpoints,
             read_only_tools,
+            delegate,
+            mcp,
             journal,
         } => {
             use agentor_runtime::workflow_control::{
@@ -195,6 +197,13 @@ async fn run(
                 WorkflowGraphOptions {
                     checkpoints,
                     read_only_tools,
+                    delegate,
+                    mcp: mcp
+                        .as_ref()
+                        .map(|(config, trust)| workflow_control::WorkflowMcp {
+                            config,
+                            trust_database: trust,
+                        }),
                     journal: journal.as_ref().map(|journal| WorkflowRunJournal {
                         database: &journal.database,
                         session_id: &journal.id,
@@ -428,8 +437,11 @@ async fn run(
         } => {
             tracing::info!(event = "mode_selected", mode = "interactive");
             let directory = env::current_dir()?;
-            let selection = if pick_session {
-                let Some(selection) = startup_sessions::pick(&directory)? else {
+            let selection = if pick_session
+                || (*selection == agentor_runtime::interactive::LaunchSession::Default
+                    && journal.is_none())
+            {
+                let Some(selection) = startup_sessions::pick(&directory, !pick_session)? else {
                     return Ok(ExitCode::SUCCESS);
                 };
                 selection

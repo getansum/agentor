@@ -319,6 +319,42 @@ fn concurrent_writers_keep_the_newest_revision() -> TestResult {
 }
 
 #[test]
+fn background_history_resumes_and_only_retires_automatic_hypotheses() -> TestResult {
+    let directory = tempdir()?;
+    let path = directory.path().join("memory.sqlite");
+    let mut old = decision("Use SQLite for durable project state", "turn-1", 10)?;
+    old.id = MemoryId::new("z-old")?;
+    old.provenance.source = MemorySource::Hypothesis;
+    let keep = decision("Use SQLite for durable project state.", "turn-2", 20)?;
+    {
+        let store = MemoryStore::open(&path)?;
+        assert_eq!(store.apply_automatic(&old)?, Inserted);
+        store.insert(&keep)?;
+        for i in 0..32 {
+            let mut note = decision(&format!("Unrelated decision {i}"), "turn-3", 30)?;
+            note.id = MemoryId::new(format!("a-{i}"))?;
+            store.insert(&note)?;
+        }
+        assert_eq!(store.consolidate_history_page(&old.scope, || false)?, 0);
+    }
+    let store = MemoryStore::open(&path)?;
+    let calls = std::cell::Cell::new(0);
+    assert_eq!(
+        store.consolidate_history_page(&old.scope, || {
+            calls.set(calls.get() + 1);
+            calls.get() == 4
+        })?,
+        0
+    );
+    assert!(store.get(&old.scope, &old.id)?.is_some());
+    assert_eq!(store.consolidate_history_page(&old.scope, || false)?, 1);
+    assert_eq!(store.get(&old.scope, &old.id)?, None);
+    assert_eq!(store.get(&keep.scope, &keep.id)?, Some(keep));
+    assert_eq!(store.apply_automatic(&old)?, Protected);
+    Ok(())
+}
+
+#[test]
 fn consolidation_tombstones_the_retired_automatic_observation() -> TestResult {
     let directory = tempdir()?;
     let path = directory.path().join("memory.sqlite");
@@ -418,6 +454,35 @@ fn rejected_edits_and_invalid_observations_do_not_claim_the_topic() -> TestResul
     let corrected = decision("Use SQLite", "turn-3", 30)?;
     assert_eq!(store.apply_automatic(&corrected)?, Updated);
     assert_eq!(store.get(&corrected.scope, &corrected.id)?, Some(corrected));
+    Ok(())
+}
+
+#[test]
+fn history_respects_preferences_manual_notes_and_scope() -> TestResult {
+    let directory = tempdir()?;
+    let store = MemoryStore::open(directory.path().join("memory.sqlite"))?;
+    let mut old = decision("Preserve local overrides", "turn-1", 10)?;
+    old.provenance.source = MemorySource::Hypothesis;
+    assert_eq!(store.apply_automatic(&old)?, Inserted);
+    let mut other = decision("Preserve local overrides.", "turn-2", 20)?;
+    other.id = MemoryId::new("other")?;
+    other.scope = MemoryScope::Worktree {
+        project: ScopeId::new("project")?,
+        worktree: ScopeId::new("branch")?,
+    };
+    store.insert(&other)?;
+    assert_eq!(store.consolidate_history_page(&old.scope, || false)?, 0);
+    other.scope = old.scope.clone();
+    store.insert(&other)?;
+    store.set_automatic_enabled(&old.scope, false)?;
+    assert_eq!(store.consolidate_history_page(&old.scope, || false)?, 0);
+    assert!(store.get(&old.scope, &old.id)?.is_some());
+    store.set_automatic_enabled(&old.scope, true)?;
+    assert_eq!(store.consolidate_history_page(&old.scope, || false)?, 1);
+    old.id = MemoryId::new("manual")?;
+    store.insert(&old)?;
+    assert_eq!(store.consolidate_history_page(&old.scope, || false)?, 0);
+    assert!(store.get(&old.scope, &old.id)?.is_some());
     Ok(())
 }
 

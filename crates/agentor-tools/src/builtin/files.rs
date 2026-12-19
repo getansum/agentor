@@ -35,7 +35,7 @@ pub(super) fn read_definition(can_edit: bool, format: EditFormat) -> Value {
             EditFormat::Hashline => "lines with a label and exact text including any line ending",
         };
         definition["description"] = json!(format!(
-            "Read UTF-8 lines (1-based, inclusive) or list a directory (next_after → after). If editing, use for_edit:true on the first read for {contents} and a snapshot_id for this turn. Edit pages hold up to {VIEW_LINES} lines or {VIEW_BYTES} text bytes. Continue with next_line as start_line, or for a truncated first line keep start_line and pass next_byte as start_byte."
+            "UTF-8 lines (1-based inclusive; next_line → start_line) or directory (next_after → after). For edits start with for_edit:true for {contents} and this turn's snapshot_id (max {VIEW_LINES} lines/{VIEW_BYTES} bytes per page). Truncated first line: keep start_line, next_byte → start_byte."
         ));
         definition["parameters"]["properties"]["for_edit"] = json!({"type":"boolean"});
         definition["parameters"]["properties"]["start_byte"] = json!({"type":"integer","minimum":0,"description":"for_edit: byte offset in start_line."});

@@ -35,7 +35,7 @@ pub(crate) const USAGE: &str =
        agentor workflow order PATH
        agentor workflow run-step --confirm WORKFLOW_PATH CONFIG_PATH ID
        agentor workflow run-snapshot-step --confirm SNAPSHOT_PATH CONFIG_PATH ID [--save-next OUTPUT_PATH]
-       agentor workflow run-snapshot --confirm SNAPSHOT_PATH CONFIG_PATH --save-next OUTPUT_PATH [--checkpoint-batches] [--read-only-tools] [--session-db PATH --session ID]
+       agentor workflow run-snapshot --confirm SNAPSHOT_PATH CONFIG_PATH --save-next OUTPUT_PATH [--checkpoint-batches] [--read-only-tools] [--delegate] [--confirm-mcp MCP_PATH --trust-db TRUST_PATH] [--session-db PATH --session ID]
        agentor workflow profiles WORKFLOW_PATH CONFIG_PATH
        agentor workflow snapshot-check PATH
        agentor workflow snapshot-ready PATH
@@ -185,6 +185,8 @@ pub(crate) enum Command {
         output: PathBuf,
         checkpoints: bool,
         read_only_tools: bool,
+        delegate: bool,
+        mcp: Option<(PathBuf, PathBuf)>,
         journal: Option<JournalOptions>,
     },
     WorkflowRunStep {
@@ -415,10 +417,24 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> io::Result<Comm
             let mut rest = rest;
             let mut checkpoints = false;
             let mut read_only_tools = false;
+            let mut delegate = false;
+            let mut mcp = None;
             while let [flag, tail @ ..] = rest {
                 match flag.to_str() {
                     Some("--checkpoint-batches") if !checkpoints => checkpoints = true,
                     Some("--read-only-tools") if !read_only_tools => read_only_tools = true,
+                    Some("--delegate") if !delegate => delegate = true,
+                    Some("--confirm-mcp") if mcp.is_none() => {
+                        let [path, flag, db, remaining @ ..] = tail else {
+                            return Err(invalid());
+                        };
+                        if path.is_empty() || flag != "--trust-db" || db.is_empty() {
+                            return Err(invalid());
+                        }
+                        mcp = Some((PathBuf::from(path), PathBuf::from(db)));
+                        rest = remaining;
+                        continue;
+                    }
                     _ => break,
                 }
                 rest = tail;
@@ -433,6 +449,8 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> io::Result<Comm
                 output: output.into(),
                 checkpoints,
                 read_only_tools,
+                delegate,
+                mcp,
                 journal,
             })
         }
