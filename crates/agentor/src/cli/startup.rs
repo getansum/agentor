@@ -14,7 +14,7 @@ Usage: agentor [OPTIONS] | agentor <COMMAND> [ARGS]
   agentor resume [ID]        Choose or reopen a session (--last skips the picker)
   agentor fork <ID>          Copy a session into a new conversation
   agentor run <PROMPT>       Run without the interactive client
-  agentor auth login         Connect OpenAI, opencodex or a custom endpoint
+  agentor auth login         Connect OpenAI, opencodex, a custom endpoint or Yandex AI Studio
   agentor models list        Show models from all connections
   agentor models use         Choose the default model
 

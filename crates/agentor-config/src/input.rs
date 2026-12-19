@@ -5,7 +5,7 @@ use url::Url;
 
 use crate::{
     AgentProfile, ApiKeySource, Config, ConfigError, EditConflictStrategy, EditFormat, ModelConfig,
-    PromptOverride, PromptSection,
+    PromptOverride, PromptSection, ProviderKind, YandexConfig,
     layers::Sources,
     prompt::{self, ProjectPrompts},
 };
@@ -300,6 +300,8 @@ struct ProviderInput {
     #[serde(rename = "type")]
     kind: ProviderKind,
     base_url: Option<String>,
+    folder_id: Option<String>,
+    yc_profile: Option<String>,
     protocol: Option<crate::Protocol>,
     auth: Option<String>,
     account: Option<String>,
@@ -309,14 +311,6 @@ struct ProviderInput {
     api_key: Option<String>,
     #[serde(default)]
     models: BTreeMap<String, ModelInput>,
-}
-
-#[derive(Deserialize)]
-enum ProviderKind {
-    #[serde(rename = "openai")]
-    OpenAi,
-    #[serde(rename = "openai-compatible", alias = "opencodex")]
-    OpenAiCompatible,
 }
 
 #[derive(Deserialize)]
@@ -421,10 +415,12 @@ impl ConfigInput {
                     (
                         name,
                         crate::ProviderConfig {
+                            kind: p.kind,
                             protocol: p.protocol,
                             base_url: p.base_url,
                             api_key: p.api_key,
                             discovery: p.discovery,
+                            yandex: p.yandex,
                         },
                     )
                 })
@@ -472,10 +468,12 @@ impl AgentInput {
 }
 
 struct ValidatedProvider {
+    kind: ProviderKind,
     protocol: crate::Protocol,
     discovery: bool,
     base_url: Url,
     api_key: ApiKeySource,
+    yandex: Option<YandexConfig>,
     models: BTreeMap<String, ModelInput>,
 }
 
@@ -486,7 +484,8 @@ impl ProviderInput {
         if !valid_alias(name) {
             return Err(provider_error("", "invalid provider name"));
         }
-        let native = matches!(self.kind, ProviderKind::OpenAi);
+        let native = self.kind == ProviderKind::OpenAi;
+        let yandex = self.kind == ProviderKind::YandexAiStudio;
         let protocol = self.protocol.unwrap_or(if native {
             crate::Protocol::Responses
         } else {
@@ -494,6 +493,7 @@ impl ProviderInput {
         });
         let url = match (native, self.base_url.as_deref()) {
             (true, None | Some("https://api.openai.com/v1")) => "https://api.openai.com/v1",
+            (false, None) if yandex => "https://apps.ai.api.cloud.yandex.net/v1",
             (false, Some(url)) => url,
             _ => {
                 return Err(provider_error(
@@ -567,6 +567,46 @@ impl ProviderInput {
                 }
             }
         };
+        if self.folder_id.is_some() != yandex {
+            return Err(provider_error(
+                if yandex { ".folder_id" } else { "" },
+                if yandex {
+                    "expected the Yandex Cloud folder id for a Yandex AI Studio provider"
+                } else {
+                    "folder_id is only valid for a Yandex AI Studio provider"
+                },
+            ));
+        }
+        let has_yc_profile = self.yc_profile.is_some();
+        let yandex = yandex
+            .then(|| {
+                let folder_id = self.folder_id.ok_or_else(|| {
+                    provider_error(".folder_id", "expected a Yandex Cloud folder id")
+                })?;
+                if !valid_name(&folder_id) {
+                    return Err(provider_error(
+                        ".folder_id",
+                        "invalid Yandex Cloud folder id",
+                    ));
+                }
+                if self.yc_profile.as_deref().is_some_and(|p| !valid_name(p)) {
+                    return Err(provider_error(
+                        ".yc_profile",
+                        "invalid Yandex Cloud CLI profile",
+                    ));
+                }
+                Ok(YandexConfig {
+                    folder_id: folder_id.into(),
+                    yc_profile: self.yc_profile.map(Into::into),
+                })
+            })
+            .transpose()?;
+        if yandex.is_none() && has_yc_profile {
+            return Err(provider_error(
+                ".yc_profile",
+                "yc_profile is only valid for a Yandex AI Studio provider",
+            ));
+        }
         for (alias, model) in &self.models {
             if !valid_alias(alias) {
                 return Err(provider_error(".models", "invalid model alias"));
@@ -589,11 +629,13 @@ impl ProviderInput {
             }
         }
         Ok(ValidatedProvider {
+            kind: self.kind,
             protocol,
             discovery: self.discovery.unwrap_or(true)
                 && !matches!(api_key, ApiKeySource::Disconnected),
             base_url,
             api_key,
+            yandex,
             models: self.models,
         })
     }
@@ -612,6 +654,7 @@ impl ValidatedProvider {
             max_output_tokens: model.and_then(|m| m.max_output_tokens),
             base_url: self.base_url.clone(),
             api_key: self.api_key.clone(),
+            yandex: self.yandex.clone(),
         };
         (config, model.map(|m| m.edit_format).unwrap_or_default())
     }

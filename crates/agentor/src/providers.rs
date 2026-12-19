@@ -16,11 +16,14 @@ enum Provider {
     OpenAi,
     #[value(name = "openai-compatible")]
     Compatible,
+    #[value(name = "yandex")]
+    Yandex,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Auth {
     Key,
     Chatgpt,
+    Yandex,
     Env,
     None,
 }
@@ -43,6 +46,10 @@ pub(crate) struct Login {
     method: Option<Auth>,
     #[arg(long)]
     env: Option<String>,
+    #[arg(long)]
+    folder: Option<String>,
+    #[arg(long)]
+    yc_profile: Option<String>,
     #[arg(long)]
     protocol: Option<Protocol>,
 }
@@ -133,7 +140,13 @@ pub(crate) async fn connect(
         Some(Provider::OpenAi) => Kind::OpenAi,
         Some(Provider::Opencodex) => Kind::Opencodex,
         Some(Provider::Compatible) => Kind::Compatible,
-        None => [Kind::OpenAi, Kind::Opencodex, Kind::Compatible][choose(
+        Some(Provider::Yandex) => Kind::Yandex,
+        None => [
+            Kind::OpenAi,
+            Kind::Opencodex,
+            Kind::Compatible,
+            Kind::Yandex,
+        ][choose(
             input,
             output,
             "Connect provider > ",
@@ -141,12 +154,14 @@ pub(crate) async fn connect(
                 "OpenAI · ChatGPT subscription or API key",
                 "opencodex · your server",
                 "OpenAI-compatible · custom endpoint",
+                "Yandex AI Studio · subscription via yc",
             ],
         )?],
     };
     let name = match args.name {
         Some(s) => s,
         None if kind == Kind::OpenAi => "openai".into(),
+        None if kind == Kind::Yandex => "yandex".into(),
         None => ask(
             input,
             output,
@@ -157,6 +172,7 @@ pub(crate) async fn connect(
     let url = match (kind, args.url) {
         (Kind::OpenAi, Some(_)) => return Err("OpenAI uses a fixed endpoint".into()),
         (Kind::OpenAi, None) => String::new(),
+        (Kind::Yandex, None) => "https://apps.ai.api.cloud.yandex.net/v1".into(),
         (_, Some(s)) => s,
         (_, None) => ask(input, output, "API base URL (including /v1) > ", "")?,
     };
@@ -169,6 +185,7 @@ pub(crate) async fn connect(
             "Sign in > ",
             &["Sign in with ChatGPT", "API key"],
         )?],
+        None if kind == Kind::Yandex => Auth::Yandex,
         None if kind == Kind::Opencodex => Auth::Key,
         None => [Auth::Key, Auth::Env, Auth::None][choose(
             input,
@@ -196,6 +213,8 @@ pub(crate) async fn connect(
         }
         None => kind == Kind::OpenAi,
     };
+    let has_yc_profile = args.yc_profile.is_some();
+    let yandex_method = matches!(method, Auth::Yandex);
     let method = match method {
         Auth::Chatgpt => {
             writeln!(
@@ -203,6 +222,18 @@ pub(crate) async fn connect(
                 "Complete sign-in in your browser. Ctrl+C to cancel."
             )?;
             Method::ChatGpt
+        }
+        Auth::Yandex => {
+            if kind != Kind::Yandex {
+                return Err("Yandex sign-in requires --provider yandex".into());
+            }
+            writeln!(
+                output,
+                "Открываю Yandex Cloud CLI. Если появится браузер, завершите вход. Ctrl+C отменяет."
+            )?;
+            Method::Yandex {
+                profile: args.yc_profile,
+            }
         }
         Auth::Key => {
             if !input.is_interactive() {
@@ -219,6 +250,12 @@ pub(crate) async fn connect(
         }),
         Auth::None => Method::Anonymous,
     };
+    if kind != Kind::Yandex && (args.folder.is_some() || has_yc_profile) {
+        return Err("--folder and --yc-profile are only valid for Yandex AI Studio".into());
+    }
+    if has_yc_profile && !yandex_method {
+        return Err("--yc-profile requires --method yandex".into());
+    }
     let login = auth::login(auth::Login {
         name: &name,
         kind,
@@ -226,6 +263,7 @@ pub(crate) async fn connect(
         account: args.account.as_deref().unwrap_or("default"),
         method,
         responses,
+        folder: args.folder.as_deref(),
     });
     let count = tokio::select! {result=login=>result?,_=tokio::signal::ctrl_c()=>return Err("Connection cancelled".into())};
     writeln!(
@@ -387,7 +425,7 @@ pub(crate) async fn slash(
             } else {
                 Some(
                     Provider::from_str(arg, false)
-                        .map_err(|_| "Choose openai, opencodex or openai-compatible")?,
+                        .map_err(|_| "Choose openai, opencodex, openai-compatible or yandex")?,
                 )
             };
             connect(

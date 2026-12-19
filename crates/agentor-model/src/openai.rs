@@ -6,6 +6,7 @@ mod stream;
 mod wire;
 
 use reqwest::{Client, StatusCode, Url, header::HeaderValue, redirect::Policy};
+use std::sync::Arc;
 use thiserror::Error;
 
 use crate::{CancellationToken, ModelError, ModelProvider, ModelRequest, ModelStream};
@@ -14,6 +15,7 @@ use crate::{CancellationToken, ModelError, ModelProvider, ModelRequest, ModelStr
 #[derive(Clone)]
 pub struct OpenAiCompatible {
     vision: Option<bool>,
+    yandex_folder: Option<Arc<str>>,
     client: Client,
     endpoint: Url,
     base: Url,
@@ -29,6 +31,8 @@ pub enum OpenAiConfigError {
     InvalidBaseUrl,
     #[error("invalid model API key")]
     InvalidApiKey,
+    #[error("invalid Yandex Cloud folder id")]
+    InvalidFolder,
     #[error("could not initialize model HTTP client")]
     Client,
 }
@@ -62,6 +66,7 @@ impl OpenAiCompatible {
 
         Ok(Self {
             vision: None,
+            yandex_folder: None,
             base,
             account: None,
             responses: None,
@@ -75,6 +80,20 @@ impl OpenAiCompatible {
     pub fn with_vision(mut self, vision: Option<bool>) -> Self {
         self.vision = vision;
         self
+    }
+
+    /// Route the ChatGPT-shaped transport to a Yandex AI Studio subscription.
+    /// The folder is sent as `OpenAI-Project` for Chat Completions; Responses
+    /// already carries it inside the `gpt://` model id.
+    pub fn with_yandex(mut self, folder: &str) -> Result<Self, OpenAiConfigError> {
+        if folder.is_empty()
+            || folder.trim() != folder
+            || !folder.bytes().all(|byte| byte.is_ascii_graphic())
+        {
+            return Err(OpenAiConfigError::InvalidFolder);
+        }
+        self.yandex_folder = Some(Arc::from(folder));
+        Ok(self)
     }
 
     pub fn with_account(
@@ -113,6 +132,10 @@ impl OpenAiCompatible {
         if let Some(account) = &self.account {
             let auth_error = |e| match e {
                 agentor_auth::AuthError::Network => ModelError::Network,
+                agentor_auth::AuthError::YandexCli => ModelError::YandexCli,
+                agentor_auth::AuthError::YandexSignIn | agentor_auth::AuthError::YandexExpired => {
+                    ModelError::YandexExpired
+                }
                 _ => ModelError::Authentication,
             };
             let token = account.token(None).await.map_err(auth_error)?;
@@ -143,6 +166,9 @@ impl OpenAiCompatible {
 
     /// A failed or malformed response must not replace a previously successful list.
     pub async fn list_models(&self) -> Option<crate::ModelList> {
+        if let Some(folder) = &self.yandex_folder {
+            return self.list_yandex(folder).await;
+        }
         let mut url = self.base.clone();
         url.path_segments_mut().ok()?.pop_if_empty().push("models");
         let get = |url: Url| {
@@ -167,6 +193,25 @@ impl OpenAiCompatible {
             crate::catalog::apply_opencodex_windows(&mut models, &data, catalog.as_ref());
         }
         Some(models)
+    }
+
+    async fn list_yandex(&self, folder: &str) -> Option<crate::ModelList> {
+        let mut url = self.base.clone();
+        url.path_segments_mut()
+            .ok()?
+            .pop_if_empty()
+            .push("models-codex");
+        let response = self
+            .authorized(
+                self.client
+                    .get(url)
+                    .header("x-folder-id", folder)
+                    .timeout(std::time::Duration::from_secs(10)),
+            )
+            .await
+            .ok()?;
+        let data = crate::catalog::json(response).await?;
+        crate::yandex::models(&data, folder)
     }
 
     async fn send(&self, request: &ModelRequest) -> Result<reqwest::Response, ModelError> {
@@ -212,6 +257,10 @@ impl OpenAiCompatible {
                     .header(reqwest::header::CONTENT_TYPE, "application/json")
                     .body(json)
             }
+        };
+        let http_request = match (&self.yandex_folder, &self.responses) {
+            (Some(folder), None) => http_request.header("OpenAI-Project", folder.as_ref()),
+            _ => http_request,
         };
         let response = self.authorized(http_request).await?;
         tracing::info!(

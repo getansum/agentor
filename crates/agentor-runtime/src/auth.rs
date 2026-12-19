@@ -103,6 +103,7 @@ pub enum Kind {
     OpenAi,
     Opencodex,
     Compatible,
+    Yandex,
 }
 impl Kind {
     pub fn name(self) -> &'static str {
@@ -110,6 +111,7 @@ impl Kind {
             Self::OpenAi => "openai",
             Self::Opencodex => "opencodex",
             Self::Compatible => "openai-compatible",
+            Self::Yandex => "yandex-ai-studio",
         }
     }
 }
@@ -118,6 +120,7 @@ pub enum Method {
     Key(String),
     Environment(String),
     Anonymous,
+    Yandex { profile: Option<String> },
 }
 pub struct Login<'a> {
     pub name: &'a str,
@@ -126,6 +129,7 @@ pub struct Login<'a> {
     pub account: &'a str,
     pub method: Method,
     pub responses: bool,
+    pub folder: Option<&'a str>,
 }
 
 fn host_id() -> Result<String> {
@@ -147,7 +151,7 @@ fn host_id() -> Result<String> {
     Ok(id)
 }
 
-fn set_account(p: &mut Item, name: &str, id: &str, subscription: bool) {
+fn set_account(p: &mut Item, name: &str, id: &str, kind: &str) {
     p["auth"] = value("stored");
     p["account"] = value(name);
     if p.get("accounts").is_none() {
@@ -157,10 +161,7 @@ fn set_account(p: &mut Item, name: &str, id: &str, subscription: bool) {
             Item::Table(Table::new())
         };
     }
-    p["accounts"][name] = value(format!(
-        "{}:{id}",
-        if subscription { "chatgpt" } else { "key" }
-    ));
+    p["accounts"][name] = value(format!("{kind}:{id}"));
 }
 fn stored(p: &ProviderConfig) -> Result<Account> {
     let ApiKeySource::Stored { id, .. } = &p.api_key else {
@@ -179,6 +180,13 @@ fn label(s: &str) -> Result<()> {
     Ok(())
 }
 
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 /// A verified OAuth grant survives a catalog outage. For static credentials
 /// the catalog request itself verifies the login before publication.
 pub async fn login(options: Login<'_>) -> Result<Option<usize>> {
@@ -189,6 +197,7 @@ pub async fn login(options: Login<'_>) -> Result<Option<usize>> {
         account,
         method,
         responses,
+        folder,
     } = options;
     label(name)?;
     label(account)?;
@@ -199,13 +208,21 @@ pub async fn login(options: Login<'_>) -> Result<Option<usize>> {
         url.trim_end_matches('/')
     };
     let oauth = matches!(method, Method::ChatGpt);
+    let yandex = kind == Kind::Yandex;
+    let yandex_cli = matches!(method, Method::Yandex { .. });
+    if yandex_cli && !yandex {
+        return Err("yc sign-in requires the Yandex AI Studio provider".into());
+    }
     if matches!(&method,Method::Key(s) if s.trim().is_empty()) {
         return Err("API key is empty".into());
     }
     if oauth && kind != Kind::OpenAi {
         return Err("ChatGPT requires the native OpenAI connection".into());
     }
-    let managed = matches!(method, Method::ChatGpt | Method::Key(_));
+    let managed = matches!(
+        method,
+        Method::ChatGpt | Method::Key(_) | Method::Yandex { .. }
+    );
     let mut previous = None;
     if let Ok(old) = doc.provider(name) {
         let config = doc.config()?;
@@ -236,6 +253,23 @@ pub async fn login(options: Login<'_>) -> Result<Option<usize>> {
             previous = Some(Account::new(id, current.base_url.as_str())?);
         }
     }
+    if yandex_cli {
+        let profile = match &method {
+            Method::Yandex { profile } => profile.as_deref(),
+            _ => None,
+        };
+        return login_yandex(YandexLogin {
+            doc,
+            name,
+            url,
+            account,
+            profile,
+            folder,
+            responses,
+            previous,
+        })
+        .await;
+    }
     if doc
         .data
         .get("providers")
@@ -252,6 +286,13 @@ pub async fn login(options: Login<'_>) -> Result<Option<usize>> {
     let p = &mut doc.data["providers"][name];
     p["type"] = value(kind.name());
     p["base_url"] = value(url);
+    if yandex {
+        p["folder_id"] = value(
+            folder
+                .filter(|folder| !folder.trim().is_empty())
+                .ok_or("--folder is required for Yandex AI Studio without yc")?,
+        );
+    }
     p["protocol"] = value(if responses || kind == Kind::OpenAi {
         "responses"
     } else {
@@ -260,13 +301,19 @@ pub async fn login(options: Login<'_>) -> Result<Option<usize>> {
     match &method {
         Method::Anonymous => p["auth"] = value("none"),
         Method::Environment(var) => p["api_key_env"] = value(var),
-        _ => set_account(p, account, &Account::new_id(), oauth),
+        _ => set_account(
+            p,
+            account,
+            &Account::new_id(),
+            if oauth { "chatgpt" } else { "key" },
+        ),
     }
     let config = doc.config()?;
     let p = &config.providers()[name];
     let credential = match method {
         Method::Key(key) => Some(Credential::key(key)),
         Method::ChatGpt => Some(agentor_auth::login(&host_id()?).await?),
+        Method::Yandex { .. } => None,
         Method::Environment(var) if std::env::var(&var).unwrap_or_default().is_empty() => {
             return Err("The selected environment variable is empty".into());
         }
@@ -275,7 +322,12 @@ pub async fn login(options: Login<'_>) -> Result<Option<usize>> {
     let client = if let Some(c) = &credential {
         OpenAiCompatible::new(p.base_url.as_str(), Some(c.access()))?
     } else {
-        provider_setup::connection(p.base_url.as_str(), &p.api_key, p.protocol)?
+        provider_setup::connection(
+            p.base_url.as_str(),
+            &p.api_key,
+            p.protocol,
+            p.yandex.as_ref(),
+        )?
     };
     let models = if oauth {
         None
@@ -316,6 +368,105 @@ pub async fn login(options: Login<'_>) -> Result<Option<usize>> {
     Ok(Some(models.len()))
 }
 
+/// Signs in through the Yandex Cloud CLI, resolves the subscription folder and
+/// publishes the connection only after the catalog request succeeds.
+struct YandexLogin<'a> {
+    doc: Document,
+    name: &'a str,
+    url: &'a str,
+    account: &'a str,
+    profile: Option<&'a str>,
+    folder: Option<&'a str>,
+    responses: bool,
+    previous: Option<Account>,
+}
+
+async fn login_yandex(login: YandexLogin<'_>) -> Result<Option<usize>> {
+    let YandexLogin {
+        mut doc,
+        name,
+        url,
+        account,
+        profile,
+        folder,
+        responses,
+        previous,
+    } = login;
+    let token = agentor_auth::yandex::token(profile, true).await?;
+    let folder = match folder.map(str::trim).filter(|folder| !folder.is_empty()) {
+        Some(folder) => folder.to_owned(),
+        None => {
+            let from_subscriptions = agentor_model::yandex::subscriptions(url, &token)
+                .await
+                .ok()
+                .and_then(|subscriptions| {
+                    subscriptions
+                        .first()
+                        .map(|subscription| subscription.folder_id.clone())
+                });
+            match from_subscriptions {
+                Some(folder) => folder,
+                None => agentor_auth::yandex::folder(profile)
+                    .await?
+                    .ok_or("No active AI Studio subscription or folder found. Pass --folder.")?,
+            }
+        }
+    };
+    let client = OpenAiCompatible::new(url, Some(&token))?.with_yandex(&folder)?;
+    let models = client.list_models().await.ok_or(
+        "Could not verify the Yandex AI Studio catalog. Check the folder, subscription and yc profile.",
+    )?;
+
+    if doc
+        .data
+        .get("providers")
+        .is_some_and(|providers| !providers.is_table_like())
+    {
+        return Err("Invalid providers table".into());
+    }
+    if !doc.data.contains_key("providers") {
+        doc.data["providers"] = Item::Table(Table::new());
+    }
+    if doc.data["providers"].get(name).is_none() {
+        doc.data["providers"][name] = Item::Table(Table::new());
+    }
+    let p = &mut doc.data["providers"][name];
+    p["type"] = value("yandex-ai-studio");
+    p["base_url"] = value(url);
+    p["folder_id"] = value(&folder);
+    if let Some(profile) = profile {
+        p["yc_profile"] = value(profile);
+    }
+    p["protocol"] = value(if responses {
+        "responses"
+    } else {
+        "chat-completions"
+    });
+    set_account(p, account, &Account::new_id(), "yandex");
+
+    let config = doc.config()?;
+    let p = &config.providers()[name];
+    let vault = stored(p)?;
+    vault
+        .save(Credential::yandex_cli(
+            token,
+            profile.map(str::to_owned),
+            now().saturating_add(agentor_auth::yandex::TOKEN_TTL_SECONDS),
+        ))
+        .await?;
+    if let Err(error) = doc.save() {
+        let _ = vault.logout().await;
+        return Err(error);
+    }
+    if let Some(old) = previous
+        && old.logout().await.is_err()
+    {
+        return Err("Connected; previous credential cleanup failed".into());
+    }
+    model_catalog::seed(&home()?, p, &models);
+    Ok(Some(models.len()))
+}
+
 /// Upgrade the global document offline. Each fresh record is read back by
 /// Account::save before we atomically publish the references in TOML.
 pub async fn secure_inline_keys() -> Result<()> {
@@ -340,7 +491,7 @@ pub async fn secure_inline_keys() -> Result<()> {
             row.as_table_like_mut()
                 .ok_or("Invalid provider")?
                 .remove("api_key");
-            set_account(row, "default", &Account::new_id(), false);
+            set_account(row, "default", &Account::new_id(), "key");
             pending.push((name, Credential::key(key.to_string())));
         }
     }
@@ -434,7 +585,12 @@ pub async fn list(check: bool) -> Result<Vec<Status>> {
         };
         let mut status = "configured";
         if check {
-            status = match provider_setup::connection(p.base_url.as_str(), &p.api_key, p.protocol) {
+            status = match provider_setup::connection(
+                p.base_url.as_str(),
+                &p.api_key,
+                p.protocol,
+                p.yandex.as_ref(),
+            ) {
                 Ok(client) if client.list_models().await.is_some() => "connected",
                 _ => "unavailable",
             };
@@ -459,6 +615,8 @@ pub async fn list(check: bool) -> Result<Vec<Status>> {
                             key,
                             if id.starts_with("chatgpt:") {
                                 "ChatGPT"
+                            } else if id.starts_with("yandex:") {
+                                "Yandex AI Studio"
                             } else {
                                 "API key"
                             },
@@ -517,7 +675,11 @@ pub fn models(directory: &Path, filter: Option<&str>, refresh: bool) -> Result<V
             }
             Some(Model {
                 name: name.to_owned(),
-                id: m.id.clone(),
+                id: if m.yandex.is_some() {
+                    m.alias.clone()
+                } else {
+                    m.id.clone()
+                },
                 context_window: m.context_window.map(|n| n.get()),
                 max_output_tokens: m.max_output_tokens.map(|n| n.get()),
             })

@@ -518,7 +518,7 @@ impl InteractiveSessions {
             profile: choices.profile.clone(),
             model: model.clone(),
         });
-        let view = runtime.open_prepared(
+        let mut view = runtime.open_prepared(
             setup,
             self.home.as_deref(),
             policy,
@@ -526,6 +526,9 @@ impl InteractiveSessions {
             true,
             delegation,
         )?;
+        // Keep the provider id inside the session; show the user's configuration
+        // key instead of a canonical `gpt://...` URI in the client status line.
+        view.model = model.clone();
         view.session
             .pending_input()
             .restore(&self.catalog.database, entry.id.clone())?;

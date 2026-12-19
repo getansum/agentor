@@ -35,7 +35,7 @@ impl ModelMetadata {
         }
     }
 
-    fn parse(v: &Value) -> Self {
+    pub(crate) fn parse(v: &Value) -> Self {
         let limit = |paths: &[&str]| {
             paths
                 .iter()

@@ -18,10 +18,47 @@ pub struct Config {
 
 #[derive(Clone, Debug)]
 pub struct ProviderConfig {
+    pub kind: ProviderKind,
     pub protocol: Protocol,
     pub discovery: bool,
     pub base_url: Url,
     pub api_key: ApiKeySource,
+    pub yandex: Option<YandexConfig>,
+}
+
+/// Provider family that determines transport quirks and credential handling.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProviderKind {
+    #[serde(rename = "openai")]
+    OpenAi,
+    #[serde(rename = "openai-compatible", alias = "opencodex")]
+    OpenAiCompatible,
+    #[serde(rename = "yandex-ai-studio")]
+    YandexAiStudio,
+}
+
+/// Yandex AI Studio settings shared by every model of a provider.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct YandexConfig {
+    pub folder_id: Arc<str>,
+    pub yc_profile: Option<Arc<str>>,
+}
+
+impl ProviderConfig {
+    fn model_alias(&self, id: &str) -> String {
+        if self.kind != ProviderKind::YandexAiStudio {
+            return id.to_owned();
+        }
+        let Some(folder) = self.yandex.as_ref().map(|y| y.folder_id.as_ref()) else {
+            return id.to_owned();
+        };
+        let prefix = format!("gpt://{folder}/");
+        id.strip_prefix(&prefix)
+            .and_then(|rest| rest.strip_suffix("/latest").or(Some(rest)))
+            .filter(|alias| !alias.is_empty())
+            .map_or_else(|| id.to_owned(), str::to_owned)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -73,6 +110,8 @@ pub struct ModelConfig {
     pub base_url: Url,
     /// Источник авторизации. Переменная окружения не читается при загрузке.
     pub api_key: ApiKeySource,
+    /// Yandex AI Studio routing data copied from the provider.
+    pub yandex: Option<YandexConfig>,
 }
 
 /// Ровно один источник ключа, заданный провайдеру в TOML.
@@ -214,6 +253,16 @@ impl Config {
         &self.providers
     }
 
+    /// A configuration-safe alias for a model discovered from the provider.
+    /// Yandex AI Studio exposes canonical `gpt://<folder>/<slug>/latest` ids,
+    /// which cannot be used as `provider/model` keys because of the empty
+    /// segment after `gpt://`.
+    pub fn model_alias(&self, provider: &str, id: &str) -> String {
+        self.providers
+            .get(provider)
+            .map_or_else(|| id.to_owned(), |p| p.model_alias(id))
+    }
+
     /// Build a fresh snapshot from the original declarations. Aliases win collisions.
     pub fn with_catalog(
         &self,
@@ -225,24 +274,35 @@ impl Config {
             let Some(p) = self.providers.get(&name) else {
                 continue;
             };
-            next.models
-                .entry(format!("{name}/{id}"))
-                .or_insert_with(|| {
+            let alias = p.model_alias(&id);
+            let key = format!("{name}/{alias}");
+            if let Some((model, _)) = next.models.get_mut(&key) {
+                // A default or profile reference resolved before discovery has
+                // no explicit server id yet. Fill it once the catalog answers.
+                if model.id == model.alias {
+                    model.id = id;
+                    model.yandex = p.yandex.clone();
+                }
+            } else {
+                next.models.insert(
+                    key,
                     (
                         ModelConfig {
                             vision: None,
                             protocol: p.protocol,
                             provider_name: name,
-                            alias: id.clone(),
+                            alias,
                             id,
                             context_window: None,
                             max_output_tokens: None,
                             base_url: p.base_url.clone(),
                             api_key: p.api_key.clone(),
+                            yandex: p.yandex.clone(),
                         },
                         EditFormat::Exact,
-                    )
-                });
+                    ),
+                );
+            }
         }
         for (model, _) in next.models.values_mut() {
             enrich(model);

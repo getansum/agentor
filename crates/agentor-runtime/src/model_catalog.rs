@@ -203,7 +203,12 @@ async fn load(config: &Config, home: Option<&Path>, mode: Mode) -> Snapshot {
                 let fetch =
                     cached.is_none() || mode == Mode::Force || (mode == Mode::Update && expired);
                 let live = if fetch {
-                    match provider_setup::connection(p.base_url.as_str(), &p.api_key, p.protocol) {
+                    match provider_setup::connection(
+                        p.base_url.as_str(),
+                        &p.api_key,
+                        p.protocol,
+                        p.yandex.as_ref(),
+                    ) {
                         Ok(client) => client.list_models().await,
                         Err(_) => None,
                     }

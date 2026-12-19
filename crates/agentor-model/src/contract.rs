@@ -184,6 +184,10 @@ pub enum ModelError {
     InvalidRequest,
     #[error("model authentication failed")]
     Authentication,
+    #[error("Yandex Cloud CLI is unavailable. Install yc and run agentor auth login yandex.")]
+    YandexCli,
+    #[error("Yandex Cloud session expired. Run agentor auth login yandex.")]
+    YandexExpired,
     #[error("model server returned HTTP {0}")]
     HttpStatus(u16),
     #[error("model server reported an error")]

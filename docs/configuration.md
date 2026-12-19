@@ -132,6 +132,20 @@ api_key = "example-key"
 
 Храните TOML с `api_key` вне Git и вне рабочих областей, доступных агенту. Настоящий ключ попадёт в файл открытым текстом.
 
+Для Yandex AI Studio по подписке вместо ключа укажите тип подключения и каталог:
+
+```toml
+[providers.yandex]
+type = "yandex-ai-studio"
+folder_id = "b1g..."
+yc_profile = "default"
+auth = "stored"
+account = "default"
+accounts = { default = "yandex:..." }
+```
+
+`agentor auth login yandex` заполняет `accounts`, получает IAM-токен через `yc iam create-token` и проверяет каталог `GET /v1/models-codex`. `folder_id` обязателен, `yc_profile` необязателен. Для статического токена можно использовать `api_key_env` вместо `auth = "stored"`, но тогда обновление токена выполняет пользователь. Подписка работает только с пользовательским IAM-токеном, не с сервисным аккаунтом.
+
 ## Каталог моделей
 
 Agentor запрашивает `GET {base_url}/models` с авторизацией подключения. Ссылка на модель состоит из имени провайдера и полного ID после первого `/`, например `opencodex/org/family/model`. Вместо ID можно указать псевдоним. Эти ссылки работают в `[defaults]`, `[agents.*]`, `[model_profiles."…"]` и `/model`.

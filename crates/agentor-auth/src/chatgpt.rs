@@ -1,5 +1,5 @@
 //! ChatGPT delegated access. The issuer, resource and redirect host are not configurable.
-use crate::{StorageError, Vault};
+use crate::{StorageError, Vault, yandex};
 use axum::{
     Router,
     http::{StatusCode, Uri},
@@ -40,6 +40,14 @@ pub enum AuthError {
     Expired,
     #[error("Could not reach the authorization service")]
     Network,
+    #[error("Yandex Cloud CLI is not available. Install yc and run agentor auth login yandex.")]
+    YandexCli,
+    #[error(
+        "Yandex Cloud sign-in timed out. Complete it in the browser or run agentor auth login yandex."
+    )]
+    YandexSignIn,
+    #[error("Yandex Cloud session expired. Run agentor auth login yandex.")]
+    YandexExpired,
 }
 type Result<T> = std::result::Result<T, AuthError>;
 
@@ -47,11 +55,18 @@ type Result<T> = std::result::Result<T, AuthError>;
 pub struct Credential {
     access: String,
     oauth: Option<Refresh>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    yandex: Option<YandexRefresh>,
 }
 #[derive(Serialize, Deserialize, Clone)]
 struct Refresh {
     client: String,
     refresh: String,
+    expires: u64,
+}
+#[derive(Serialize, Deserialize, Clone)]
+struct YandexRefresh {
+    profile: Option<String>,
     expires: u64,
 }
 
@@ -60,6 +75,14 @@ impl Credential {
         Self {
             access,
             oauth: None,
+            yandex: None,
+        }
+    }
+    pub fn yandex_cli(access: String, profile: Option<String>, expires: u64) -> Self {
+        Self {
+            access,
+            oauth: None,
+            yandex: Some(YandexRefresh { profile, expires }),
         }
     }
     pub fn access(&self) -> &str {
@@ -68,24 +91,45 @@ impl Credential {
     pub fn subscription(&self) -> bool {
         self.oauth.is_some()
     }
+
+    pub fn yandex(&self) -> bool {
+        self.yandex.is_some()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    ChatGpt,
+    Yandex,
+    Key,
 }
 
 #[derive(Clone)]
 pub struct Account {
-    subscription: bool,
+    kind: Kind,
     vault: Vault,
     resource: String,
 }
 impl Account {
     pub fn subscription(&self) -> bool {
-        self.subscription
+        self.kind == Kind::ChatGpt
+    }
+    pub fn yandex(&self) -> bool {
+        self.kind == Kind::Yandex
     }
     pub fn resource(&self) -> &str {
         &self.resource
     }
     pub fn new(id: &str, resource: &str) -> Result<Self> {
+        let kind = if id.starts_with("chatgpt:") {
+            Kind::ChatGpt
+        } else if id.starts_with("yandex:") {
+            Kind::Yandex
+        } else {
+            Kind::Key
+        };
         Ok(Self {
-            subscription: id.starts_with("chatgpt:") && resource == RESOURCE,
+            kind,
             vault: Vault::new("agentor.models.v1", &format!("models:{id}"), resource)?,
             resource: resource.into(),
         })
@@ -97,7 +141,13 @@ impl Account {
         Ok(self.vault.exists()?)
     }
     pub async fn save(&self, value: Credential) -> Result<()> {
-        if value.subscription() && self.resource != RESOURCE {
+        if self.kind == Kind::ChatGpt && (self.resource != RESOURCE || !value.subscription()) {
+            return Err(AuthError::Invalid);
+        }
+        if self.kind == Kind::Yandex && !value.yandex() {
+            return Err(AuthError::Invalid);
+        }
+        if self.kind == Kind::Key && (value.subscription() || value.yandex()) {
             return Err(AuthError::Invalid);
         }
         let _guard = self.vault.lock().await?;
@@ -122,11 +172,26 @@ impl Account {
     }
     /// Re-read under the interprocess lock; another worker may have rotated already.
     pub async fn token(&self, rejected: Option<&str>) -> Result<String> {
-        let guard = self.locked().await?;
+        let _guard = self.locked().await?;
         if !self.exists()? {
-            return Err(AuthError::Expired);
+            return Err(if self.kind == Kind::Yandex {
+                AuthError::YandexExpired
+            } else {
+                AuthError::Expired
+            });
         }
         let mut record = self.vault.read::<Credential>().await?;
+        if self.kind == Kind::Yandex {
+            let refresh = record.yandex.as_mut().ok_or(AuthError::Invalid)?;
+            if refresh.expires > now() + 90 && rejected != Some(record.access.as_str()) {
+                return Ok(record.access);
+            }
+            let token = yandex::token(refresh.profile.as_deref(), false).await?;
+            refresh.expires = now().saturating_add(yandex::TOKEN_TTL_SECONDS);
+            record.access = token;
+            self.vault.write(record.clone()).await?;
+            return Ok(record.access);
+        }
         let Some(ref mut oauth) = record.oauth else {
             return if rejected.is_some() {
                 Err(AuthError::Expired)
@@ -143,7 +208,7 @@ impl Account {
         // Once rotation starts, finish saving even if the requesting turn is cancelled.
         let vault = self.vault.clone();
         tokio::spawn(async move {
-            let _guard = guard;
+            let _lock = _guard;
             let oauth = record.oauth.as_mut().ok_or(AuthError::Invalid)?;
             let response = exchange(&[
                 ("grant_type", "refresh_token"),
@@ -336,6 +401,15 @@ fn callback_requires_matching_unique_state_and_issued_client()
     Ok(())
 }
 
+#[test]
+fn legacy_credentials_without_yandex_fields_still_load() {
+    let credential: Credential =
+        serde_json::from_str(r#"{"access":"fixture","oauth":null}"#).unwrap();
+    assert_eq!(credential.access(), "fixture");
+    assert!(!credential.yandex());
+    assert!(!credential.subscription());
+}
+
 /// Starts only on explicit operator request. Dropping the future closes the listener.
 pub async fn login(host: &str) -> Result<Credential> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -420,5 +494,6 @@ pub async fn login(host: &str) -> Result<Credential> {
             refresh: tokens.refresh_token.ok_or(AuthError::Grant)?,
             expires: now().saturating_add(tokens.expires_in.unwrap_or(3600)),
         }),
+        yandex: None,
     })
 }

@@ -9,7 +9,7 @@ aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sy
 keyring = { version = "3.6", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust", "vendored"] }
 blake3 = "1.8"
 tempfile = "3"
-tokio = { version = "1", features = ["rt", "sync", "time", "macros", "net"] }
+tokio = { version = "1", features = ["rt", "sync", "time", "macros", "net", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

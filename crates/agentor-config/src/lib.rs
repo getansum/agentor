@@ -42,7 +42,7 @@ mod prompt;
 
 pub use config::{
     AgentProfile, ApiKeySource, Config, EditConflictStrategy, EditFormat, ModelConfig, Protocol,
-    ProviderConfig,
+    ProviderConfig, ProviderKind, YandexConfig,
 };
 pub use error::{ConfigError, PromptFileError};
 pub use layers::project_root;

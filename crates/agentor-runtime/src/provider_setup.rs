@@ -1,6 +1,6 @@
 use std::{borrow::Cow, env};
 
-use agentor_config::{ApiKeySource, ModelConfig, Protocol};
+use agentor_config::{ApiKeySource, ModelConfig, Protocol, YandexConfig};
 use agentor_model::{OpenAiCompatible, OpenAiConfigError};
 use thiserror::Error;
 
@@ -21,14 +21,20 @@ pub enum ProviderSetupError {
 /// Uses the inline key or reads the configured environment variable. An unset
 /// or empty API key variable means the provider uses no authentication.
 pub fn connect(model: &ModelConfig) -> Result<OpenAiCompatible, ProviderSetupError> {
-    connection(model.base_url.as_str(), &model.api_key, model.protocol)
-        .map(|p| p.with_vision(model.vision))
+    connection(
+        model.base_url.as_str(),
+        &model.api_key,
+        model.protocol,
+        model.yandex.as_ref(),
+    )
+    .map(|p| p.with_vision(model.vision))
 }
 
 pub(super) fn connection(
     url: &str,
     source: &ApiKeySource,
     protocol: Protocol,
+    yandex: Option<&YandexConfig>,
 ) -> Result<OpenAiCompatible, ProviderSetupError> {
     let mut client = if let ApiKeySource::Stored { id, .. } = source {
         let account = agentor_auth::Account::new(id, url)?;
@@ -41,6 +47,9 @@ pub(super) fn connection(
     };
     if protocol == Protocol::Responses {
         client = client.responses();
+    }
+    if let Some(yandex) = yandex {
+        client = client.with_yandex(&yandex.folder_id)?;
     }
     Ok(client)
 }
@@ -109,6 +118,7 @@ mod tests {
             max_output_tokens: None,
             base_url: "http://localhost/v1".parse().unwrap(),
             api_key: ApiKeySource::Inline("fixture-key".into()),
+            yandex: None,
         };
         assert!(connect(&model).is_ok());
 

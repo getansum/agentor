@@ -29,6 +29,85 @@ fn write_config(contents: &str) -> (tempfile::TempDir, PathBuf) {
 }
 
 #[test]
+fn yandex_provider_uses_subscription_defaults_and_full_model_id() {
+    let contents = r#"
+[defaults]
+model = "yandex/fast"
+
+[providers.yandex]
+type = "yandex-ai-studio"
+folder_id = "b1gfixture"
+api_key_env = "YC_IAM_TOKEN"
+
+[providers.yandex.models.fast]
+id = "gpt://b1gfixture/deepseek-v4.1-flash/latest"
+context_window = 1048576
+max_output_tokens = 32768
+vision = true
+"#;
+    let (_dir, path) = write_config(contents);
+    let config = Config::load(path).unwrap();
+    let model = config.default_model().unwrap();
+    assert_eq!(model.provider_name, "yandex");
+    assert_eq!(model.alias, "fast");
+    assert_eq!(model.id, "gpt://b1gfixture/deepseek-v4.1-flash/latest");
+    assert_eq!(
+        model.base_url.as_str(),
+        "https://apps.ai.api.cloud.yandex.net/v1"
+    );
+    assert_eq!(
+        model.yandex.as_ref().unwrap().folder_id.as_ref(),
+        "b1gfixture"
+    );
+    assert_eq!(model.vision, Some(true));
+}
+
+#[test]
+fn yandex_provider_requires_a_folder() {
+    let contents = r#"
+[defaults]
+model = "yandex/fast"
+
+[providers.yandex]
+type = "yandex-ai-studio"
+api_key_env = "YC_IAM_TOKEN"
+
+[providers.yandex.models.fast]
+id = "gpt://b1gfixture/deepseek-v4.1-flash/latest"
+"#;
+    let (_dir, path) = write_config(contents);
+    assert!(matches!(
+        Config::load(path),
+        Err(ConfigError::InvalidField { .. })
+    ));
+}
+
+#[test]
+fn yandex_catalog_alias_is_safe_for_provider_references() {
+    let contents = r#"
+[defaults]
+model = "yandex/deepseek-v4.1-flash"
+
+[providers.yandex]
+type = "yandex-ai-studio"
+folder_id = "b1gfixture"
+api_key_env = "YC_IAM_TOKEN"
+"#;
+    let (_dir, path) = write_config(contents);
+    let config = Config::load(path).unwrap();
+    let config = config.with_catalog(
+        [(
+            "yandex".to_owned(),
+            "gpt://b1gfixture/deepseek-v4.1-flash/latest".to_owned(),
+        )],
+        |_| {},
+    );
+    let model = config.model("yandex/deepseek-v4.1-flash").unwrap().0;
+    assert_eq!(model.alias, "deepseek-v4.1-flash");
+    assert_eq!(model.id, "gpt://b1gfixture/deepseek-v4.1-flash/latest");
+}
+
+#[test]
 fn loads_config_from_explicit_path_and_resolves_default() {
     let contents = CONFIG.to_owned()
         + r#"
