@@ -105,6 +105,38 @@ struct Snapshot<M, Q> {
     compaction: Option<SavedCompaction>,
 }
 
+/// Copy through a visible message, excluding effects and summaries from its future.
+pub(crate) fn fork_at(
+    payload: Option<SessionPayload>,
+    index: usize,
+) -> Result<SessionPayload, StorageError> {
+    let payload = payload.ok_or(StorageError::SessionUnavailable)?;
+    if payload.version != VERSION {
+        return Err(StorageError::SessionUnavailable);
+    }
+    let mut snapshot: Snapshot<Vec<Message>, QuestionCheckpoint> =
+        serde_json::from_slice(&payload.bytes).map_err(|_| StorageError::SessionUnavailable)?;
+    let (end, last) = snapshot
+        .messages
+        .iter_mut()
+        .enumerate()
+        .filter(|(_, m)| crate::runtime::visible_message(m).is_some())
+        .nth(index)
+        .ok_or(StorageError::SessionUnavailable)?;
+    if let Message::Assistant(reply) = last {
+        reply.tool_calls.clear();
+    }
+    snapshot.messages.truncate(end + 1);
+    snapshot.question = None;
+    snapshot.last_question_id = None;
+    snapshot.goal = None;
+    snapshot.compaction = None;
+    Ok(SessionPayload {
+        version: VERSION,
+        bytes: serde_json::to_vec(&snapshot).map_err(|_| StorageError::SessionUnavailable)?,
+    })
+}
+
 /// Forks have no source operation journal. They cannot inherit a resumable effect.
 pub(crate) fn validate_fork(payload: &SessionPayload) -> Result<(), StorageError> {
     use serde::de::IgnoredAny;

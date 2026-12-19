@@ -1,6 +1,9 @@
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 mod activity;
 mod agents;
 mod chrome;
+mod commands;
 mod composer;
 mod context;
 mod context_bridge;
@@ -9,10 +12,13 @@ mod coordinator;
 mod gallery;
 mod inspector;
 mod layout;
+mod notification;
 mod permission;
 mod questions;
 mod session;
 mod sessions;
+mod settings;
+mod spinner;
 mod tasks;
 mod team_bridge;
 use agentor_desktop_model::contracts;
@@ -29,7 +35,7 @@ fn main() -> std::io::Result<()> {
     let directory = if gallery {
         None
     } else {
-        Some(PathBuf::from(arg.unwrap_or_else(|| ".".into())).canonicalize()?)
+        arg.map(|p| PathBuf::from(p).canonicalize()).transpose()?
     };
     Application::new()
         .with_assets(gpui_component_assets::Assets)
@@ -41,6 +47,7 @@ fn main() -> std::io::Result<()> {
                 eprintln!("Desktop fonts: {error}");
             }
             gpui_component::init(cx);
+            commands::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
             let theme = Theme::global_mut(cx);
             theme.font_family = "IBM Plex Sans".into();
@@ -52,15 +59,16 @@ fn main() -> std::io::Result<()> {
                 }
             })
             .detach();
-            match directory {
-                Some(directory) => open_project(directory, cx),
-                None => gallery::open(cx),
+            if gallery {
+                gallery::open(cx);
+            } else {
+                open_workspace(directory, cx);
             }
         });
     Ok(())
 }
 
-fn open_project(directory: PathBuf, cx: &mut App) {
+fn open_workspace(directory: Option<PathBuf>, cx: &mut App) {
     let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -72,7 +80,7 @@ fn open_project(directory: PathBuf, cx: &mut App) {
         ..Default::default()
     };
     if let Err(error) = cx.open_window(options, |window, cx| {
-        let view = cx.new(|cx| coordinator::connect(directory, window, cx));
+        let view = cx.new(|cx| coordinator::Folders::new(directory, window, cx));
         cx.new(|cx| Root::new(view, window, cx))
     }) {
         eprintln!("Agentor: {error}");

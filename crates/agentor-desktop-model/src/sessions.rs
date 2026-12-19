@@ -3,10 +3,17 @@
 use crate::contracts::Entry;
 use std::path::PathBuf;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Group {
+    pub directory: PathBuf,
+    pub label: String,
+    pub entries: Vec<Entry>,
+}
+
 #[derive(Clone, Default)]
 pub struct Props {
     pub directory: PathBuf,
-    pub recent: Vec<PathBuf>,
+    pub groups: Vec<Group>,
     pub entries: Vec<Entry>,
     pub current: Option<i64>,
     /// Initial layout only. After construction Sessions owns the open tabs.
@@ -18,13 +25,12 @@ pub struct Props {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     Switch(i64),
-    /// Trimmed title and whether to fork the current session.
-    Create(String, bool),
+    Create(String),
     Rename(String),
-    Delete(i64),
-    Refresh,
+    Delete(PathBuf, i64),
     Toggle,
-    OpenProject(PathBuf),
+    PickFolder,
+    Activate(PathBuf, Option<i64>),
     /// Local change to the editor or tab strip; no acknowledgement needed.
     Changed,
 }
@@ -32,9 +38,7 @@ pub enum Event {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Edit {
     Create,
-    Fork,
     Rename,
-    Delete(i64),
 }
 
 pub struct ViewModel {
@@ -103,10 +107,7 @@ impl ViewModel {
 
     fn allowed(&self, edit: Edit) -> bool {
         match edit {
-            Edit::Delete(n) => {
-                self.props.current != Some(n) && self.entry(n).is_some_and(|e| !e.busy)
-            }
-            Edit::Rename | Edit::Fork => self.props.current.is_some(),
+            Edit::Rename => self.props.current.is_some(),
             Edit::Create => true,
         }
     }
@@ -118,7 +119,6 @@ impl ViewModel {
         self.edit = Some(edit);
         Some(match edit {
             Edit::Rename => self.title(),
-            Edit::Fork => format!("{} (fork)", self.title()),
             _ => String::new(),
         })
     }
@@ -129,11 +129,9 @@ impl ViewModel {
         }
         let title = title.trim();
         Some(match self.edit? {
-            Edit::Delete(n) => Event::Delete(n),
             _ if title.is_empty() => return None,
             Edit::Rename => Event::Rename(title.into()),
-            Edit::Create => Event::Create(title.into(), false),
-            Edit::Fork => Event::Create(title.into(), true),
+            Edit::Create => Event::Create(title.into()),
         })
     }
 

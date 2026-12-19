@@ -574,7 +574,7 @@ impl Session {
                 }
                 tracing::info!(event = "automatic_compaction_skipped");
             }
-            let parts = if tracing::enabled!(tracing::Level::DEBUG) {
+            let parts = report.estimate.and_then(|estimate| {
                 let layout = context::attribution::Layout {
                     project_start: self.project_start,
                     base_end: instruction_len(&self.request),
@@ -582,12 +582,9 @@ impl Session {
                     team_start,
                     control_start,
                 };
-                report
-                    .estimate
-                    .and_then(|estimate| layout.measure(&request, self.goal(), estimate))
-            } else {
-                None
-            };
+                layout.measure(&request, self.goal(), estimate)
+            });
+            report.breakdown = parts;
             tracing::debug!(
                 event = "context_prepared",
                 system_bytes = parts.map(|p| p.system),

@@ -2,6 +2,56 @@
 pub(super) use agentor_desktop_model::conversation::{Role, Row, ViewModel};
 use gpui_component::IconName;
 
+/// GPUI Component 0.5 lays out tight Markdown list items as horizontal
+/// children. Give each item a paragraph, preserving inline markup and source
+/// offsets for fenced code, nested lists and ordered markers.
+pub(super) fn markdown(source: &gpui::SharedString) -> gpui::SharedString {
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+    let mut output = String::new();
+    let mut end = 0;
+    let mut lists = Vec::new();
+    for (event, range) in Parser::new(source).into_offset_iter() {
+        match event {
+            Event::Start(Tag::List(start)) => lists.push(start),
+            Event::End(TagEnd::List(_)) => {
+                lists.pop();
+            }
+            Event::Start(Tag::Item) => {
+                let start = range.start;
+                let marker = source[start..]
+                    .split_ascii_whitespace()
+                    .next()
+                    .unwrap_or_default();
+                if start < end || marker.is_empty() {
+                    continue;
+                }
+                let prefix = &source[end..start];
+                let content = prefix.trim_end_matches([' ', '\t']);
+                output.push_str(content);
+                if !output.is_empty() && !output.ends_with("\n\n") {
+                    output.push('\n');
+                }
+                for _ in 1..lists.len() {
+                    output.push('\u{2003}');
+                }
+                if let Some(Some(number)) = lists.last_mut() {
+                    output.push_str(&format!("{number}\\."));
+                    *number += 1;
+                } else {
+                    output.push('•');
+                }
+                end = start + marker.len();
+            }
+            _ => {}
+        }
+    }
+    if end == 0 {
+        return source.clone();
+    }
+    output.push_str(&source[end..]);
+    output.into()
+}
+
 pub(super) fn author(role: &Role) -> (&'static str, IconName) {
     match role {
         Role::User => ("You", IconName::User),

@@ -4,11 +4,12 @@ use std::{
     process::{ExitStatus, Stdio},
 };
 
-use process_wrap::tokio::{ChildWrapper, CommandWrap, JobObject, KillOnDrop};
+use process_wrap::tokio::{ChildWrapper, CommandWrap, CreationFlags, JobObject, KillOnDrop};
 use tokio::{
     net::windows::named_pipe::{NamedPipeServer, ServerOptions},
     process::Command,
 };
+use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
 pub(super) async fn spawn(
     mut command: Command,
@@ -17,7 +18,13 @@ pub(super) async fn spawn(
     let (stderr, stderr_writer) = pipe().await?;
     command.stdout(stdout_writer).stderr(stderr_writer);
     let mut wrapped = CommandWrap::from(command);
-    let inner = wrapped.wrap(KillOnDrop).wrap(JobObject).spawn()?;
+    // Piped commands need no console. JobObject sets its own creation flags,
+    // so pass ours through the wrapper rather than directly to Command.
+    let inner = wrapped
+        .wrap(KillOnDrop)
+        .wrap(CreationFlags(CREATE_NO_WINDOW.0))
+        .wrap(JobObject)
+        .spawn()?;
     Ok((Child(inner), stdout, stderr))
 }
 

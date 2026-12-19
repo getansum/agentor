@@ -1,4 +1,9 @@
 //! Per-window wiring. Only this adapter translates UI events into runtime commands.
+mod folders;
+pub use folders::Folders;
+use folders::Navigation;
+mod palette;
+mod preferences;
 #[cfg(test)]
 mod tests;
 use crate::{
@@ -15,9 +20,11 @@ use std::path::PathBuf;
 use tokio::sync::mpsc;
 
 pub struct Coordinator {
+    palette: Option<Entity<crate::commands::Palette>>,
+    settings: Option<Entity<crate::settings::Settings>>,
+    previous: Option<FocusHandle>,
     view: Entity<Workspace>,
     directory: PathBuf,
-    recent: Vec<PathBuf>,
     layout: Layout,
     actions: mpsc::Sender<Action>,
     delivery: Delivery,
@@ -27,11 +34,6 @@ pub struct Coordinator {
 
 pub fn connect(directory: PathBuf, w: &mut Window, cx: &mut Context<Coordinator>) -> Coordinator {
     let layout = layout::load(&directory);
-    let recent = layout::recent()
-        .into_iter()
-        .filter(|p| p != &directory && p.is_dir())
-        .take(4)
-        .collect();
     let (actions, mut updates) = session::connect(directory.clone());
     cx.spawn_in(w, async move |host, cx| {
         loop {
@@ -48,19 +50,46 @@ pub fn connect(directory: PathBuf, w: &mut Window, cx: &mut Context<Coordinator>
         }
     })
     .detach();
-    Coordinator::bind(directory, recent, layout, actions, w, cx)
+    Coordinator::bind(directory, layout, actions, w, cx)
 }
 
 impl Render for Coordinator {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        self.view.clone()
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .relative()
+            .on_action(cx.listener(Self::toggle_commands))
+            .on_action(cx.listener(Self::toggle_settings))
+            .child(self.view.clone())
+            .children(self.settings.clone().map(|settings| {
+                div()
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .bg(rgba(0x00000080))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p_4()
+                    .child(settings)
+            }))
+            .children(self.palette.clone().map(|palette| {
+                div()
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .bg(rgba(0x00000066))
+                    .flex()
+                    .justify_center()
+                    .pt(px(44.))
+                    .child(palette)
+            }))
     }
 }
 
 impl Coordinator {
     fn bind(
         directory: PathBuf,
-        recent: Vec<PathBuf>,
         layout: Layout,
         actions: mpsc::Sender<Action>,
         w: &mut Window,
@@ -75,7 +104,6 @@ impl Coordinator {
             Sessions::new(
                 sessions::Props {
                     directory: directory.clone(),
-                    recent: recent.clone(),
                     tabs: layout.tabs.clone(),
                     ..Default::default()
                 },
@@ -84,12 +112,42 @@ impl Coordinator {
             )
         });
         let conversation = cx.new(|_| Conversation::default());
+        cx.subscribe_in(
+            &conversation,
+            w,
+            |host, _, event: &crate::conversation::QueueAction, w, cx| {
+                host.dispatch(Action::Queue(event.clone()), Origin::Other, w, cx);
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &conversation,
+            w,
+            |host, _, event: &crate::conversation::Fork, w, cx| {
+                host.dispatch(
+                    Action::Fork(event.session, event.index),
+                    Origin::Navigation,
+                    w,
+                    cx,
+                );
+            },
+        )
+        .detach();
         let composer = cx.new(|cx| Composer::new(Default::default(), w, cx));
         cx.subscribe_in(&composer, w, |host, _, event, w, cx| {
             use composer::Event::*;
             let action = match event.clone() {
                 Send(text, images) => Action::Send(text, images),
                 Stop => Action::Stop,
+                Mode(mode) => {
+                    use agentor_desktop_model::composer::Mode as Choice;
+                    use agentor_runtime::PermissionMode as Policy;
+                    Action::Mode(match mode {
+                        Choice::ReadOnly => Policy::ReadOnly,
+                        Choice::ReadWrite => Policy::ReadWrite,
+                        Choice::Bypass => Policy::Bypass,
+                    })
+                }
                 Model(name) => Action::Model(name),
                 Profile(name) => Action::Profile(name),
             };
@@ -108,8 +166,7 @@ impl Coordinator {
         let panel = Panel {
             project,
             layout: layout.clone(),
-            label: "Opening project…",
-            attention: false,
+            notification: None,
             error: None,
             show_dialog: false,
         };
@@ -138,9 +195,11 @@ impl Coordinator {
         cx.subscribe_in(&view, w, |host, _, event, w, cx| host.shell(event, w, cx))
             .detach();
         Self {
+            palette: None,
+            settings: None,
+            previous: None,
             view,
             directory,
-            recent,
             layout,
             actions,
             delivery: Delivery::default(),
@@ -152,12 +211,13 @@ impl Coordinator {
         use sessions::Event::*;
         let action = match event {
             Switch(n) => Action::Switch(n),
-            Create(name, fork) => Action::Create(name, fork),
+            Create(name) => Action::Create(name),
             Rename(name) => Action::Rename(name),
-            Delete(n) => Action::Delete(n),
-            Refresh => Action::Refresh,
+            Delete(path, n) if path == self.directory => Action::Delete(n),
+            Delete(path, n) => return cx.emit(Navigation::Delete(path, n)),
             Toggle => return self.shell(&workspace::Event::ToggleSidebar, w, cx),
-            OpenProject(path) => return self.open(path, cx),
+            PickFolder => return self.pick(cx),
+            Activate(path, number) => return cx.emit(Navigation::Activate(path, number)),
             Changed => return self.sync(None, w, cx),
         };
         self.dispatch(action, Origin::Navigation, w, cx);
@@ -166,6 +226,12 @@ impl Coordinator {
         let _ = w_unused;
         use workspace::Event::*;
         match event {
+            ToggleNotifications => self.layout.notifications = !self.layout.notifications,
+            OpenSession(number) => {
+                let sessions = self.view.read(cx).sessions.clone();
+                sessions.update(cx, |nav, cx| nav.select(*number, cx));
+                return;
+            }
             ToggleSidebar => self.layout.sidebar = !self.layout.sidebar,
             Activity(visible) => self.layout.activity = Some(*visible),
             Resize { left, right } => {
@@ -179,11 +245,6 @@ impl Coordinator {
             PickProject => return self.pick(cx),
         }
         self.refresh_panel(cx);
-    }
-    fn open(&self, path: PathBuf, cx: &mut App) {
-        if path != self.directory {
-            crate::open_project(path, cx);
-        }
     }
     fn pick(&mut self, cx: &mut Context<Self>) {
         let paths = cx.prompt_for_paths(PathPromptOptions {
@@ -203,7 +264,7 @@ impl Coordinator {
             };
             if let Some(result) = path {
                 let _ = host.update(cx, |host, cx| match result {
-                    Ok(path) => host.open(path, cx),
+                    Ok(path) => cx.emit(Navigation::Activate(path, None)),
                     Err(error) => {
                         host.notice = Some(error);
                         host.refresh_panel(cx);
@@ -242,18 +303,19 @@ impl Coordinator {
         let props = crate::inspector::Props::from_snapshot(
             state.snapshot.as_ref(),
             state.requests.clone(),
-            state.activity.clone(),
             state.agents.clone(),
             state.context.clone(),
         );
-        let attention = props.attention();
         inspector.update(cx, |panel, cx| panel.sync(props, cx));
-        self.view
-            .update(cx, |view, _| view.panel.attention = attention);
         let conversation = self.view.read(cx).conversation.clone();
         conversation.update(cx, |view, cx| {
+            state.activity.agents = state.agents.clone();
+            view.activity(std::mem::take(&mut state.activity));
             view.sync(state.current, state.snapshot.take(), follow, cx)
         });
+        if self.state.entries != state.entries {
+            cx.emit(Navigation::Changed);
+        }
         self.state = state;
         self.sync(
             (origin == Some(Origin::Navigation)).then_some(success),
@@ -272,7 +334,7 @@ impl Coordinator {
             .update(cx, |panel, cx| panel.set_pending(pending, cx));
         let props = sessions::Props {
             directory: self.directory.clone(),
-            recent: self.recent.clone(),
+
             entries: state.entries.clone(),
             current: state.current,
             pending,
@@ -311,19 +373,12 @@ impl Coordinator {
         self.view.update(cx, |view, cx| {
             let panel = &mut view.panel;
             panel.layout.clone_from(&self.layout);
+            panel.notification = state.inbox.banner().filter(|_| self.layout.notifications);
             panel.error = self.notice.clone().or_else(|| state.error.clone());
             panel.show_dialog = state.current.is_some() && !self.layout.tabs.is_empty();
 
-            panel.label = if panel.error.is_some() {
-                "Error"
-            } else if state.current.is_none() {
-                "Opening project…"
-            } else if state.busy {
-                "Running…"
-            } else {
-                "Ready"
-            };
             cx.notify();
         });
+        self.sync_settings(cx);
     }
 }

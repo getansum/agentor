@@ -46,7 +46,7 @@ use crate::{
     compaction::{self, CompactionTaskHandle},
     execution::{
         Checkpoints, ContinueError, Execution, FinishError, abort_and_save, check_cancellation,
-        checkpoint_question, completed, continue_question, record_answer,
+        checkpoint_question, completed, record_answer,
     },
     file_history::FileHistory,
     goal::{self, GoalSnapshot, GoalTransition, GoalUpdateError},
@@ -918,6 +918,85 @@ impl SessionHandle {
         state.save_change(&self.inner.view, SessionEventKind::CompactionChanged)
     }
 
+    /// Replay saved tool activity without dispatching calls. The position is the
+    /// number of visible dialogue messages preceding the call. No raw output is sent.
+    pub fn replay_tools(
+        &self,
+        mut emit: impl FnMut(usize, Progress<'_>),
+    ) -> Result<(), RuntimeError> {
+        let state = self
+            .inner
+            .state
+            .try_lock()
+            .map_err(|_| RuntimeError::Busy)?;
+        let state = state.as_ref().ok_or(RuntimeError::Closed)?;
+        let history = match &state.pending {
+            Some(checkpoint) => state
+                .session
+                .history_at_question(&checkpoint.tool_call_id)?,
+            None => state.session.history()?,
+        };
+        // Process numbers are reused after a restart. Only associate outcomes
+        // with unambiguous, journaled background launches, never by process number.
+        let mut outcomes = std::collections::HashMap::new();
+        if let Some(journal) = &self.inner.task_journal {
+            use crate::journal::{ExternalActionExecution, ExternalActionKind};
+            for action in journal
+                .actions()
+                .map_err(|e| RuntimeError::Persistence(e.to_string()))?
+            {
+                if matches!(
+                    action.kind,
+                    ExternalActionKind::Exec | ExternalActionKind::Shell
+                ) && action.execution != ExternalActionExecution::Foreground
+                    && let Some(id) = action.tool_call_id
+                {
+                    outcomes
+                        .entry(id)
+                        .and_modify(|status| *status = None)
+                        .or_insert(Some(action.status));
+                }
+            }
+        }
+        let mut after = 0;
+        for (index, message) in history.iter().enumerate() {
+            after += usize::from(visible_message(message).is_some());
+            let Message::Assistant(assistant) = message else {
+                continue;
+            };
+            if assistant.tool_calls.is_empty() {
+                continue;
+            }
+            let mut results = std::collections::HashMap::new();
+            for next in &history[index + 1..] {
+                let Message::Tool(result) = next else { break };
+                results.insert(&result.tool_call_id, &result.content);
+            }
+            for call in &assistant.tool_calls {
+                let args = serde_json::to_string(&call.arguments)
+                    .map_err(|e| RuntimeError::Persistence(e.to_string()))?;
+                emit(
+                    after,
+                    Progress::ToolStarted {
+                        id: &call.id,
+                        name: &call.name,
+                        arguments_json: &args,
+                    },
+                );
+                let Some(content) = results.get(&call.id) else {
+                    continue;
+                };
+                crate::execution::recorded_result(
+                    call,
+                    content,
+                    outcomes.get(&call.id).copied().flatten(),
+                    |event| emit(after, event),
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Reads a bounded page of a recorded tool result without invoking the tool.
     /// Returns `(fragment, next_byte, total_bytes)`; offsets are UTF-8 boundaries.
     pub fn recorded_tool_output(
@@ -1419,7 +1498,9 @@ impl LiveSession {
             return Err(RuntimeError::ReopenRequired);
         }
         match (command, &self.pending) {
-            (SessionCommand::Send(_) | SessionCommand::SendImages { .. }, Some(_)) => {
+            (SessionCommand::Send(_) | SessionCommand::SendImages { .. }, Some(checkpoint))
+                if checkpoint.answer.is_none() =>
+            {
                 Err(RuntimeError::WaitingForAnswer)
             }
             (SessionCommand::Answer(answer), Some(checkpoint)) if checkpoint.answer.is_none() => {
@@ -1429,7 +1510,7 @@ impl LiveSession {
             (SessionCommand::Answer(_) | SessionCommand::Resume, _) => {
                 Err(RuntimeError::NoRecordedAnswer)
             }
-            (SessionCommand::Send(_) | SessionCommand::SendImages { .. }, None) => Ok(()),
+            (SessionCommand::Send(_) | SessionCommand::SendImages { .. }, _) => Ok(()),
         }
     }
 
@@ -1452,16 +1533,10 @@ impl LiveSession {
             view.snapshot.borrow().agent_id.as_deref(),
             view.command_id,
         );
-        let question = if matches!(
-            command,
-            SessionCommand::Send(_) | SessionCommand::SendImages { .. }
-        ) {
-            None
-        } else {
-            self.pending
-                .as_ref()
-                .map(|checkpoint| checkpoint.question.id)
-        };
+        let question = self
+            .pending
+            .as_ref()
+            .map(|checkpoint| checkpoint.question.id);
         let attempt = actions
             .as_mut()
             .map(|actions| {
@@ -1486,13 +1561,20 @@ impl LiveSession {
                 .start("worker_turn", None, attempt.as_ref().map(|a| a.id()))
         });
         let mut result = self
-            .execute(command, view, token, actions, handoff, |event| {
-                if let Some(worker) = &worker {
-                    worker.activity();
-                }
-                invoked_tool |= matches!(event, Progress::ToolStarted { .. });
-                progress(event)
-            })
+            .execute(
+                command,
+                view,
+                token,
+                (actions, attempt.as_ref().and_then(|a| a.interrupted())),
+                handoff,
+                |event| {
+                    if let Some(worker) = &worker {
+                        worker.activity();
+                    }
+                    invoked_tool |= matches!(event, Progress::ToolStarted { .. });
+                    progress(event)
+                },
+            )
             .await;
         if let Err(error) = &result {
             if matches!(error, RuntimeError::Persistence(_)) {
@@ -1570,7 +1652,7 @@ impl LiveSession {
         command: SessionCommand,
         view: &View,
         token: &CancellationToken,
-        actions: Option<crate::journal::ExternalActions>,
+        (actions, interrupted): (Option<crate::journal::ExternalActions>, Option<i64>),
         handoff: Option<u64>,
         mut progress: impl for<'event> FnMut(Progress<'event>) -> io::Result<()> + Send,
     ) -> Result<CommandResult, RuntimeError> {
@@ -1585,6 +1667,18 @@ impl LiveSession {
                 } else {
                     vec![]
                 };
+                if let Some(checkpoint) = &self.pending {
+                    crate::execution::recover_question(
+                        &mut self.session,
+                        checkpoint,
+                        true,
+                        token,
+                        interrupted,
+                    )
+                    .map_err(|error| RuntimeError::Persistence(error.to_string()))?;
+                    self.session.interrupt_turn()?;
+                    self.pending = None;
+                }
                 self.session.start_with_images(message.clone(), images)?;
                 let guidance =
                     handoff.map_or_else(Vec::new, |id| view.input.replacement_guidance(id));
@@ -1627,15 +1721,20 @@ impl LiveSession {
                     record_answer(&self.session, &mut self.checkpoints, checkpoint, answer)
                         .map_err(|error| RuntimeError::Persistence(error.to_string()))?;
                 }
-                continue_question(&mut self.session, checkpoint, self.restored, token).map_err(
-                    |error| match error {
-                        ContinueError::Session(SessionError::Model(ModelError::Cancelled)) => {
-                            RuntimeError::Cancelled
-                        }
-                        ContinueError::Session(error) => RuntimeError::Session(error),
-                        error => RuntimeError::Persistence(error.to_string()),
-                    },
-                )?;
+                crate::execution::recover_question(
+                    &mut self.session,
+                    checkpoint,
+                    self.restored,
+                    token,
+                    interrupted,
+                )
+                .map_err(|error| match error {
+                    ContinueError::Session(SessionError::Model(ModelError::Cancelled)) => {
+                        RuntimeError::Cancelled
+                    }
+                    ContinueError::Session(error) => RuntimeError::Session(error),
+                    error => RuntimeError::Persistence(error.to_string()),
+                })?;
                 self.execution.resume_assignment(&self.session, checkpoint);
                 self.restored = false;
                 view.publish(SessionEventKind::QuestionAnswered, |snapshot| {
@@ -1866,19 +1965,20 @@ impl View {
 }
 
 fn dialogue(messages: &[Message]) -> Vec<DialogueMessage> {
-    messages
-        .iter()
-        .filter_map(|message| match message {
-            Message::User { content }
-            | Message::UserMedia { content, .. }
-            | Message::Steering { content } => Some(DialogueMessage::User(content.clone())),
-            Message::Assistant(message) => message
-                .content
-                .as_ref()
-                .map(|content| DialogueMessage::Agent(content.clone())),
-            _ => None,
-        })
-        .collect()
+    messages.iter().filter_map(visible_message).collect()
+}
+
+pub(crate) fn visible_message(message: &Message) -> Option<DialogueMessage> {
+    match message {
+        Message::User { content }
+        | Message::UserMedia { content, .. }
+        | Message::Steering { content } => Some(DialogueMessage::User(content.clone())),
+        Message::Assistant(message) => message
+            .content
+            .as_ref()
+            .map(|content| DialogueMessage::Agent(content.clone())),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

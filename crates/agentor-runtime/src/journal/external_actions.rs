@@ -136,6 +136,8 @@ pub enum ExternalActionError {
         "continuation blocked by journal attempt #{0}; inspect session actions before starting a new dialogue"
     )]
     ContinuationBlocked(i64),
+    #[error("cannot acquire exclusive continuation ownership: {0}")]
+    Lease(#[source] std::io::Error),
     #[error(
         "cannot reconcile saved worker question with the owner journal; inspect the worker checkpoint and session actions"
     )]
@@ -484,7 +486,26 @@ impl ExternalActions {
         );
         intent.question_id = Some(question);
         let intent = serde_json::to_vec(&intent).map_err(ExternalActionError::IntentEncoding)?;
-        let mut blocked = None;
+        // The OS releases ownership even on process death. Never unlink this file:
+        // a replacement inode could admit two owners for the same checkpoint.
+        let database = self
+            .database
+            .canonicalize()
+            .map_err(ExternalActionError::Lease)?;
+        let key = blake3::hash(self.session_id.as_str().as_bytes());
+        let mut path = database.into_os_string();
+        path.push(format!(".{key}.continuation.lock"));
+        let lease = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(ExternalActionError::Lease)?;
+        lease
+            .try_lock()
+            .map_err(|error| ExternalActionError::Lease(error.into()))?;
+        let mut interrupted = None;
         let pending = SessionStore::begin_checkpoint_action(
             &self.database,
             &self.session_id,
@@ -515,22 +536,24 @@ impl ExternalActions {
                             )
                         )
                     {
-                        blocked = Some(record.id);
-                        return Ok(false);
+                        interrupted = Some(record.id);
                     }
                 }
                 Ok(true)
             },
         )
         .map_err(ExternalActionError::IntentStorage)?;
-        let pending = pending.ok_or_else(|| {
-            blocked.map_or(
-                ExternalActionError::IntentStorage(StorageError::SessionUnavailable),
-                ExternalActionError::ContinuationBlocked,
-            )
-        })?;
+        let pending = pending.ok_or(ExternalActionError::IntentStorage(
+            StorageError::SessionUnavailable,
+        ))?;
         self.parent_id = Some(pending.id());
-        Ok(ExternalActionAttempt(pending))
+        Ok(ExternalActionAttempt(
+            pending,
+            Some(Continuation {
+                _lease: lease,
+                interrupted,
+            }),
+        ))
     }
 
     pub(crate) fn queued_under(&mut self, admission: Option<i64>) {
@@ -555,7 +578,7 @@ impl ExternalActions {
             &intent,
         )
         .map_err(ExternalActionError::IntentStorage)?;
-        Ok(ExternalActionAttempt(pending))
+        Ok(ExternalActionAttempt(pending, None))
     }
 
     fn intent(
@@ -592,9 +615,18 @@ struct RecordedOutcome {
     timeout_reason: Option<String>,
 }
 
-pub(crate) struct ExternalActionAttempt(PendingExternalAction);
+struct Continuation {
+    _lease: std::fs::File,
+    interrupted: Option<i64>,
+}
+
+pub(crate) struct ExternalActionAttempt(PendingExternalAction, Option<Continuation>);
 
 impl ExternalActionAttempt {
+    pub(crate) fn interrupted(&self) -> Option<i64> {
+        self.1.as_ref()?.interrupted
+    }
+
     pub(crate) fn retain_diagnostic(
         &mut self,
         stream: &str,

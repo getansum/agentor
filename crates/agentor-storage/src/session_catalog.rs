@@ -156,6 +156,22 @@ impl SessionStore {
         fork: Option<&SessionId>,
         validate: impl FnOnce(&SessionPayload) -> Result<(), StorageError>,
     ) -> Result<SessionEntry, StorageError> {
+        self.create_session_with_history(workspace, title, fork, |payload| {
+            if let Some(data) = &payload {
+                validate(data)?;
+            }
+            Ok(payload)
+        })
+    }
+
+    /// Transform a source snapshot inside the transaction that creates the branch.
+    pub fn create_session_with_history(
+        &mut self,
+        workspace: &str,
+        title: &str,
+        fork: Option<&SessionId>,
+        transform: impl FnOnce(Option<SessionPayload>) -> Result<Option<SessionPayload>, StorageError>,
+    ) -> Result<SessionEntry, StorageError> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -190,15 +206,9 @@ impl SessionStore {
                     },
                 )
                 .optional()?;
-            if let Some(payload) = payload {
-                validate(&payload)?;
+            if let Some(payload) = transform(payload)? {
+                tx.execute("INSERT INTO sessions (id, payload_version, payload) SELECT id,?,? FROM session_catalog WHERE number=?", params![payload.version,payload.bytes,number])?;
             }
-            tx.execute(
-                "INSERT INTO sessions (id, payload_version, payload)
-                 SELECT c.id,s.payload_version,s.payload FROM sessions s,session_catalog c
-                 WHERE c.number=? AND s.id=?",
-                params![number, source.as_str()],
-            )?;
         }
         tx.commit()?;
         self.catalog(workspace)?

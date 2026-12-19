@@ -174,6 +174,7 @@ mod tests {
     #[test]
     fn footer_distinguishes_estimated_usage_from_provider_usage() {
         let report = ContextReport {
+            breakdown: None,
             idle: std::time::Duration::ZERO,
             retry: None,
             usage: Default::default(),

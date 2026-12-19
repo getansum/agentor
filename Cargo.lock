@@ -132,9 +132,11 @@ dependencies = [
  "agentor-protocol",
  "agentor-runtime",
  "agentor-ui",
+ "embed-resource",
  "gpui",
  "gpui-component",
  "gpui-component-assets",
+ "pulldown-cmark",
  "serde",
  "serde_json",
  "tempfile",
@@ -249,6 +251,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "windows 0.101.0",
 ]
 
 [[package]]

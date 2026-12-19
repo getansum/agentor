@@ -6,19 +6,22 @@ mod tests;
 use crate::{
     contracts::Attachment,
     theme::*,
-    ui::{control, icon, send},
+    ui::{control, send},
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
     IconName,
     input::{Input, InputEvent, InputState},
 };
+use model::ViewModel;
 pub use model::{Event, Props};
-use model::{Picker, ViewModel};
+mod selectors;
+use selectors::Selectors;
 use std::collections::HashMap;
 
 pub struct Composer {
     vm: ViewModel,
+    selectors: Selectors,
     input: Entity<InputState>,
     drafts: HashMap<i64, Entity<InputState>>,
 }
@@ -33,6 +36,7 @@ impl Composer {
             drafts.insert(n, input.clone());
         }
         Self {
+            selectors: Selectors::new(&props, window, cx),
             vm: ViewModel::new(props),
             input,
             drafts,
@@ -65,6 +69,7 @@ impl Composer {
                 None => Self::editor(window, cx),
             };
         }
+        self.selectors.sync(&self.vm.props, &props, window, cx);
         if let Some(sent) = self.vm.sync(props)
             && let Some(input) = self.drafts.get(&sent.session)
             && input.read(cx).value().as_ref() == sent.text
@@ -125,53 +130,6 @@ impl Composer {
         }
     }
 
-    fn selector(&self, id: &'static str, kind: Picker, cx: &Context<Self>) -> impl IntoElement {
-        let (label, _) = kind.options(&self.vm.props);
-        row(CONTROL)
-            .id(id)
-            .flex_shrink()
-            .min_w_0()
-            .cursor_pointer()
-            .rounded(px(4.))
-            .px(px(4.))
-            .when(self.vm.picker == Some(kind), |v| v.bg(rgb(SELECTED)))
-            .hover(|s| s.bg(rgb(RAISED)))
-            .child(icon(IconName::ChevronDown))
-            .child(div().truncate().child(label.to_owned()))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.vm.toggle(kind);
-                cx.notify();
-            }))
-    }
-
-    fn menu(&self, kind: Picker, cx: &Context<Self>) -> impl IntoElement {
-        let (label, options) = kind.options(&self.vm.props);
-        let mut menu = div().id("choices").max_h(px(132.)).overflow_y_scroll();
-        for (index, choice) in std::iter::once(None)
-            .chain(options.iter().cloned().map(Some))
-            .enumerate()
-        {
-            let name = choice.as_deref().unwrap_or("Use configured default");
-            menu = menu.child(
-                div()
-                    .id(("choice", index))
-                    .px_2()
-                    .py_1()
-                    .cursor_pointer()
-                    .when(label == name, |v| v.bg(rgb(SELECTED)))
-                    .hover(|s| s.bg(rgb(RAISED)))
-                    .child(name.to_owned())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(event) = this.vm.choose(choice.clone()) {
-                            cx.emit(event);
-                            cx.notify();
-                        }
-                    })),
-            );
-        }
-        menu
-    }
-
     fn files(&self, cx: &Context<Self>) -> impl IntoElement {
         let mut files = row(SESSION).id("files").overflow_x_scroll();
         for (index, file) in self.vm.attachments().iter().enumerate() {
@@ -208,13 +166,13 @@ impl Render for Composer {
             .bg(rgb(PANEL))
             .border_1()
             .border_color(rgb(EDGE))
-            .when_some(self.vm.picker, |v, kind| v.child(self.menu(kind, cx)))
             .when(!self.vm.attachments().is_empty(), |v| {
                 v.child(self.files(cx))
             })
             .child(
                 div()
                     .id("prompt")
+                    .debug_selector(|| "prompt".into())
                     .capture_action(cx.listener(
                         |this, enter: &gpui_component::input::Enter, _, cx| {
                             if !enter.secondary {
@@ -233,16 +191,39 @@ impl Render for Composer {
                         control("Attach images", IconName::Plus, false)
                             .on_click(cx.listener(Self::choose_images)),
                     )
-                    .child(self.vm.props.mode.clone())
-                    .child(self.selector("model", Picker::Model, cx))
-                    .child(self.selector("profile", Picker::Profile, cx))
-                    .child(div().flex_1())
+                    .children(self.selectors.controls(&self.vm.props))
+                    .when(
+                        self.vm.props.busy
+                            && enabled
+                            && (!self.input.read(cx).value().trim().is_empty()
+                                || !self.vm.attachments().is_empty()),
+                        |v| {
+                            v.child(
+                                row(CONTROL)
+                                    .id("queue")
+                                    .px_2()
+                                    .rounded(px(4.))
+                                    .bg(rgb(SELECTED))
+                                    .text_color(rgb(ACCENT))
+                                    .cursor_pointer()
+                                    .child("Queue")
+                                    .on_click(cx.listener(|this, _, _, cx| this.submit(false, cx))),
+                            )
+                        },
+                    )
                     .child(
-                        send(self.vm.props.busy, enabled)
-                            .on_click(cx.listener(|this, _, _, cx| this.submit(true, cx))),
+                        div()
+                            .debug_selector(|| "submit".into())
+                            .flex_shrink_0()
+                            .child(
+                                send(self.vm.props.busy, enabled)
+                                    .on_click(cx.listener(|this, _, _, cx| this.submit(true, cx))),
+                            ),
                     ),
             );
         div()
+            .w_full()
+            .min_w_0()
             .flex_shrink_0()
             .child(
                 div()
@@ -263,7 +244,11 @@ impl Render for Composer {
                         v.text_color(rgb(AMBER)).child(msg)
                     })
                     .when(self.vm.notice.is_none(), |v| {
-                        v.child("Shift+Enter for a new line")
+                        v.child(if self.vm.props.busy {
+                            "Enter to queue · Shift+Enter for a new line"
+                        } else {
+                            "Shift+Enter for a new line"
+                        })
                     }),
             )
     }

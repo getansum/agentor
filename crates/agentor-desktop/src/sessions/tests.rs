@@ -82,21 +82,19 @@ fn edits_validate_and_survive_failed_ack() {
         None,
     );
     assert_eq!(vm.confirm("duplicate"), None);
-    assert_eq!(vm.begin(Edit::Fork), None);
+    assert_eq!(vm.begin(Edit::Create), None);
     vm.sync(fixture(), Some(false));
     assert_eq!(vm.edit, Some(Edit::Rename));
-    assert_eq!(vm.begin(Edit::Fork).as_deref(), Some("Title 1 (fork)"));
-    assert_eq!(vm.confirm("copy"), Some(Event::Create("copy".into(), true)));
+    assert_eq!(vm.begin(Edit::Create).as_deref(), Some(""));
+    assert_eq!(vm.confirm("new"), Some(Event::Create("new".into())));
     vm.sync(fixture(), Some(true));
     assert_eq!(vm.edit, None);
-    assert_eq!(vm.begin(Edit::Delete(1)), None);
-    assert!(vm.begin(Edit::Delete(2)).is_some());
-    assert_eq!(vm.confirm(""), Some(Event::Delete(2)));
     let mut props = fixture();
-    props.entries[1].busy = true;
-    vm.sync(props, None);
-    assert_eq!(vm.confirm(""), None);
-    assert_eq!(vm.begin(Edit::Delete(2)), None);
+    props.entries.remove(0);
+    props.current = Some(2);
+    vm.sync(props, Some(true));
+    assert!(!vm.props.tabs.contains(&1));
+    assert!(vm.props.tabs.contains(&2));
 }
 
 struct Preview(Entity<Sessions>);
@@ -107,10 +105,41 @@ impl Render for Preview {
             .flex()
             .flex_col()
             .child(Sessions::tabs(&self.0, cx))
-            .child(Sessions::toolbar(&self.0, cx))
-            .children(Sessions::editor(&self.0, cx))
+            .child(self.0.clone())
             .child(self.0.clone())
     }
+}
+
+#[gpui::test]
+fn deletion_requires_explicit_modal_confirmation(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let mut sessions = None;
+    let (_, window) = cx.add_window_view(|w, cx| {
+        let view = cx.new(|cx| Sessions::new(fixture(), w, cx));
+        let log = events.clone();
+        cx.subscribe(&view, move |_, _, event: &Event, _| {
+            log.borrow_mut().push(event.clone())
+        })
+        .detach();
+        sessions = Some(view.clone());
+        Root::new(view, w, cx)
+    });
+    let view = sessions.unwrap();
+    for answer in ["Cancel", "Delete"] {
+        window.update(|w, cx| {
+            view.update(cx, |this, cx| {
+                this.confirm_delete("example".into(), 1, "Title 1", w, cx);
+                assert!(!this.editing());
+            })
+        });
+        window.run_until_parked();
+        assert!(window.has_pending_prompt());
+        assert!(events.borrow().is_empty());
+        window.simulate_prompt_answer(answer);
+        window.run_until_parked();
+    }
+    assert_eq!(*events.borrow(), [Event::Delete("example".into(), 1)]);
 }
 
 #[gpui::test]
@@ -138,6 +167,6 @@ fn inline_editor_emits_typed_create_on_enter(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("a b enter");
     assert_eq!(
         *events.borrow(),
-        [Event::Changed, Event::Create("ab".into(), false)]
+        [Event::Changed, Event::Create("ab".into())]
     );
 }

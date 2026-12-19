@@ -19,6 +19,8 @@ use gpui_component::{
 pub enum Event {
     PickProject,
     ToggleSidebar,
+    ToggleNotifications,
+    OpenSession(i64),
     Activity(bool),
     Resize {
         left: Option<f32>,
@@ -28,8 +30,7 @@ pub enum Event {
 pub struct Panel {
     pub project: String,
     pub layout: Layout,
-    pub label: &'static str,
-    pub attention: bool,
+    pub notification: Option<agentor_desktop_model::notifications::Banner>,
     pub error: Option<String>,
     pub show_dialog: bool,
 }
@@ -44,29 +45,50 @@ impl EventEmitter<Event> for Workspace {}
 impl Workspace {
     fn center(&self, cx: &Context<Self>) -> Div {
         let mut center = div()
+            .debug_selector(|| "chat-column".into())
             .size_full()
+            .min_w_0()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .bg(rgb(CANVAS))
             .child(Sessions::tabs(&self.sessions, cx));
 
-        center = center.children(Sessions::editor(&self.sessions, cx));
         if let Some(error) = &self.panel.error {
-            center = center.child(div().p_3().text_color(rgb(AMBER)).child(error.clone()));
+            center = center.child(
+                div()
+                    .id("session-error")
+                    .max_h(px(72.))
+                    .overflow_y_scroll()
+                    .p_2()
+                    .text_color(rgb(AMBER))
+                    .child(error.clone()),
+            );
         }
         if !self.panel.show_dialog {
-            return center.child(div().p_3().child("Open a project or select a session"));
+            return center
+                .child(div().p_3().child("Open a project or select a session"))
+                .children(self.inspector.read(cx).decisions());
         }
-        center.child(Sessions::toolbar(&self.sessions, cx)).child(
-            div().flex_1().min_h_0().flex().justify_center().child(
-                div()
-                    .w_full()
-                    .max_w(px(COLUMN + 32.))
-                    .flex()
-                    .flex_col()
-                    .child(self.conversation.clone())
-                    .child(self.composer.clone()),
-            ),
+        center.child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .max_w(px(COLUMN + 32.))
+                        .flex()
+                        .flex_col()
+                        .child(self.conversation.clone())
+                        .children(self.inspector.read(cx).decisions())
+                        .child(self.composer.clone()),
+                ),
         )
     }
 }
@@ -75,14 +97,9 @@ impl Render for Workspace {
         let layout = &self.panel.layout;
         let right = layout
             .activity
-            .unwrap_or(window.bounds().size.width >= px(1160.));
+            .unwrap_or(window.viewport_size().width >= px(1160.));
+        let widths = layout.fit(f32::from(window.viewport_size().width) - RAIL, right);
         let rail = div()
-            .when(!right && self.panel.attention, |s| {
-                s.child(
-                    control("Pending decisions", IconName::SquareTerminal, true)
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(Event::Activity(true)))),
-                )
-            })
             .w(px(RAIL))
             .flex_shrink_0()
             .pt(px(10.))
@@ -99,6 +116,13 @@ impl Render for Workspace {
             .child(
                 control("Open project", IconName::Plus, false)
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(Event::PickProject))),
+            )
+            .child(div().flex_1())
+            .pb_2()
+            .child(
+                control("Settings", IconName::Settings, false).on_click(|_, w, cx| {
+                    w.dispatch_action(Box::new(crate::commands::ShowSettings), cx)
+                }),
             );
         let activity = div()
             .size_full()
@@ -120,6 +144,12 @@ impl Render for Workspace {
             .flex()
             .flex_col()
             .child(self.inspector.clone());
+        // GPUI keeps panel sizes across frames, including after a window resize.
+        let available = window.viewport_size().width - px(RAIL);
+        let left_min = if layout.sidebar { 160. } else { 0. };
+        let right_min = if right { 210. } else { 0. };
+        let chat_min = px(crate::layout::MIN_CHAT);
+        let chat_max = (available - px(left_min + right_min)).max(chat_min);
         let panels = h_resizable("workspace")
             .on_resize(
                 cx.listener(move |this, entity: &Entity<ResizableState>, _, cx| {
@@ -136,20 +166,24 @@ impl Render for Workspace {
             .child(
                 resizable_panel()
                     .visible(layout.sidebar)
-                    .size(px(layout.left))
-                    .size_range(px(160.)..px(440.))
+                    .size(px(widths.0))
+                    .size_range(
+                        px(160.)..(available - chat_min - px(right_min)).clamp(px(160.), px(440.)),
+                    )
                     .child(self.sessions.clone()),
             )
             .child(
                 resizable_panel()
-                    .size_range(px(300.)..px(10000.))
+                    .size_range(chat_min..chat_max)
                     .child(self.center(cx)),
             )
             .child(
                 resizable_panel()
                     .visible(right)
-                    .size(px(layout.right))
-                    .size_range(px(210.)..px(600.))
+                    .size(px(widths.1))
+                    .size_range(
+                        px(210.)..(available - chat_min - px(left_min)).clamp(px(210.), px(600.)),
+                    )
                     .child(activity),
             );
         div()
@@ -173,6 +207,11 @@ impl Render for Workspace {
                     .child(rail)
                     .child(div().min_w_0().flex_1().child(panels)),
             )
-            .child(chrome::status(&self.panel.project, self.panel.label))
+            .children(self.panel.notification.map(|banner| {
+                crate::notification::bar(
+                    banner,
+                    cx.listener(move |_, _, _, cx| cx.emit(Event::OpenSession(banner.number))),
+                )
+            }))
     }
 }

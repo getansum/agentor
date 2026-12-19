@@ -1,11 +1,16 @@
 //! Project-worker adapter. Poll summaries only: status consumes completed errors.
 use agentor_desktop_model::agents::{Agent, Event, Props, inspection};
 use agentor_protocol::SessionCommand;
-use agentor_runtime::{SessionHandle, team::AgentInstanceId};
+use agentor_runtime::{
+    SessionHandle,
+    coordination::CoordinationError,
+    team::{AgentInstanceId, LocalTeamError},
+};
 
 pub fn refresh(session: &SessionHandle, props: &mut Props) {
     let summaries = match session.coordination().list() {
         Ok(list) => list,
+        Err(CoordinationError::Team(LocalTeamError::NoTeam)) => Vec::new(),
         Err(err) => {
             props.agents.clear();
             props.error = Some(err.to_string());
@@ -42,7 +47,6 @@ pub async fn handle(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let coordination = session.coordination();
     match event {
-        Event::Refresh => (),
         Event::Inspect(id) => {
             let status = coordination.status(&AgentInstanceId(id.clone())).await?;
             if let Some(agent) = props.agents.iter_mut().find(|agent| agent.id == id) {

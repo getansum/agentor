@@ -110,6 +110,54 @@ fn result_count(name: &str, data: &Value) -> Option<(usize, &'static str)> {
     ))
 }
 
+fn tool_succeeded(call: &ToolCall, data: &Value) -> bool {
+    data.get("error").is_none()
+        && data.get("history_error").is_none()
+        && data["status"] != "publication_failed"
+        && !process_failed(call, data)
+        && data.get("isError").and_then(Value::as_bool) != Some(true)
+}
+
+pub(crate) fn recorded_result(
+    call: &ToolCall,
+    content: &str,
+    outcome: Option<crate::journal::ExternalActionStatus>,
+    mut emit: impl FnMut(Progress<'_>),
+) {
+    use crate::journal::ExternalActionStatus;
+    let Ok(data) = serde_json::from_str::<Value>(content) else {
+        return;
+    };
+    let ok = tool_succeeded(call, &data);
+    let elapsed = data["elapsed_ms"].as_u64();
+    // Old foreground results may have no timing. Don't invent a zero duration.
+    if elapsed.is_some()
+        || !matches!(call.name.as_str(), "shell" | "exec")
+        || data["id"].is_number()
+        || !ok
+    {
+        emit(tool_summary(call, &data, None, elapsed.unwrap_or_default()));
+    }
+    let ok = if matches!(call.name.as_str(), "shell" | "exec")
+        && data["id"].is_number()
+        && matches!(data["status"].as_str(), Some("queued" | "running"))
+    {
+        match outcome {
+            Some(ExternalActionStatus::Exited { success, .. }) => success,
+            Some(ExternalActionStatus::Completed) => true,
+            Some(ExternalActionStatus::Failed | ExternalActionStatus::TimedOut) => false,
+            _ => return, // No recorded outcome: don't synthesize a completion.
+        }
+    } else {
+        ok
+    };
+    emit(Progress::ToolFinished {
+        id: &call.id,
+        name: &call.name,
+        ok,
+    });
+}
+
 fn process_failed(call: &ToolCall, data: &Value) -> bool {
     matches!(
         call.name.as_str(),
@@ -568,11 +616,7 @@ where
             self.gate.observe_publication();
         }
         self.gate.observe(call, &data);
-        let ok = data.get("error").is_none()
-            && data.get("history_error").is_none()
-            && data["status"] != "publication_failed"
-            && !process_failed(call, &data)
-            && data.get("isError").and_then(Value::as_bool) != Some(true);
+        let ok = tool_succeeded(call, &data);
         if call.name.starts_with("team_") || call.name.starts_with("agent_") {
             let received = data["messages"]
                 .as_array()
@@ -1527,20 +1571,28 @@ pub enum ContinueError {
 
 /// Replays a recorded answer. After restoring from disk, the remaining calls
 /// from the original batch are interrupted instead of being replayed blindly.
-pub fn continue_question(
+pub(crate) fn recover_question(
     session: &mut Session,
     checkpoint: &QuestionCheckpoint,
     restored: bool,
     cancellation: &CancellationToken,
+    interrupted: Option<i64>,
 ) -> Result<(), ContinueError> {
     let answer = checkpoint.answer.as_ref().ok_or(ContinueError::NoAnswer)?;
+    let mut content = serde_json::to_value(answer)?;
+    if let Some(id) = interrupted {
+        content = json!({"saved_answer":content,"recovery":format!("Attempt #{id} was interrupted. Operations may already have run. Inspect session actions and actual state; do not repeat uncertain operations.")});
+    }
     check_cancellation(cancellation)?;
     session.submit_result(ToolResult {
         images: vec![],
         tool_call_id: checkpoint.tool_call_id.clone(),
-        content: serde_json::to_string(answer)?,
+        content: content.to_string(),
     })?;
-    while let Some(call) = session.next_tool().filter(|_| restored) {
+    while let Some(call) = session
+        .next_tool()
+        .filter(|_| restored || interrupted.is_some())
+    {
         check_cancellation(cancellation)?;
         tracing::info!(
             event = "saved_tool_call_skipped",
@@ -1641,7 +1693,7 @@ pub async fn run_once(
 ) -> Result<CommandResult, OneShotError> {
     check_cancellation(cancellation)?;
     let continuing = matches!(input, OneShot::Resume(_));
-    let (mut checkpoints, checkpoint) = match input {
+    let (mut checkpoints, checkpoint, new_prompt) = match input {
         OneShot::Send {
             prompt,
             journal,
@@ -1650,25 +1702,20 @@ pub async fn run_once(
             let (checkpoints, pending) =
                 Checkpoints::restore(journal, &mut session).map_err(|_| OneShotError::Restore)?;
             dispatcher.resume_memory(checkpoints.capture_outbox(), cancellation);
-            if pending.is_some() {
+            if pending.as_ref().is_some_and(|q| q.answer.is_none()) {
                 return Err(OneShotError::WaitingForAnswer);
             }
-            check_cancellation(cancellation)?;
-            session.start_with_images(prompt, images)?;
-            (checkpoints, None)
+            (checkpoints, pending, Some((prompt, images)))
         }
         OneShot::Resume(journal) => {
             let restored =
                 Checkpoints::resume(journal, &mut session).map_err(|_| OneShotError::Restore)?;
             dispatcher.resume_memory(Some(journal.capture_outbox()), cancellation);
             let (checkpoints, checkpoint) = restored.ok_or(OneShotError::NoCheckpoint)?;
-            continue_question(&mut session, &checkpoint, true, cancellation).map_err(|error| {
-                match error {
-                    ContinueError::Session(error) => OneShotError::Session(error),
-                    error => OneShotError::Continue(error),
-                }
-            })?;
-            (checkpoints, Some(checkpoint))
+            if checkpoint.answer.is_none() {
+                return Err(OneShotError::Continue(ContinueError::NoAnswer));
+            }
+            (checkpoints, Some(checkpoint), None)
         }
     };
     let mut actions = checkpoints.external_actions(&session, None, None);
@@ -1681,7 +1728,25 @@ pub async fn run_once(
     let mut invoked_tool = false;
     let mut progress = progress;
     let mut result = async {
-        if !continuing {
+        if let Some(checkpoint) = &checkpoint {
+            recover_question(
+                &mut session,
+                checkpoint,
+                true,
+                cancellation,
+                attempt.as_ref().and_then(|a| a.interrupted()),
+            )
+            .map_err(|error| match error {
+                ContinueError::Session(error) => OneShotError::Session(error),
+                error => OneShotError::Continue(error),
+            })?;
+        }
+        if let Some((prompt, images)) = new_prompt {
+            check_cancellation(cancellation)?;
+            if checkpoint.is_some() {
+                session.interrupt_turn()?;
+            }
+            session.start_with_images(prompt, images)?;
             checkpoints
                 .save(&session, None)
                 .map_err(OneShotError::Save)?;

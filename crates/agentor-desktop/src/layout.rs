@@ -16,9 +16,43 @@ const MAX_RECENT: usize = 12;
 pub struct Layout {
     pub tabs: Vec<i64>,
     pub sidebar: bool,
+    pub notifications: bool,
     pub activity: Option<bool>,
     pub left: f32,
     pub right: f32,
+}
+
+pub const MIN_CHAT: f32 = 360.;
+
+impl Layout {
+    /// Reserve the editor before allocating side panels; never persist a window-size clamp.
+    pub fn fit(&self, available: f32, activity: bool) -> (f32, f32) {
+        let budget = available - MIN_CHAT;
+        let min_right = if activity { 210. } else { 0. };
+        let left = if self.sidebar {
+            self.left
+                .clamp(160., 440.)
+                .min((budget - min_right).max(160.))
+        } else {
+            0.
+        };
+        let right = if activity {
+            self.right.clamp(210., 600.).min((budget - left).max(210.))
+        } else {
+            0.
+        };
+        (left, right)
+    }
+}
+
+#[test]
+fn narrow_panels_leave_room_for_chat() {
+    let mut layout = Layout::default();
+    assert_eq!(layout.fit(1392., true), (SIDE, ACTIVITY));
+    assert_eq!(layout.fit(732., true), (162., 210.));
+    assert_eq!(layout.fit(732., false), (SIDE, 0.));
+    layout.sidebar = false;
+    assert_eq!(layout.fit(732., true), (0., 372.));
 }
 
 impl Default for Layout {
@@ -26,6 +60,7 @@ impl Default for Layout {
         Self {
             tabs: Vec::new(),
             sidebar: true,
+            notifications: true,
             activity: None,
             left: SIDE,
             right: ACTIVITY,
@@ -106,6 +141,7 @@ mod tests {
         let layout = Layout {
             tabs: vec![9, 8],
             sidebar: false,
+            notifications: false,
             activity: Some(true),
             left: 256.,
             right: 420.,

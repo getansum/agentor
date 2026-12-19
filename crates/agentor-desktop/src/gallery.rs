@@ -29,10 +29,12 @@ pub fn open(cx: &mut App) {
     }
 }
 struct Gallery {
+    settings: Entity<crate::settings::Settings>,
     sessions: Entity<Sessions>,
     conversation: Entity<Conversation>,
     editor: Entity<Composer>,
     running: Entity<Composer>,
+    palette: Entity<crate::commands::Palette>,
     feedback: String,
     inspector: Entity<Inspector>,
 }
@@ -42,6 +44,23 @@ impl Gallery {
             Sessions::new(
                 sessions::Props {
                     directory: "Example".into(),
+                    groups: vec![
+                        agentor_desktop_model::sessions::Group {
+                            directory: "Example".into(),
+                            label: "Example".into(),
+                            entries: vec![],
+                        },
+                        agentor_desktop_model::sessions::Group {
+                            directory: "Website".into(),
+                            label: "Website".into(),
+                            entries: vec![Entry {
+                                number: 1,
+                                title: "Check accessibility".into(),
+                                busy: true,
+                                waiting: false,
+                            }],
+                        },
+                    ],
                     current: Some(1),
                     tabs: vec![1, 2],
                     entries: ["Selected", "Running", "Waiting"]
@@ -61,29 +80,35 @@ impl Gallery {
             )
         });
         cx.subscribe(&sessions, |this, _, event: &sessions::Event, cx| {
-            this.feedback = format!("Preview: {event:?}");
+            this.feedback = match event {
+                sessions::Event::Delete(_, n) => {
+                    format!("Preview: confirmed deletion of #{n} (no data removed)")
+                }
+                _ => format!("Preview: {event:?}"),
+            };
             cx.notify();
         })
         .detach();
         let conversation = cx.new(|cx| {
             let mut view = Conversation::default();
+            view.activity(crate::activity::example());
             view.sync(
                 Some(1),
                 Some(SessionSnapshot {
                     instance_id: SessionInstanceId(1),
                     session_id: None,
                     agent_id: None,
-                    tasks: vec![],
+                    tasks: agentor_desktop_model::tasks::example().tasks,
                     active_command: None,
                     queued_commands: vec![],
                     revision: 1,
                     phase: SessionPhase::Idle,
-                    messages: vec![
+                    messages: (0..100).map(|_| DialogueMessage::Agent("Before\n\n- **Tasks** — новые задачи сверху.\n- **Agents** — список и статусы обновляются автоматически каждые 500 мс.\n- **Context** — закреплён сверху и остаётся видимым при прокрутке задач.\n\nAfter".into())).chain(vec![
                         DialogueMessage::User("Show a sample.".into()),
                         DialogueMessage::Agent(
-                            "**Markdown** with code:\n\n```rust\nlet value = 42;\n```".into(),
+                            "Готово. На Windows **Agentor Desktop запускается без терминального окна**, как обычное графическое приложение.\n\n- В EXE встроена иконка синего робота в 10 разрешениях от 16×16 до 256×256.\n- Иконка отображается в Проводнике и ярлыках.\n- CLI продолжает работать в терминале без изменений.\n\nПроверил прямой запуск приложения и извлечение иконки из EXE средствами Windows. Все 20 тестов Desktop, сборка и lint прошли.\n\n**Запускать двойным кликом:**\n`C:\\Dev\\agentor\\target\\debug\\agentor-desktop.exe`".into(),
                         ),
-                    ],
+                    ]).chain((0..4).map(|_| DialogueMessage::User("Next".into()))).collect(),
                     partial_answer: String::new(),
                     active_tool: None,
                 }),
@@ -98,7 +123,9 @@ impl Gallery {
                 sessions: vec![1],
                 enabled: true,
                 busy,
-                mode: "ReadOnly".into(),
+                mode: "ReadWrite".into(),
+                model: busy.then(|| "example/long-context-instruct-preview".into()),
+                profile: busy.then(|| "Workspace security reviewer".into()),
                 models: vec!["Preview".into()],
                 profiles: vec!["Reviewer".into()],
                 ..Default::default()
@@ -126,7 +153,20 @@ impl Gallery {
             conversation,
             editor: editor(false),
             running: editor(true),
+            settings: cx.new(crate::settings::Settings::example),
             inspector: cx.new(|cx| Inspector::example(w, cx)),
+            palette: cx.new(|cx| {
+                crate::commands::Palette::new(
+                    vec![Entry {
+                        number: 1,
+                        title: "Example".into(),
+                        busy: false,
+                        waiting: false,
+                    }],
+                    w,
+                    cx,
+                )
+            }),
             feedback: "Offline · no project connected".into(),
         }
     }
@@ -143,6 +183,33 @@ impl Render for Gallery {
             .text_size(px(13.))
             .p_4()
             .child(heading().child("Agentor · Component Gallery"))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .h(px(480.))
+                    .w(px(660.))
+                    .max_w_full()
+                    .child(self.conversation.clone()),
+            )
+            .child(self.palette.clone())
+            .child(div().h(px(480.)).child(self.settings.clone()))
+            .children({
+                use agentor_desktop_model::notifications::{Banner, Outcome::*};
+                [Finished, Question, Failed]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, outcome)| {
+                        crate::notification::bar(
+                            Banner {
+                                number: i as i64 + 1,
+                                outcome,
+                                remaining: 2 - i,
+                            },
+                            |_, _, _| {},
+                        )
+                    })
+            })
             .child(
                 row(HEADER)
                     .child(control("Default", IconName::Plus, false))
@@ -167,15 +234,29 @@ impl Render for Gallery {
                             .flex_1()
                             .flex()
                             .flex_col()
-                            .child(Sessions::tabs(&self.sessions, cx))
-                            .child(Sessions::toolbar(&self.sessions, cx))
-                            .children(Sessions::editor(&self.sessions, cx))
-                            .child(self.conversation.clone()),
+                            .child(Sessions::tabs(&self.sessions, cx)),
                     ),
             )
             .child(heading().child("Composer · editable / running"))
             .child(self.editor.clone())
-            .child(self.running.clone())
-            .child(div().h(px(440.)).child(self.inspector.clone()))
+            .child(
+                div()
+                    .w(px(crate::layout::MIN_CHAT))
+                    .child(self.running.clone()),
+            )
+            .child(heading().child("Context · before first request"))
+            .child(crate::context::render(
+                &agentor_desktop_model::context::Props::Pending {
+                    window: Some(128000),
+                },
+            ))
+            .children(self.inspector.read(cx).decisions())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .h(px(440.))
+                    .child(self.inspector.clone()),
+            )
     }
 }

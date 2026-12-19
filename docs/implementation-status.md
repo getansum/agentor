@@ -15,7 +15,7 @@
 | Обнаружить устаревший диапазон Hashline; отменить и повторить текстовую правку с сохранением независимых изменений | `detects_stale_references_even_when_both_endpoint_lines_match`, `undo_and_redo_commands_record_actual_changes_and_preserve_independent_edits` | Откат всего поручения |
 | Восстановить доску, непрочитанную почту и вопрос агента | `reopens_team_with_its_board_and_unread_mail_without_replaying_work`, `managed_agent_question_resumes_after_process_restart` | Восстановление очереди и живых исполнителей |
 | После аварии между записью файла внешней командой и фиксацией итога показать неизвестный исход без повтора | `killed_after_external_effect_recovers_unknown_without_replaying` | Гарантии для произвольного MCP-вызова или публикации worktree |
-| Отказать в повторном продолжении сохранённого ответа, если предыдущая попытка не завершена или после инструмента не записан новый снимок | `interrupted_continuation_blocks_both_hosts_without_calling_the_model`, `continuation_cancelled_after_a_tool_is_not_replayed` | Однократность произвольных внешних операций вне продолжения сохранённого ответа |
+| Восстановить записанный ответ по команде без повторного запуска сохранённых вызовов и исключить конкурирующее продолжение | `live_continuation_excludes_competitors_but_interrupted_attempt_accepts_new_message`, `continuation_cancelled_after_a_tool_is_not_replayed` | Однократность произвольных внешних операций |
 | Возобновить текстовый граф после принудительного завершения процесса с последнего записанного пакета | `resumes_from_a_completed_batch_after_process_is_killed` | Незавершённый пакет и внешние эффекты |
 
 ## Сверка с [планом реализации](roadmap.md)

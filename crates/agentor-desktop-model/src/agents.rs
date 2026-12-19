@@ -17,7 +17,6 @@ pub struct Agent {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
-    Refresh,
     Inspect(String),
     Start { id: String, prompt: String },
     Cancel(String),

@@ -8,7 +8,7 @@ pub fn render(props: &Props) -> Div {
     if props.tasks.is_empty() {
         return list.child("No background tasks");
     }
-    list.children(props.tasks.iter().map(|task| {
+    list.children(props.tasks.iter().enumerate().map(|(index, task)| {
         let (label, color) = match task.status {
             TaskState::Queued => ("Queued", MUTED),
             TaskState::Running => ("Running", ACCENT),
@@ -20,6 +20,16 @@ pub fn render(props: &Props) -> Div {
         };
         row(SESSION)
             .child(div().flex_1().min_w_0().truncate().child(title(task.id)))
+            .when(
+                matches!(task.status, TaskState::Running | TaskState::Cancelling),
+                |s| {
+                    s.child(
+                        div()
+                            .id(("task", index))
+                            .child(crate::spinner::running(color)),
+                    )
+                },
+            )
             .child(div().text_color(rgb(color)).child(label))
     }))
 }

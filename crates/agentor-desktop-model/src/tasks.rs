@@ -1,4 +1,4 @@
-//! Background tasks in submission order, including terminal states.
+//! Background tasks in reverse submission order, including terminal states.
 use agentor_protocol::{SessionSnapshot, TaskIdentity, TaskProjection, TaskState, TaskType};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -9,7 +9,13 @@ pub struct Props {
 impl From<&SessionSnapshot> for Props {
     fn from(snapshot: &SessionSnapshot) -> Self {
         Self {
-            tasks: snapshot.tasks.clone(),
+            tasks: snapshot
+                .tasks
+                .iter()
+                .rev()
+                .filter(|task| task.id.task_type != TaskType::Turn)
+                .copied()
+                .collect(),
         }
     }
 }
@@ -52,7 +58,7 @@ mod tests {
     use agentor_protocol::{SessionInstanceId, SessionPhase};
 
     #[test]
-    fn snapshot_preserves_order_and_distinguishes_services() {
+    fn newest_first_across_types_and_services() {
         let mut snapshot = SessionSnapshot {
             instance_id: SessionInstanceId(1),
             session_id: None,
@@ -69,9 +75,18 @@ mod tests {
         let mut other = snapshot.tasks[0];
         other.id.service = 2;
         snapshot.tasks.push(other);
+        let mut turn = other;
+        turn.id.task_type = TaskType::Turn;
+        snapshot.tasks.push(turn);
         let props = Props::from(&snapshot);
-        assert_eq!(props.tasks, snapshot.tasks);
-        assert_ne!(title(props.tasks[0].id), title(other.id));
+        assert_eq!(props.tasks.len(), 4);
+        assert_eq!(props.tasks[0], other);
+        assert_eq!(props.tasks[1], snapshot.tasks[2]);
+        assert_eq!(props.tasks[2], snapshot.tasks[1]);
+        assert_eq!(props.tasks[3], snapshot.tasks[0]);
+        assert_ne!(title(props.tasks[3].id), title(other.id));
+        snapshot.tasks = vec![turn];
+        assert_eq!(Props::from(&snapshot), Props::default());
         snapshot.tasks.clear();
         assert_eq!(Props::from(&snapshot), Props::default());
     }

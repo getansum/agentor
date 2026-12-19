@@ -23,8 +23,12 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 dunce = "1"
 getrandom = "0.4"
-process-wrap = { version = "11.1.0", default-features = false, features = ["tokio1", "job-object", "kill-on-drop"] }
+process-wrap = { version = "11.1.0", default-features = false, features = ["tokio1", "creation-flags", "job-object", "kill-on-drop"] }
 tokio = { version = "1", features = ["net"] }
+windows = { version = "0.101", features = ["Win32_System_Threading"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.101", features = ["Win32_System_Console"] }
 
 [dev-dependencies]
 tempfile = "3"

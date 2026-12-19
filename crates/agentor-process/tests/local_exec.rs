@@ -328,7 +328,14 @@ mod tests {
     fn fixture(mode: &OsStr, args: impl Iterator<Item = OsString>) -> Result {
         let args: Vec<_> = args.collect();
         match mode.to_str() {
-            Some("silent-exit") => {}
+            Some("silent-exit") => {
+                #[cfg(windows)]
+                {
+                    // SAFETY: GetConsoleWindow takes no arguments and returns a borrowed handle.
+                    let window = unsafe { windows::Win32::System::Console::GetConsoleWindow() };
+                    assert!(window.0.is_null(), "piped child was attached to a console");
+                }
+            }
             Some("io") => {
                 assert_eq!(args, literal_args());
                 assert!(Path::new("working-dir").is_file());

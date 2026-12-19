@@ -11,8 +11,8 @@ pub(in crate::session) struct Layout {
     pub control_start: usize,
 }
 
-#[derive(Clone, Copy, Default)]
-pub(in crate::session) struct Parts {
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Parts {
     pub system: u64,
     pub project: u64,
     pub team: u64,

@@ -742,7 +742,7 @@ async fn question_save_failure_returns_a_session_failure_and_preserves_the_previ
 }
 
 #[tokio::test]
-async fn rejects_saved_questions_without_calling_the_model_or_replacing_the_snapshot() {
+async fn new_prompt_requires_and_preserves_the_saved_answer() {
     let directory = tempfile::tempdir().unwrap();
     let workspace = Workspace::new(directory.path()).unwrap();
     let database = directory.path().join("sessions.sqlite3");
@@ -783,8 +783,16 @@ async fn rejects_saved_questions_without_calling_the_model_or_replacing_the_snap
         };
         journal.save_question(&session, &checkpoint).unwrap();
         let saved = store.load(&id).unwrap().unwrap();
-        let provider = FakeModel::new(vec![]);
+        let provider = FakeModel::new(vec![vec![Ok(response("Done", FinishReason::Stop, vec![]))]]);
         let outcome = execute_with_journal(&workspace, &mut journal, &provider, "New prompt").await;
+        if checkpoint.answer.is_some() {
+            assert!(matches!(outcome, Outcome::Completed { .. }));
+            let requests = provider.requests.lock().unwrap();
+            assert!(
+                matches!(requests[0].messages.as_slice(), [Message::User {..}, Message::Assistant(_), Message::Tool(answer), Message::User {..}] if answer.content.contains("Previous answer"))
+            );
+            continue;
+        }
         assert!(matches!(
             outcome,
             Outcome::Failed {
@@ -1203,7 +1211,7 @@ async fn cancellation_on_tool_start_prevents_saving_the_question() {
 }
 
 #[tokio::test]
-async fn interrupted_continuation_blocks_both_hosts_without_calling_the_model() {
+async fn live_continuation_excludes_competitors_but_interrupted_attempt_accepts_new_message() {
     use crate::saved_sessions::{ExternalActionKind, ExternalActionStatus};
     let mut fixture = ResumeFixture::new();
     fixture.ask().await;
@@ -1219,21 +1227,27 @@ async fn interrupted_continuation_blocks_both_hosts_without_calling_the_model() 
         .unwrap();
     let id = attempt.id();
     let mut competing = checkpoints.external_actions(&session, None, None).unwrap();
+    assert!(matches!(
+        checkpoints.begin_turn_attempt(&mut competing, Some(checkpoint.question.id)),
+        Err(crate::journal::ExternalActionError::Lease(_))
+    ));
+    let provider = std::sync::Arc::new(FakeModel::new(vec![vec![Ok(response(
+        "Done",
+        FinishReason::Stop,
+        vec![],
+    ))]]));
     assert!(
-        matches!(checkpoints.begin_turn_attempt(&mut competing, Some(checkpoint.question.id)), Err(crate::journal::ExternalActionError::ContinuationBlocked(other)) if other == id)
-    );
-    drop(attempt);
-    let provider = std::sync::Arc::new(FakeModel::new(vec![]));
-    let outcome = fixture.resume(&provider).await;
-    assert!(
-        outcome
+        fixture
+            .resume(&provider)
+            .await
             .diagnostic()
             .unwrap()
-            .contains(&format!("attempt #{id}"))
+            .contains("exclusive continuation")
     );
+    drop(attempt);
     let handle = crate::SessionHandle::from_parts(
         fixture_session(),
-        provider,
+        provider.clone(),
         fixture.workspace.clone(),
         crate::tools::read_only_policy(),
         crate::tools::Editing::default(),
@@ -1248,25 +1262,35 @@ async fn interrupted_continuation_blocks_both_hosts_without_calling_the_model() 
         None,
     )
     .unwrap();
-    assert!(
-        handle
-            .submit(agentor_protocol::SessionCommand::Resume)
-            .unwrap()
-            .wait()
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains(&format!("attempt #{id}"))
-    );
+    assert!(provider.requests.lock().unwrap().is_empty());
+    handle
+        .submit(agentor_protocol::SessionCommand::Send("new prompt".into()))
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
     assert!(matches!(
         handle.phase(),
-        agentor_protocol::SessionPhase::AnswerRecorded(_)
+        agentor_protocol::SessionPhase::Idle
     ));
+    let requests = provider.requests.lock().unwrap();
+    let [
+        Message::User { .. },
+        Message::Assistant(_),
+        Message::Tool(answer),
+        Message::Tool(skipped),
+        Message::User { .. },
+    ] = requests[0].messages.as_slice()
+    else {
+        panic!("expected preserved answer and new prompt")
+    };
+    assert!(answer.content.contains("yes") && answer.content.contains(&format!("#{id}")));
+    assert!(skipped.content.contains("interrupted"));
     let records =
         Journal::external_actions(&fixture.database(), &fixture.id, &fixture.root).unwrap();
     let [record] = records
         .iter()
-        .filter(|record| record.kind == ExternalActionKind::ContinueTurn)
+        .filter(|record| record.id == id && record.kind == ExternalActionKind::ContinueTurn)
         .collect::<Vec<_>>()[..]
     else {
         panic!("expected one continuation attempt")
@@ -1318,12 +1342,17 @@ async fn continuation_cancelled_after_a_tool_is_not_replayed() {
         records.last().unwrap().status,
         ExternalActionStatus::EffectsUnconfirmed
     );
-    let outcome = fixture.resume(&FakeModel::new(vec![])).await;
+    let provider = FakeModel::new(vec![vec![Ok(response("Done", FinishReason::Stop, vec![]))]]);
+    assert!(matches!(
+        fixture.resume(&provider).await,
+        Outcome::Completed { .. }
+    ));
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
     assert!(
-        outcome
-            .diagnostic()
-            .unwrap()
-            .contains("continuation blocked")
+        requests[0].messages.iter().any(
+            |m| matches!(m, Message::Tool(result) if result.content.contains("do not repeat"))
+        )
     );
 }
 

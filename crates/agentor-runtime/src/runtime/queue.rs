@@ -22,6 +22,8 @@ struct Admission {
 }
 
 struct Waiting {
+    editable: bool,
+    edited_text: Option<String>,
     id: CommandId,
     token: CancellationToken,
     ready: oneshot::Sender<Slot>,
@@ -30,6 +32,7 @@ struct Waiting {
 
 /// Pass the lock directly to the next command, even on worker unwinding.
 pub(super) struct Slot {
+    edited_text: Option<String>,
     queue: Queue,
     guard: Option<Guard>,
     attempt: Option<ExternalActionAttempt>,
@@ -54,6 +57,7 @@ impl Drop for Slot {
                 queue: self.queue.clone(),
                 guard: self.guard.take(),
                 attempt: next.attempt,
+                edited_text: next.edited_text,
             };
             drop(state);
             let _ = next.ready.send(slot);
@@ -80,6 +84,10 @@ impl Queue {
             token.cancel();
             return true;
         }
+        Self::remove_waiting(&mut state, id, view)
+    }
+
+    fn remove_waiting(state: &mut Admission, id: CommandId, view: &View) -> bool {
         if let Some(index) = state.waiting.iter().position(|entry| entry.id == id)
             && let Some(removed) = state.waiting.remove(index)
         {
@@ -135,9 +143,22 @@ impl SessionHandle {
     /// Submit a detached command. Commands behind another turn are validated
     /// against its resulting state when they reach the head of the queue.
     pub fn submit(&self, command: SessionCommand) -> Result<RunningTurn, RuntimeError> {
-        self.enqueue(command, true, CancelRecovery::KeepCheckpoint, None, |_| {
-            Ok(())
-        })
+        self.submit_with_progress(command, |_| Ok(()))
+    }
+
+    /// Like `submit`, with a progress sink scoped to this command, not the whole queue.
+    pub fn submit_with_progress(
+        &self,
+        command: SessionCommand,
+        progress: impl for<'a> FnMut(Progress<'a>) -> io::Result<()> + Send + 'static,
+    ) -> Result<RunningTurn, RuntimeError> {
+        self.enqueue(
+            command,
+            true,
+            CancelRecovery::KeepCheckpoint,
+            None,
+            progress,
+        )
     }
 
     /// Start immediately, returning `RuntimeError::Busy` instead of queuing.
@@ -202,6 +223,24 @@ impl SessionHandle {
         self.inner.queue.cancel(id, &self.inner.view)
     }
 
+    /// Replace text under the same lock that promotes queued turns.
+    pub fn edit_queued(&self, id: CommandId, text: String) -> bool {
+        if text.trim().is_empty() {
+            return false;
+        }
+        let mut state = self.inner.queue.lock();
+        let Some(entry) = state.waiting.iter_mut().find(|e| e.id == id && e.editable) else {
+            return false;
+        };
+        entry.edited_text = Some(text);
+        true
+    }
+
+    /// Never cancel a turn that has already started.
+    pub fn remove_queued(&self, id: CommandId) -> bool {
+        Queue::remove_waiting(&mut self.inner.queue.lock(), id, &self.inner.view)
+    }
+
     pub fn query(&self, query: SessionQuery) -> QueryResult {
         match query {
             SessionQuery::Snapshot => QueryResult::Snapshot(Box::new(self.snapshot())),
@@ -244,6 +283,11 @@ impl SessionHandle {
                 .transpose()
                 .map_err(|error| RuntimeError::Persistence(error.to_string()))?;
             admission.waiting.push_back(Waiting {
+                editable: matches!(
+                    command,
+                    SessionCommand::Send(_) | SessionCommand::SendImages { .. }
+                ),
+                edited_text: None,
                 id,
                 token: token.clone(),
                 ready,
@@ -259,6 +303,7 @@ impl SessionHandle {
                 .validate(command)?;
             admission.active = Some((id, token.clone()));
             let _ = ready.send(Slot {
+                edited_text: None,
                 queue: queue.clone(),
                 guard: Some(guard),
                 attempt: None,
@@ -294,6 +339,13 @@ impl SessionHandle {
                     let mut entered_runtime = false;
                     let execution = async {
                         let mut slot = receiver.await.map_err(|_| RuntimeError::Cancelled)?;
+                        let mut command = command;
+                        if let Some(value) = slot.edited_text.take()
+                            && let SessionCommand::Send(text)
+                            | SessionCommand::SendImages { text, .. } = &mut command
+                        {
+                            *text = value;
+                        }
                         let attempt = slot.attempt.take();
                         let state = slot.state()?;
                         if token.is_cancelled() || !task.start() {

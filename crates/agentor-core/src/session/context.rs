@@ -18,6 +18,8 @@ const OPTIONAL_CONTEXT_LIMIT: u64 = 4096;
 /// Diagnostics for a request assembled by the session, before provider-specific encoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ContextReport {
+    /// Serialized sizes of the components in the required request.
+    pub breakdown: Option<attribution::Parts>,
     /// Time without meaningful provider progress, only during a live wait.
     pub idle: std::time::Duration,
     /// Transport state while waiting for another attempt. Never stored in history.
@@ -156,6 +158,7 @@ pub(super) fn build_request(
         return Ok((
             request,
             ContextReport {
+                breakdown: None,
                 idle: std::time::Duration::ZERO,
                 retry: None,
                 usage: Default::default(),
@@ -249,6 +252,7 @@ pub(super) fn build_request(
     Ok((
         request,
         ContextReport {
+            breakdown: None,
             idle: std::time::Duration::ZERO,
             retry: None,
             usage: Default::default(),

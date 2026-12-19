@@ -975,7 +975,10 @@ async fn resumes_an_open_question_and_persists_the_answer_without_replaying_tool
         ..Fixture::default()
     });
 
-    for (index, input) in ["Inspect\n", "1\n", "/exit\n"].into_iter().enumerate() {
+    for (index, input) in ["Inspect\n", "1\n", "/exit\n", "/continue\n/exit\n"]
+        .into_iter()
+        .enumerate()
+    {
         let journal = Journal::open(database.clone(), "fixture", root.clone()).unwrap();
         let session = Session::new(
             "fixture".into(),
@@ -993,7 +996,10 @@ async fn resumes_an_open_question_and_persists_the_answer_without_replaying_tool
         )
         .await;
         let output = String::from_utf8(output).unwrap();
-        assert_eq!(provider.requests.load(Ordering::Relaxed), index + 1);
+        assert_eq!(
+            provider.requests.load(Ordering::Relaxed),
+            [1, 2, 2, 3][index]
+        );
         assert!(!directory.path().join("new.txt").exists());
         match index {
             0 => {
@@ -1004,6 +1010,10 @@ async fn resumes_an_open_question_and_persists_the_answer_without_replaying_tool
             1 => {
                 assert_eq!(outcome.unwrap_err().to_string(), "model connection failed");
                 assert!(output.contains("Which option?"));
+            }
+            2 => {
+                outcome.unwrap();
+                assert!(!output.contains("Complete"));
             }
             _ => {
                 outcome.unwrap();

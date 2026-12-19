@@ -1,11 +1,12 @@
-use crate::theme::{AMBER, PANEL, TEXT, row};
+use crate::theme::{AMBER, PANEL, TEXT};
 use agentor_desktop_model::permissions::{Event, Queue, details};
 use agentor_protocol::{
     PermissionOperation, PermissionRequest, PermissionRequestId, PermissionResponse,
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
-    button::Button,
+    Sizable,
+    button::{Button, ButtonVariants},
     input::{Input, InputState},
 };
 use serde_json::Value;
@@ -92,18 +93,30 @@ impl Render for Permissions {
             return div();
         };
         let form = form_schema(op).is_some();
-        let mut card = div()
-            .p_2()
-            .bg(rgb(PANEL))
+        let title = match op {
+            PermissionOperation::LocalCommand { .. } => "Run this command?",
+            PermissionOperation::DeleteFile { .. } => "Delete this file?",
+            PermissionOperation::McpInput { .. } => "Respond to this server?",
+            PermissionOperation::McpSampling { .. } => "Generate a response?",
+            PermissionOperation::McpTool { .. } => "Run this MCP tool?",
+        };
+        let mut card = crate::theme::card(AMBER)
+            .m_2()
+            .child(crate::theme::heading().child(title))
             .text_color(rgb(TEXT))
             .child(
                 div()
+                    .my_1()
                     .text_color(rgb(AMBER))
                     .child(format!("Permission #{} · {count} pending", id.0)),
             )
             .child(
                 div()
                     .id(("operation", id.0 as usize))
+                    .p_2()
+                    .rounded(px(4.))
+                    .bg(rgb(PANEL))
+                    .line_height(px(18.))
                     .max_h(px(128.))
                     .overflow_scroll()
                     .font_family("Lilex")
@@ -122,14 +135,21 @@ impl Render for Permissions {
             }
         }
         card.child(
-            row(34.)
+            div()
+                .mt_2()
+                .flex()
+                .flex_wrap()
+                .gap_1()
                 .child(
                     Button::new(("deny", id.0 as usize))
+                        .xsmall()
                         .label("Deny")
                         .on_click(cx.listener(move |this, _, _, cx| this.decide(id, false, cx))),
                 )
                 .child(
                     Button::new(("allow", id.0 as usize))
+                        .xsmall()
+                        .warning()
                         .label(if form { "Send once" } else { "Allow once" })
                         .on_click(cx.listener(move |this, _, _, cx| this.decide(id, true, cx))),
                 ),

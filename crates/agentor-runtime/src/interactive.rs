@@ -836,6 +836,26 @@ impl InteractiveSessions {
         }
         self.activate(e, choices, true)
     }
+    pub fn fork_at(&mut self, source: i64, index: usize) -> Result<ConfiguredSession> {
+        if self.current.number != source {
+            return Err("Session changed".into());
+        }
+        let title = format!("Fork #{source} · {}", index + 1);
+        let c = &mut self.catalog;
+        let entry = c.store.create_session_with_history(
+            &c.key,
+            &title,
+            Some(&self.current.id),
+            |payload| crate::journal::fork_at(payload, index).map(Some),
+        )?;
+        let number = entry.number;
+        let result = self.activate(entry, self.choices.clone(), true);
+        if result.is_err() {
+            self.delete(number)?;
+        }
+        result
+    }
+
     pub fn create(&mut self, title: &str, fork: bool) -> Result<ConfiguredSession> {
         let choices = if fork {
             self.choices.clone()
@@ -863,6 +883,62 @@ impl InteractiveSessions {
         self.current = e;
         Ok(())
     }
+    /// After explicit confirmation, stop only this session's work. Keep the
+    /// existing delete guards for unsaved workflows and concurrent writers.
+    pub async fn delete_confirmed(&mut self, number: i64) -> Result<Option<crate::SessionHandle>> {
+        let entries = self.list()?;
+        let index = entries
+            .iter()
+            .position(|e| e.number == number)
+            .ok_or("Session no longer exists")?;
+        if let Some((view, _)) = self.open.get(&number) {
+            let session = &view.session;
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let mut pending = false;
+                for task in session
+                    .list_tasks()?
+                    .into_iter()
+                    .rev()
+                    .filter(|t| t.finished_at.is_none())
+                {
+                    session.cancel_task(task.key)?;
+                    pending = true;
+                }
+                if !pending {
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err("Work is still stopping. The session was not deleted.".into());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            session.check_replaceable()?;
+            let team = session.coordination();
+            if team.team().exists() {
+                for agent in team.list()? {
+                    team.close(&agent.member.instance_id)?;
+                }
+            }
+        }
+        if self.current.number != number {
+            self.delete(number)?;
+            return Ok(None);
+        }
+        let next = entries
+            .get(index + 1)
+            .or_else(|| index.checked_sub(1).and_then(|i| entries.get(i)));
+        let replacement = match next {
+            Some(entry) => self.switch(entry.number)?,
+            None => self.create("Untitled", false)?,
+        };
+        if let Err(error) = self.delete(number) {
+            self.switch(number)?;
+            return Err(error);
+        }
+        Ok(Some(replacement.session))
+    }
+
     pub fn delete(&mut self, number: i64) -> Result<()> {
         if self.current.number == number {
             return Err("Switch to another session before deleting this one".into());

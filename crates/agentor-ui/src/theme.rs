@@ -30,6 +30,17 @@ pub fn row(height: f32) -> Div {
         .gap(px(6.))
         .h(px(height))
 }
+pub fn card(outline: u32) -> Div {
+    div()
+        .p(px(10.))
+        .rounded(px(5.))
+        .border_1()
+        .border_color(gpui::rgb(outline))
+        .bg(gpui::rgb(CANVAS))
+        .text_size(px(12.))
+        .line_height(px(17.))
+}
+
 pub fn heading() -> Div {
     div()
         .text_size(px(15.))

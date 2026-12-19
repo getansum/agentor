@@ -29,6 +29,7 @@ struct Dependency {
     name: String,
     rename: Option<String>,
     kind: Option<String>,
+    target: Option<String>,
     source: Option<String>,
     path: Option<PathBuf>,
     features: Vec<String>,
@@ -54,6 +55,12 @@ fn allowed(from: &str, dependency: &Dependency, packages: &[Package]) -> bool {
         ),
         "agentor-desktop-model" => (&["agentor-protocol"], &[]),
         "agentor-ui" => (&[], &["gpui", "gpui-component"]),
+        "agentor-desktop"
+            if dependency.kind.as_deref() == Some("build")
+                && dependency.target.as_deref() == Some("cfg(windows)") =>
+        {
+            (&[], &["embed-resource"])
+        }
         "agentor-desktop" => (
             &[
                 "agentor-runtime",
@@ -65,6 +72,7 @@ fn allowed(from: &str, dependency: &Dependency, packages: &[Package]) -> bool {
                 "gpui",
                 "gpui-component",
                 "gpui-component-assets",
+                "pulldown-cmark",
                 "serde",
                 "serde_json",
                 "tempfile",

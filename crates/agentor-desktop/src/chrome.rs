@@ -25,25 +25,24 @@ pub fn title(
                     .bg(rgb(CANVAS))
                     .text_color(rgb(DIM))
                     .child(icon(IconName::Search))
-                    .child("Commands"),
+                    .child("Commands")
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .child(if cfg!(target_os = "macos") {
+                                "⌘K"
+                            } else {
+                                "Ctrl+K"
+                            }),
+                    )
+                    .id("commands")
+                    .cursor_pointer()
+                    .on_click(|_, w, cx| {
+                        w.dispatch_action(Box::new(crate::commands::ShowCommands), cx)
+                    }),
             )
             .child(div().flex_1())
             .child(control("Toggle activity", IconName::PanelRight, activity).on_click(toggle)),
     )
-}
-
-pub fn status(project: &str, status: &'static str) -> impl IntoElement {
-    row(STATUS)
-        .border_t_1()
-        .border_color(rgb(EDGE))
-        .px(px(10.))
-        .text_color(rgb(MUTED))
-        .child(icon(IconName::Folder))
-        .child(div().truncate().child(project.to_owned()))
-        .child(div().flex_1())
-        .child(
-            div()
-                .text_color(rgb(if status == "Ready" { MUTED } else { AMBER }))
-                .child(status),
-        )
 }

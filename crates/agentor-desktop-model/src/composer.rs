@@ -9,6 +9,7 @@ pub struct Props {
     pub busy: bool,
     /// Host permits a submission (including Stop). False while awaiting an ack.
     pub enabled: bool,
+    /// Permission mode reported by the session.
     pub mode: String,
     pub model: Option<String>,
     pub profile: Option<String>,
@@ -18,10 +19,39 @@ pub struct Props {
     pub error: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    ReadOnly,
+    ReadWrite,
+    Bypass,
+}
+
+impl Mode {
+    pub const ALL: [Self; 3] = [Self::ReadOnly, Self::ReadWrite, Self::Bypass];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "Read only",
+            Self::ReadWrite => "Read/Write",
+            Self::Bypass => "Bypass",
+        }
+    }
+}
+
+#[test]
+fn modes_have_distinct_labels() {
+    for mode in Mode::ALL {
+        assert_eq!(
+            Mode::ALL.into_iter().find(|m| m.label() == mode.label()),
+            Some(mode)
+        );
+    }
+}
+
 #[derive(Clone)]
 pub enum Event {
     Send(String, Vec<Attachment>),
     Stop,
+    Mode(Mode),
     Model(Option<String>),
     Profile(Option<String>),
 }
@@ -55,7 +85,6 @@ pub struct Submission {
 #[derive(Default)]
 pub struct ViewModel {
     pub props: Props,
-    pub picker: Option<Picker>,
     pub notice: Option<String>,
     submitted: Option<Submission>,
     attachments: HashMap<i64, Vec<Attachment>>,
@@ -72,9 +101,6 @@ impl ViewModel {
     /// Returns the draft eligible for clearing, subject to an editor content check.
     pub fn sync(&mut self, props: Props) -> Option<Submission> {
         let previous = std::mem::replace(&mut self.props, props);
-        if previous.current != self.props.current || !self.props.enabled {
-            self.picker = None;
-        }
         if previous.sessions != self.props.sessions {
             self.attachments
                 .retain(|n, _| self.props.sessions.contains(n));
@@ -90,17 +116,6 @@ impl ViewModel {
         }
         self.attachments.remove(&sent.session);
         Some(sent)
-    }
-
-    pub fn toggle(&mut self, kind: Picker) {
-        self.picker = (self.picker != Some(kind)).then_some(kind);
-    }
-
-    pub fn choose(&mut self, value: Option<String>) -> Option<Event> {
-        Some(match self.picker.take()? {
-            Picker::Model => Event::Model(value),
-            Picker::Profile => Event::Profile(value),
-        })
     }
 
     pub fn attach(&mut self, n: i64, items: impl IntoIterator<Item = Attachment>) {
@@ -138,12 +153,11 @@ impl ViewModel {
         if !self.enabled(text) {
             return None;
         }
-        if self.props.busy && !button {
+        if !button && text.trim().is_empty() && self.attachments().is_empty() {
             return None;
         }
-        self.picker = None;
         self.notice = None;
-        if self.props.busy {
+        if self.props.busy && button {
             return Some(Event::Stop);
         }
         self.submitted = Some(Submission {
@@ -216,19 +230,24 @@ mod tests {
     }
 
     #[test]
-    fn enter_never_stops_and_picker_emits_typed_choices() {
+    fn enter_never_stops() {
         let mut vm = ViewModel::new(Props {
             busy: true,
             ..ready()
         });
+        assert!(vm.submit("  ", false).is_none());
+        assert!(matches!(vm.submit("text", true), Some(Event::Stop)));
+        assert!(matches!(vm.submit("text", false), Some(Event::Send(text, _)) if text == "text"));
         assert!(vm.submit("text", false).is_none());
-        assert!(matches!(vm.submit("", true), Some(Event::Stop)));
-        vm.toggle(Picker::Model);
-        assert!(matches!(vm.choose(None), Some(Event::Model(None))));
-        vm.toggle(Picker::Profile);
-        assert!(
-            matches!(vm.choose(Some("work".into())), Some(Event::Profile(Some(p))) if p == "work")
+        assert_eq!(
+            vm.sync(Props {
+                ack: 1,
+                busy: true,
+                ..ready()
+            })
+            .unwrap()
+            .text,
+            "text"
         );
-        assert!(vm.picker.is_none());
     }
 }

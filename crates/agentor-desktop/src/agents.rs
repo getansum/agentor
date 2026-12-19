@@ -58,12 +58,9 @@ impl Render for Agents {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut list = div()
             .id("agents")
-            .size_full()
-            .overflow_y_scroll()
+            .w_full()
             .px(px(10.))
-            .child(row(HEADER).child(heading().flex_1().child("Agents")).child(
-                button("Refresh").on_click(cx.listener(|_, _, _, cx| cx.emit(Event::Refresh))),
-            ));
+            .child(row(HEADER).child(heading().child("Agents")));
         if let Some(error) = &self.props.error {
             return list.child(div().text_color(rgb(AMBER)).child(error.clone()));
         }
@@ -98,6 +95,10 @@ impl Render for Agents {
                 .child(
                     row(HEADER)
                         .child(heading().flex_1().truncate().child(agent.id.clone()))
+                        .when(
+                            agent.phase == agentor_protocol::SessionPhase::Running,
+                            |s| s.child(crate::spinner::running(ACCENT)),
+                        )
                         .child(agent.status()),
                 )
                 .child(div().text_color(rgb(DIM)).child(agent.profile.clone()));

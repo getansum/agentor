@@ -300,8 +300,8 @@ async fn run_loop(
                     answer,
                 }))
             }
-            (_, SessionPhase::AnswerRecorded(_)) if local.is_none() => Some(SessionCommand::Resume),
-            _ => {
+            (_, phase) => {
+                let recorded = matches!(phase, SessionPhase::AnswerRecorded(_));
                 if live.is_none()
                     && let Some(status) = &status
                 {
@@ -311,7 +311,9 @@ async fn run_loop(
                     line
                 } else {
                     let count = attachments.get(&instance).map_or(0, Vec::len);
-                    let prompt = if count == 0 {
+                    let prompt = if recorded && count == 0 {
+                        "Answer saved · /continue or new message > ".to_owned()
+                    } else if count == 0 {
                         "> ".to_owned()
                     } else {
                         format!("[{count} images] > ")
@@ -829,7 +831,8 @@ async fn run_loop(
                 if commands::handle(command_line, &session, memory.as_deref(), &mut output)? {
                     continue;
                 }
-                if catalog::is_command(command_line) {
+                let resume = recorded && command_line.trim() == "/continue";
+                if !resume && catalog::is_command(command_line) {
                     if interactive {
                         input.restore_draft(command_line.to_owned());
                     }
@@ -847,12 +850,16 @@ async fn run_loop(
                     pending.push(agentor_runtime::InputKind::Steer, message.to_owned())?;
                     continue;
                 }
-                match attachments.remove(&instance) {
-                    Some(images) if !images.is_empty() => Some(SessionCommand::SendImages {
-                        text: message.into(),
-                        images,
-                    }),
-                    _ => Some(SessionCommand::Send(message.to_owned())),
+                if resume {
+                    Some(SessionCommand::Resume)
+                } else {
+                    match attachments.remove(&instance) {
+                        Some(images) if !images.is_empty() => Some(SessionCommand::SendImages {
+                            text: message.into(),
+                            images,
+                        }),
+                        _ => Some(SessionCommand::Send(message.to_owned())),
+                    }
                 }
             }
         };
