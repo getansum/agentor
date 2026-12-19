@@ -918,12 +918,9 @@ impl SessionHandle {
         state.save_change(&self.inner.view, SessionEventKind::CompactionChanged)
     }
 
-    /// Replay saved tool activity without dispatching calls. The position is the
-    /// number of visible dialogue messages preceding the call. No raw output is sent.
-    pub fn replay_tools(
-        &self,
-        mut emit: impl FnMut(usize, Progress<'_>),
-    ) -> Result<(), RuntimeError> {
+    /// Read committed dialogue and recorded tool activity without dispatching calls.
+    /// An active turn may make the committed history unavailable until it yields.
+    pub fn restored_transcript(&self) -> Result<crate::RestoredTranscript, RuntimeError> {
         let state = self
             .inner
             .state
@@ -958,43 +955,7 @@ impl SessionHandle {
                 }
             }
         }
-        let mut after = 0;
-        for (index, message) in history.iter().enumerate() {
-            after += usize::from(visible_message(message).is_some());
-            let Message::Assistant(assistant) = message else {
-                continue;
-            };
-            if assistant.tool_calls.is_empty() {
-                continue;
-            }
-            let mut results = std::collections::HashMap::new();
-            for next in &history[index + 1..] {
-                let Message::Tool(result) = next else { break };
-                results.insert(&result.tool_call_id, &result.content);
-            }
-            for call in &assistant.tool_calls {
-                let args = serde_json::to_string(&call.arguments)
-                    .map_err(|e| RuntimeError::Persistence(e.to_string()))?;
-                emit(
-                    after,
-                    Progress::ToolStarted {
-                        id: &call.id,
-                        name: &call.name,
-                        arguments_json: &args,
-                    },
-                );
-                let Some(content) = results.get(&call.id) else {
-                    continue;
-                };
-                crate::execution::recorded_result(
-                    call,
-                    content,
-                    outcomes.get(&call.id).copied().flatten(),
-                    |event| emit(after, event),
-                );
-            }
-        }
-        Ok(())
+        Ok(crate::RestoredTranscript::project(history, &outcomes))
     }
 
     /// Reads a bounded page of a recorded tool result without invoking the tool.
@@ -1038,35 +999,6 @@ impl SessionHandle {
             .usage
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Last recorded tool when a conversation ended without a closing reply.
-    /// Excludes arguments other than the project path and excludes raw output.
-    pub fn trailing_tool(&self) -> Option<(String, Option<String>, String)> {
-        let state = self.inner.state.try_lock().ok()?;
-        let messages = state.as_ref()?.session.history().ok()?;
-        let Message::Tool(result) = messages.last()? else {
-            return None;
-        };
-        let call = messages.iter().rev().find_map(|m| match m {
-            Message::Assistant(a) => a.tool_calls.iter().find(|t| t.id == result.tool_call_id),
-            _ => None,
-        })?;
-        let value = serde_json::from_str::<serde_json::Value>(&result.content).ok();
-        let status = match value.as_ref() {
-            Some(v) if v.get("error").is_some_and(|e| !e.is_null()) => "error".into(),
-            Some(v) if v["exit_code"].is_number() => format!("exit {}", v["exit_code"]),
-            Some(v) => v["status"].as_str().unwrap_or("result recorded").to_owned(),
-            None => "result recorded".into(),
-        };
-        Some((
-            call.name.clone(),
-            call.arguments
-                .get("path")
-                .and_then(|p| p.as_str())
-                .map(str::to_owned),
-            status,
-        ))
     }
 
     /// Subscribe to context estimates and provider counts without locking the active turn.

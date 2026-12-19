@@ -47,16 +47,33 @@ pub struct Activity {
 }
 
 impl Activity {
-    /// Process numbers belong to a runtime instance, not to the saved session.
-    pub fn finish_restore(&mut self) {
-        for step in Arc::make_mut(&mut self.steps) {
-            step.process = None;
-            if step.status == Status::Running {
-                step.status = Status::Info;
-                step.label.push_str(" · No recorded result");
-            }
+    /// Seed the activity log with committed steps, outside the live turn cursor.
+    pub fn from_restored(steps: impl IntoIterator<Item = (usize, String, Option<bool>)>) -> Self {
+        let steps: Vec<_> = steps
+            .into_iter()
+            .map(|(after, mut label, outcome)| {
+                let status = match outcome {
+                    Some(true) => Status::Done,
+                    Some(false) => Status::Failed,
+                    None => {
+                        label.push_str(" · No recorded result");
+                        Status::Info
+                    }
+                };
+                Step {
+                    after,
+                    label,
+                    status,
+                    id: None,
+                    process: None,
+                }
+            })
+            .collect();
+        Self {
+            start: steps.len(),
+            steps: Arc::new(steps),
+            ..Self::default()
         }
-        self.end_turn();
     }
 
     pub fn end_turn(&mut self) {

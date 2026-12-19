@@ -50,6 +50,7 @@ pub mod project_data;
 pub mod project_map;
 mod project_memory;
 mod provider_setup;
+mod restored_transcript;
 mod runtime;
 pub mod saved_sessions;
 pub mod snapshot_preview;
@@ -74,6 +75,7 @@ pub use agentor_workspace::{SnapshotPath, WorkspaceRoot};
 pub use bootstrap::{BootstrapOptions, SetupError, inspect_prompt};
 use bootstrap::{Setup, bootstrap, bootstrap_configured};
 pub use instructions::{PROMPT_LICENSES, PromptInspection, PromptSectionInfo, PromptSource};
+pub use restored_transcript::{RestoredEntry, RestoredTool, RestoredTranscript};
 pub use runtime::{
     CommandId, CommandResult, DeletionPolicy, PermissionMode, PermissionPolicy, QueryResult,
     RunningTurn, Runtime, RuntimeError, SessionCommand, SessionHandle, SessionId,

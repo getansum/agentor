@@ -80,8 +80,8 @@ fn process_status_stays_at_launch_across_turns() {
             DialogueMessage::Agent("Done".into()),
         ]);
     }
-    log.finish_restore();
-    vm.activity = log;
+    vm.activity =
+        Activity::from_restored([(1, "shell  cargo test · Process #17".into(), Some(true))]);
     data.tasks[17].status = TaskState::Running;
     vm.sync(Some(1), Some(data), false, 0.);
     assert!(matches!(vm.rows[1], Row::Progress(Status::Done, _)));
