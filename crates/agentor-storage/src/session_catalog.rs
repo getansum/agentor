@@ -19,7 +19,14 @@ impl SessionStore {
     // Only legacy placeholder names are safe to adopt. Never repopulate this
     // table on reopen: even renaming to the same placeholder pins the name.
     fn init_titles(tx: &rusqlite::Transaction<'_>) -> Result<(), StorageError> {
-        if !tx.table_exists(None, "automatic_titles")? {
+        // Query sqlite_schema in the transaction: a connection opened before
+        // another writer installed this extension can have stale schema metadata.
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='automatic_titles')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !exists {
             tx.execute_batch(
                 "CREATE TABLE automatic_titles (number INTEGER PRIMARY KEY) STRICT;
                 INSERT INTO automatic_titles SELECT number FROM session_catalog
@@ -69,6 +76,16 @@ impl SessionStore {
         Ok(self.connection.execute("INSERT INTO session_input(id,payload)
             SELECT id,?2 FROM session_catalog WHERE id=?1 AND ?3 IS (SELECT payload FROM session_input WHERE id=?1)
             ON CONFLICT(id) DO UPDATE SET payload=excluded.payload", params![id.as_str(), next, prior])? == 1)
+    }
+
+    /// A change stamp comparable only on this open store. External commits
+    /// change SQLite's data version; writes on this connection change its
+    /// total change count. Unrelated writes can also invalidate the stamp.
+    pub fn catalog_stamp(&self) -> Result<(i64, u64), StorageError> {
+        let external = self
+            .connection
+            .query_row("PRAGMA data_version", [], |row| row.get(0))?;
+        Ok((external, self.connection.total_changes()))
     }
 
     pub fn catalog(&self, workspace: &str) -> Result<Vec<SessionEntry>, StorageError> {

@@ -2,6 +2,40 @@ use agentor_storage::{SessionId, SessionPayload, SessionStore, StorageError};
 use rusqlite::Connection;
 
 #[test]
+fn catalog_stamp_detects_local_and_external_changes() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("sessions.db");
+    let mut desktop = SessionStore::open(&path)?;
+    let mut cli = SessionStore::open(&path)?;
+
+    let empty = desktop.catalog_stamp()?;
+    assert!(desktop.catalog("project")?.is_empty());
+    assert_eq!(desktop.catalog_stamp()?, empty);
+
+    let mut first = desktop.register_session("project", None)?;
+    let created = desktop.catalog_stamp()?;
+    assert_ne!(created, empty);
+    first.title = "Renamed in Desktop".into();
+    desktop.update_session("project", &mut first, false)?;
+    let renamed = desktop.catalog_stamp()?;
+    assert_ne!(renamed, created);
+    assert_eq!(desktop.catalog("project")?[0].title, "Renamed in Desktop");
+
+    let second = cli.create_session("project", "Created by CLI", None)?;
+    let external = desktop.catalog_stamp()?;
+    assert_ne!(external, renamed);
+    assert_eq!(desktop.catalog("project")?.len(), 2);
+    assert_eq!(desktop.catalog_stamp()?, external);
+
+    cli.delete_session("project", second.number)?;
+    assert_ne!(desktop.catalog_stamp()?, external);
+    let remaining = desktop.catalog("project")?;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].number, first.number);
+    Ok(())
+}
+
+#[test]
 fn catalog_isolates_workspaces_and_forks() -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("sessions.db");

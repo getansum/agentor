@@ -12,7 +12,7 @@ use crate::{
 
 use gpui::{prelude::*, *};
 use gpui_component::{
-    IconName,
+    Disableable, IconName,
     resizable::{ResizableState, h_resizable, resizable_panel},
 };
 
@@ -21,6 +21,7 @@ pub enum Event {
     ToggleSidebar,
     ToggleNotifications,
     OpenSession(i64),
+    ContinueSession(i64),
     Activity(bool),
     Resize {
         left: Option<f32>,
@@ -40,6 +41,8 @@ pub struct Workspace {
     pub composer: Entity<Composer>,
     pub conversation: Entity<Conversation>,
     pub inspector: Entity<Inspector>,
+    pub preview: Option<(i64, Entity<crate::saved_history::SavedHistory>)>,
+    pub preview_pending: bool,
 }
 impl EventEmitter<Event> for Workspace {}
 impl Workspace {
@@ -64,6 +67,29 @@ impl Workspace {
                     .text_color(rgb(AMBER))
                     .child(error.clone()),
             );
+        }
+        if let Some((number, history)) = &self.preview {
+            let number = *number;
+            return center
+                .child(
+                    row(38.)
+                        .px_3()
+                        .justify_between()
+                        .child(format!("Saved history #{number} · messages only"))
+                        .child(
+                            gpui_component::button::Button::new("continue-session")
+                                .label(if self.preview_pending {
+                                    "Opening…"
+                                } else {
+                                    "Continue session"
+                                })
+                                .disabled(self.preview_pending)
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.emit(Event::ContinueSession(number))
+                                })),
+                        ),
+                )
+                .child(div().flex_1().min_h_0().child(history.clone()));
         }
         if !self.panel.show_dialog {
             return center
@@ -95,9 +121,10 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let layout = &self.panel.layout;
-        let right = layout
-            .activity
-            .unwrap_or(window.viewport_size().width >= px(1160.));
+        let right = self.preview.is_none()
+            && layout
+                .activity
+                .unwrap_or(window.viewport_size().width >= px(1160.));
         let widths = layout.fit(f32::from(window.viewport_size().width) - RAIL, right);
         let rail = div()
             .w(px(RAIL))

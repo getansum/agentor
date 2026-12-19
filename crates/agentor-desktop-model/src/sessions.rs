@@ -31,6 +31,7 @@ pub enum Event {
     Toggle,
     PickFolder,
     Activate(PathBuf, Option<i64>),
+    BrowseHistory(PathBuf, i64),
     /// Local change to the editor or tab strip; no acknowledgement needed.
     Changed,
 }

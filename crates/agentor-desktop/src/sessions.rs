@@ -18,6 +18,15 @@ pub use model::{Event, Props};
 pub struct Sessions {
     vm: ViewModel,
     name: Entity<InputState>,
+    catalogue: ListState,
+    tab_scroll: gpui_component::VirtualListScrollHandle,
+    tab_sizes: std::cell::RefCell<std::rc::Rc<Vec<Size<Pixels>>>>,
+    // Exclusive end of each folder's heading + entries. No flattened copy of the entries.
+    group_ends: Vec<usize>,
+    #[cfg(test)]
+    rendered_rows: usize,
+    #[cfg(test)]
+    rendered_tabs: std::cell::Cell<usize>,
 }
 
 impl EventEmitter<Event> for Sessions {}
@@ -25,9 +34,40 @@ impl EventEmitter<Event> for Sessions {}
 impl Sessions {
     pub fn new(props: Props, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("Session title"));
-        Self {
+        let mut view = Self {
             vm: ViewModel::new(props),
             name,
+            catalogue: ListState::new(0, ListAlignment::Top, px(160.)),
+            tab_scroll: gpui_component::VirtualListScrollHandle::new(),
+            tab_sizes: Default::default(),
+            group_ends: Vec::new(),
+            #[cfg(test)]
+            rendered_rows: 0,
+            #[cfg(test)]
+            rendered_tabs: Default::default(),
+        };
+        view.sync_catalogue();
+        view
+    }
+
+    fn sync_catalogue(&mut self) {
+        let props = &self.vm.props;
+        self.group_ends.clear();
+        let mut count = 0;
+        for group in &props.groups {
+            count += 1 + if group.directory == props.directory {
+                props.entries.len()
+            } else {
+                group.entries.len()
+            };
+            self.group_ends.push(count);
+        }
+        let previous = self.catalogue.item_count();
+        if previous != count {
+            // Preserve the scroll position on snapshots, including status-only updates.
+            // GPUI remeasures visible rows when a folder heading changes position.
+            let shared = previous.min(count);
+            self.catalogue.splice(shared..previous, count - shared);
         }
     }
 
@@ -36,7 +76,12 @@ impl Sessions {
     pub fn sync(&mut self, props: Props, ack: Option<bool>, cx: &mut Context<Self>) {
         let mut props = props;
         props.groups = std::mem::take(&mut self.vm.props.groups);
+        let catalogue_changed = props.entries.len() != self.vm.props.entries.len()
+            || props.directory != self.vm.props.directory;
         self.vm.sync(props, ack);
+        if catalogue_changed {
+            self.sync_catalogue();
+        }
         cx.notify();
     }
 
@@ -47,6 +92,7 @@ impl Sessions {
     ) {
         if self.vm.props.groups != groups {
             self.vm.props.groups = groups;
+            self.sync_catalogue();
             cx.notify();
         }
     }
@@ -117,100 +163,124 @@ fn activity(entry: &Entry) -> Div {
     }
 }
 
-impl Render for Sessions {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl Sessions {
+    fn catalogue_row(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        #[cfg(test)]
+        {
+            self.rendered_rows += 1;
+        }
         let props = &self.vm.props;
-        let mut list = div()
-            .id("session-list")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll();
-        for (group_index, group) in props.groups.iter().enumerate() {
+        let group_index = self.group_ends.partition_point(|&end| end <= index);
+        let start = if group_index == 0 {
+            0
+        } else {
+            self.group_ends[group_index - 1]
+        };
+        let group = &props.groups[group_index];
+        let active_group = group.directory == props.directory;
+        let cell = if index == start {
             let path = group.directory.clone();
-            let active_group = path == props.directory;
-            let mut section =
-                div().id(("folder", group_index)).w_full().child(
-                    row(40.)
-                        .id("folder-heading")
-                        .cursor_pointer()
-                        .px(px(6.))
-                        .text_color(rgb(if active_group { ACCENT } else { MUTED }))
-                        .child(icon(IconName::FolderOpen))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .child(group.label.clone()),
-                        )
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.emit(Event::Activate(path.clone(), None))
-                        })),
-                );
+
+            row(40.)
+                .id("folder-heading")
+                .cursor_pointer()
+                .px(px(6.))
+                .text_color(rgb(if active_group { ACCENT } else { MUTED }))
+                .child(icon(IconName::FolderOpen))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(group.label.clone()),
+                )
+                .on_click(
+                    cx.listener(move |_, _, _, cx| cx.emit(Event::Activate(path.clone(), None))),
+                )
+                .into_any_element()
+        } else {
             let entries = if active_group {
                 &props.entries
             } else {
                 &group.entries
             };
-            for entry in entries {
-                let n = entry.number;
-                let active = active_group && props.current == Some(n);
-                let path = group.directory.clone();
-                let select = move |this: &mut Self, cx: &mut Context<Self>| {
-                    if active_group {
-                        this.select(n, cx);
-                    } else {
-                        cx.emit(Event::Activate(path.clone(), Some(n)));
-                    }
-                };
-                let enter = select.clone();
-                let path = group.directory.clone();
-                let title = entry.title.clone();
-                section = section.child(
-                    row(SESSION)
-                        .id(("session", n as usize))
-                        .w_full()
-                        .rounded(px(4.))
-                        .px(px(6.))
-                        .when(active, |v| v.bg(rgb(SELECTED)))
-                        .when(!active, |v| v.hover(|s| s.bg(rgb(RAISED))))
-                        .active(|s| s.bg(rgb(FOCUS)))
+            let entry = &entries[index - start - 1];
+            let n = entry.number;
+            let active = active_group && props.current == Some(n);
+            let path = group.directory.clone();
+            let select = move |this: &mut Self, cx: &mut Context<Self>| {
+                if active_group {
+                    this.select(n, cx);
+                } else {
+                    cx.emit(Event::Activate(path.clone(), Some(n)));
+                }
+            };
+            let enter = select.clone();
+            let path = group.directory.clone();
+            let title = entry.title.clone();
+            row(SESSION)
+                .id(("session", n as usize))
+                .w_full()
+                .rounded(px(4.))
+                .px(px(6.))
+                .when(active, |v| v.bg(rgb(SELECTED)))
+                .when(!active, |v| v.hover(|s| s.bg(rgb(RAISED))))
+                .active(|s| s.bg(rgb(FOCUS)))
+                .child(
+                    row(SESSION - 2.)
+                        .flex_1()
+                        .min_w_0()
+                        .id("select")
+                        .focusable()
+                        .tab_index(0)
+                        .rounded(px(3.))
+                        .border_1()
+                        .border_color(transparent_black())
+                        .focus(|s| s.border_color(rgb(ACCENT)))
+                        .cursor_pointer()
                         .child(
-                            row(SESSION - 2.)
-                                .flex_1()
-                                .min_w_0()
-                                .id("select")
-                                .focusable()
-                                .tab_index(0)
-                                .rounded(px(3.))
-                                .border_1()
-                                .border_color(transparent_black())
-                                .focus(|s| s.border_color(rgb(ACCENT)))
-                                .cursor_pointer()
-                                .child(
-                                    div()
-                                        .text_color(rgb(if active { ACCENT } else { DIM }))
-                                        .child(format!("#{n}")),
-                                )
-                                .child(div().min_w_0().truncate().child(entry.title.clone()))
-                                .on_key_down(cx.listener(move |this, key: &KeyDownEvent, _, cx| {
-                                    if key.keystroke.key == "enter" {
-                                        enter(this, cx);
-                                        cx.stop_propagation();
-                                    }
-                                }))
-                                .on_click(cx.listener(move |this, _, _, cx| select(this, cx))),
+                            div()
+                                .text_color(rgb(if active { ACCENT } else { DIM }))
+                                .child(format!("#{n}")),
                         )
-                        .child(activity(entry))
-                        .child(control("Delete session", IconName::Delete, false).on_click(
-                            cx.listener(move |this, _, w, cx| {
-                                this.confirm_delete(path.clone(), n, &title, w, cx)
-                            }),
-                        )),
-                );
-            }
-            list = list.child(section);
-        }
+                        .child(div().min_w_0().truncate().child(entry.title.clone()))
+                        .on_key_down(cx.listener(move |this, key: &KeyDownEvent, _, cx| {
+                            if key.keystroke.key == "enter" {
+                                enter(this, cx);
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .on_click(cx.listener(move |this, _, _, cx| select(this, cx))),
+                )
+                .child(activity(entry))
+                .child({
+                    let path = path.clone();
+                    control("Browse saved history", IconName::BookOpen, false).on_click(
+                        cx.listener(move |_, _, _, cx| {
+                            cx.emit(Event::BrowseHistory(path.clone(), n));
+                        }),
+                    )
+                })
+                .child(
+                    control("Delete session", IconName::Delete, false).on_click(cx.listener(
+                        move |this, _, w, cx| this.confirm_delete(path.clone(), n, &title, w, cx),
+                    )),
+                )
+                .into_any_element()
+        };
+        div()
+            .id(("folder", group_index))
+            .w_full()
+            .child(cell)
+            .into_any_element()
+    }
+}
+
+impl Render for Sessions {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let props = &self.vm.props;
+        let render_row = cx.processor(|this, index, _, cx| this.catalogue_row(index, cx));
+        let list = list(self.catalogue.clone(), render_row).flex_1().min_h_0();
         div()
             .size_full()
             .flex()

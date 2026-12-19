@@ -1,5 +1,6 @@
 //! Session-local observations anchored between messages, independent of UI refreshes.
 use agentor_protocol::{Progress, ToolSummary};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -36,7 +37,7 @@ pub struct QueuedMessage {
 
 #[derive(Default, Clone)]
 pub struct Activity {
-    pub steps: Vec<Step>,
+    pub steps: Arc<Vec<Step>>,
     pub queued: Vec<QueuedMessage>,
     pub working: bool,
     pub waiting_permission: bool,
@@ -48,7 +49,7 @@ pub struct Activity {
 impl Activity {
     /// Process numbers belong to a runtime instance, not to the saved session.
     pub fn finish_restore(&mut self) {
-        for step in &mut self.steps {
+        for step in Arc::make_mut(&mut self.steps) {
             step.process = None;
             if step.status == Status::Running {
                 step.status = Status::Info;
@@ -59,14 +60,23 @@ impl Activity {
     }
 
     pub fn end_turn(&mut self) {
-        for step in &mut self.steps[self.start..] {
-            if step.status == Status::Running {
-                step.status = Status::Stopped;
+        if self.start < self.steps.len() {
+            for step in &mut Arc::make_mut(&mut self.steps)[self.start..] {
+                if step.status == Status::Running {
+                    step.status = Status::Stopped;
+                }
+                step.id = None;
             }
-            step.id = None;
+            self.start = self.steps.len();
         }
-        self.start = self.steps.len();
         self.boundaries.clear();
+    }
+
+    fn live_step_mut(&mut self, id: &str) -> Option<&mut Step> {
+        let index = self.steps[self.start..]
+            .iter()
+            .rposition(|step| step.id.as_deref() == Some(id))?;
+        Some(&mut Arc::make_mut(&mut self.steps)[self.start + index])
     }
 }
 
@@ -122,23 +132,13 @@ impl Cursor {
                 Some(id.to_owned()),
             ),
             Progress::ToolFinished { id, ok, .. } => {
-                if let Some(step) = log
-                    .steps
-                    .iter_mut()
-                    .rev()
-                    .find(|s| s.id.as_deref() == Some(id))
-                {
+                if let Some(step) = log.live_step_mut(id) {
                     step.status = if ok { Status::Done } else { Status::Failed };
                 }
                 return;
             }
             Progress::ToolSummary { id, summary, .. } => {
-                if let Some(step) = log
-                    .steps
-                    .iter_mut()
-                    .rev()
-                    .find(|s| s.id.as_deref() == Some(id))
-                {
+                if let Some(step) = log.live_step_mut(id) {
                     if let ToolSummary::Process {
                         id: Some(number), ..
                     } = summary
@@ -157,7 +157,7 @@ impl Cursor {
             Progress::HistoryFailure(text) => (text.to_owned(), Status::Failed, None),
             Progress::Steering(_) => return,
         };
-        log.steps.push(Step {
+        Arc::make_mut(&mut log.steps).push(Step {
             after,
             label,
             status,

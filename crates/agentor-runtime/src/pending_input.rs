@@ -79,14 +79,26 @@ impl PendingInput {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Check the persisted queue without installing it in a live session.
+    pub(crate) fn saved_work(payload: Option<&[u8]>) -> serde_json::Result<bool> {
+        let entries = Self::decode(payload)?;
+        Ok(entries.question.is_some()
+            || !entries.messages.is_empty()
+            || !entries.handoffs.is_empty()
+            || !entries.replacements.is_empty())
+    }
+
+    fn decode(payload: Option<&[u8]>) -> serde_json::Result<Entries> {
+        Ok(payload
+            .map(serde_json::from_slice)
+            .transpose()?
+            .unwrap_or_default())
+    }
+
     pub(crate) fn restore(&self, path: &Path, id: SessionId) -> io::Result<()> {
         let store = SessionStore::open(path).map_err(io::Error::other)?;
         let prior = store.pending_input(&id).map_err(io::Error::other)?;
-        let entries: Entries = prior
-            .as_deref()
-            .map(serde_json::from_slice)
-            .transpose()?
-            .unwrap_or_default();
+        let entries = Self::decode(prior.as_deref())?;
         *self.lock() = State {
             interactive: false,
             changed: tokio::sync::watch::channel(()).0,

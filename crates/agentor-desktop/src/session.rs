@@ -28,6 +28,7 @@ pub enum Action {
     Stop,
     Queue(crate::conversation::QueueAction),
     Switch(i64),
+    Preview(i64),
     Create(String),
     Fork(i64, usize),
     Rename(String),
@@ -42,6 +43,7 @@ pub enum Action {
 pub struct State {
     pub inbox: agentor_desktop_model::notifications::Inbox,
     pub snapshot: Option<SessionSnapshot>,
+    pub preview: Option<(i64, Arc<agentor_runtime::interactive::SavedDialoguePage>)>,
     pub agents: agentor_desktop_model::agents::Props,
     pub activity: agentor_desktop_model::activity::Activity,
     pub context: agentor_desktop_model::context::Props,
@@ -117,6 +119,7 @@ struct Project {
     turns: HashMap<i64, HashMap<CommandId, Receipt>>,
     errors: HashMap<i64, String>,
     state: State,
+    catalog_stamp: Option<(i64, u64)>,
 }
 
 impl Project {
@@ -143,6 +146,7 @@ impl Project {
             turns: HashMap::new(),
             errors: HashMap::new(),
             state: State::default(),
+            catalog_stamp: None,
         };
         project.refresh()?;
         Ok(project)
@@ -170,7 +174,14 @@ impl Project {
     }
 
     fn refresh_catalog(&mut self) -> Result<bool> {
+        let stamp = self.sessions.catalog_stamp()?;
+        if self.catalog_stamp == Some(stamp) {
+            return Ok(false);
+        }
         let entries = self.sessions.list()?;
+        // Keep the stamp sampled before the read: an external commit racing
+        // the SELECT must remain visible to the next poll. Never cache errors.
+        self.catalog_stamp = Some(stamp);
         if entries.iter().map(|e| (e.number, &e.title)).eq(self
             .state
             .entries
@@ -561,10 +572,29 @@ impl Project {
                 Some(requests) = permissions.changed()=> self.state.requests=requests,
                 action = actions.recv() => {
                     let Some(action) = action else { break };
+                    let action = match action {
+                        Action::Preview(number) => {
+                            if let Ok(Some(page)) = self.sessions.preview_saved_dialogue(number, crate::saved_history::PAGE) {
+                                self.errors.remove(&self.sessions.current().number);
+                                self.state.preview = Some((number, Arc::new(page)));
+                                self.state.ack += 1;
+                                self.publish(updates);
+                                continue;
+                            }
+                            Action::Switch(number)
+                        }
+                        action => action,
+                    };
                     self.errors.remove(&self.sessions.current().number);
                     let reconnect = matches!(action,Action::Switch(_) | Action::Create(..) | Action::Fork(..) | Action::Model(_) | Action::Profile(_) | Action::Delete(_));
+                    let leaves_preview = match &action {
+                        Action::Delete(number) => self.state.preview.as_ref().is_some_and(|(target, _)| target == number),
+                        _ => reconnect,
+                    };
                     if let Err(error) = self.handle(action, &tx).await {
                         self.errors.insert(self.sessions.current().number, error.to_string());
+                    } else if leaves_preview {
+                        self.state.preview = None;
                     }
                     if reconnect {
                         permissions = self.current.permissions().subscribe();
@@ -707,9 +737,14 @@ mod tests {
         let initial = original.current().settings.clone();
         drop(original);
 
-        let desktop = Project::open(root, home)?;
+        let mut desktop = Project::open(root, home)?;
         assert_eq!(desktop.current.permission_policy()?.mode(), elevated);
         assert_eq!(desktop.current.snapshot().messages.len(), 2);
+        // A full read would replace the deliberately different cached title.
+        let original = std::mem::replace(&mut desktop.state.entries[0].title, "cached only".into());
+        assert!(!desktop.refresh_catalog()?);
+        assert_eq!(desktop.state.entries[0].title, "cached only");
+        desktop.state.entries[0].title = original;
         let (actions, rx) = mpsc::channel(2);
         let (updates, mut state) = watch::channel(State::default());
         let owner = desktop.current.clone();
@@ -912,7 +947,10 @@ mod tests {
         );
         desktop.handle(Action::Fork(first, 1), &tx).await?;
         let fork = desktop.sessions.current().number;
-        assert_eq!(desktop.current.snapshot().messages, original_messages[..2]);
+        assert_eq!(
+            desktop.current.snapshot().messages.as_slice(),
+            &original_messages[..2]
+        );
         assert_ne!(first, fork);
         assert_eq!(desktop.current.permission_policy()?.mode(), elevated);
         desktop.handle(Action::Create("New".into()), &tx).await?;
@@ -933,6 +971,22 @@ mod tests {
         assert!(!desktop.refresh_catalog()?);
         assert_eq!(desktop.state.entries.len(), 2);
         drop(desktop);
+        // The history browser reads the same saved dialogue without a SessionHandle.
+        let mut page = agentor_runtime::project_data::saved_dialogue_page(root, first, None, 2)?;
+        assert_eq!(page.total, original_messages.len());
+        let mut pages = vec![page.messages];
+        while let Some(cursor) = page.older {
+            page =
+                agentor_runtime::project_data::saved_dialogue_page(root, first, Some(&cursor), 2)?;
+            pages.push(page.messages);
+        }
+        assert!(
+            pages
+                .into_iter()
+                .rev()
+                .flatten()
+                .eq(original_messages.iter().cloned())
+        );
         let (mut restored, view) = cli(None)?;
         assert_eq!(restored.current().title, "Источник");
         assert_eq!(restored.current().settings, saved);
@@ -945,11 +999,42 @@ mod tests {
         assert_eq!(view.session.permission_policy()?.mode(), elevated);
         restored.switch(fork)?;
         drop((restored, view));
-        let mut reopened = Project::open(root, home)?;
+        let reopened = Project::open(root, home)?;
         assert_eq!(
             reopened.sessions.current().title,
             format!("Fork #{first} · 2")
         );
+        // A cold selection returns a bounded page without changing runtime focus.
+        let (requests, rx) = mpsc::channel(2);
+        let (updates, mut state) = watch::channel(State::default());
+        let expected = original_messages.last().cloned();
+        let browse = async move {
+            requests.send(Action::Preview(first)).await.unwrap();
+            {
+                let view = state.wait_for(|s| s.ack == 1).await.unwrap();
+                assert_eq!(view.current, Some(fork));
+                let (number, page) = view.preview.as_ref().unwrap();
+                assert_eq!(*number, first);
+                assert_eq!(page.messages.last().cloned(), expected);
+            }
+            requests.send(Action::Switch(first)).await.unwrap();
+            {
+                let view = state.wait_for(|s| s.ack == 2).await.unwrap();
+                assert_eq!(view.current, Some(first));
+                assert!(view.preview.is_none());
+            }
+            requests.send(Action::Preview(fork)).await.unwrap();
+            let view = state.wait_for(|s| s.ack == 3).await.unwrap();
+            assert_eq!(view.current, Some(fork));
+            assert!(view.preview.is_none());
+        };
+        let (served, completed) = tokio::join!(
+            reopened.serve(rx, &updates),
+            tokio::time::timeout(std::time::Duration::from_secs(5), browse)
+        );
+        completed?;
+        served?;
+        let mut reopened = Project::open(root, home)?;
         reopened.handle(Action::Delete(first), &tx).await?;
         assert_eq!(reopened.sessions.current().number, fork);
         reopened.handle(Action::Delete(fork), &tx).await?;

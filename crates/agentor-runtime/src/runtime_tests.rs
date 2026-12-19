@@ -11,6 +11,43 @@ use super::*;
 
 struct Script(Mutex<VecDeque<ModelResponse>>);
 
+#[test]
+fn text_delta_snapshots_share_committed_dialogue() {
+    let messages = Arc::new(vec![DialogueMessage::User("long history".into()); 10_000]);
+    let view = View::new(
+        SessionSnapshot {
+            instance_id: SessionInstanceId(1),
+            session_id: None,
+            agent_id: None,
+            tasks: vec![],
+            active_command: None,
+            queued_commands: vec![],
+            revision: 0,
+            phase: SessionPhase::Running,
+            messages: messages.clone(),
+            partial_answer: String::new(),
+            active_tool: None,
+        },
+        None,
+    );
+    let before = view.snapshot.borrow().clone();
+    for text in ["До", "После"] {
+        view.progress(&Progress::TextDelta(text));
+        let next = view.snapshot.borrow().clone();
+        assert!(Arc::ptr_eq(&before.messages, &next.messages));
+    }
+    let streaming = view.snapshot.borrow().clone();
+    assert_eq!(streaming.partial_answer, "ДоПосле");
+    assert_eq!(streaming.revision, before.revision + 2);
+    view.publish(SessionEventKind::Completed, |snapshot| {
+        Arc::make_mut(&mut snapshot.messages).push(DialogueMessage::Agent(std::mem::take(
+            &mut snapshot.partial_answer,
+        )));
+    });
+    assert_eq!(streaming.messages.len(), 10_000);
+    assert_eq!(view.snapshot.borrow().messages.len(), 10_001);
+}
+
 #[cfg(any(windows, unix))]
 #[tokio::test(start_paused = true)]
 async fn supervisor_gives_the_model_a_live_decision_before_the_command_deadline()
@@ -1519,7 +1556,7 @@ async fn queued_commands_survive_disconnect_and_keep_fifo_order() {
         }
     }
     assert_eq!(
-        session.snapshot().messages,
+        session.snapshot().messages.as_slice(),
         [
             DialogueMessage::User("one".into()),
             DialogueMessage::Agent("Done".into()),
@@ -1783,7 +1820,7 @@ async fn restore_question_without_ui_and_reject_a_stale_answer_to_the_next_quest
     };
     assert!(event.revision > snapshot.revision);
     assert_eq!(
-        handle.snapshot().messages,
+        handle.snapshot().messages.as_slice(),
         [
             DialogueMessage::User("First".into()),
             DialogueMessage::Agent("Done".into())

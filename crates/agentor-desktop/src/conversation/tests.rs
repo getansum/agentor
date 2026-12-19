@@ -5,6 +5,7 @@ use agentor_protocol::{
 };
 use gpui::{AppContext, TestAppContext};
 use gpui_component::Root;
+use std::sync::Arc;
 
 #[test]
 fn process_status_stays_at_launch_across_turns() {
@@ -74,7 +75,7 @@ fn process_status_stays_at_launch_across_turns() {
                 .count(),
             1
         );
-        data.messages.extend([
+        Arc::make_mut(&mut data.messages).extend([
             DialogueMessage::User("Next".into()),
             DialogueMessage::Agent("Done".into()),
         ]);
@@ -121,7 +122,8 @@ fn snapshot() -> SessionSnapshot {
         messages: vec![
             DialogueMessage::User("Example?".into()),
             DialogueMessage::Agent("```rust\nlet n = 1;\n```".into()),
-        ],
+        ]
+        .into(),
         partial_answer: "More...".into(),
         active_tool: None,
     }
@@ -133,7 +135,7 @@ fn progress_survives_stream_commit_and_queue_drains() {
     use agentor_protocol::Progress;
     let mut vm = ViewModel::default();
     let mut data = snapshot();
-    data.messages.truncate(1);
+    Arc::make_mut(&mut data.messages).truncate(1);
     data.phase = SessionPhase::Running;
     data.partial_answer = "ДоПосле".into();
     let mut cursor = Cursor::default();
@@ -173,7 +175,7 @@ fn progress_survives_stream_commit_and_queue_drains() {
     vm.activity = log;
     data.phase = SessionPhase::Idle;
     data.partial_answer.clear();
-    data.messages.extend([
+    Arc::make_mut(&mut data.messages).extend([
         DialogueMessage::Agent("До".into()),
         DialogueMessage::Agent("После".into()),
     ]);
@@ -193,12 +195,14 @@ fn follow_only_near_bottom_or_on_switch_or_submission() {
 
 #[gpui::test]
 fn follows_late_layout_and_activity_unless_scrolled_up(cx: &mut TestAppContext) {
-    use agentor_desktop_model::activity::Status;
+    use gpui::{ListOffset, px};
     cx.update(gpui_component::init);
     let view = cx.new(|_| Conversation::default());
     let mut data = snapshot();
-    data.messages = vec![DialogueMessage::Agent("Длинная строка ".repeat(200))];
-    view.update(cx, |v, cx| v.sync(Some(1), Some(data), false, cx));
+    data.messages = vec![DialogueMessage::Agent("Длинная строка ".repeat(200)); 30].into();
+    data.phase = SessionPhase::Idle;
+    data.partial_answer.clear();
+    view.update(cx, |v, cx| v.sync(Some(1), Some(data.clone()), false, cx));
     let scroll = cx.update(|cx| view.read(cx).scroll.clone());
     struct Column(gpui::Entity<Conversation>);
     impl gpui::Render for Column {
@@ -219,28 +223,34 @@ fn follows_late_layout_and_activity_unless_scrolled_up(cx: &mut TestAppContext) 
     let (_, cx) = cx.add_window_view(|w, cx| Root::new(column, w, cx));
     cx.simulate_resize(gpui::size(gpui::px(640.), gpui::px(300.)));
     cx.run_until_parked();
-    let bottom = || -scroll.max_offset().height;
-    assert!(bottom() < gpui::px(-200.));
-    assert_eq!(scroll.offset().y, bottom());
-    let previous = bottom();
-    // The same snapshot can grow after sync (Markdown reflow or a narrower pane).
-    cx.simulate_resize(gpui::size(gpui::px(360.), gpui::px(300.)));
+    assert_eq!(scroll.logical_scroll_top().item_ix, 30);
+    // A narrower pane reflows the Markdown without a new snapshot.
+    cx.simulate_resize(gpui::size(px(360.), px(300.)));
     cx.run_until_parked();
-    assert!(bottom() < previous);
-    assert_eq!(scroll.offset().y, bottom());
-    for reading in [false, true, false] {
-        let position = bottom() + gpui::px(if reading { 120. } else { 0. });
-        scroll.set_offset(gpui::point(gpui::px(0.), position));
-        let previous = bottom();
-        view.update(cx, |v, cx| {
-            v.vm.rows
-                .push(Row::Progress(Status::Running, "cargo test".into()));
-            cx.notify();
-        });
-        cx.run_until_parked();
-        assert!(bottom() < previous);
-        assert_eq!(scroll.offset().y, if reading { position } else { bottom() });
-    }
+    assert_eq!(scroll.logical_scroll_top().item_ix, 30);
+    Arc::make_mut(&mut data.messages).push(DialogueMessage::User("Next".into()));
+    view.update(cx, |v, cx| v.sync(Some(1), Some(data.clone()), false, cx));
+    cx.run_until_parked();
+    assert_eq!(scroll.logical_scroll_top().item_ix, 31);
+
+    scroll.scroll_to(ListOffset {
+        item_ix: 28,
+        offset_in_item: px(120.),
+    });
+    Arc::make_mut(&mut data.messages).push(DialogueMessage::Agent("Done".into()));
+    view.update(cx, |v, cx| v.sync(Some(1), Some(data.clone()), false, cx));
+    cx.run_until_parked();
+    let anchor = scroll.logical_scroll_top();
+    assert_eq!(anchor.item_ix, 28);
+    assert_eq!(anchor.offset_in_item, px(120.));
+
+    view.update(cx, |v, cx| v.sync(Some(1), Some(data.clone()), true, cx));
+    cx.run_until_parked();
+    assert_eq!(scroll.logical_scroll_top().item_ix, 32);
+
+    view.update(cx, |v, cx| v.sync(Some(2), Some(data), false, cx));
+    cx.run_until_parked();
+    assert_eq!(scroll.logical_scroll_top().item_ix, 32);
 }
 
 #[test]
@@ -260,8 +270,7 @@ fn transcript_replaces_stream_and_removes_resolved_question() {
     );
     data.partial_answer.clear();
     data.phase = SessionPhase::Idle;
-    data.messages
-        .push(DialogueMessage::Agent("More examples".into()));
+    Arc::make_mut(&mut data.messages).push(DialogueMessage::Agent("More examples".into()));
     vm.sync(Some(1), Some(data), false, 0.);
     assert_eq!(vm.rows.len(), 3);
     assert_eq!(
@@ -270,6 +279,23 @@ fn transcript_replaces_stream_and_removes_resolved_question() {
     );
     vm.sync(None, None, false, 0.);
     assert!(vm.rows.is_empty());
+}
+
+struct TranscriptColumn(gpui::Entity<Conversation>);
+
+impl gpui::Render for TranscriptColumn {
+    fn render(
+        &mut self,
+        _: &mut gpui::Window,
+        _: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        use gpui::prelude::*;
+        gpui::div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(self.0.clone())
+    }
 }
 
 #[gpui::test]
@@ -292,15 +318,25 @@ fn list_items_reserve_space_before_the_next_paragraph(cx: &mut TestAppContext) {
             "- **Tasks** — {paragraph}\n- **Agents** — {paragraph}\n- **Context** — {paragraph}"
         )),
         DialogueMessage::Agent("Следующее сообщение".into()),
-    ];
+    ]
+    .into();
     view.update(cx, |view, cx| view.sync(Some(1), Some(data), false, cx));
-    let (_, cx) = cx.add_window_view(|w, cx| Root::new(view.clone(), w, cx));
+    let column = cx.new(|_| TranscriptColumn(view.clone()));
+    let (_, cx) = cx.add_window_view(|w, cx| Root::new(column, w, cx));
     let mut heights = Vec::new();
     for width in [660., 420., 660.] {
-        cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(300.)));
+        // This geometry test needs all eight sample rows available for comparison.
+        cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(4000.)));
+        view.update(cx, |view, cx| {
+            view.scroll.scroll_to(gpui::ListOffset::default());
+            cx.notify();
+        });
         cx.run_until_parked();
         cx.update(|_, cx| {
             let scroll = &view.read(cx).scroll;
+            // When everything fits, GPUI returns to its end sentinel. Query the
+            // measured rows in top-relative coordinates without another layout.
+            scroll.scroll_to(gpui::ListOffset::default());
             let height = |i| scroll.bounds_for_item(i).unwrap().size.height;
             for i in 3..=5 {
                 assert!(
@@ -331,7 +367,66 @@ fn renders_markdown_stream_and_question_in_isolation(cx: &mut TestAppContext) {
     view.update(cx, |view, cx| {
         view.sync(Some(1), Some(snapshot()), false, cx)
     });
-    let (_, cx) = cx.add_window_view(|window, cx| Root::new(view.clone(), window, cx));
+    let column = cx.new(|_| TranscriptColumn(view.clone()));
+    let (_, cx) = cx.add_window_view(|window, cx| Root::new(column, window, cx));
+    cx.simulate_resize(gpui::size(gpui::px(640.), gpui::px(900.)));
     cx.run_until_parked();
-    cx.update(|_, cx| assert_eq!(view.read(cx).scroll.children_count(), 5));
+    cx.update(|_, cx| {
+        let view = view.read(cx);
+        assert_eq!(view.scroll.item_count(), 5);
+        assert!(view.rendered_rows >= 5);
+    });
+}
+
+#[gpui::test]
+fn renders_only_a_window_of_a_long_transcript(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    let view = cx.new(|_| Conversation::default());
+    let mut data = snapshot();
+    data.phase = SessionPhase::Idle;
+    data.partial_answer.clear();
+    const COUNT: usize = 100_000;
+    data.messages = (0..COUNT)
+        .map(|i| DialogueMessage::Agent(format!("Message {i}\n\n```rust\nlet n = {i};\n```")))
+        .collect::<Vec<_>>()
+        .into();
+    view.update(cx, |v, cx| v.sync(Some(1), Some(data), false, cx));
+    let column = cx.new(|_| TranscriptColumn(view.clone()));
+    let (_, cx) = cx.add_window_view(|w, cx| Root::new(column, w, cx));
+    cx.simulate_resize(gpui::size(gpui::px(640.), gpui::px(360.)));
+    cx.run_until_parked();
+    use super::PAGE_MESSAGES;
+    view.update(cx, |v, cx| {
+        assert_eq!(v.scroll.item_count(), PAGE_MESSAGES);
+        assert_eq!(v.scroll.logical_scroll_top().item_ix, PAGE_MESSAGES);
+        assert_eq!(v.message_row(COUNT - PAGE_MESSAGES), Some(0));
+        assert!((1..100).contains(&v.rendered_rows), "{}", v.rendered_rows);
+        v.rendered_rows = 0;
+        v.scroll.scroll_to(gpui::ListOffset {
+            item_ix: 2,
+            offset_in_item: gpui::px(12.),
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+    view.update(cx, |v, cx| {
+        assert_eq!(v.scroll.logical_scroll_top().item_ix, 2);
+        assert!((1..100).contains(&v.rendered_rows), "{}", v.rendered_rows);
+        v.rendered_rows = 0;
+        v.load_older(cx);
+        let anchor = v.scroll.logical_scroll_top();
+        assert_eq!(anchor.item_ix, PAGE_MESSAGES + 2);
+        assert_eq!(anchor.offset_in_item, gpui::px(12.));
+        assert_eq!(v.message_row(COUNT - PAGE_MESSAGES), Some(PAGE_MESSAGES));
+        v.scroll.scroll_to(gpui::ListOffset::default());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.scroll.logical_scroll_top().item_ix, 0);
+        assert!(v.scroll.bounds_for_item(0).is_some());
+        assert_eq!(v.message_row(COUNT - 2 * PAGE_MESSAGES), Some(0));
+        assert!((1..100).contains(&v.rendered_rows), "{}", v.rendered_rows);
+    });
 }

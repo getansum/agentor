@@ -36,7 +36,7 @@ fn session_number_is_local_to_folder(cx: &mut gpui::TestAppContext) {
     });
     cx.run_until_parked();
     assert!(receivers[0].try_recv().is_err());
-    assert!(matches!(receivers[1].try_recv(), Ok(Action::Switch(1))));
+    assert!(matches!(receivers[1].try_recv(), Ok(Action::Preview(1))));
     cx.update(|w, cx| {
         folders.update(cx, |folders, cx| {
             folders.activate("first".into(), Some(1), w, cx);
@@ -45,5 +45,5 @@ fn session_number_is_local_to_folder(cx: &mut gpui::TestAppContext) {
         });
     });
     cx.run_until_parked();
-    assert!(matches!(receivers[0].try_recv(), Ok(Action::Switch(1))));
+    assert!(matches!(receivers[0].try_recv(), Ok(Action::Preview(1))));
 }

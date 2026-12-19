@@ -14,16 +14,39 @@ use gpui::{prelude::*, *};
 use gpui_component::{IconName, text::TextView};
 use model::{Role, Row, ViewModel};
 
-#[derive(Default)]
+const PAGE_MESSAGES: usize = 256;
+
 pub struct Conversation {
     vm: ViewModel,
-    scroll: ScrollHandle,
+    history: Option<SessionSnapshot>,
+    activity: agentor_desktop_model::activity::Activity,
+    message_start: usize,
+    has_loaded_older: bool,
+    scroll: ListState,
     editing: Option<queue::Editor>,
+    #[cfg(test)]
+    rendered_rows: usize,
+}
+
+impl Default for Conversation {
+    fn default() -> Self {
+        Self {
+            vm: ViewModel::default(),
+            history: None,
+            activity: Default::default(),
+            message_start: 0,
+            has_loaded_older: false,
+            scroll: ListState::new(0, ListAlignment::Bottom, px(240.)),
+            editing: None,
+            #[cfg(test)]
+            rendered_rows: 0,
+        }
+    }
 }
 
 impl Conversation {
     pub fn activity(&mut self, data: agentor_desktop_model::activity::Activity) {
-        self.vm.activity = data;
+        self.activity = data;
     }
 
     /// Replace the transcript. Set `submitted` on acknowledgement of a local submission.
@@ -34,85 +57,212 @@ impl Conversation {
         submitted: bool,
         cx: &mut Context<Self>,
     ) {
-        let distance = self.scroll.max_offset().height + self.scroll.offset().y;
+        let switched = self.vm.session != session
+            || self.history.as_ref().map(|snapshot| snapshot.instance_id)
+                != snapshot.as_ref().map(|snapshot| snapshot.instance_id);
+        let message_count = snapshot
+            .as_ref()
+            .map_or(0, |snapshot| snapshot.messages.len());
+        if switched {
+            self.has_loaded_older = false;
+            self.message_start = message_count.saturating_sub(PAGE_MESSAGES);
+        } else {
+            self.message_start = self
+                .message_start
+                .min(message_count.saturating_sub(PAGE_MESSAGES));
+        }
+        self.history = snapshot;
         self.reconcile_editor(session);
-        if self.vm.sync(session, snapshot, submitted, distance.into()) {
-            self.scroll.scroll_to_bottom();
+        self.sync_rows(session, submitted, switched, None, cx);
+    }
+
+    fn load_older(&mut self, cx: &mut Context<Self>) {
+        if self.message_start == 0 {
+            return;
+        }
+        self.has_loaded_older = true;
+        let first_message = self.message_start;
+        let old_index = self.message_row(first_message);
+        self.message_start = first_message.saturating_sub(PAGE_MESSAGES);
+        self.sync_rows(
+            self.vm.session,
+            false,
+            false,
+            old_index.map(|row| (first_message, row)),
+            cx,
+        );
+    }
+
+    fn message_row(&self, index: usize) -> Option<usize> {
+        self.vm
+            .rows
+            .iter()
+            .position(|row| matches!(row, Row::Message(n, _, _) if *n == index))
+    }
+
+    fn sync_rows(
+        &mut self,
+        session: Option<i64>,
+        submitted: bool,
+        switched: bool,
+        prepend: Option<(usize, usize)>,
+        cx: &mut Context<Self>,
+    ) {
+        let old_count = self.scroll.item_count();
+        let old_offset = self.scroll.logical_scroll_top();
+        let distance = self.scroll.max_offset_for_scrollbar().height
+            + self.scroll.scroll_px_offset_for_scrollbar().y;
+        self.vm.activity = self.activity.clone();
+        let follow = self.vm.sync_window(
+            session,
+            self.history.clone(),
+            submitted,
+            distance.into(),
+            self.message_start,
+        );
+        let count = self.vm.rows.len();
+        if switched {
+            self.scroll.reset(count);
+        } else if let Some((message, previous)) = prepend {
+            let inserted = self
+                .message_row(message)
+                .unwrap_or(previous)
+                .saturating_sub(previous)
+                .min(count);
+            self.scroll.splice(0..0, inserted);
+            let measured = self.scroll.item_count();
+            let common = measured.min(count);
+            if measured != count {
+                self.scroll.splice(common..measured, count - common);
+            }
+        } else if old_count != count {
+            // Keep prior measurements and the reader's logical position. Visible
+            // rows are remeasured by GPUI even when streaming edits them in place.
+            let common = old_count.min(count);
+            self.scroll.splice(common..old_count, count - common);
+        }
+        if switched || (prepend.is_none() && (follow || old_offset.item_ix >= count)) {
+            self.scroll.scroll_to(ListOffset {
+                item_ix: count,
+                offset_in_item: px(0.),
+            });
         }
         cx.notify();
+    }
+
+    fn render_row(&self, row: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let body = match &self.vm.rows[row] {
+            Row::Message(index, role, text) => {
+                message(*index, role, text.clone().into(), window, cx).into_any_element()
+            }
+            Row::Queued(position, item) => self.queue_card(*position, item, cx).into_any_element(),
+            Row::Progress(status, label) => {
+                use agentor_desktop_model::activity::Status;
+                let (mark, color) = match status {
+                    Status::Running => (None, ACCENT),
+                    Status::Done => (Some("✓"), MUTED),
+                    Status::Failed => (Some("Failed"), AMBER),
+                    Status::Stopped => (Some("Stopped"), AMBER),
+                    Status::Info => (Some("·"), MUTED),
+                    Status::Queued => (Some("Queued"), ACCENT),
+                };
+                div()
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .py_1()
+                    .px_2()
+                    .text_size(px(13.))
+                    .line_height(px(19.))
+                    .text_color(rgb(color))
+                    .when(*status == Status::Queued, |s| {
+                        s.bg(rgb(RAISED)).rounded(px(5.))
+                    })
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .id(("progress", row))
+                            .map(|s| match mark {
+                                Some(text) => s.child(text),
+                                None => s.child(crate::spinner::running(color)),
+                            }),
+                    )
+                    .child(div().min_w_0().child(label.clone()))
+                    .into_any_element()
+            }
+            Row::OptionLabel(label) => div()
+                .pl(px(30.))
+                .py_1()
+                .text_size(px(13.))
+                .text_color(rgb(MUTED))
+                .child(label.clone())
+                .into_any_element(),
+        };
+        div()
+            .w_full()
+            .text_size(px(15.))
+            .line_height(px(22.))
+            .child(body)
+            .into_any_element()
     }
 }
 
 impl Render for Conversation {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // GPUI consumes scroll_to_bottom on the next layout only. Markdown and
-        // pane resizing can reflow the transcript without another snapshot.
-        let distance = self.scroll.max_offset().height + self.scroll.offset().y;
-        if ViewModel::near_bottom(distance.into()) {
-            self.scroll.scroll_to_bottom();
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.message_start > 0 {
+            let view = cx.weak_entity();
+            self.scroll.set_scroll_handler(move |event, _, cx| {
+                // GPUI holds the ListState borrow while delivering the scroll event.
+                if event.visible_range.start <= 2 && event.is_scrolled {
+                    let view = view.clone();
+                    cx.defer(move |cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            if this.scroll.logical_scroll_top().item_ix <= 2 {
+                                this.load_older(cx);
+                            }
+                        });
+                    });
+                }
+            });
         }
-        let mut list = div()
+        let render_row = cx.processor(|this, row, window, cx| {
+            #[cfg(test)]
+            {
+                this.rendered_rows += 1;
+            }
+            this.render_row(row, window, cx)
+        });
+        div()
             .id(("conversation", self.vm.session.unwrap_or_default() as usize))
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .px(px(16.))
-            .text_size(px(15.))
-            .line_height(px(22.));
-        for (row, item) in self.vm.rows.iter().enumerate() {
-            list = match item {
-                Row::Message(index, role, text) => {
-                    list.child(message(*index, role, text.clone().into(), window, cx))
-                }
-                Row::Queued(position, item) => list.child(self.queue_card(*position, item, cx)),
-                Row::Progress(status, label) => {
-                    use agentor_desktop_model::activity::Status;
-                    let (mark, color) = match status {
-                        Status::Running => (None, ACCENT),
-                        Status::Done => (Some("✓"), MUTED),
-                        Status::Failed => (Some("Failed"), AMBER),
-                        Status::Stopped => (Some("Stopped"), AMBER),
-                        Status::Info => (Some("·"), MUTED),
-                        Status::Queued => (Some("Queued"), ACCENT),
-                    };
-                    list.child(
-                        div()
-                            .flex()
-                            .items_start()
-                            .gap_2()
-                            .py_1()
-                            .px_2()
-                            .text_size(px(13.))
-                            .line_height(px(19.))
-                            .text_color(rgb(color))
-                            .when(*status == Status::Queued, |s| {
-                                s.bg(rgb(RAISED)).rounded(px(5.))
-                            })
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .id(("progress", row))
-                                    .map(|s| match mark {
-                                        Some(text) => s.child(text),
-                                        None => s.child(crate::spinner::running(color)),
-                                    }),
-                            )
-                            .child(div().min_w_0().child(label.clone())),
-                    )
-                }
-                Row::OptionLabel(label) => list.child(
+            .flex()
+            .flex_col()
+            .when(self.message_start > 0 || self.has_loaded_older, |panel| {
+                panel.child(
                     div()
-                        .pl(px(30.))
+                        .id("load-older")
+                        .px(px(16.))
                         .py_1()
                         .text_size(px(13.))
-                        .text_color(rgb(MUTED))
-                        .child(label.clone()),
-                ),
-            };
-        }
-        list
+                        .when(self.message_start > 0, |bar| {
+                            bar.text_color(rgb(ACCENT))
+                                .cursor_pointer()
+                                .child("Load older messages")
+                                .on_click(cx.listener(|this, _, _, cx| this.load_older(cx)))
+                        })
+                        .when(self.message_start == 0, |bar| {
+                            bar.text_color(rgb(MUTED)).child("Start of conversation")
+                        }),
+                )
+            })
+            .child(
+                list(self.scroll.clone(), render_row)
+                    .flex_1()
+                    .min_h_0()
+                    .px(px(16.)),
+            )
     }
 }
 

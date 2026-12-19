@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 use crate::{AnswerQuestion, Question, TaskProjection, TaskType};
 
@@ -119,7 +120,8 @@ pub struct SessionSnapshot {
     pub queued_commands: Vec<CommandId>,
     pub revision: u64,
     pub phase: SessionPhase,
-    pub messages: Vec<DialogueMessage>,
+    /// Committed dialogue, shared by snapshots until its contents change.
+    pub messages: Arc<Vec<DialogueMessage>>,
     pub partial_answer: String,
     pub active_tool: Option<ActiveTool>,
 }
@@ -167,4 +169,30 @@ pub enum SessionEventKind {
     Completed,
     Cancelled,
     Failed,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn shared_dialogue_keeps_the_snapshot_wire_shape() {
+        let legacy = json!({
+            "instance_id": 1,
+            "session_id": "saved",
+            "agent_id": null,
+            "tasks": [],
+            "active_command": null,
+            "queued_commands": [],
+            "revision": 12,
+            "phase": "Running",
+            "messages": [{"User": "Question"}, {"Agent": "Answer"}],
+            "partial_answer": "…",
+            "active_tool": null
+        });
+        let snapshot: SessionSnapshot = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(Arc::ptr_eq(&snapshot.clone().messages, &snapshot.messages));
+        assert_eq!(serde_json::to_value(snapshot).unwrap(), legacy);
+    }
 }

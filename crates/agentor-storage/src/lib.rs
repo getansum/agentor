@@ -43,7 +43,10 @@ pub use history::{
 pub use history_store::FileHistoryStore;
 pub use observation_index::ObservationIndex;
 pub use session::{SessionId, SessionPayload, StorageError};
-pub use sqlite::{ExternalActionRecord, PendingExternalAction, SessionEntry, SessionStore};
+pub use sqlite::{
+    DialogueCursor, DialoguePage, DialoguePageStart, DialogueProjection, ExternalActionRecord,
+    PendingExternalAction, SessionEntry, SessionStore,
+};
 pub use version_store::{FileVersionError, FileVersionStore};
 pub use workspace_trust::{WorkspaceTrustDecision, WorkspaceTrustError, WorkspaceTrustStore};
 mod embedding_cache;

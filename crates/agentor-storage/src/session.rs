@@ -62,6 +62,10 @@ pub enum StorageError {
     DiagnosticCursor,
     #[error("retained diagnostic is incomplete or corrupt")]
     DiagnosticCorrupt,
+    #[error("saved dialogue changed; start with a fresh page")]
+    StaleDialogueCursor,
+    #[error("saved dialogue projection is incomplete")]
+    IncompleteDialogueProjection,
     /// Ошибка SQLite, включая ошибки доступа, повреждение и истечение ожидания блокировки.
     #[error("session database error: {0}")]
     Sqlite(#[from] rusqlite::Error),

@@ -39,6 +39,36 @@ pub fn sessions(directory: &Path) -> Result<(WorkspaceRoot, Vec<agentor_storage:
     Ok((root, entries))
 }
 
+/// Page through a saved dialogue without opening a live session or configuring a model.
+pub fn saved_dialogue_page(
+    directory: &Path,
+    number: i64,
+    before: Option<&agentor_storage::DialogueCursor>,
+    limit: usize,
+) -> Result<crate::interactive::SavedDialoguePage> {
+    let root = workspace(directory, false)?;
+    let project = root.as_path().join(".agentor");
+    check_directory(&project)?;
+    let local = project.join("local");
+    check_directory(&local)?;
+    let database = database_path(&local, "sessions")?;
+    database.symlink_metadata()?;
+    let store = SessionStore::open(&database)?;
+    let key = session_catalog_key(&root)?;
+    Ok(crate::journal::Journal::dialogue_page(
+        &store,
+        &database,
+        &root,
+        &key,
+        number,
+        before.map_or(
+            agentor_storage::DialoguePageStart::Latest,
+            agentor_storage::DialoguePageStart::Older,
+        ),
+        limit,
+    )?)
+}
+
 /// Uses the same nearest marker as layered config. Explicit journal callers
 /// retain their original workspace boundary.
 pub fn workspace(directory: &Path, explicit: bool) -> Result<WorkspaceRoot> {

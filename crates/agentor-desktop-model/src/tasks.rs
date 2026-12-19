@@ -68,7 +68,7 @@ mod tests {
             queued_commands: vec![],
             revision: 1,
             phase: SessionPhase::Idle,
-            messages: vec![],
+            messages: Default::default(),
             partial_answer: String::new(),
             active_tool: None,
         };

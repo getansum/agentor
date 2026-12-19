@@ -170,3 +170,121 @@ fn inline_editor_emits_typed_create_on_enter(cx: &mut TestAppContext) {
         [Event::Changed, Event::Create("ab".into())]
     );
 }
+
+#[gpui::test]
+fn catalogue_builds_only_visible_rows_including_the_last_folder(cx: &mut TestAppContext) {
+    use agentor_desktop_model::sessions::Group;
+    use gpui::{ListOffset, MouseButton, point, px, size};
+
+    const COUNT: usize = 10_000;
+    cx.update(gpui_component::init);
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let mut sessions = None;
+    let (_, window) = cx.add_window_view(|w, cx| {
+        let mut props = fixture();
+        props.groups = vec![
+            Group {
+                directory: props.directory.clone(),
+                label: "Example".into(),
+                entries: vec![],
+            },
+            Group {
+                directory: "second".into(),
+                label: "Second".into(),
+                entries: (1..=COUNT)
+                    .map(|i| Entry {
+                        number: i as i64,
+                        title: format!("Session {i}"),
+                        busy: false,
+                        waiting: false,
+                    })
+                    .collect(),
+            },
+        ];
+        let view = cx.new(|cx| Sessions::new(props, w, cx));
+        let log = events.clone();
+        cx.subscribe(&view, move |_, _, event: &Event, _| {
+            log.borrow_mut().push(event.clone())
+        })
+        .detach();
+        sessions = Some(view.clone());
+        Root::new(view, w, cx)
+    });
+    let view = sessions.unwrap();
+    window.simulate_resize(size(px(300.), px(440.)));
+    window.run_until_parked();
+    view.update(window, |v, cx| {
+        assert_eq!(v.catalogue.item_count(), COUNT + 5);
+        assert!((1..100).contains(&v.rendered_rows), "{}", v.rendered_rows);
+        v.rendered_rows = 0;
+        v.catalogue.scroll_to(ListOffset {
+            item_ix: COUNT,
+            offset_in_item: px(0.),
+        });
+        cx.notify();
+    });
+    window.run_until_parked();
+    let click = window.update(|_, cx| {
+        let v = view.read(cx);
+        assert!((1..100).contains(&v.rendered_rows), "{}", v.rendered_rows);
+        let last = v
+            .catalogue
+            .bounds_for_item(COUNT + 4)
+            .expect("last session is reachable");
+        point(last.left() + px(55.), last.top() + px(12.))
+    });
+    window.simulate_mouse_down(click, MouseButton::Left, gpui::Modifiers::default());
+    window.simulate_mouse_up(click, MouseButton::Left, gpui::Modifiers::default());
+    assert_eq!(
+        *events.borrow(),
+        [Event::Activate("second".into(), Some(COUNT as i64))]
+    );
+}
+
+#[gpui::test]
+fn tab_strip_builds_only_visible_tabs(cx: &mut TestAppContext) {
+    use gpui::{Context, Entity, Render, ScrollStrategy, Window, div, prelude::*, px, size};
+
+    struct TabStrip(Entity<Sessions>);
+    impl Render for TabStrip {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(Sessions::tabs(&self.0, cx))
+        }
+    }
+
+    const COUNT: i64 = 10_000;
+    cx.update(gpui_component::init);
+    let mut sessions = None;
+    let (_, window) = cx.add_window_view(|w, cx| {
+        let mut props = fixture();
+        props.entries = (1..=COUNT)
+            .map(|number| Entry {
+                number,
+                title: format!("Session {number}"),
+                busy: false,
+                waiting: false,
+            })
+            .collect();
+        props.tabs = (1..=COUNT).collect();
+        let view = cx.new(|cx| Sessions::new(props, w, cx));
+        sessions = Some(view.clone());
+        let strip = cx.new(|_| TabStrip(view));
+        Root::new(strip, w, cx)
+    });
+    let view = sessions.unwrap();
+    window.simulate_resize(size(px(640.), px(300.)));
+    window.run_until_parked();
+    view.update(window, |v, cx| {
+        assert_eq!(v.open_tabs().len(), COUNT as usize);
+        assert!((1..100).contains(&v.rendered_tabs.replace(0)));
+        v.tab_scroll
+            .scroll_to_item(COUNT as usize - 1, ScrollStrategy::Top);
+        cx.notify();
+    });
+    window.run_until_parked();
+    window.update(|_, cx| {
+        let v = view.read(cx);
+        assert!((1..100).contains(&v.rendered_tabs.get()));
+        assert!(v.tab_scroll.base_handle().offset().x < px(-2_000_000.));
+    });
+}

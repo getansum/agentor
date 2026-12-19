@@ -15,7 +15,7 @@ impl Coordinator {
             sidebar: self.layout.sidebar,
             activity: self.layout.activity,
             notifications: self.layout.notifications,
-            current: state.current,
+            current: state.current.filter(|_| state.preview.is_none()),
             busy: state.busy,
             pending: self.delivery.pending(),
             mode: state.mode.clone(),

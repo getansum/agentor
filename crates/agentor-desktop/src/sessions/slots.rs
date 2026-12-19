@@ -59,55 +59,86 @@ impl Sessions {
     }
 
     pub fn tabs(view: &Entity<Self>, cx: &App) -> impl IntoElement + use<> {
-        let vm = &view.read(cx).vm;
-        let mut bar = row(TAB).id("tabs").bg(rgb(PANEL)).overflow_x_scroll();
-        for &n in &vm.props.tabs {
-            let Some(entry) = vm.entry(n) else { continue };
-            let target = view.clone();
-            bar = bar.child(
-                row(TAB)
-                    .id(("tab", n as usize))
-                    .px(px(6.))
-                    .when(vm.props.current != Some(n), |s| {
-                        s.text_color(rgb(MUTED)).hover(|s| s.bg(rgb(RAISED)))
+        let sessions = view.read(cx);
+        let count = sessions.vm.props.tabs.len();
+        let sizes = sessions.tab_sizes.borrow().clone();
+        let sizes = if sizes.len() == count {
+            sizes
+        } else {
+            let sizes = std::rc::Rc::new(vec![size(px(210.), px(TAB)); count]);
+            *sessions.tab_sizes.borrow_mut() = sizes.clone();
+            sizes
+        };
+        row(TAB).id("tabs").bg(rgb(PANEL)).when(count > 0, |bar| {
+            bar.child(
+                gpui_component::h_virtual_list(
+                    view.clone(),
+                    "tab-window",
+                    sizes,
+                    |this, range, _, cx| {
+                        let view = cx.entity();
+                        range
+                            .filter_map(|i| this.vm.props.tabs.get(i))
+                            .map(|&n| this.tab(&view, n))
+                            .collect()
+                    },
+                )
+                .track_scroll(&sessions.tab_scroll)
+                .size_full(),
+            )
+        })
+    }
+
+    fn tab(&self, view: &Entity<Self>, n: i64) -> AnyElement {
+        #[cfg(test)]
+        self.rendered_tabs.set(self.rendered_tabs.get() + 1);
+        let vm = &self.vm;
+        let Some(entry) = vm.entry(n) else {
+            return div().into_any_element();
+        };
+        let target = view.clone();
+        row(TAB)
+            .w_full()
+            .id(("tab", n as usize))
+            .px(px(6.))
+            .when(vm.props.current != Some(n), |s| {
+                s.text_color(rgb(MUTED)).hover(|s| s.bg(rgb(RAISED)))
+            })
+            .active(|s| s.bg(rgb(SELECTED)))
+            .when(vm.props.current == Some(n), |s| {
+                s.bg(rgb(CANVAS)).border_t_1().border_color(rgb(ACCENT))
+            })
+            .child(activity(entry))
+            .child(
+                div()
+                    .id("select")
+                    .focusable()
+                    .tab_index(0)
+                    .border_1()
+                    .border_color(transparent_black())
+                    .rounded(px(3.))
+                    .focus(|s| s.border_color(rgb(ACCENT)))
+                    .on_key_down(move |key, _, cx| {
+                        if key.keystroke.key == "enter" {
+                            target.update(cx, |this, cx| this.select(n, cx));
+                            cx.stop_propagation();
+                        }
                     })
-                    .active(|s| s.bg(rgb(SELECTED)))
-                    .when(vm.props.current == Some(n), |s| {
-                        s.bg(rgb(CANVAS)).border_t_1().border_color(rgb(ACCENT))
-                    })
-                    .child(activity(entry))
-                    .child(
-                        div()
-                            .id("select")
-                            .focusable()
-                            .tab_index(0)
-                            .border_1()
-                            .border_color(transparent_black())
-                            .rounded(px(3.))
-                            .focus(|s| s.border_color(rgb(ACCENT)))
-                            .on_key_down(move |key, _, cx| {
-                                if key.keystroke.key == "enter" {
-                                    target.update(cx, |this, cx| this.select(n, cx));
-                                    cx.stop_propagation();
-                                }
-                            })
-                            .cursor_pointer()
-                            .max_w(px(160.))
-                            .truncate()
-                            .child(format!("#{n} {}", entry.title))
-                            .on_click(click(view, move |this, _, cx| this.select(n, cx))),
-                    )
-                    .child(control("Close tab", IconName::Close, false).on_click(click(
-                        view,
-                        move |this, _, cx| {
-                            if let Some(event) = this.vm.close(n) {
-                                cx.emit(event);
-                                cx.notify();
-                            }
-                        },
-                    ))),
-            );
-        }
-        bar
+                    .cursor_pointer()
+                    .max_w(px(160.))
+                    .truncate()
+                    .child(format!("#{n} {}", entry.title))
+                    .on_click(click(view, move |this, _, cx| this.select(n, cx))),
+            )
+            .child(control("Close tab", IconName::Close, false).on_click(click(
+                view,
+                move |this, _, cx| {
+                    if let Some(event) = this.vm.close(n) {
+                        cx.emit(event);
+                        cx.notify();
+                    }
+                },
+            )))
+            .into_any_element()
     }
 }

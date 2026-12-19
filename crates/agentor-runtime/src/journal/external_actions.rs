@@ -811,7 +811,23 @@ impl Journal {
         id: &SessionId,
         workspace: &Path,
     ) -> Result<Vec<ExternalAction>, SessionReadError> {
-        SessionStore::external_actions_existing(path, id, workspace.as_os_str().as_encoded_bytes())?
+        Self::decode_external_actions(SessionStore::external_actions_existing(
+            path,
+            id,
+            workspace.as_os_str().as_encoded_bytes(),
+        )?)
+    }
+
+    pub(super) fn has_unresolved_saved_actions(
+        records: Vec<agentor_storage::ExternalActionRecord>,
+    ) -> Result<bool, SessionReadError> {
+        Ok(!unresolved(Self::decode_external_actions(records)?).is_empty())
+    }
+
+    fn decode_external_actions(
+        records: Vec<agentor_storage::ExternalActionRecord>,
+    ) -> Result<Vec<ExternalAction>, SessionReadError> {
+        records
             .into_iter()
             .map(|record| {
                 let intent: Intent = serde_json::from_slice(&record.intent)

@@ -23,6 +23,7 @@ mod tasks;
 mod team_bridge;
 use agentor_desktop_model::contracts;
 use agentor_ui::{self as ui, theme};
+mod saved_history;
 mod workspace;
 
 use gpui::{prelude::*, *};
@@ -30,9 +31,44 @@ use gpui_component::{Root, Theme, ThemeMode};
 use std::{env, path::PathBuf};
 
 fn main() -> std::io::Result<()> {
-    let arg = env::args_os().nth(1);
+    let mut args = env::args_os().skip(1);
+    let arg = args.next();
     let gallery = arg.as_deref() == Some(std::ffi::OsStr::new("--gallery"));
-    let directory = if gallery {
+    let rows = if gallery {
+        args.next()
+            .map(|arg| {
+                arg.to_str()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|count| (1..=1_000_000).contains(count))
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "usage: --gallery [1..=1000000]",
+                        )
+                    })
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    let history = if arg.as_deref() == Some(std::ffi::OsStr::new("--history")) {
+        let invalid = || {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "usage: --history <project> <session-number>",
+            )
+        };
+        let path = PathBuf::from(args.next().ok_or_else(invalid)?).canonicalize()?;
+        let number = args
+            .next()
+            .and_then(|n| n.to_str()?.parse::<i64>().ok())
+            .filter(|n| *n > 0)
+            .ok_or_else(invalid)?;
+        Some((path, number))
+    } else {
+        None
+    };
+    let directory = if gallery || history.is_some() {
         None
     } else {
         arg.map(|p| PathBuf::from(p).canonicalize()).transpose()?
@@ -60,7 +96,9 @@ fn main() -> std::io::Result<()> {
             })
             .detach();
             if gallery {
-                gallery::open(cx);
+                gallery::open(cx, rows);
+            } else if let Some((directory, number)) = history {
+                saved_history::open(directory, number, cx);
             } else {
                 open_workspace(directory, cx);
             }

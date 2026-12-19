@@ -12,7 +12,18 @@ use agentor_protocol::{DialogueMessage, SessionInstanceId, SessionPhase, Session
 use gpui::{prelude::*, *};
 use gpui_component::{IconName, Root};
 
-pub fn open(cx: &mut App) {
+fn synthetic_messages(count: usize) -> Vec<DialogueMessage> {
+    (0..count)
+        .map(|i| match i % 4 {
+            0 => DialogueMessage::User(format!("Message {i}: review the task.")),
+            1 => DialogueMessage::Agent(format!("## Result {i}\n\n- **First** check passed.\n- `Second` check passed.\n\nNo more changes.")),
+            2 => DialogueMessage::Agent(format!("Example {i}:\n\n```rust\nlet count = {i};\n```")),
+            _ => DialogueMessage::Agent(format!("Message {i}\n\n{}", "This paragraph wraps when the pane changes width. ".repeat(10))),
+        })
+        .collect()
+}
+
+pub fn open(cx: &mut App, rows: Option<usize>) {
     let options = WindowOptions {
         titlebar: Some(TitlebarOptions {
             title: Some("Agentor · Component Gallery".into()),
@@ -21,7 +32,7 @@ pub fn open(cx: &mut App) {
         ..Default::default()
     };
     if let Err(e) = cx.open_window(options, |w, cx| {
-        let view = cx.new(|cx| Gallery::new(w, cx));
+        let view = cx.new(|cx| Gallery::new(w, cx, rows));
         cx.new(|cx| Root::new(view, w, cx))
     }) {
         eprintln!("Gallery: {e}");
@@ -32,6 +43,7 @@ struct Gallery {
     settings: Entity<crate::settings::Settings>,
     sessions: Entity<Sessions>,
     conversation: Entity<Conversation>,
+    saved_preview: Entity<crate::saved_history::SavedHistory>,
     editor: Entity<Composer>,
     running: Entity<Composer>,
     palette: Entity<crate::commands::Palette>,
@@ -39,7 +51,7 @@ struct Gallery {
     inspector: Entity<Inspector>,
 }
 impl Gallery {
-    fn new(w: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(w: &mut Window, cx: &mut Context<Self>, rows: Option<usize>) -> Self {
         let sessions = cx.new(|cx| {
             Sessions::new(
                 sessions::Props {
@@ -103,12 +115,12 @@ impl Gallery {
                     queued_commands: vec![],
                     revision: 1,
                     phase: SessionPhase::Idle,
-                    messages: (0..100).map(|_| DialogueMessage::Agent("Before\n\n- **Tasks** — новые задачи сверху.\n- **Agents** — список и статусы обновляются автоматически каждые 500 мс.\n- **Context** — закреплён сверху и остаётся видимым при прокрутке задач.\n\nAfter".into())).chain(vec![
+                    messages: rows.map_or_else(|| (0..100).map(|_| DialogueMessage::Agent("Before\n\n- **Tasks** — новые задачи сверху.\n- **Agents** — список и статусы обновляются автоматически каждые 500 мс.\n- **Context** — закреплён сверху и остаётся видимым при прокрутке задач.\n\nAfter".into())).chain(vec![
                         DialogueMessage::User("Show a sample.".into()),
                         DialogueMessage::Agent(
                             "Готово. На Windows **Agentor Desktop запускается без терминального окна**, как обычное графическое приложение.\n\n- В EXE встроена иконка синего робота в 10 разрешениях от 16×16 до 256×256.\n- Иконка отображается в Проводнике и ярлыках.\n- CLI продолжает работать в терминале без изменений.\n\nПроверил прямой запуск приложения и извлечение иконки из EXE средствами Windows. Все 20 тестов Desktop, сборка и lint прошли.\n\n**Запускать двойным кликом:**\n`C:\\Dev\\agentor\\target\\debug\\agentor-desktop.exe`".into(),
                         ),
-                    ]).chain((0..4).map(|_| DialogueMessage::User("Next".into()))).collect(),
+                    ]).chain((0..4).map(|_| DialogueMessage::User("Next".into()))).collect(), synthetic_messages).into(),
                     partial_answer: String::new(),
                     active_tool: None,
                 }),
@@ -153,6 +165,7 @@ impl Gallery {
             conversation,
             editor: editor(false),
             running: editor(true),
+            saved_preview: cx.new(|_| crate::saved_history::SavedHistory::example()),
             settings: cx.new(crate::settings::Settings::example),
             inspector: cx.new(|cx| Inspector::example(w, cx)),
             palette: cx.new(|cx| {
@@ -192,6 +205,8 @@ impl Render for Gallery {
                     .max_w_full()
                     .child(self.conversation.clone()),
             )
+            .child(heading().child("Saved session · read-only preview"))
+            .child(div().h(px(280.)).child(self.saved_preview.clone()))
             .child(self.palette.clone())
             .child(div().h(px(480.)).child(self.settings.clone()))
             .children({

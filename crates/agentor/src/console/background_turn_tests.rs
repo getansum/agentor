@@ -331,14 +331,14 @@ async fn check_question_and_result_routing(detach: bool, detach_at_confirmation:
         assert!(output.contains("Background result"));
         assert!(output.contains("Continue background work?"));
         assert_eq!(
-            other.snapshot().messages,
+            other.snapshot().messages.as_slice(),
             [
                 DialogueMessage::User("Foreground work".into()),
                 DialogueMessage::Agent("Foreground result".into())
             ]
         );
         assert_eq!(
-            owner.snapshot().messages,
+            owner.snapshot().messages.as_slice(),
             [
                 DialogueMessage::User("Background work".into()),
                 DialogueMessage::Agent("Background result".into())

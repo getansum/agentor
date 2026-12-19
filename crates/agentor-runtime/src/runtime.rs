@@ -1689,8 +1689,9 @@ impl LiveSession {
                 self.dispatcher.reset_turn();
                 self.restored = false;
                 view.publish(SessionEventKind::Started, |snapshot| {
-                    snapshot.messages.push(DialogueMessage::User(message));
-                    snapshot.messages.extend(
+                    let messages = Arc::make_mut(&mut snapshot.messages);
+                    messages.push(DialogueMessage::User(message));
+                    messages.extend(
                         guidance
                             .iter()
                             .map(|item| DialogueMessage::User(item.text.clone())),
@@ -1964,8 +1965,8 @@ impl View {
     }
 }
 
-fn dialogue(messages: &[Message]) -> Vec<DialogueMessage> {
-    messages.iter().filter_map(visible_message).collect()
+fn dialogue(messages: &[Message]) -> Arc<Vec<DialogueMessage>> {
+    Arc::new(messages.iter().filter_map(visible_message).collect())
 }
 
 pub(crate) fn visible_message(message: &Message) -> Option<DialogueMessage> {

@@ -88,8 +88,76 @@ fn editor_to_adapter_and_back(cx: &mut TestAppContext) {
         })
     });
     cx.run_until_parked();
-    assert!(matches!(rx.try_recv(), Ok(Action::Switch(2))));
+    assert!(matches!(rx.try_recv(), Ok(Action::Preview(2))));
     cx.update(|_, cx| assert!(host.read(cx).palette.is_none()));
+}
+
+#[gpui::test]
+fn saved_preview_survives_updates_and_failed_attach(cx: &mut TestAppContext) {
+    use super::{Origin, workspace::Event};
+    use agentor_runtime::interactive::SavedDialoguePage;
+    use std::sync::Arc;
+
+    cx.update(gpui_component::init);
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::channel(2);
+    let (_, cx) = cx.add_window_view(|w, cx| {
+        let host = cx.new(|cx| Coordinator::bind(dir.path().into(), Layout::default(), tx, w, cx));
+        host.update(cx, |host, cx| {
+            let mut state = State {
+                current: Some(1),
+                entries: (1..=2)
+                    .map(|number| Entry {
+                        number,
+                        title: format!("Session {number}"),
+                        busy: false,
+                        waiting: false,
+                    })
+                    .collect(),
+                ..State::default()
+            };
+            host.receive(state.clone(), w, cx);
+            host.navigate(crate::sessions::Event::Switch(2), w, cx);
+            assert!(matches!(rx.try_recv(), Ok(Action::Preview(2))));
+            state.ack = 1;
+            state.preview = Some((
+                2,
+                Arc::new(SavedDialoguePage {
+                    messages: vec![agentor_protocol::DialogueMessage::User("Saved".into())],
+                    older: None,
+                    total: 1,
+                }),
+            ));
+            host.receive(state.clone(), w, cx);
+            let page = host.view.read(cx).preview.clone().unwrap();
+            assert_eq!(page.0, 2);
+            assert_eq!(host.state.current, Some(1));
+            host.dispatch(
+                Action::Send("must not reach another session".into(), vec![]),
+                Origin::Submit,
+                w,
+                cx,
+            );
+            assert!(rx.try_recv().is_err());
+            host.shell(&Event::ContinueSession(2), w, cx);
+            assert!(matches!(rx.try_recv(), Ok(Action::Switch(2))));
+            state.ack = 2;
+            state.error = Some("Cannot attach".into());
+            host.receive(state.clone(), w, cx);
+            assert_eq!(host.view.read(cx).preview, Some(page));
+            assert!(!host.view.read(cx).preview_pending);
+            host.shell(&Event::ContinueSession(2), w, cx);
+            assert!(matches!(rx.try_recv(), Ok(Action::Switch(2))));
+            state.ack = 3;
+            state.preview = None;
+            state.error = None;
+            state.current = Some(2);
+            host.receive(state, w, cx);
+            assert!(host.view.read(cx).preview.is_none());
+        });
+        Root::new(host, w, cx)
+    });
+    cx.run_until_parked();
 }
 
 #[gpui::test]

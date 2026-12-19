@@ -129,7 +129,7 @@ impl SessionStore {
     }
 }
 
-fn read_actions(
+pub(super) fn read_actions(
     transaction: &rusqlite::Transaction<'_>,
     session: &SessionId,
     workspace: &[u8],

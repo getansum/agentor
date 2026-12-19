@@ -12,6 +12,8 @@ const SCHEMA: &str = include_str!("sessions.sql");
 
 #[path = "session_catalog.rs"]
 mod catalog;
+#[path = "session_dialogue.rs"]
+mod dialogue;
 #[path = "external_actions.rs"]
 mod external_actions;
 #[path = "memory_outbox.rs"]
@@ -19,6 +21,7 @@ mod memory_outbox;
 #[path = "session_teams.rs"]
 mod teams;
 pub use catalog::SessionEntry;
+pub use dialogue::{DialogueCursor, DialoguePage, DialoguePageStart, DialogueProjection};
 pub use external_actions::{ExternalActionRecord, PendingExternalAction};
 
 /// Синхронное хранилище с одним SQLite-соединением.

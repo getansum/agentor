@@ -22,7 +22,6 @@ impl Conversation {
         if let Some(editor) = &self.editing
             && (session != Some(editor.session)
                 || !self
-                    .vm
                     .activity
                     .queued
                     .iter()

@@ -191,6 +191,8 @@ impl Coordinator {
             conversation,
             composer,
             panel,
+            preview: None,
+            preview_pending: false,
         });
         cx.subscribe_in(&view, w, |host, _, event, w, cx| host.shell(event, w, cx))
             .detach();
@@ -210,7 +212,7 @@ impl Coordinator {
     fn navigate(&mut self, event: sessions::Event, w: &mut Window, cx: &mut Context<Self>) {
         use sessions::Event::*;
         let action = match event {
-            Switch(n) => Action::Switch(n),
+            Switch(n) => Action::Preview(n),
             Create(name) => Action::Create(name),
             Rename(name) => Action::Rename(name),
             Delete(path, n) if path == self.directory => Action::Delete(n),
@@ -218,18 +220,29 @@ impl Coordinator {
             Toggle => return self.shell(&workspace::Event::ToggleSidebar, w, cx),
             PickFolder => return self.pick(cx),
             Activate(path, number) => return cx.emit(Navigation::Activate(path, number)),
+            BrowseHistory(path, number) => return crate::saved_history::open(path, number, cx),
             Changed => return self.sync(None, w, cx),
         };
         self.dispatch(action, Origin::Navigation, w, cx);
     }
-    fn shell(&mut self, event: &workspace::Event, w_unused: &mut Window, cx: &mut Context<Self>) {
-        let _ = w_unused;
+    fn shell(&mut self, event: &workspace::Event, w: &mut Window, cx: &mut Context<Self>) {
         use workspace::Event::*;
         match event {
             ToggleNotifications => self.layout.notifications = !self.layout.notifications,
             OpenSession(number) => {
                 let sessions = self.view.read(cx).sessions.clone();
                 sessions.update(cx, |nav, cx| nav.select(*number, cx));
+                return;
+            }
+            ContinueSession(number) => {
+                if self
+                    .state
+                    .preview
+                    .as_ref()
+                    .is_some_and(|(target, _)| target == number)
+                {
+                    self.dispatch(Action::Switch(*number), Origin::Navigation, w, cx);
+                }
                 return;
             }
             ToggleSidebar => self.layout.sidebar = !self.layout.sidebar,
@@ -278,6 +291,16 @@ impl Coordinator {
         if self.delivery.pending() {
             return;
         }
+        if self.state.preview.is_some()
+            && !matches!(
+                action,
+                Action::Preview(_) | Action::Switch(_) | Action::Create(_) | Action::Delete(_)
+            )
+        {
+            self.notice = Some("Continue the saved session before making changes.".into());
+            self.sync((origin == Origin::Navigation).then_some(false), w, cx);
+            return;
+        }
         let failed = match self.actions.try_send(action) {
             Ok(()) => {
                 self.delivery.sent(self.state.ack, origin);
@@ -316,6 +339,26 @@ impl Coordinator {
         if self.state.entries != state.entries {
             cx.emit(Navigation::Changed);
         }
+        let preview_changed = match (&self.state.preview, &state.preview) {
+            (Some((_, old)), Some((_, new))) => !std::sync::Arc::ptr_eq(old, new),
+            (None, None) => false,
+            _ => true,
+        };
+        if preview_changed {
+            let preview = state.preview.as_ref().map(|(number, page)| {
+                let directory = self.directory.clone();
+                (
+                    *number,
+                    cx.new(|_| {
+                        crate::saved_history::SavedHistory::preview(directory, *number, page)
+                    }),
+                )
+            });
+            self.view.update(cx, |view, cx| {
+                view.preview = preview;
+                cx.notify();
+            });
+        }
         self.state = state;
         self.sync(
             (origin == Some(Origin::Navigation)).then_some(success),
@@ -336,7 +379,11 @@ impl Coordinator {
             directory: self.directory.clone(),
 
             entries: state.entries.clone(),
-            current: state.current,
+            current: state
+                .preview
+                .as_ref()
+                .map(|(number, _)| *number)
+                .or(state.current),
             pending,
             ..Default::default()
         };
@@ -348,6 +395,7 @@ impl Coordinator {
             sessions: state.entries.iter().map(|e| e.number).collect(),
             busy: state.busy,
             enabled: state.current.is_some()
+                && state.preview.is_none()
                 && !pending
                 && !nav.editing()
                 && !self.layout.tabs.is_empty(),
@@ -370,7 +418,9 @@ impl Coordinator {
         {
             self.notice = Some(e.to_string());
         }
+        let pending = self.delivery.pending();
         self.view.update(cx, |view, cx| {
+            view.preview_pending = pending;
             let panel = &mut view.panel;
             panel.layout.clone_from(&self.layout);
             panel.notification = state.inbox.banner().filter(|_| self.layout.notifications);

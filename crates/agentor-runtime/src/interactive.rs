@@ -3,7 +3,8 @@
 use std::{collections::HashMap, error::Error, path::PathBuf, sync::Arc};
 
 use agentor_config::Config;
-use agentor_storage::{SessionEntry, SessionStore};
+pub use agentor_storage::DialogueCursor;
+use agentor_storage::{DialoguePageStart, SessionEntry, SessionStore};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -13,7 +14,10 @@ use crate::{
     coordination::AutomaticDelegation,
     journal::Journal,
     project_data::{self, ModeKey, ProjectData},
+    saved_sessions::SessionReadError,
 };
+
+pub use crate::journal::SavedDialoguePage;
 
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "PermissionMode", rename_all = "kebab-case")]
@@ -796,10 +800,82 @@ impl InteractiveSessions {
         Ok(())
     }
 
+    /// Change stamp for polling the catalog on this open session manager.
+    pub fn catalog_stamp(&self) -> Result<(i64, u64)> {
+        Ok(self.catalog.store.catalog_stamp()?)
+    }
+
     pub fn list(&self) -> Result<Vec<SessionEntry>> {
         let c = &self.catalog;
         Ok(c.store.catalog(&c.key)?)
     }
+    /// Load the latest saved dialogue or continue backwards within the same
+    /// saved generation. This does not include unpersisted live messages.
+    pub fn saved_dialogue_page(
+        &self,
+        number: i64,
+        before: Option<&DialogueCursor>,
+        limit: usize,
+    ) -> std::result::Result<SavedDialoguePage, SessionReadError> {
+        self.read_saved_dialogue(
+            number,
+            before.map_or(DialoguePageStart::Latest, DialoguePageStart::Older),
+            limit,
+        )
+    }
+
+    /// Start a fresh saved dialogue read ending before a zero-based visible
+    /// ordinal. Ordinals beyond the saved total are clamped to that total.
+    pub fn saved_dialogue_before(
+        &self,
+        number: i64,
+        before: usize,
+        limit: usize,
+    ) -> std::result::Result<SavedDialoguePage, SessionReadError> {
+        self.read_saved_dialogue(number, DialoguePageStart::Before(before), limit)
+    }
+
+    fn read_saved_dialogue(
+        &self,
+        number: i64,
+        start: DialoguePageStart<'_>,
+        limit: usize,
+    ) -> std::result::Result<SavedDialoguePage, SessionReadError> {
+        let root = self.saved_dialogue_root()?;
+        let c = &self.catalog;
+        Journal::dialogue_page(&c.store, &c.database, &root, &c.key, number, start, limit)
+    }
+
+    /// Preview a closed conversation without opening a live session or changing focus.
+    /// `None` means the caller should use the normal live open path. Errors can
+    /// also fall back to live open, which performs its own restore validation.
+    pub fn preview_saved_dialogue(
+        &self,
+        number: i64,
+        limit: usize,
+    ) -> Result<Option<SavedDialoguePage>> {
+        if self.open.contains_key(&number) {
+            return Ok(None);
+        }
+        let root = self.saved_dialogue_root()?;
+        let c = &self.catalog;
+        Ok(Journal::preview_dialogue(
+            &c.store,
+            &c.database,
+            &root,
+            &c.key,
+            number,
+            limit,
+        )?)
+    }
+
+    fn saved_dialogue_root(&self) -> std::result::Result<crate::WorkspaceRoot, SessionReadError> {
+        crate::WorkspaceRoot::new(&self.directory)
+            .ok()
+            .filter(|root| root.as_path() == self.directory)
+            .ok_or(SessionReadError::WorkspaceMismatch)
+    }
+
     pub fn switch(&mut self, number: i64) -> Result<ConfiguredSession> {
         let mut e = self
             .list()?

@@ -14,7 +14,9 @@ use serde_json::Value;
 
 use crate::tools::parse_answer;
 
+mod dialogue;
 mod external_actions;
+pub use dialogue::SavedDialoguePage;
 pub(crate) mod quality;
 pub use external_actions::{
     ExternalAction, ExternalActionError, ExternalActionExecution, ExternalActionKind,
