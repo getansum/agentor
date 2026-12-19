@@ -47,6 +47,8 @@ pub enum StorageError {
     /// Пустой ключ сессии или ключ с нулевым символом.
     #[error("session ID must be nonempty and must not contain NUL")]
     InvalidSessionId,
+    #[error("session title must not be blank")]
+    BlankSessionTitle,
     /// Существующая база не принадлежит этому хранилищу.
     #[error("database does not belong to Agentor session storage")]
     NotSessionDatabase,

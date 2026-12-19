@@ -7,7 +7,10 @@ use crate::{
     tasks,
     theme::*,
 };
-use agentor_desktop_model::{agents, context as budget, permissions, questions, tasks as jobs};
+use agentor_desktop_model::{
+    activity::{CriterionStatus, Goal, GoalStatus},
+    agents, context as budget, permissions, questions, tasks as jobs,
+};
 use agentor_protocol::{
     AnswerQuestion, PermissionRequest, Question, SessionPhase, SessionSnapshot,
 };
@@ -24,6 +27,7 @@ pub struct Props {
     requests: Vec<PermissionRequest>,
     question: Option<Question>,
     agents: agents::Props,
+    goal: Option<Goal>,
     tasks: jobs::Props,
     context: budget::Props,
 }
@@ -33,6 +37,8 @@ impl Props {
         requests: Vec<PermissionRequest>,
         agents: agents::Props,
         context: budget::Props,
+        goal: Option<Goal>,
+        tasks: jobs::Props,
     ) -> Self {
         let question = snapshot.and_then(|s| match &s.phase {
             SessionPhase::WaitingForAnswer(q) => Some(q.clone()),
@@ -42,7 +48,8 @@ impl Props {
             requests,
             question,
             agents,
-            tasks: snapshot.map(jobs::Props::from).unwrap_or_default(),
+            goal,
+            tasks,
             context,
         }
     }
@@ -96,6 +103,15 @@ impl Inspector {
                 requests: permissions::example(),
                 question: Some(questions::example()),
                 agents: agents::example(),
+                goal: Some(Goal {
+                    outcome: "Verify the new Activity layout".into(),
+                    status: GoalStatus::Active,
+                    criteria: vec![
+                        ("Check narrow layouts".into(), CriterionStatus::Verified),
+                        ("Run the Desktop tests".into(), CriterionStatus::InProgress),
+                        ("Capture the preview".into(), CriterionStatus::Pending),
+                    ],
+                }),
                 tasks: jobs::example(),
                 context: budget::example(),
             },
@@ -115,17 +131,25 @@ impl Inspector {
         self.agents.update(cx, |view, cx| {
             view.sync(std::mem::take(&mut props.agents), cx);
         });
+        match (self.props.goal.is_some(), props.goal.is_some()) {
+            (false, true) => self.work.splice(0..0, 1),
+            (true, false) => self.work.splice(0..1, 0),
+            _ => {}
+        }
+        let goal_rows = usize::from(props.goal.is_some());
         let agent_rows = self.agents.read(cx).row_count();
         if self.agent_rows != agent_rows {
             let shared = self.agent_rows.min(agent_rows);
-            self.work
-                .splice(1 + shared..1 + self.agent_rows, agent_rows - shared);
+            self.work.splice(
+                goal_rows + 1 + shared..goal_rows + 1 + self.agent_rows,
+                agent_rows - shared,
+            );
             self.agent_rows = agent_rows;
         }
         let old_tasks = self.props.tasks.tasks.len().max(1);
         let new_tasks = props.tasks.tasks.len().max(1);
         if old_tasks != new_tasks {
-            let start = self.agent_rows + 2;
+            let start = goal_rows + self.agent_rows + 2;
             let shared = old_tasks.min(new_tasks);
             self.work
                 .splice(start + shared..start + old_tasks, new_tasks - shared);
@@ -137,7 +161,11 @@ impl Inspector {
     fn work_row(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
         #[cfg(test)]
         self.built_rows.push(index);
-        match index {
+        let goal_rows = usize::from(self.props.goal.is_some());
+        if let Some(goal) = self.props.goal.as_ref().filter(|_| index == 0) {
+            return render_goal(goal).into_any_element();
+        }
+        match index - goal_rows {
             0 => agents_heading().into_any_element(),
             i if i <= self.agent_rows => self
                 .agents
@@ -145,7 +173,7 @@ impl Inspector {
             i if i == self.agent_rows + 1 => tasks::render_heading().into_any_element(),
             i => {
                 let task = i - self.agent_rows - 2;
-                tasks::render_row(self.props.tasks.tasks.get(task), task).into_any_element()
+                tasks::render_row(&self.props.tasks, task).into_any_element()
             }
         }
     }
@@ -166,6 +194,60 @@ impl Inspector {
         })
     }
 }
+fn render_goal(goal: &Goal) -> Div {
+    let (label, color) = match goal.status {
+        GoalStatus::Active => ("Active", ACCENT),
+        GoalStatus::Completed => ("Completed", TEXT),
+        GoalStatus::Cancelled => ("Cancelled", DIM),
+    };
+    div()
+        .p_2()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .border_b_1()
+        .border_color(rgb(EDGE))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(heading().child("Goal"))
+                .child(div().text_color(rgb(color)).child(label)),
+        )
+        .child(div().child(goal.outcome.clone()))
+        .children(
+            goal.criteria
+                .iter()
+                .enumerate()
+                .map(|(index, (text, status))| {
+                    let (color, marker) = match status {
+                        CriterionStatus::Pending => (MUTED, Some("○")),
+                        CriterionStatus::InProgress => (ACCENT, None),
+                        CriterionStatus::Verified => (TEXT, Some("✓")),
+                        CriterionStatus::Failed => (AMBER, Some("×")),
+                        CriterionStatus::Blocked => (AMBER, Some("!")),
+                    };
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id(("goal-criterion", index))
+                                .flex()
+                                .items_center()
+                                .flex_shrink_0()
+                                .text_color(rgb(color))
+                                .when_some(marker, |s, marker| s.child(marker))
+                                .when(marker.is_none() && goal.status == GoalStatus::Active, |s| {
+                                    s.child(crate::spinner::running(color))
+                                }),
+                        )
+                        .child(div().flex_1().min_w_0().child(text.clone()))
+                }),
+        )
+}
+
 impl Render for Inspector {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let render_row = cx.processor(|this, index, _, cx| this.work_row(index, cx));

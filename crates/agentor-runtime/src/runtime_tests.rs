@@ -157,7 +157,7 @@ async fn supervisor_yields_on_team_mail_and_steering_without_consuming_or_stoppi
     let (finish, finished) = tokio::sync::oneshot::channel();
     let process = registry.spawn(
         TaskInfo {
-            initiator: "fixture".into(),
+            initiator: "cargo test -p agentor-desktop".into(),
             owner: TaskOwner::Runtime,
             parent: None,
             workspace: dir.path().into(),
@@ -218,6 +218,14 @@ async fn supervisor_yields_on_team_mail_and_steering_without_consuming_or_stoppi
         1
     );
     assert!(process.snapshot().outcome.is_none());
+    let process_id = session
+        .task_key(crate::tasks::TaskType::Process, process.id().0)?
+        .unwrap()
+        .identity();
+    assert_eq!(
+        session.process_label(process_id).as_deref(),
+        Some("cargo test -p agentor-desktop")
+    );
     finish.send(()).unwrap();
     assert!(matches!(
         process.wait().await.as_ref(),
@@ -1249,6 +1257,89 @@ fn open_with_provider(
         None,
     )
     .unwrap()
+}
+
+#[test]
+fn rejects_empty_goals_without_changing_the_session() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let root = WorkspaceRoot::new(dir.path())?;
+    let session = open_with_provider(&root, Arc::new(Script(Mutex::new(VecDeque::new()))), None);
+    assert!(session.set_goal("  ").is_err());
+    assert!(session.goal()?.is_none());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changes_model_at_the_next_request_of_an_active_turn()
+-> Result<(), Box<dyn std::error::Error>> {
+    use futures_util::StreamExt;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct First(Arc<tokio::sync::Notify>);
+    impl ModelProvider for First {
+        fn stream(&self, request: ModelRequest, _: CancellationToken) -> ModelStream {
+            self.0.notify_one();
+            assert_eq!(request.model, "script");
+            futures_util::stream::iter([Ok(ModelEvent::Completed(model_tool(
+                "read-1",
+                "read",
+                json!({"path": "fixture.txt"}),
+            )))])
+            .boxed()
+        }
+    }
+    struct Second(AtomicUsize);
+    impl ModelProvider for Second {
+        fn stream(&self, request: ModelRequest, _: CancellationToken) -> ModelStream {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(request.model, "large");
+            assert!(request.messages.iter().any(|message| matches!(message, Message::Tool(result) if result.tool_call_id == "read-1")));
+            futures_util::stream::iter([Ok(ModelEvent::Completed(reply()))]).boxed()
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("fixture.txt"), "contents")?;
+    let root = WorkspaceRoot::new(dir.path())?;
+    let database = dir.path().join("sessions.sqlite");
+    let started = Arc::new(tokio::sync::Notify::new());
+    let session = open_with_provider(&root, Arc::new(First(started.clone())), Some(&database));
+    session.set_goal("Switch without stopping")?;
+    let turn = tokio::spawn({
+        let session = session.clone();
+        async move { session.send_message("Read the file".into())?.wait().await }
+    });
+    started.notified().await;
+    let policy = tools::read_only_policy();
+    let editing = Editing::default();
+    let replacement = SessionHandle::from_parts(
+        Session::new(
+            "large".into(),
+            String::new(),
+            tools::definitions_for(policy, editing.format)?,
+        ),
+        Arc::new(Second(AtomicUsize::new(0))),
+        Workspace::new(&root)?,
+        policy,
+        editing,
+        Some(Journal::open(database.clone(), "fixture", root.clone())?),
+        None,
+    )?;
+    session.queue_model(replacement.prepared_model()?)?;
+    let outcome = turn.await?;
+    assert!(outcome.is_ok(), "active turn failed: {outcome:?}");
+    outcome?;
+    let journal = Journal::open(database, "fixture", root)?;
+    let mut restored = Session::new("large".into(), String::new(), Vec::new());
+    journal.restore(&mut restored)?;
+    assert_eq!(restored.model(), "large");
+    assert_eq!(
+        restored.goal().map(|goal| goal.snapshot().spec.outcome),
+        Some("Switch without stopping".into())
+    );
+    assert!(restored.history()?.iter().any(|message| matches!(message, Message::Assistant(assistant) if assistant.content.as_deref() == Some("Done"))));
+    Ok(())
 }
 
 struct Stalled(Mutex<Option<tokio::sync::oneshot::Sender<()>>>);

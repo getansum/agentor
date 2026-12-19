@@ -101,7 +101,7 @@ impl Conversation {
             div()
                 .id(match id {
                     QueueId::Input(n) => ("queued-input", n as usize),
-                    QueueId::Command(n) => ("queued-message", n.0 as usize),
+                    QueueId::FollowUp(n) => ("queued-follow-up", n as usize),
                 })
                 .w_full()
                 .px_3()

@@ -15,7 +15,7 @@ fn registered_folders_restore_without_opening_a_project(cx: &mut gpui::TestAppCo
         registry.register(&missing).unwrap();
     }
     let (folders, cx) = cx.add_window_view(|w, cx| {
-        let folders = Folders::empty(Some(config.clone()), w, cx);
+        let mut folders = Folders::empty(Some(config.clone()), w, cx);
         folders.restore(config, w, cx);
         folders
     });
@@ -34,6 +34,77 @@ fn registered_folders_restore_without_opening_a_project(cx: &mut gpui::TestAppCo
         assert!(folders.saved[1].label.contains("unavailable"));
     });
     assert!(!root.join(".agentor").exists());
+}
+
+#[gpui::test]
+fn removing_a_folder_only_updates_the_desktop_registry(cx: &mut gpui::TestAppContext) {
+    cx.update(gpui_component::init);
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("config");
+    let root = temp.path().join("project");
+    let offline = temp.path().join("offline");
+    std::fs::create_dir_all(root.join(".agentor")).unwrap();
+    let file = root.join("file.txt");
+    let history = root.join(".agentor/history.sqlite3");
+    std::fs::write(&file, b"project file").unwrap();
+    std::fs::write(&history, b"history fixture").unwrap();
+
+    let mut db = super::Registry::open(&config).unwrap();
+    db.restore(&config).unwrap();
+    db.register(&root).unwrap();
+    db.register(&offline).unwrap();
+    let (folders, cx) = cx.add_window_view(|w, cx| Folders::empty(Some(config.clone()), w, cx));
+    let (send, mut recv) = tokio::sync::mpsc::channel(8);
+    cx.update(|w, cx| {
+        folders.update(cx, |folders, cx| {
+            folders.merge(
+                [&root, &offline]
+                    .into_iter()
+                    .map(|path| super::Group {
+                        directory: path.clone(),
+                        label: path.display().to_string(),
+                        entries: vec![],
+                    })
+                    .collect(),
+                cx,
+            );
+            let host = cx.new(|cx| Coordinator::bind(root.clone(), Layout::default(), send, w, cx));
+            Folders::subscribe(&host, w, cx);
+            folders.hosts.push(host.clone());
+            folders.active = Some(0);
+            host.update(cx, |host, cx| {
+                host.navigate(crate::sessions::Event::RemoveFolder(root.clone()), w, cx);
+            });
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|w, cx| {
+        folders.update(cx, |folders, cx| {
+            assert!(folders.hosts.is_empty());
+            assert_eq!(folders.active_host(), &folders.empty);
+            assert_eq!(folders.saved.len(), 1);
+            assert_eq!(folders.saved[0].directory, offline);
+            let empty = folders.empty.clone();
+            empty.update(cx, |host, cx| {
+                host.navigate(crate::sessions::Event::RemoveFolder(offline.clone()), w, cx);
+            });
+        });
+    });
+    assert!(matches!(
+        recv.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+    ));
+    cx.run_until_parked();
+    cx.update(|_, cx| assert!(folders.read(cx).saved.is_empty()));
+    assert!(
+        super::Registry::open(&config)
+            .unwrap()
+            .restore(&config)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(std::fs::read(file).unwrap(), b"project file");
+    assert_eq!(std::fs::read(history).unwrap(), b"history fixture");
 }
 
 #[gpui::test]

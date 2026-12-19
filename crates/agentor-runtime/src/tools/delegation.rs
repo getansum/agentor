@@ -21,10 +21,16 @@ pub(super) async fn invoke(
     match request {
         Request::Start(args) => {
             let id = AgentInstanceId(args.id.clone());
+            let research_hints = args.item.is_none() && !args.paths.is_empty();
             delegation.start(workspace, policy, args, journal)?;
-            Ok(
-                json!({"id":id.0,"status":"started","work":delegation.coordination()?.worker_work(&id)}),
-            )
+            let mut output = json!({"id":id.0,"status":"started","work":delegation.coordination()?.worker_work(&id)});
+            if research_hints {
+                output["mode"] = json!("research");
+                output["argument_adjustments"] = json!([
+                    "Without an item, paths are research hints, not an access restriction. The worker is read-only; implementation requires a board item."
+                ]);
+            }
+            Ok(output)
         }
         Request::Diff { id, path, offset } => {
             let (scope, _) = journal.ok_or("review requires a saved conversation")?;

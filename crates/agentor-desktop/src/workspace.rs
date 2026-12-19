@@ -22,7 +22,6 @@ pub enum Event {
     CloseAgent(crate::agent_chat::Key),
     MainChat,
     ToggleSidebar,
-    ToggleNotifications,
     OpenSession(i64),
     ContinueSession(i64),
     Activity(bool),
@@ -220,7 +219,7 @@ impl Render for Workspace {
             .pb_2()
             .child(
                 control("Settings", IconName::Settings, false).on_click(|_, w, cx| {
-                    w.dispatch_action(Box::new(crate::commands::ShowSettings), cx)
+                    w.dispatch_action(Box::new(crate::settings::ShowSettings), cx)
                 }),
             );
         let activity = div()

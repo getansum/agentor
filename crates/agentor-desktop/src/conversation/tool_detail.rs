@@ -10,6 +10,7 @@ impl Conversation {
                 .and_then(|json| serde_json::to_string_pretty(&json).ok())
                 .unwrap_or_else(|| raw.to_owned())
         });
+        let arguments = agentor_desktop_model::tool_detail::Props::new(&tool.name, &tool.arguments);
         div()
             .id(("tool-details", tool.key))
             .max_h(px(320.))
@@ -22,7 +23,17 @@ impl Conversation {
             .font_family("Lilex")
             .text_size(px(12.))
             .line_height(px(17.))
-            .child(section("Arguments", &tool.arguments))
+            .child(
+                div()
+                    .pb_2()
+                    .child(div().text_color(rgb(MUTED)).child(arguments.action))
+                    .children(arguments.fields.into_iter().map(|field| {
+                        div()
+                            .pb_1()
+                            .child(div().text_color(rgb(MUTED)).child(field.label))
+                            .child(section_text(&field.value))
+                    })),
+            )
             .when_some(output, |s, [stdout, stderr]| {
                 s.child(section("Live stdout · tail", stdout))
                     .when(!stderr.is_empty(), |s| {
@@ -51,14 +62,19 @@ impl Conversation {
     }
 }
 
-fn section(title: &'static str, text: &str) -> Div {
+fn section_text(text: &str) -> Div {
     div()
-        .pb_2()
-        .child(div().text_color(rgb(MUTED)).child(title))
         .children(
             text.lines()
                 .take(1200)
                 .map(|line| div().child(line.to_owned())),
         )
         .when(text.lines().nth(1200).is_some(), |s| s.child("… truncated"))
+}
+
+fn section(title: &'static str, text: &str) -> Div {
+    div()
+        .pb_2()
+        .child(div().text_color(rgb(MUTED)).child(title))
+        .child(section_text(text))
 }

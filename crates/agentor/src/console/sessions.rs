@@ -100,11 +100,12 @@ pub(super) async fn handle(
                 )))?;
             }
         }
-        ("rename", title) if !title.is_empty() => {
+        ("rename", title) => {
             manager.rename(title)?;
+            let entry = manager.current();
             renderer.render(TerminalEvent::Result(&format!(
-                "Renamed session #{} · {title}",
-                manager.current().number
+                "Renamed session #{} · {}",
+                entry.number, entry.title
             )))?;
         }
         ("delete", id) => {

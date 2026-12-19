@@ -424,6 +424,15 @@ fn request_envelope(
                     .collect::<Vec<_>>()
             );
         }
+        if !snapshot.plan_progress.is_empty() {
+            details["plan_progress"] = serde_json::json!(
+                snapshot
+                    .plan_progress
+                    .iter()
+                    .map(|item| (item.criterion_id, item.status))
+                    .collect::<Vec<_>>()
+            );
+        }
         if snapshot.acceptance() != &snapshot.spec {
             details["acceptance"] = serde_json::json!(snapshot.acceptance());
         }

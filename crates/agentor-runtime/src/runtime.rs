@@ -8,6 +8,76 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+type CommitModel = Box<dyn FnOnce(&mut Session) -> Result<(), String> + Send>;
+
+pub(crate) struct PreparedModel {
+    pub session: Session,
+    pub provider: Arc<dyn ModelProvider>,
+    pub dispatcher: crate::tools::Dispatcher,
+    pub history: Option<crate::file_history::FileHistory>,
+    pub commit: CommitModel,
+}
+
+struct RunOptions<'a> {
+    admission: Option<i64>,
+    handoff: Option<u64>,
+    mode: Option<QueuedMode>,
+    reconfigure: &'a Arc<Mutex<Option<PreparedModel>>>,
+}
+
+pub(crate) struct PendingReconfigure {
+    shared: Arc<Mutex<Option<PreparedModel>>>,
+    applied: Option<PreparedModel>,
+    external_actions: Option<ExternalActions>,
+}
+
+impl PendingReconfigure {
+    pub fn apply(
+        &mut self,
+        session: &mut Session,
+        _provider: &dyn ModelProvider,
+    ) -> Result<Option<Arc<dyn ModelProvider>>, SessionError> {
+        if self.applied.is_none() {
+            let pending = self
+                .shared
+                .lock()
+                .map_err(|_| {
+                    SessionError::Output(io::Error::other("model reconfiguration lock poisoned"))
+                })?
+                .take();
+            if let Some(pending) = pending {
+                let PreparedModel {
+                    session: replacement,
+                    provider,
+                    dispatcher,
+                    history,
+                    commit,
+                } = pending;
+                commit(session).map_err(|error| SessionError::Output(io::Error::other(error)))?;
+                session.reconfigure(replacement)?;
+                self.applied = Some(PreparedModel {
+                    session: Session::new("reconfigured".into(), String::new(), Vec::new()),
+                    provider,
+                    dispatcher,
+                    history,
+                    commit: Box::new(|_| Ok(())),
+                });
+                if let Some(prepared) = self.applied.as_mut()
+                    && let Some(actions) = &self.external_actions
+                {
+                    prepared
+                        .dispatcher
+                        .set_external_actions(Some(actions.clone()));
+                }
+            }
+        }
+        if let Some(prepared) = self.applied.as_ref() {
+            return Ok(Some(prepared.provider.clone()));
+        }
+        Ok(None)
+    }
+}
+
 use agentor_core::{CompactionClearOutcome, ContextReport, Session, SessionError, TurnOutcome};
 use agentor_model::{Message, ModelError, ModelProvider};
 use tokio::{
@@ -377,6 +447,7 @@ struct RegisteredSession {
     view: View,
     tasks: Arc<Mutex<Option<TaskService>>>,
     task_journal: Option<ExternalActions>,
+    reconfigure: Arc<Mutex<Option<PreparedModel>>>,
     span: tracing::Span,
 }
 
@@ -561,11 +632,8 @@ impl SessionHandle {
         dispatcher.supervisor = view.supervisor.clone();
         let process_key = tasks.bind_processes(registry.clone());
         let process_view = view.clone();
-        dispatcher.on_process(move |handle, label| {
+        dispatcher.on_process(move |handle, _label| {
             let key = process_key(handle.id());
-            if let Ok(mut labels) = process_view.process_labels.lock() {
-                labels.insert(key.identity(), label);
-            }
             process_view.monitor_task((key, handle), None);
         });
         let coordinator = dispatcher.delegation().map(|_| runtime.downgrade());
@@ -609,7 +677,7 @@ impl SessionHandle {
         dispatcher.sampling = Some((provider.clone(), session.model().to_owned()));
         let state = LiveSession {
             session,
-            provider,
+            provider: provider.clone(),
             workspace,
             checkpoints,
             pending,
@@ -618,6 +686,7 @@ impl SessionHandle {
             restored: true,
             failed: false,
             history,
+            active_reconfigure: None,
         };
         Ok(Self {
             runtime,
@@ -630,9 +699,49 @@ impl SessionHandle {
                 view,
                 tasks: Arc::new(Mutex::new(Some(tasks))),
                 task_journal,
+                reconfigure: Arc::default(),
                 span,
             },
         })
+    }
+
+    pub(crate) fn prepared_model(&self) -> Result<PreparedModel, RuntimeError> {
+        let mut guard = self
+            .inner
+            .state
+            .try_lock()
+            .map_err(|_| RuntimeError::Busy)?;
+        let state = guard.as_mut().ok_or(RuntimeError::Closed)?;
+        let session = std::mem::replace(
+            &mut state.session,
+            Session::new("preparing".into(), String::new(), Vec::new()),
+        );
+        let policy = state.dispatcher.policy();
+        let provider = state.provider.clone();
+        let dispatcher = std::mem::replace(
+            &mut state.dispatcher,
+            Dispatcher::new(&state.workspace, policy),
+        );
+        Ok(PreparedModel {
+            session,
+            provider,
+            dispatcher,
+            history: state.history.take(),
+            commit: Box::new(|_| Ok(())),
+        })
+    }
+
+    pub(crate) fn queue_model(&self, prepared: PreparedModel) -> Result<(), RuntimeError> {
+        let mut pending = self
+            .inner
+            .reconfigure
+            .lock()
+            .map_err(|_| RuntimeError::Closed)?;
+        if pending.is_some() {
+            return Err(RuntimeError::Busy);
+        }
+        *pending = Some(prepared);
+        Ok(())
     }
 
     /// The session owns the manual run across view changes. Only hold this
@@ -1052,14 +1161,18 @@ impl SessionHandle {
     }
 
     /// Short command label for a process in this session's task projection.
+    /// The task registry owns it so it does not depend on a separate UI cache.
     pub fn process_label(&self, id: crate::tasks::TaskIdentity) -> Option<String> {
-        self.inner
-            .view
-            .process_labels
-            .lock()
-            .ok()?
-            .get(&id)
-            .cloned()
+        if id.task_type != crate::tasks::TaskType::Process {
+            return None;
+        }
+        let mut tasks = self.inner.tasks.try_lock().ok()?;
+        let tasks = tasks.as_mut()?;
+        let key = tasks.key_by_number(crate::tasks::TaskType::Process, id.local_number)?;
+        if key.identity() != id {
+            return None;
+        }
+        Some(tasks.process(key)?.info().initiator.clone())
     }
 
     /// Configured model window and the last request's usage, read together while idle.
@@ -1271,6 +1384,7 @@ impl SessionHandle {
         self.with_idle(|state| {
             let goal = goal::set_outcome(&mut state.session, outcome)?;
             state.save_change(&self.inner.view, SessionEventKind::GoalChanged)?;
+            state.checkpoints.suggest_title(&goal.spec.outcome);
             Ok(goal)
         })
     }
@@ -1353,7 +1467,12 @@ impl SessionHandle {
                 &view,
                 &token,
                 CancelRecovery::Abort,
-                (None, None, None),
+                RunOptions {
+                    admission: None,
+                    handoff: None,
+                    mode: None,
+                    reconfigure: &self.inner.reconfigure,
+                },
                 progress,
             )
             .instrument(self.inner.span.clone())
@@ -1422,6 +1541,7 @@ struct LiveSession {
     restored: bool,
     failed: bool,
     history: Option<FileHistory>,
+    active_reconfigure: Option<Arc<Mutex<Option<PreparedModel>>>>,
 }
 
 impl LiveSession {
@@ -1444,6 +1564,10 @@ impl LiveSession {
         if snapshot.verification.is_some()
             || snapshot
                 .progress
+                .iter()
+                .any(|p| p.status == agentor_core::CriterionStatus::Verified)
+            || snapshot
+                .plan_progress
                 .iter()
                 .any(|p| p.status == agentor_core::CriterionStatus::Verified)
             || floor > snapshot.checks_after
@@ -1506,12 +1630,38 @@ impl LiveSession {
         view: &View,
         token: &CancellationToken,
         cancelled: CancelRecovery,
-        (admission, handoff, mode): (Option<i64>, Option<u64>, Option<QueuedMode>),
+        options: RunOptions<'_>,
         progress: impl for<'event> FnMut(Progress<'event>) -> io::Result<()> + Send,
     ) -> Result<CommandResult, RuntimeError> {
+        let RunOptions {
+            admission,
+            handoff,
+            mode,
+            reconfigure,
+        } = options;
         if token.is_cancelled() {
             view.publish(SessionEventKind::Cancelled, |_| {});
             return Err(RuntimeError::Cancelled);
+        }
+        if let Some(pending) = reconfigure
+            .lock()
+            .ok()
+            .and_then(|mut pending| pending.take())
+        {
+            let PreparedModel {
+                session,
+                provider,
+                dispatcher,
+                history,
+                commit,
+            } = pending;
+            commit(&mut self.session).map_err(RuntimeError::Persistence)?;
+            self.session.reconfigure(session)?;
+            self.provider = provider;
+            self.dispatcher = dispatcher;
+            self.history = history;
+            self.dispatcher.sampling =
+                Some((self.provider.clone(), self.session.model().to_owned()));
         }
         self.dispatcher.settle_mail(&self.session)?;
         let mut actions = self.checkpoints.external_actions(
@@ -1552,7 +1702,12 @@ impl LiveSession {
                 view,
                 token,
                 (actions, attempt.as_ref().and_then(|a| a.interrupted())),
-                (handoff, mode),
+                RunOptions {
+                    admission,
+                    handoff,
+                    mode,
+                    reconfigure,
+                },
                 |event| {
                     if let Some(worker) = &worker {
                         worker.activity();
@@ -1639,9 +1794,15 @@ impl LiveSession {
         view: &View,
         token: &CancellationToken,
         (actions, interrupted): (Option<crate::journal::ExternalActions>, Option<i64>),
-        (handoff, mode): (Option<u64>, Option<QueuedMode>),
+        options: RunOptions<'_>,
         mut progress: impl for<'event> FnMut(Progress<'event>) -> io::Result<()> + Send,
     ) -> Result<CommandResult, RuntimeError> {
+        let RunOptions {
+            handoff,
+            mode,
+            reconfigure,
+            ..
+        } = options;
         match command {
             SessionCommand::Send(_)
             | SessionCommand::SendImages { .. }
@@ -1694,6 +1855,12 @@ impl LiveSession {
                     self.session.steer(item.text.clone())?;
                 }
                 self.execution = Execution::default();
+                self.active_reconfigure = Some(Arc::clone(reconfigure));
+                self.execution.reconfigure = Some(PendingReconfigure {
+                    shared: Arc::clone(reconfigure),
+                    applied: None,
+                    external_actions: None,
+                });
                 self.restored = false;
                 view.publish(SessionEventKind::Started, |snapshot| {
                     let messages = Arc::make_mut(&mut snapshot.messages);
@@ -1754,6 +1921,21 @@ impl LiveSession {
             }
         }
         self.execution.set_external_actions(actions);
+        if self.execution.reconfigure.is_none()
+            && let Some(shared) = &self.active_reconfigure
+        {
+            self.execution.reconfigure = Some(PendingReconfigure {
+                shared: Arc::clone(shared),
+                applied: None,
+                external_actions: None,
+            });
+        }
+        if let Some(pending) = self.execution.reconfigure.as_mut() {
+            pending.external_actions = self
+                .checkpoints
+                .external_actions(&self.session, None, None)
+                .map(ExternalActions::without_goal);
+        }
         self.execution.input = view.input.clone();
         self.execution.set_context_observer(view.context.clone());
         let goal_view = view.clone();
@@ -1818,6 +2000,24 @@ impl LiveSession {
                     view.update_goal(goal);
                     tracing::info!(event = "completion_gate", decision = "verified_complete");
                 }
+                if let Some(prepared) = self
+                    .execution
+                    .reconfigure
+                    .as_mut()
+                    .and_then(|pending| pending.applied.take())
+                {
+                    let PreparedModel {
+                        provider,
+                        dispatcher,
+                        history,
+                        ..
+                    } = prepared;
+                    self.provider = provider;
+                    self.dispatcher = dispatcher;
+                    self.history = history;
+                    self.dispatcher.sampling =
+                        Some((self.provider.clone(), self.session.model().to_owned()));
+                }
                 self.pending = None;
                 let messages = self.session.history()?;
                 view.publish(SessionEventKind::Completed, |snapshot| {
@@ -1867,7 +2067,6 @@ struct View {
     events: broadcast::Sender<SessionEvent>,
     context: watch::Sender<Option<ContextReport>>,
     goal: watch::Sender<Option<GoalSnapshot>>,
-    process_labels: Arc<Mutex<std::collections::HashMap<crate::tasks::TaskIdentity, String>>>,
 }
 
 impl View {
@@ -1880,7 +2079,6 @@ impl View {
             events,
             context: watch::channel(None).0,
             goal: watch::channel(goal).0,
-            process_labels: Arc::default(),
             command_id: None,
             input: crate::PendingInput::default(),
         }

@@ -52,6 +52,13 @@ impl Registry {
         insert(&self.0, path)?;
         Ok(())
     }
+
+    /// Remove the exact registered path, even if the folder is no longer accessible.
+    pub fn unregister(&self, path: &Path) -> Result<()> {
+        self.0
+            .execute("DELETE FROM folders WHERE path = ?1", params![encode(path)])?;
+        Ok(())
+    }
 }
 
 fn insert(db: &Connection, path: &Path) -> rusqlite::Result<()> {

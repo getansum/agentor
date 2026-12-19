@@ -14,10 +14,10 @@ const SEARCH_LIMIT: usize = 6;
 
 pub(super) fn definitions() -> [Value; 7] {
     [
-        json!({"name":Tool::ToolSearch.name(),"description":"Load up to six tool schemas. Pass exact names from tool_list in names, or search by name or description with query. Use exactly one of names and query.","parameters":{
+        json!({"name":Tool::ToolSearch.name(),"description":"Load up to six tool schemas. Pass exact names from tool_list in names, a query to search names and descriptions, or both. Exact names come first; duplicate results are omitted. At least one must be nonempty.","parameters":{
             "type":"object","additionalProperties":false,"properties":{
-                "query":{"type":"string","minLength":1,"maxLength":256},
-                "names":{"type":"array","minItems":1,"maxItems":SEARCH_LIMIT,"items":{"type":"string"}}
+                "query":{"type":"string","maxLength":256},
+                "names":{"type":"array","maxItems":SEARCH_LIMIT,"items":{"type":"string"}}
             }
         }}),
         json!({"name":Tool::ToolList.name(),"description":"List tools available in this session without loading schemas. Pass next_after as after to continue; use tool_search with names to load schemas.","parameters":{
@@ -80,29 +80,37 @@ pub(super) fn search(
     args: Value,
 ) -> Result<(Value, Vec<String>), Box<dyn Error>> {
     let args: Find = super::decode(args)?;
-    let (matches, unavailable) = match (args.query, args.names) {
-        (None, Some(names)) if (1..=SEARCH_LIMIT).contains(&names.len()) => {
-            let mut matches = Vec::new();
-            let mut unavailable = Vec::new();
-            for name in names {
-                if let Some(tool) = definitions.iter().find(|tool| tool.name == name) {
-                    if !matches.contains(&tool) {
-                        matches.push(tool);
-                    }
-                } else {
-                    unavailable.push(name);
-                }
+    let names = args.names.unwrap_or_default();
+    let query = args.query.as_deref().unwrap_or_default();
+    if names.len() > SEARCH_LIMIT
+        || query.len() > 256
+        || (names.is_empty() && query.trim().is_empty())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "provide a nonempty query (up to 256 bytes), one to six exact names, or both",
+        )
+        .into());
+    }
+
+    let mut matches = Vec::new();
+    let mut unavailable = Vec::new();
+    for name in names {
+        if let Some(tool) = definitions.iter().find(|tool| tool.name == name) {
+            if !matches.contains(&tool) {
+                matches.push(tool);
             }
-            (matches, unavailable)
+        } else {
+            unavailable.push(name);
         }
-        (Some(query), None) if !query.trim().is_empty() && query.len() <= 256 => {
-            let query = query.trim().to_lowercase();
-            if let Some(tool) = definitions.iter().find(|tool| tool.name == query) {
-                return Ok((
-                    json!({"tools":summaries(std::iter::once(tool)),"truncated":false,"unavailable":[]}),
-                    vec![tool.name.clone()],
-                ));
+    }
+    if !query.trim().is_empty() {
+        let query = query.trim().to_lowercase();
+        if let Some(tool) = definitions.iter().find(|tool| tool.name == query) {
+            if !matches.contains(&tool) {
+                matches.push(tool);
             }
+        } else {
             let mut ranked = definitions
                 .iter()
                 .filter_map(|tool| {
@@ -128,19 +136,13 @@ pub(super) fn search(
             ranked.sort_unstable_by(|(a, left), (b, right)| {
                 b.cmp(a).then_with(|| left.name.cmp(&right.name))
             });
-            (
-                ranked.into_iter().map(|(_, tool)| tool).collect(),
-                Vec::new(),
-            )
+            for (_, tool) in ranked {
+                if !matches.contains(&tool) {
+                    matches.push(tool);
+                }
+            }
         }
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "provide either a nonempty query (up to 256 bytes) or one to six exact names",
-            )
-            .into());
-        }
-    };
+    }
     let truncated = matches.len() > SEARCH_LIMIT;
     let matches = &matches[..matches.len().min(SEARCH_LIMIT)];
     let selected = matches.iter().map(|tool| tool.name.clone()).collect();
@@ -245,5 +247,60 @@ fn validate_id(id: &str) -> io::Result<()> {
             "expected an ID of 1–80 letters, digits, underscores or hyphens",
         ));
     }
+
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn catalog() -> Vec<ToolDefinition> {
+        ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta"]
+            .into_iter()
+            .map(|name| ToolDefinition {
+                name: name.into(),
+                description: Some("example".into()),
+                parameters: Default::default(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn search_accepts_names_with_placeholder_or_real_query() {
+        for query in [" ", "x", "\u{200c}"] {
+            let (result, selected) =
+                search(catalog(), json!({"names":["alpha", "beta"], "query":query})).unwrap();
+            assert_eq!(&selected[..2], ["alpha", "beta"]);
+            assert_eq!(result["unavailable"], json!([]));
+        }
+
+        let (result, selected) = search(
+            catalog(),
+            json!({"names":["beta", "missing", "beta"], "query":"example"}),
+        )
+        .unwrap();
+        assert_eq!(
+            selected,
+            ["beta", "alpha", "delta", "epsilon", "eta", "gamma"]
+        );
+        assert_eq!(result["unavailable"], json!(["missing"]));
+        assert_eq!(result["truncated"], true);
+    }
+
+    #[test]
+    fn search_requires_valid_bounded_input_and_preserves_exact_search() {
+        for args in [
+            json!({}),
+            json!({"names":[], "query":" "}),
+            json!({"names":["a","b","c","d","e","f","g"], "query":"alpha"}),
+            json!({"names":["alpha"], "query":"a".repeat(257)}),
+        ] {
+            assert!(search(catalog(), args).is_err());
+        }
+        let (_, selected) = search(catalog(), json!({"names":[], "query":"alpha"})).unwrap();
+        assert_eq!(selected, ["alpha"]);
+        let (_, selected) = search(catalog(), json!({"names":["beta"], "query":"alpha"})).unwrap();
+        assert_eq!(selected, ["beta", "alpha"]);
+    }
 }

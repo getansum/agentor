@@ -305,6 +305,58 @@ async fn trust_refusal_allows_explicit_retry_on_same_item_and_worker() -> Result
 }
 
 #[tokio::test]
+async fn research_path_hints_never_grant_write_access() -> Result<(), Box<dyn Error>> {
+    use agentor_runtime::{application::SessionServices, interactive::InteractiveSessions};
+
+    for mode in [PermissionMode::ReadOnly, PermissionMode::Bypass] {
+        let fixture = Fixture::with_repository(false).await?;
+        let (_manager, view) = InteractiveSessions::open(
+            fixture.options()?.source,
+            SessionServices::default(),
+            Some(mode),
+        )?;
+        let listener = &fixture.listener;
+        timeout(Duration::from_secs(20), async {
+            let run = view.session.send_message("Review the file".into())?;
+            let (stream, _) = accept(listener).await?;
+            tool(
+                stream,
+                "agent_start",
+                json!({"id":"reader", "prompt":"Read-only audit", "paths":["file"]}),
+            )
+            .await?;
+            let (owner, worker) = started(listener).await?;
+            let result = tool_result(&owner.1)?;
+            assert_eq!(result["mode"], "research");
+            assert!(result["argument_adjustments"].is_array());
+            assert!(worker.1["messages"].to_string().contains("file"));
+            assert!(
+                worker.1["messages"]
+                    .to_string()
+                    .contains("not an access restriction")
+            );
+            assert!(
+                !worker.1["tools"]
+                    .as_array()
+                    .ok_or("missing tools")?
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == "write")
+            );
+            tool(worker.0, "write", json!({"path":"file","text":"changed"})).await?;
+            let (worker, reply) = accept(listener).await?;
+            assert!(tool_result(&reply)?["error"].is_string());
+            assert_eq!(fs::read_to_string(fixture.source().join("file"))?, INITIAL);
+            complete(worker, "stop").await?;
+            complete(owner.0, "stop").await?;
+            run.wait().await?;
+            Ok::<_, Box<dyn Error>>(())
+        })
+        .await??;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn research_needs_review_and_cannot_replace_implementation() -> Result<(), Box<dyn Error>> {
     use agentor_runtime::{application::SessionServices, interactive::InteractiveSessions};
     let fixture = Fixture::with_repository(false).await?;

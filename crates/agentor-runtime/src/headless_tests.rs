@@ -108,8 +108,21 @@ async fn skills_are_discovered_before_activation_and_nested_skills_follow_file_a
             "",
             FinishReason::ToolCalls,
             vec![
-                call("activate", "skill_read", json!({"id":"project-skill"})),
-                call("blocked", "skill_read", json!({"id":"manual"})),
+                call(
+                    "activate",
+                    "skill_read",
+                    json!({"id":"project-skill", "path":"SKILL.md", "arguments":""}),
+                ),
+                call(
+                    "activate-relative",
+                    "skill_read",
+                    json!({"id":"project-skill", "path":"./SKILL.md", "arguments":""}),
+                ),
+                call(
+                    "blocked",
+                    "skill_read",
+                    json!({"id":"manual", "path":"SKILL.md", "arguments":""}),
+                ),
             ],
         ))],
         vec![Ok(response("Done", FinishReason::Stop, vec![]))],
@@ -161,7 +174,9 @@ async fn skills_are_discovered_before_activation_and_nested_skills_follow_file_a
         })
         .collect();
     assert_eq!(tool_data[0]["text"], "PROJECT BODY");
-    assert!(tool_data[1]["error"].is_string());
+    assert!(tool_data[0]["argument_adjustments"].is_array());
+    assert_eq!(tool_data[1]["text"], "PROJECT BODY");
+    assert!(tool_data[2]["error"].is_string());
 }
 
 async fn inspect(provider: &FakeModel) -> (Vec<Value>, Outcome) {
@@ -256,7 +271,7 @@ async fn tool_search_loads_the_selected_schema_in_the_next_request() {
                 call(
                     "find-more",
                     "tool_search",
-                    json!({"names":["artifact_list","skills_list"]}),
+                    json!({"names":["artifact_list","skills_list"],"query":" "}),
                 ),
             ],
         ))],

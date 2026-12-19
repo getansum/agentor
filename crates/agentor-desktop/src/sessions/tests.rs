@@ -147,6 +147,99 @@ fn deletion_requires_explicit_modal_confirmation(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn remove_folder_button_appears_on_hover_and_confirms_without_opening_the_folder(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{Modifiers, MouseButton, point, px, size};
+
+    cx.update(gpui_component::init);
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let mut sessions = None;
+    let (_, window) = cx.add_window_view(|w, cx| {
+        let view = cx.new(|cx| {
+            Sessions::new(
+                Props {
+                    groups: vec![agentor_desktop_model::sessions::Group {
+                        directory: "offline".into(),
+                        label: "offline · unavailable".into(),
+                        entries: vec![],
+                    }],
+                    ..Props::default()
+                },
+                w,
+                cx,
+            )
+        });
+        let log = events.clone();
+        cx.subscribe(&view, move |_, _, event: &Event, _| {
+            log.borrow_mut().push(event.clone())
+        })
+        .detach();
+        sessions = Some(view.clone());
+        Root::new(view, w, cx)
+    });
+    let view = sessions.unwrap();
+    window.simulate_resize(size(px(300.), px(440.)));
+    window.run_until_parked();
+    assert!(window.debug_bounds("remove-folder").is_none());
+    for answer in ["Cancel", "Remove"] {
+        let hover = window.update(|_, cx| {
+            let heading = view.read(cx).catalogue.bounds_for_item(0).unwrap();
+            point(heading.left() + px(40.), heading.center().y)
+        });
+        window.simulate_mouse_move(hover, None, Modifiers::default());
+        window.run_until_parked();
+        let click = window.debug_bounds("remove-folder").unwrap().center();
+        window.simulate_mouse_move(click, None, Modifiers::default());
+        window.run_until_parked();
+        window.simulate_mouse_down(click, MouseButton::Left, Modifiers::default());
+        window.simulate_mouse_up(click, MouseButton::Left, Modifiers::default());
+        window.run_until_parked();
+        assert!(window.has_pending_prompt());
+        assert!(events.borrow().is_empty());
+        window.simulate_prompt_answer(answer);
+        window.run_until_parked();
+    }
+    assert_eq!(*events.borrow(), [Event::RemoveFolder("offline".into())]);
+}
+
+#[gpui::test]
+fn running_indicator_moves_left_when_row_actions_appear(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, point, px, size};
+
+    cx.update(gpui_component::init);
+    let (_, window) = cx.add_window_view(|w, cx| {
+        let view = cx.new(|cx| {
+            let mut props = fixture();
+            props.entries[0].busy = true;
+            props.groups = vec![agentor_desktop_model::sessions::Group {
+                directory: props.directory.clone(),
+                label: "Example".into(),
+                entries: vec![],
+            }];
+            Sessions::new(props, w, cx)
+        });
+        Root::new(view, w, cx)
+    });
+    window.simulate_resize(size(px(300.), px(440.)));
+    window.run_until_parked();
+    let edge = window.debug_bounds("activity-at-edge").unwrap();
+    assert!(window.debug_bounds("activity-with-actions").is_none());
+
+    window.simulate_mouse_move(
+        point(edge.left() - px(80.), edge.center().y),
+        None,
+        Modifiers::default(),
+    );
+    window.run_until_parked();
+    let hovered = window.debug_bounds("activity-with-actions").unwrap();
+    // GPUI retains debug bounds from previous frames; compare the painted positions.
+    let actions = window.debug_bounds("session-actions").unwrap();
+    assert_eq!(edge.right(), actions.right());
+    assert!(hovered.right() < actions.left());
+}
+
+#[gpui::test]
 fn inline_editor_emits_typed_create_on_enter(cx: &mut TestAppContext) {
     cx.update(gpui_component::init);
     let events = Rc::new(RefCell::new(Vec::new()));

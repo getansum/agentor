@@ -5,7 +5,6 @@ mod agent_chat;
 mod agents;
 mod assets;
 mod chrome;
-mod commands;
 mod composer;
 mod context;
 mod context_bridge;
@@ -69,7 +68,7 @@ fn main() -> std::io::Result<()> {
                 eprintln!("Desktop fonts: {error}");
             }
             gpui_component::init(cx);
-            commands::init(cx);
+            settings::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
             let theme = Theme::global_mut(cx);
             theme.font_family = "IBM Plex Sans".into();

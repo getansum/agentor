@@ -15,7 +15,7 @@ pub(super) fn definitions() -> [Value; 2] {
             "type":"object", "required":["pattern"], "additionalProperties":false,
             "properties":{"pattern":{"type":"string"}, "directory":{"type":"string"}}
         }}),
-        json!({"name":Tool::Grep.name(), "description":"Ripgrep: OR patterns, include/exclude *.rs at any depth, ./*.rs only in directory, default content. Count matching lines per file. Resume at next_offset.", "parameters":{
+        json!({"name":Tool::Grep.name(), "description":"Ripgrep: OR patterns; directory may name a file or directory. Include/exclude *.rs at any depth, ./*.rs only in directory or file's parent. Default content. Count matching lines per file; resume at next_offset.", "parameters":{
             "type":"object", "required":["pattern"], "additionalProperties":false,
             "properties":{"pattern":strings, "literal":{"type":"boolean"}, "include":strings,"exclude":strings,
                 "mode":{"type":"string","enum":["content","files","count","files_without_match"]},
@@ -107,7 +107,12 @@ pub(super) fn glob(workspace: &Workspace, args: Value) -> Result<Value, Box<dyn 
 }
 
 pub(super) fn grep(workspace: &Workspace, args: Value) -> Result<Value, Box<dyn Error>> {
-    let args: GrepArgs = decode(args)?;
+    let mut args: GrepArgs = decode(args)?;
+    let empty_file_type = args.file_type.as_deref() == Some("");
+    if empty_file_type {
+        args.file_type = None;
+    }
+    let file_scope = workspace.resolve(&args.directory)?.is_file();
     let mut limits = OutputLimits::default();
     if let Some(limit) = args.limit {
         if !(1..=limits.max_items).contains(&limit) {
@@ -161,6 +166,16 @@ pub(super) fn grep(workspace: &Workspace, args: Value) -> Result<Value, Box<dyn 
     if let Some(next) = result.next_offset {
         page["next_offset"] = json!(next);
     }
+    let mut adjustments = Vec::new();
+    if empty_file_type {
+        adjustments.push("Ignored empty file type.");
+    }
+    if file_scope {
+        adjustments.push("Searched only the selected file; filters are relative to its parent.");
+    }
+    if !adjustments.is_empty() {
+        page["argument_adjustments"] = json!(adjustments);
+    }
     Ok(page)
 }
 
@@ -186,6 +201,59 @@ fn render(row: GrepRow, with_context: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_file_type_is_unfiltered_but_unknown_type_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "hit").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "hit").unwrap();
+        let workspace = Workspace::new(dir.path()).unwrap();
+        let page = grep(&workspace, json!({"pattern":"hit", "file_type":""})).unwrap();
+        assert_eq!(page["lines"].as_array().unwrap().len(), 2);
+        assert!(page["argument_adjustments"].is_array());
+        assert!(
+            grep(
+                &workspace,
+                json!({"pattern":"hit", "file_type":"not-a-type"})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn file_scope_filters_and_pages_without_searching_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/target.rs"), "hit one\nhit two\n").unwrap();
+        std::fs::write(dir.path().join("src/other.rs"), "hit sibling\n").unwrap();
+        let workspace = Workspace::new(dir.path()).unwrap();
+        let mut query = json!({
+            "pattern":"hit", "directory":"src/target.rs", "include":"./*.rs",
+            "file_type":"rust", "limit":1
+        });
+        let first = grep(&workspace, query.clone()).unwrap();
+        assert_eq!(
+            first["lines"],
+            json!([{"path":"src/target.rs","number":1,"text":"hit one"}])
+        );
+        assert_eq!(first["next_offset"], 1);
+        assert!(first["argument_adjustments"].is_array());
+        query["offset"] = first["next_offset"].clone();
+        let second = grep(&workspace, query.clone()).unwrap();
+        assert_eq!(
+            second["lines"],
+            json!([{"path":"src/target.rs","number":2,"text":"hit two"}])
+        );
+        assert_eq!(second["truncated"], false);
+        query["exclude"] = json!("*.rs");
+        assert_eq!(grep(&workspace, query.clone()).unwrap()["lines"], json!([]));
+        query["exclude"] = json!("*.md");
+        query["file_type"] = json!("markdown");
+        assert_eq!(grep(&workspace, query.clone()).unwrap()["lines"], json!([]));
+        query["file_type"] = json!("rust");
+        query["include"] = json!("./*.md");
+        assert_eq!(grep(&workspace, query).unwrap()["lines"], json!([]));
+    }
 
     #[test]
     fn summaries_filter_and_page_in_path_order() {

@@ -553,6 +553,17 @@ async fn sends_the_latest_active_goal_even_when_history_is_shortened() {
             actual: GoalRevision(2)
         })
     );
+    goal.record_plan_progress(
+        GoalRevision(2),
+        crate::CriterionProgress {
+            criterion_id: 1,
+            status: crate::CriterionStatus::InProgress,
+            evidence: String::new(),
+            check_ids: vec![],
+            sources: vec![],
+        },
+    )
+    .unwrap();
     session
         .step(&provider, CancellationToken::new(), |_| Ok(()))
         .await
@@ -596,6 +607,12 @@ async fn sends_the_latest_active_goal_even_when_history_is_shortened() {
         assert_eq!(details["revision"], revision);
         assert_eq!(details["outcome"], spec.outcome);
         assert_eq!(details["constraints"], serde_json::json!(spec.constraints));
+        if revision == 2 {
+            assert_eq!(
+                details["plan_progress"],
+                serde_json::json!([[1, "in_progress"]])
+            );
+        }
     }
     assert!(
         matches!(&requests[2].messages[..], [Message::User { content }, ..] if content == "first request")

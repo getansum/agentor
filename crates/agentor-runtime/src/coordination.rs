@@ -199,7 +199,7 @@ pub enum CoordinationError {
     InvalidPrompt,
     #[error("cannot prepare isolated worker {worker:?}: {reason}")]
     PrepareWorker { worker: String, reason: String },
-    #[error("automatic delegation uses the foreground profile and model")]
+    #[error("automatic delegation uses the foreground profile and model; omit profile")]
     ProfileOverride,
     #[error("automatic delegation is disabled for a workspace explicitly marked untrusted")]
     UntrustedWorkspace,
@@ -947,10 +947,10 @@ impl ModelDelegation {
         let id = AgentInstanceId(id);
         let profile = profile.as_deref();
         AutomaticDelegation::authorize(policy)?;
-        if (item.is_none() && !paths.is_empty()) || (item.is_some() && self.automatic.is_none()) {
+        if item.is_some() && self.automatic.is_none() {
             return Err(CoordinationError::PrepareWorker {
                 worker: id.0,
-                reason: "implementation requires automatic delegation and a board item".into(),
+                reason: "implementation requires automatic delegation".into(),
             });
         }
         let coordination = self.coordination()?;
@@ -984,8 +984,17 @@ impl ModelDelegation {
             }
             _ => prompt,
         };
+        let prompt = if item.is_none() && !paths.is_empty() {
+            format!(
+                "Suggested paths for read-only research (not an access restriction): {paths:?}.\n\n{prompt}"
+            )
+        } else {
+            prompt
+        };
         if let Some(settings) = &self.automatic {
-            if profile.is_some_and(|profile| Some(profile) != settings.profile.as_deref()) {
+            if profile.is_some_and(|profile| {
+                !profile.is_empty() && Some(profile) != settings.profile.as_deref()
+            }) {
                 return Err(CoordinationError::ProfileOverride);
             }
             let prompt = if item.is_some() && paths.is_empty() {

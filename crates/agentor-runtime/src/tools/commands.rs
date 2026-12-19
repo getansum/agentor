@@ -240,7 +240,7 @@ impl Processes {
             let supervisor = self.supervisor.clone();
             let label = process_label(call);
             let mut info = TaskInfo {
-                initiator: name.to_owned(),
+                initiator: label.clone(),
                 owner: TaskOwner::Session("model".into()),
                 parent: None,
                 workspace: root.to_owned(),

@@ -2,6 +2,29 @@
 use agentor_protocol::{Progress, ToolSummary};
 use std::sync::Arc;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Goal {
+    pub outcome: String,
+    pub status: GoalStatus,
+    pub criteria: Vec<(String, CriterionStatus)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CriterionStatus {
+    Pending,
+    InProgress,
+    Verified,
+    Failed,
+    Blocked,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GoalStatus {
+    Active,
+    Completed,
+    Cancelled,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     Running,
@@ -27,6 +50,7 @@ pub struct Step {
 pub struct ToolDetail {
     pub key: usize,
     pub id: String,
+    pub name: String,
     pub arguments: String,
     pub result: Option<String>,
     pub diff: Option<String>,
@@ -35,7 +59,7 @@ pub struct ToolDetail {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QueueId {
     Input(u64),
-    Command(agentor_protocol::CommandId),
+    FollowUp(u64),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -174,6 +198,7 @@ impl Cursor {
                 tool = Some(Arc::new(ToolDetail {
                     key: log.steps.len(),
                     id: id.to_owned(),
+                    name: name.to_owned(),
                     arguments: bounded(arguments_json),
                     result: None,
                     diff: None,

@@ -1,11 +1,22 @@
 //! Settings emits intentions only; the coordinator supplies confirmed values.
-use crate::{commands::CloseSettings, theme::*, ui::control};
+use crate::{theme::*, ui::control};
 use agentor_desktop_model::{
     composer::Picker,
     settings::{Event, Props},
 };
 use gpui::{prelude::*, *};
 use gpui_component::{Disableable, IconName, Selectable, button::Button};
+
+actions!(desktop, [ShowSettings, CloseSettings]);
+
+pub fn init(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("ctrl-,", ShowSettings, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-,", ShowSettings, None),
+        KeyBinding::new("escape", CloseSettings, Some("DesktopSettings")),
+    ]);
+}
 
 pub struct Settings {
     props: Props,
@@ -35,6 +46,7 @@ impl Settings {
                 sidebar: true,
                 notifications: true,
                 current: Some(1),
+                busy: true,
                 mode: "Ask".into(),
                 models: vec!["Local".into()],
                 profiles: vec!["Reviewer".into()],
@@ -105,9 +117,9 @@ impl Render for Settings {
         let status = if p.pending {
             "Applying changes…"
         } else if p.busy {
-            "Stop the turn before changing model or profile."
+            "The current response keeps its settings. Changes apply to new messages."
         } else {
-            "Changes apply immediately."
+            "Model and profile changes apply to new messages."
         };
         div()
             .id("desktop-settings")

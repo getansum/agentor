@@ -79,7 +79,23 @@ impl Command {
     pub fn parse(name: &str, args: Value) -> io::Result<Self> {
         match name {
             "exec" => decode(args).map(Self::Exec),
-            "shell" => decode(args).map(Self::Shell),
+            "shell" => {
+                let mut shell: Shell = decode(args)?;
+                if shell
+                    .shell
+                    .as_deref()
+                    .is_some_and(|path| path.as_os_str().is_empty())
+                {
+                    shell.shell = None;
+                    tracing::info!(
+                        event = "tool_arguments_adjusted",
+                        tool = "shell",
+                        field = "shell",
+                        reason = "empty_default"
+                    );
+                }
+                Ok(Self::Shell(shell))
+            }
             _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown tool")),
         }
     }

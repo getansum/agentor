@@ -1,5 +1,5 @@
 use super::{Action, Coordinator, Origin};
-use crate::{commands::ShowSettings, settings::Settings};
+use crate::settings::{Settings, ShowSettings};
 use agentor_desktop_model::{
     composer::Picker,
     settings::{Event, Props},
@@ -36,14 +36,11 @@ impl Coordinator {
         if self.settings.is_some() {
             self.close_settings(w, cx);
         } else {
-            if self.palette.is_some() {
-                self.finish(None, w, cx);
-            }
             self.open_settings(w, cx);
         }
     }
 
-    pub(super) fn open_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    fn open_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.previous = w.focused(cx);
         let props = self.preferences(cx);
         let settings = cx.new(|cx| Settings::new(props, cx));
@@ -75,7 +72,7 @@ impl Coordinator {
         cx.notify();
     }
 
-    pub(super) fn close_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    fn close_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.settings = None;
         if let Some(previous) = self.previous.take() {
             w.focus(&previous);

@@ -108,6 +108,9 @@ pub struct GoalSnapshot {
     pub checks_after: Option<i64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub progress: Vec<CriterionProgress>,
+    /// Progress of the mutable working specification, not acceptance evidence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plan_progress: Vec<CriterionProgress>,
 }
 
 impl GoalSnapshot {
@@ -140,8 +143,10 @@ impl GoalSnapshot {
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum GoalError {
-    #[error("invalid criterion ID or missing evidence for criterion {0}")]
+    #[error("invalid criterion ID {0}")]
     InvalidCriterion(usize),
+    #[error("evidence is required for criterion {0}")]
+    MissingCriterionEvidence(usize),
     #[error("expected goal revision {expected:?}, found {actual:?}")]
     StaleRevision {
         expected: GoalRevision,
@@ -176,6 +181,7 @@ pub struct Goal {
     assignment: Option<GoalAssignment>,
     checks_after: Option<i64>,
     progress: Vec<CriterionProgress>,
+    plan_progress: Vec<CriterionProgress>,
 }
 
 impl Goal {
@@ -190,6 +196,7 @@ impl Goal {
             assignment: None,
             checks_after: None,
             progress: vec![],
+            plan_progress: vec![],
         }
     }
 
@@ -204,6 +211,7 @@ impl Goal {
             assignment: self.assignment.clone(),
             checks_after: self.checks_after,
             progress: self.progress.clone(),
+            plan_progress: self.plan_progress.clone(),
         }
     }
 
@@ -217,6 +225,13 @@ impl Goal {
                 return Err(GoalError::InvalidCriterion(item.criterion_id));
             }
         }
+        let mut seen_plan = std::collections::HashSet::new();
+        for item in &snapshot.plan_progress {
+            item.validate(snapshot.spec.constraints.len())?;
+            if !seen_plan.insert(item.criterion_id) {
+                return Err(GoalError::InvalidCriterion(item.criterion_id));
+            }
+        }
         let GoalSnapshot {
             id,
             revision,
@@ -226,6 +241,7 @@ impl Goal {
             assignment,
             checks_after,
             progress,
+            plan_progress,
         } = snapshot;
         let minimum_revision = match status {
             GoalStatus::Active => 1,
@@ -243,6 +259,7 @@ impl Goal {
             assignment,
             checks_after,
             progress,
+            plan_progress,
         })
     }
 
@@ -279,6 +296,8 @@ impl Goal {
         self.verification = None;
         self.progress
             .retain(|p| p.status != CriterionStatus::Verified);
+        self.plan_progress
+            .retain(|p| p.status != CriterionStatus::Verified);
         self.checks_after = self.checks_after.max(through);
     }
 
@@ -291,6 +310,7 @@ impl Goal {
         let revision = self.next_revision(expected, GoalStatus::Active)?;
         self.spec = spec;
         self.progress.clear();
+        self.plan_progress.clear();
         self.verification = None;
         self.revision = revision;
         Ok(revision)
@@ -313,6 +333,23 @@ impl Goal {
             .retain(|p| p.criterion_id != item.criterion_id);
         if item.status != CriterionStatus::Pending {
             self.progress.push(item);
+        }
+        Ok(())
+    }
+
+    /// Records working-plan progress separately from the original acceptance criteria.
+    pub fn record_plan_progress(
+        &mut self,
+        expected: GoalRevision,
+        item: CriterionProgress,
+    ) -> Result<(), GoalError> {
+        self.require(expected, GoalStatus::Active)?;
+        item.validate(self.spec.constraints.len())?;
+        self.verification = None;
+        self.plan_progress
+            .retain(|p| p.criterion_id != item.criterion_id);
+        if item.status != CriterionStatus::Pending {
+            self.plan_progress.push(item);
         }
         Ok(())
     }
@@ -357,6 +394,7 @@ impl Goal {
         if status != GoalStatus::Completed {
             self.verification = None;
             self.progress.clear();
+            self.plan_progress.clear();
         }
         self.revision = revision;
         Ok(revision)
@@ -394,13 +432,15 @@ impl Goal {
 
 impl CriterionProgress {
     fn validate(&self, count: usize) -> Result<(), GoalError> {
-        if !(1..=count).contains(&self.criterion_id)
-            || (matches!(
-                self.status,
-                CriterionStatus::Verified | CriterionStatus::Failed | CriterionStatus::Blocked
-            ) && self.evidence.trim().is_empty())
-        {
+        if !(1..=count).contains(&self.criterion_id) {
             return Err(GoalError::InvalidCriterion(self.criterion_id));
+        }
+        if matches!(
+            self.status,
+            CriterionStatus::Verified | CriterionStatus::Failed | CriterionStatus::Blocked
+        ) && self.evidence.trim().is_empty()
+        {
+            return Err(GoalError::MissingCriterionEvidence(self.criterion_id));
         }
         Ok(())
     }

@@ -16,11 +16,17 @@ pub enum GoalTransition {
 pub enum GoalUpdateError {
     #[error("goal ID limit reached")]
     IdLimit,
+    #[error("goal outcome cannot be empty")]
+    EmptyOutcome,
     #[error(transparent)]
     Goal(#[from] GoalError),
 }
 
 pub fn set_outcome(session: &mut Session, outcome: &str) -> Result<GoalSnapshot, GoalUpdateError> {
+    let outcome = outcome.trim();
+    if outcome.is_empty() {
+        return Err(GoalUpdateError::EmptyOutcome);
+    }
     if let Some(goal) = session
         .goal_mut()
         .filter(|goal| goal.status() == GoalStatus::Active)

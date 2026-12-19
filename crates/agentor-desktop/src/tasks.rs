@@ -1,7 +1,7 @@
 use crate::theme::*;
-use agentor_desktop_model::tasks::title;
-use agentor_protocol::{TaskProjection, TaskState};
-use gpui::{Div, div, prelude::*, rgb};
+use agentor_desktop_model::tasks::Props;
+use agentor_protocol::TaskState;
+use gpui::{Div, div, prelude::*, px, rgb};
 
 pub fn render_heading() -> Div {
     div()
@@ -12,36 +12,39 @@ pub fn render_heading() -> Div {
         .child(heading().child("Tasks"))
 }
 
-pub fn render_row(task: Option<&TaskProjection>, index: usize) -> Div {
-    let Some(task) = task else {
+pub fn render_row(tasks: &Props, index: usize) -> Div {
+    let Some(task) = tasks.tasks.get(index) else {
         return div()
             .px_2()
             .pb_2()
             .text_color(rgb(MUTED))
             .child("No background tasks");
     };
-    let (label, color) = match task.status {
-        TaskState::Queued => ("Queued", MUTED),
-        TaskState::Running => ("Running", ACCENT),
-        TaskState::Cancelling => ("Cancelling", AMBER),
-        TaskState::Completed => ("Completed", TEXT),
-        TaskState::Failed => ("Failed", AMBER),
-        TaskState::Cancelled => ("Cancelled", DIM),
-        TaskState::Interrupted => ("Interrupted", AMBER),
+    let (color, marker) = match task.status {
+        TaskState::Queued => (MUTED, Some("○")),
+        TaskState::Running => (ACCENT, None),
+        TaskState::Cancelling => (AMBER, None),
+        TaskState::Completed => (TEXT, Some("✓")),
+        TaskState::Failed => (AMBER, Some("×")),
+        TaskState::Cancelled => (DIM, Some("–")),
+        TaskState::Interrupted => (AMBER, Some("!")),
     };
-    row(SESSION)
-        .px_2()
-        .text_color(rgb(MUTED))
-        .child(div().flex_1().min_w_0().truncate().child(title(task.id)))
-        .when(
-            matches!(task.status, TaskState::Running | TaskState::Cancelling),
-            |s| {
-                s.child(
-                    div()
-                        .id(("task", index))
-                        .child(crate::spinner::running(color)),
-                )
-            },
-        )
-        .child(div().text_color(rgb(color)).child(label))
+    let indicator = div()
+        .id(("task-status", index))
+        .flex()
+        .items_center()
+        .flex_shrink_0()
+        .w(px(14.))
+        .text_color(rgb(color))
+        .when_some(marker, |d, marker| d.child(marker))
+        .when(marker.is_none(), |d| {
+            d.child(crate::spinner::running(color))
+        });
+    row(SESSION).px_2().child(indicator).child(
+        div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .child(tasks.title(task.id)),
+    )
 }

@@ -179,12 +179,25 @@ struct Host<'a, 'journal, F> {
     goal_observer: Option<&'a GoalObserver>,
     gate: &'a mut goal::gate::Gate,
     checkpoints: Option<&'a mut Checkpoints<'journal>>,
+    reconfigure: Option<&'a mut crate::runtime::PendingReconfigure>,
 }
 
 impl<F> TurnHost for Host<'_, '_, F>
 where
     F: for<'event> FnMut(Progress<'event>) -> io::Result<()> + Send,
 {
+    fn before_model_provider(
+        &mut self,
+        session: &mut Session,
+        provider: &dyn ModelProvider,
+    ) -> Result<Option<std::sync::Arc<dyn ModelProvider>>, SessionError> {
+        self.before_model(session)?;
+        if let Some(reconfigure) = self.reconfigure.as_deref_mut() {
+            return reconfigure.apply(session, provider);
+        }
+        Ok(None)
+    }
+
     fn before_model(&mut self, session: &mut Session) -> Result<(), SessionError> {
         let unread = self.dispatcher.unread().map_err(io::Error::other)?;
         self.dispatcher
@@ -374,6 +387,10 @@ where
                     if snapshot.verification.is_some()
                         || snapshot
                             .progress
+                            .iter()
+                            .any(|p| p.status == agentor_core::CriterionStatus::Verified)
+                        || snapshot
+                            .plan_progress
                             .iter()
                             .any(|p| p.status == agentor_core::CriterionStatus::Verified)
                         || (effect != crate::tools::ResultEffect::CheckCommand
@@ -848,6 +865,7 @@ async fn steering_at_stall_boundary_reaches_provider_once() {
         goal_observer: None,
         gate: &mut gate,
         checkpoints: None,
+        reconfigure: None,
     };
     let read = ToolCall {
         id: "read".into(),
@@ -942,6 +960,7 @@ fn failed_steering_checkpoint_reopens_as_unconfirmed_without_replay() {
         goal_observer: None,
         gate: &mut goal::gate::Gate::default(),
         checkpoints: Some(&mut checkpoint),
+        reconfigure: None,
     };
     assert!(host.before_model(&mut session).is_err());
     let restored = crate::PendingInput::default();
@@ -1003,6 +1022,7 @@ async fn nonzero_shell_exit_reaches_model_and_progress_as_failure() {
         context: None,
         goal_observer: None,
         checkpoints: None,
+        reconfigure: None,
         gate: &mut goal::gate::Gate::default(),
         progress: |event: Progress<'_>| {
             if let Progress::ToolSummary {
@@ -1045,6 +1065,7 @@ pub struct Execution {
     external_actions: Option<ExternalActions>,
     context: Option<tokio::sync::watch::Sender<Option<agentor_core::ContextReport>>>,
     goal_observer: Option<Box<GoalObserver>>,
+    pub(crate) reconfigure: Option<crate::runtime::PendingReconfigure>,
 }
 
 type GoalObserver = dyn Fn(GoalSnapshot) + Send + Sync;
@@ -1079,6 +1100,7 @@ impl Default for Execution {
             external_actions: None,
             context: None,
             goal_observer: None,
+            reconfigure: None,
         }
     }
 }
@@ -1143,6 +1165,7 @@ impl Execution {
             goal_observer: self.goal_observer.as_deref(),
             checkpoints: storage.checkpoints,
             gate: &mut self.gate,
+            reconfigure: self.reconfigure.as_mut(),
         };
         let span = tracing::info_span!("turn", turn_id = self.id, model = session.model());
         async {
@@ -1254,6 +1277,14 @@ pub enum SaveError {
 }
 
 impl<'a> Checkpoints<'a> {
+    pub(crate) fn suggest_title(&mut self, title: &str) {
+        match &mut self.storage {
+            JournalAccess::Run(journal, _) => journal.suggest_title(title),
+            JournalAccess::Owned(journal, _) => journal.suggest_title(title),
+            JournalAccess::Disabled | JournalAccess::Resume(_, _) => {}
+        }
+    }
+
     pub(crate) fn commit_model(
         &mut self,
         session: &Session,

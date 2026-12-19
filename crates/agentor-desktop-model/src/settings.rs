@@ -29,7 +29,7 @@ pub enum Event {
 
 impl Props {
     pub fn editable(&self) -> bool {
-        self.current.is_some() && !self.busy && !self.pending
+        self.current.is_some() && !self.pending
     }
 
     pub fn choices(&self, picker: Picker) -> (Option<&str>, &[String]) {
@@ -50,7 +50,7 @@ impl Props {
 }
 
 #[test]
-fn only_idle_current_session_accepts_available_changes() {
+fn current_session_accepts_available_changes_even_while_busy() {
     let mut props = Props {
         current: Some(2),
         models: vec!["local".into()],
@@ -67,5 +67,6 @@ fn only_idle_current_session_accepts_available_changes() {
     assert!(!props.accepts(2, Picker::Model, model));
     props.pending = false;
     props.busy = true;
-    assert!(!props.accepts(2, Picker::Profile, None));
+    assert!(props.accepts(2, Picker::Profile, None));
+    assert!(props.accepts(2, Picker::Model, model));
 }

@@ -15,7 +15,7 @@ use crate::workspace::Workspace;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SearchOptions {
-    /// Каталог поиска. Пустой путь означает корень workspace.
+    /// Каталог поиска (или файл для grep). Пустой путь означает корень workspace.
     pub directory: PathBuf,
     pub limits: OutputLimits,
 }
@@ -23,7 +23,7 @@ pub struct SearchOptions {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct GrepOptions {
     pub search: SearchOptions,
-    /// Patterns relative to the search directory. Exclusions win.
+    /// Patterns relative to the search directory or selected file's parent. Exclusions win.
     pub include: Vec<String>,
     pub exclude: Vec<String>,
     pub file_type: Option<String>,
@@ -169,7 +169,20 @@ impl Workspace {
     ) -> io::Result<GrepPage> {
         let directory = &options.search.directory;
         let scope = self.resolve(directory)?;
-        let mut walk = SearchWalk::new(self, directory, None)?;
+        let file_scope = std::fs::metadata(&scope)?.is_file();
+        let mut walk = if file_scope {
+            SearchWalk::file(self, directory)?
+        } else {
+            SearchWalk::new(self, directory, None)?
+        };
+        let scope = if file_scope {
+            scope
+                .parent()
+                .ok_or_else(|| io::Error::other("search file has no parent"))?
+                .to_path_buf()
+        } else {
+            scope
+        };
         let masks = |patterns: &[String]| {
             patterns
                 .iter()

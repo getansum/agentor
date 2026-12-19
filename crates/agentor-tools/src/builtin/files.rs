@@ -35,7 +35,7 @@ pub(super) fn read_definition(can_edit: bool, format: EditFormat) -> Value {
             EditFormat::Hashline => "lines with a label and exact text including any line ending",
         };
         definition["description"] = json!(format!(
-            "UTF-8 lines (1-based inclusive; next_line → start_line) or directory (next_after → after). For edits start with for_edit:true for {contents} and this turn's snapshot_id (max {VIEW_LINES} lines/{VIEW_BYTES} bytes per page). Truncated first line: keep start_line, next_byte → start_byte."
+            "UTF-8 lines (1-based inclusive; next_line → start_line) or directory (next_after → after). For a file's first edit page use path, for_edit:true and optional line range only; omit after, start_byte, snapshot_id and if_unchanged. Use the returned snapshot_id, never a placeholder. Continue with snapshot_id and next_line (or next_byte → start_byte); recheck with if_unchanged instead of snapshot_id. Max {VIEW_LINES} lines/{VIEW_BYTES} bytes per page. Edits use {contents}."
         ));
         definition["parameters"]["properties"]["for_edit"] = json!({"type":"boolean"});
         definition["parameters"]["properties"]["start_byte"] = json!({"type":"integer","minimum":0,"description":"for_edit: byte offset in start_line."});
@@ -248,11 +248,40 @@ impl Snapshots {
     pub(super) fn read(
         &mut self,
         workspace: &Workspace,
-        args: Value,
+        mut args: Value,
         can_edit: bool,
         format: EditFormat,
     ) -> Result<Value, Box<dyn Error>> {
-        if !can_edit && (args.get("for_edit").is_some() || args.get("snapshot_id").is_some()) {
+        let mut adjustments = Vec::new();
+        if args
+            .get("for_edit")
+            .is_none_or(|value| value == &Value::Bool(false))
+            && let Some(fields) = args.as_object_mut()
+        {
+            if fields.get("start_byte") == Some(&json!(0)) {
+                fields.remove("start_byte");
+                adjustments.push("Ignored zero byte offset for an ordinary read.");
+            }
+            const EMPTY_SNAPSHOT: &str = "00000000000000000000000000000000";
+            if fields.get("snapshot_id").and_then(Value::as_str) == Some(EMPTY_SNAPSHOT)
+                && fields.get("if_unchanged").and_then(Value::as_str) == Some(EMPTY_SNAPSHOT)
+                && !self.0.iter().any(|snapshot| snapshot.id == EMPTY_SNAPSHOT)
+                && !self.1.contains_key(EMPTY_SNAPSHOT)
+            {
+                fields.remove("snapshot_id");
+                fields.remove("if_unchanged");
+                adjustments
+                    .push("Ignored unissued zero snapshot placeholders for an ordinary read.");
+            }
+        }
+        if !can_edit
+            && (args
+                .get("for_edit")
+                .is_some_and(|value| value != &Value::Bool(false))
+                || args
+                    .get("snapshot_id")
+                    .is_some_and(|value| !value.is_null()))
+        {
             tracing::warn!(event = "read_rejected", reason = "edit_permission_required");
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -260,7 +289,7 @@ impl Snapshots {
             )
             .into());
         }
-        let args: ReadArgs = decode(args)?;
+        let mut args: ReadArgs = decode(args)?;
         tracing::info!(
             event = "read_requested",
             path = args.path,
@@ -269,10 +298,28 @@ impl Snapshots {
             end_line = args.end_line
         );
         if args.for_edit {
+            let mut adjustments = Vec::new();
+            if args.after.as_deref() == Some("") {
+                args.after = None;
+                adjustments.push("Ignored empty directory cursor for a file edit read.");
+            }
+            if args.snapshot_id.is_some()
+                && args.snapshot_id == args.if_unchanged
+                && args.start_line.unwrap_or(1) == 1
+                && args.start_byte.unwrap_or(0) == 0
+            {
+                args.snapshot_id = None;
+                adjustments
+                    .push("Treated matching snapshot_id and if_unchanged as a first-page recheck.");
+            }
             if args.after.is_some() || (args.if_unchanged.is_some() && args.snapshot_id.is_some()) {
                 return Err(invalid_read_options().into());
             }
-            return self.capture(workspace, args, format);
+            let mut output = self.capture(workspace, args, format)?;
+            if !adjustments.is_empty() {
+                output["argument_adjustments"] = json!(adjustments);
+            }
+            return Ok(output);
         }
         if args.start_byte.is_some() || args.snapshot_id.is_some() || args.if_unchanged.is_some() {
             return Err(io::Error::new(
@@ -281,7 +328,25 @@ impl Snapshots {
             )
             .into());
         }
-        Ok(read_lines(workspace, args)?)
+        if normalize_line_range(&mut args.start_line, &mut args.end_line) {
+            adjustments.push(
+                "Swapped reversed line bounds. If end_line was intended as a count, request the intended range explicitly.",
+            );
+        }
+        let mut output = read_lines(workspace, args)?;
+        if !adjustments.is_empty() {
+            let existing = output
+                .as_object_mut()
+                .and_then(|object| {
+                    object
+                        .entry("argument_adjustments")
+                        .or_insert(json!([]))
+                        .as_array_mut()
+                })
+                .ok_or_else(|| io::Error::other("invalid read argument adjustments"))?;
+            existing.extend(adjustments.into_iter().map(Value::from));
+        }
+        Ok(output)
     }
 
     fn capture(
@@ -550,7 +615,7 @@ fn read_lines(workspace: &Workspace, args: ReadArgs) -> io::Result<Value> {
             .collect::<Vec<_>>();
         return Ok(json!({"entries":entries,"next_after":page.next_after}));
     }
-    if args.after.is_some() {
+    if args.after.as_deref().is_some_and(|after| !after.is_empty()) {
         return Err(invalid_read_options());
     }
     let result = workspace.read(
@@ -566,18 +631,31 @@ fn read_lines(workspace: &Workspace, args: ReadArgs) -> io::Result<Value> {
         lines = result.lines.len(),
         next_line = result.next_line
     );
-    Ok(read_output(result))
+    let mut output = read_output(result);
+    if args.after.is_some() {
+        output["argument_adjustments"] = json!(["Ignored empty directory cursor for a file."]);
+    }
+    Ok(output)
 }
 
 fn invalid_read_options() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "line and edit options apply to files; after applies to directories",
+        "line and edit options apply to files; after is only for directories; snapshot_id and if_unchanged cannot be combined. For the first file edit page use path, for_edit:true and optional line range only; omit after, start_byte, snapshot_id and if_unchanged. Use only snapshot IDs returned by read.",
     )
 }
 
+fn normalize_line_range(start: &mut Option<usize>, end: &mut Option<usize>) -> bool {
+    if matches!((*start, *end), (Some(start), Some(end)) if end > 0 && start > end) {
+        std::mem::swap(start, end);
+        true
+    } else {
+        false
+    }
+}
+
 pub(super) async fn read_batch(workspace: &Workspace, args: Value) -> io::Result<Value> {
-    let args: ReadBatchArgs = decode(args)?;
+    let mut args: ReadBatchArgs = decode(args)?;
     if !(1..=Workspace::MAX_READ_BATCH_SIZE).contains(&args.paths.len()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -587,6 +665,7 @@ pub(super) async fn read_batch(workspace: &Workspace, args: Value) -> io::Result
             ),
         ));
     }
+    let adjusted = normalize_line_range(&mut args.start_line, &mut args.end_line);
     tracing::info!(
         event = "read_batch_requested",
         file_count = args.paths.len(),
@@ -622,7 +701,13 @@ pub(super) async fn read_batch(workspace: &Workspace, args: Value) -> io::Result
         }))
         .collect::<std::collections::HashMap<_,_>>();
     let results: Vec<_> = args.paths.iter().map(|path| &rows[path]).collect();
-    Ok(json!({"results":results}))
+    let mut output = json!({"results":results});
+    if adjusted {
+        output["argument_adjustments"] = json!([
+            "Swapped reversed line bounds. If end_line was intended as a count, request the intended range explicitly."
+        ]);
+    }
+    Ok(output)
 }
 
 fn read_output(result: ReadResult) -> Value {
@@ -769,9 +854,9 @@ impl Snapshots {
             )
             .into());
         }
-        let mut targets = HashSet::new();
-        let mut plans = Vec::new();
-        for file in &args.files {
+        let mut files: Vec<PatchFile> = Vec::new();
+        let mut merged = false;
+        for file in args.files {
             if file.changes.is_empty() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -779,6 +864,18 @@ impl Snapshots {
                 )
                 .into());
             }
+            if let Some(existing) = files.iter_mut().find(|existing| {
+                existing.path == file.path && existing.snapshot_id == file.snapshot_id
+            }) {
+                existing.changes.extend(file.changes);
+                merged = true;
+            } else {
+                files.push(file);
+            }
+        }
+        let mut targets = HashSet::new();
+        let mut plans = Vec::new();
+        for file in &files {
             let path = Path::new(&file.path);
             let changes = file
                 .changes
@@ -803,7 +900,12 @@ impl Snapshots {
             }
             plans.push((file.path.clone(), plan));
         }
-        self.publish_batch(workspace, plans)
+        let (changes, mut status) = self.publish_batch(workspace, plans)?;
+        if merged {
+            status["argument_adjustments"] =
+                json!(["Combined repeated paths with the same snapshot before validation."]);
+        }
+        Ok((changes, status))
     }
 
     pub(super) fn apply_structural_edits(
@@ -976,6 +1078,36 @@ impl Snapshots {
             versions,
             requested_path: args.path,
         })
+    }
+}
+
+#[cfg(test)]
+mod read_checks {
+    use super::*;
+
+    #[test]
+    fn issued_zero_snapshot_is_not_treated_as_a_placeholder() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("file"), "text").unwrap();
+        let workspace = Workspace::new(dir.path()).unwrap();
+        let mut snapshots = Snapshots::default();
+        snapshots
+            .read(
+                &workspace,
+                json!({"path":"file", "for_edit":true}),
+                true,
+                EditFormat::Exact,
+            )
+            .unwrap();
+        snapshots.0.back_mut().unwrap().id = "0".repeat(32);
+        let result = snapshots.read(
+            &workspace,
+            json!({"path":"file", "for_edit":false, "snapshot_id":"0".repeat(32),
+                "if_unchanged":"0".repeat(32)}),
+            false,
+            EditFormat::Exact,
+        );
+        assert!(result.is_err());
     }
 }
 

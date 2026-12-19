@@ -6,7 +6,7 @@ use gpui_component::Root;
 #[gpui::test]
 fn editor_to_adapter_and_back(cx: &mut TestAppContext) {
     cx.update(gpui_component::init);
-    cx.update(crate::commands::init);
+    cx.update(crate::settings::init);
     let (tx, mut rx) = mpsc::channel(1);
     let mut host = None;
     let state = State {
@@ -36,14 +36,14 @@ fn editor_to_adapter_and_back(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     cx.simulate_keystrokes("a shift-enter b");
-    cx.simulate_keystrokes("ctrl-k s e t t enter");
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-,"
+    } else {
+        "ctrl-,"
+    });
     cx.update(|_, cx| assert!(host.read(cx).settings.is_some()));
     cx.simulate_keystrokes("escape");
     cx.update(|_, cx| assert!(host.read(cx).settings.is_none()));
-    cx.simulate_keystrokes("ctrl-k");
-    cx.update(|_, cx| assert!(host.read(cx).palette.is_some()));
-    cx.simulate_keystrokes("x escape");
-    cx.update(|_, cx| assert!(host.read(cx).palette.is_none()));
     assert!(rx.try_recv().is_err());
     let bytes = vec![137, 80, 78, 71];
     cx.update(|_, cx| {
@@ -68,8 +68,6 @@ fn editor_to_adapter_and_back(cx: &mut TestAppContext) {
     });
     cx.simulate_keystrokes("enter");
     assert!(rx.try_recv().is_err());
-    cx.simulate_keystrokes("ctrl-k r e f r e s h escape");
-    assert!(rx.try_recv().is_err());
     cx.update(|w, cx| {
         host.update(cx, |host, cx| {
             let mut state = host.state.clone();
@@ -89,7 +87,6 @@ fn editor_to_adapter_and_back(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert!(matches!(rx.try_recv(), Ok(Action::Preview(2))));
-    cx.update(|_, cx| assert!(host.read(cx).palette.is_none()));
 }
 
 #[gpui::test]

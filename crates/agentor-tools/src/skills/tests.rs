@@ -38,6 +38,62 @@ fn discovers_sources_and_resolves_collisions_without_losing_provenance() {
 }
 
 #[test]
+fn empty_path_loads_instructions_without_bypassing_resource_or_visibility_rules() {
+    let project = tempfile::tempdir().unwrap();
+    let p = project.path();
+    write(
+        p,
+        ".agents/skills/visible/SKILL.md",
+        "Instructions $ARGUMENTS",
+    );
+    write(p, ".agents/skills/visible/reference.md", "Reference");
+    write(
+        p,
+        ".agents/skills/hidden/SKILL.md",
+        "---\ndisable-model-invocation: true\n---\nHidden",
+    );
+    let catalog = Catalog::discover(p, p, None);
+    let result = catalog
+        .read(json!({"id":"visible", "path":"", "arguments":""}))
+        .unwrap();
+    assert_eq!(result["text"], "Instructions ");
+    assert!(result["path"].is_null());
+    assert!(result["argument_adjustments"].is_array());
+    let result = catalog
+        .read(json!({"id":"visible", "path":"./SKILL.md", "arguments":""}))
+        .unwrap();
+    assert_eq!(result["text"], "Instructions ");
+    assert!(result["path"].is_null());
+    let result = catalog
+        .read(json!({"id":"visible", "path":"SKILL.md", "arguments":"extra"}))
+        .unwrap();
+    assert_eq!(result["text"], "Instructions extra");
+    assert!(result["path"].is_null());
+    assert!(result["argument_adjustments"].is_array());
+    let resource = catalog
+        .read(json!({"id":"visible", "path":"reference.md", "arguments":""}))
+        .unwrap();
+    assert_eq!(resource["text"], "Reference");
+    assert!(resource["argument_adjustments"].is_array());
+    assert!(
+        catalog
+            .read(json!({"id":"visible", "path":"reference.md", "arguments":"nonempty"}))
+            .is_err()
+    );
+    let activated = catalog.activation_id("hidden").unwrap();
+    assert!(
+        catalog
+            .read_activated(json!({"id":"hidden", "path":""}), activated)
+            .is_err()
+    );
+    assert!(
+        catalog
+            .read_activated(json!({"id":"hidden", "path":"SKILL.md"}), activated)
+            .is_err()
+    );
+}
+
+#[test]
 fn uses_yaml_metadata_without_running_directives_and_enforces_both_invocation_flags() {
     let project = tempfile::tempdir().unwrap();
     let p = project.path();
@@ -200,8 +256,13 @@ fn resources_never_follow_links_or_escape_the_skill_directory() {
             .read(json!({"id":"task", "path":"task.md"}))
             .is_err()
     );
+    assert!(
+        catalog
+            .read(json!({"id":"task", "path":"SKILL.md"}))
+            .is_err()
+    );
     for path in [
-        "SKILL.md",
+        "nested/SKILL.md",
         "../skill/docs/main.md",
         "dir-link/secret",
         "file-link",

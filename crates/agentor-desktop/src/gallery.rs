@@ -46,7 +46,6 @@ struct Gallery {
     saved_preview: Entity<crate::saved_history::SavedHistory>,
     editor: Entity<Composer>,
     running: Entity<Composer>,
-    palette: Entity<crate::commands::Palette>,
     feedback: String,
     inspector: Entity<Inspector>,
 }
@@ -100,6 +99,12 @@ impl Gallery {
             this.feedback = match event {
                 sessions::Event::Delete(_, n) => {
                     format!("Preview: confirmed deletion of #{n} (no data removed)")
+                }
+                sessions::Event::RemoveFolder(path) => {
+                    format!(
+                        "Preview: confirmed removal of {} (no data removed)",
+                        path.display()
+                    )
                 }
                 _ => format!("Preview: {event:?}"),
             };
@@ -173,18 +178,6 @@ impl Gallery {
             saved_preview: cx.new(|_| crate::saved_history::SavedHistory::example()),
             settings: cx.new(crate::settings::Settings::example),
             inspector: cx.new(|cx| Inspector::example(w, cx)),
-            palette: cx.new(|cx| {
-                crate::commands::Palette::new(
-                    vec![Entry {
-                        number: 1,
-                        title: "Example".into(),
-                        busy: false,
-                        waiting: false,
-                    }],
-                    w,
-                    cx,
-                )
-            }),
             feedback: "Offline · no project connected".into(),
         }
     }
@@ -212,7 +205,6 @@ impl Render for Gallery {
             )
             .child(heading().child("Saved session · read-only preview"))
             .child(div().h(px(280.)).child(self.saved_preview.clone()))
-            .child(self.palette.clone())
             .child(div().h(px(480.)).child(self.settings.clone()))
             .children({
                 use agentor_desktop_model::notifications::{Banner, Outcome::*};

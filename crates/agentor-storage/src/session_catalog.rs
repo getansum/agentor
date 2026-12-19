@@ -2,6 +2,16 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use crate::{SessionId, SessionPayload, SessionStore, StorageError};
 
+const UNTITLED: &str = "Untitled";
+
+fn displayed_title(title: String) -> String {
+    if title.trim().is_empty() {
+        UNTITLED.into()
+    } else {
+        title
+    }
+}
+
 /// Lightweight workspace index. Settings are opaque to the snapshot store.
 #[derive(Clone, Debug)]
 pub struct SessionEntry {
@@ -39,7 +49,12 @@ impl SessionStore {
     }
 
     /// A suggestion changes only display metadata, never settings or focus.
+    /// Blank suggestions are ignored; manual names are never overwritten.
     pub fn suggest_title(&self, id: &SessionId, title: &str) -> Result<bool, StorageError> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Ok(false);
+        }
         Ok(self.connection.execute(
             "UPDATE session_catalog SET title=?2 WHERE id=?1 AND title<>?2
             AND number IN (SELECT number FROM automatic_titles)",
@@ -104,11 +119,14 @@ pub(super) fn read_catalog(
     let mut rows = query.query([workspace])?;
     let mut entries = Vec::new();
     while let Some(row) = rows.next()? {
+        // Older versions could write a blank title. Display a safe fallback
+        // without changing the row or its automatic/manual status.
+        let title = displayed_title(row.get(2)?);
         entries.push(SessionEntry {
             number: row.get(0)?,
             id: SessionId::new(row.get::<_, String>(1)?)?,
-            title: row.get(2)?,
-            original_title: row.get(2)?,
+            original_title: title.clone(),
+            title,
             settings: row.get(3)?,
             active: row.get(4)?,
             revision: row.get(5)?,
@@ -130,10 +148,17 @@ impl SessionStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         Self::init_titles(&tx)?;
         if let Some(id) = explicit {
-            tx.execute(
-                "INSERT OR IGNORE INTO session_catalog(workspace,id,title) VALUES (?1,?2,?2)",
-                params![workspace, id.as_str()],
+            let title = displayed_title(id.as_str().to_owned());
+            let inserted = tx.execute(
+                "INSERT OR IGNORE INTO session_catalog(workspace,id,title) VALUES (?1,?2,?3)",
+                params![workspace, id.as_str(), title],
             )?;
+            if inserted == 1 {
+                tx.execute(
+                    "INSERT INTO automatic_titles VALUES (?)",
+                    [tx.last_insert_rowid()],
+                )?;
+            }
         } else {
             let inserted = tx.execute(
                 "INSERT INTO session_catalog(workspace,id,title,active,last_active)
@@ -189,6 +214,7 @@ impl SessionStore {
         fork: Option<&SessionId>,
         transform: impl FnOnce(Option<SessionPayload>) -> Result<Option<SessionPayload>, StorageError>,
     ) -> Result<SessionEntry, StorageError> {
+        let title = title.trim();
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -196,7 +222,7 @@ impl SessionStore {
         let number: i64 = tx.query_row(
             "INSERT INTO session_catalog(workspace,id,title)
              VALUES (?,lower(hex(randomblob(16))),?) RETURNING number",
-            params![workspace, if title.is_empty() { "Untitled" } else { title }],
+            params![workspace, if title.is_empty() { UNTITLED } else { title }],
             |row| row.get(0),
         )?;
         if title.is_empty() {
@@ -285,6 +311,15 @@ impl SessionStore {
         snapshot: Option<(Option<&SessionPayload>, Option<&SessionPayload>)>,
         rename: bool,
     ) -> Result<(), StorageError> {
+        let title = if rename {
+            let title = entry.title.trim();
+            if title.is_empty() {
+                return Err(StorageError::BlankSessionTitle);
+            }
+            Some(title)
+        } else {
+            None
+        };
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -322,7 +357,7 @@ impl SessionStore {
              last_active=CASE WHEN ?3 THEN unixepoch() ELSE last_active END
              WHERE workspace=?4 AND number=?5 AND id=?6 AND revision=?7 RETURNING title",
                 params![
-                    rename.then_some(&entry.title),
+                    title,
                     entry.settings,
                     select,
                     workspace,
@@ -335,6 +370,7 @@ impl SessionStore {
             .optional()?
             .ok_or(StorageError::SessionUnavailable)?;
         tx.commit()?;
+        let title = displayed_title(title);
         entry.original_title.clone_from(&title);
         entry.title = title;
         entry.revision += 1;

@@ -242,8 +242,24 @@ impl Catalog {
     }
 
     fn read_impl(&self, args: Value, activated_id: Option<&str>) -> Result<Value, Box<dyn Error>> {
-        let args: ReadArgs = serde_json::from_value(args)?;
+        let mut args: ReadArgs = serde_json::from_value(args)?;
+        let mut adjustments = Vec::new();
         let skill = self.lookup(&args.id)?;
+        let instructions_path = args.path.as_deref().is_some_and(|path| {
+            (path.eq_ignore_ascii_case("SKILL.md") || path.eq_ignore_ascii_case("./SKILL.md"))
+                && skill
+                    .path
+                    .file_name()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("SKILL.md"))
+        });
+        if args.path.as_deref() == Some("") || instructions_path {
+            args.path = None;
+            adjustments.push("Treated the path as a request for skill instructions.");
+        }
+        if args.path.is_some() && args.arguments.as_deref() == Some("") {
+            args.arguments = None;
+            adjustments.push("Ignored empty arguments when reading a skill resource.");
+        }
         let activated = args.path.is_some() && activated_id == Some(&skill.qualified);
         if !activated && !self.visible(skill) {
             return Err(unavailable().into());
@@ -270,7 +286,12 @@ impl Catalog {
             }
             template::expand(body(&text), args.arguments.as_deref().unwrap_or_default())?
         };
-        Ok(json!({"id":args.id, "text":text, "path":args.path, "provenance":skill.provenance()}))
+        let mut result =
+            json!({"id":args.id, "text":text, "path":args.path, "provenance":skill.provenance()});
+        if !adjustments.is_empty() {
+            result["argument_adjustments"] = json!(adjustments);
+        }
+        Ok(result)
     }
 
     fn current_access(

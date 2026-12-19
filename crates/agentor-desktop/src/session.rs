@@ -7,7 +7,7 @@ use agentor_runtime::{
     BootstrapOptions, SessionHandle, application::SessionServices, interactive::InteractiveSessions,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     env,
     error::Error,
     path::{Path, PathBuf},
@@ -55,6 +55,8 @@ pub struct State {
     pub activity: agentor_desktop_model::activity::Activity,
     pub live_tools: HashMap<String, [String; 2]>,
     pub context: agentor_desktop_model::context::Props,
+    pub goal: Option<agentor_desktop_model::activity::Goal>,
+    pub tasks: agentor_desktop_model::tasks::Props,
     pub busy: bool,
     pub error: Option<String>,
     pub notice: Option<String>,
@@ -100,24 +102,47 @@ fn command(phase: &SessionPhase, text: String) -> SessionCommand {
     }
 }
 
-use agentor_desktop_model::activity::{Activity, Cursor};
+use agentor_desktop_model::activity::{Activity, Cursor, QueuedMessage};
 use agentor_protocol::CommandId;
 use std::sync::{Arc, Mutex};
 
 enum Notice {
     Progress,
-    Finished(
-        i64,
-        CommandId,
-        Option<Box<agentor_runtime::SessionHandle>>,
-        Option<String>,
-    ),
+    Finished(i64, CommandId, bool, Option<String>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TurnChoices {
+    mode: agentor_runtime::PermissionMode,
+    model: String,
+    profile: Option<String>,
+}
+
+struct FollowUp {
+    id: u64,
+    request: SessionCommand,
+    choices: TurnChoices,
+}
+
+impl FollowUp {
+    fn message(&self) -> Option<QueuedMessage> {
+        let (text, images) = match &self.request {
+            SessionCommand::Send(text) => (text, 0),
+            SessionCommand::SendImages { text, images } => (text, images.len()),
+            _ => return None,
+        };
+        Some(QueuedMessage {
+            id: QueueId::FollowUp(self.id),
+            text: text.clone(),
+            images,
+        })
+    }
 }
 
 struct Receipt {
     stop: Option<oneshot::Sender<()>>,
     preview: String,
-    message: Option<agentor_desktop_model::activity::QueuedMessage>,
+    choices: TurnChoices,
 }
 
 struct Project {
@@ -126,7 +151,9 @@ struct Project {
     media: agentor_runtime::media::MediaStore,
     current: SessionHandle,
     turns: HashMap<i64, HashMap<CommandId, Receipt>>,
-    selected_modes: HashMap<i64, agentor_runtime::PermissionMode>,
+    selected: HashMap<i64, TurnChoices>,
+    follow_ups: HashMap<i64, VecDeque<FollowUp>>,
+    next_follow_up: u64,
     errors: HashMap<i64, String>,
     state: State,
     catalog_stamp: Option<(i64, u64)>,
@@ -154,7 +181,9 @@ impl Project {
             current: view.session,
             activity: HashMap::new(),
             turns: HashMap::new(),
-            selected_modes: HashMap::new(),
+            selected: HashMap::new(),
+            follow_ups: HashMap::new(),
+            next_follow_up: 0,
             errors: HashMap::new(),
             state: State::default(),
             catalog_stamp: None,
@@ -163,11 +192,15 @@ impl Project {
         Ok(project)
     }
 
-    fn selected_mode(&self, number: i64) -> agentor_runtime::PermissionMode {
-        self.selected_modes
-            .get(&number)
-            .copied()
-            .unwrap_or_else(|| self.sessions.mode())
+    fn selected_choices(&self) -> Result<TurnChoices> {
+        if let Some(choices) = self.selected.get(&self.sessions.current().number) {
+            return Ok(choices.clone());
+        }
+        Ok(TurnChoices {
+            mode: self.sessions.mode(),
+            model: self.sessions.model().ok_or("No selected model")?.to_owned(),
+            profile: self.sessions.profile().map(str::to_owned),
+        })
     }
 
     fn refresh(&mut self) -> Result<()> {
@@ -185,6 +218,12 @@ impl Project {
                             agentor_desktop_model::activity::ToolDetail {
                                 key: 0,
                                 id: detail.id.clone(),
+                                name: tool
+                                    .label
+                                    .split_whitespace()
+                                    .next()
+                                    .unwrap_or_default()
+                                    .to_owned(),
                                 arguments: detail.arguments.clone(),
                                 result: detail.result.clone(),
                                 diff: None,
@@ -240,9 +279,11 @@ impl Project {
         }
         self.state.current = Some(current);
         crate::team_bridge::refresh(&self.current, &mut self.state.agents);
-        self.state.mode = format!("{:?}", self.selected_mode(current));
-        self.state.model = self.sessions.model().map(str::to_owned);
-        self.state.profile = self.sessions.profile().map(str::to_owned);
+        if let Ok(choices) = self.selected_choices() {
+            self.state.mode = format!("{:?}", choices.mode);
+            self.state.model = Some(choices.model);
+            self.state.profile = choices.profile;
+        }
         self.state.busy = self.turns.contains_key(&current);
         self.state.error = self.errors.get(&current).cloned();
         let snapshot = self.current.snapshot();
@@ -271,13 +312,7 @@ impl Project {
         }
         state.activity.working = state.busy;
         state.activity.waiting_permission = !state.requests.is_empty();
-        if let Some(turns) = self.turns.get(&current) {
-            state.activity.queued = snapshot
-                .queued_commands
-                .iter()
-                .filter_map(|id| turns.get(id)?.message.clone())
-                .collect();
-        }
+        state.activity.queued.clear();
         for input in self.current.pending_input().snapshot().1 {
             state
                 .activity
@@ -288,6 +323,22 @@ impl Project {
                     images: 0,
                 });
         }
+        if let Some(follow_ups) = self.follow_ups.get(&current) {
+            state
+                .activity
+                .queued
+                .extend(follow_ups.iter().filter_map(FollowUp::message));
+        }
+        // GoalChanged also wakes the focused session's event subscription.
+        state.goal = self
+            .current
+            .subscribe_goal()
+            .borrow()
+            .as_ref()
+            .map(crate::activity::goal);
+        state.tasks = agentor_desktop_model::tasks::Props::from_snapshot(&snapshot, |id| {
+            self.current.process_label(id)
+        });
         state.snapshot = Some(snapshot);
         updates.send_replace(state);
     }
@@ -333,22 +384,34 @@ impl Project {
         let number = self.sessions.current().number;
         match action {
             Action::Mode(mode) => {
-                self.selected_modes.insert(number, mode);
-                return Ok(());
+                let mut choices = self.selected_choices()?;
+                choices.mode = mode;
+                self.selected.insert(number, choices);
+                Ok(())
             }
             Action::Model(model) => {
-                self.current = self.sessions.change_model(model.as_deref()).await?.session
+                let mut choices = self.selected_choices()?;
+                choices.model = self.sessions.resolve_turn_model(
+                    model.as_deref(),
+                    choices.profile.as_deref(),
+                    Some(&choices.model),
+                )?;
+                self.selected.insert(number, choices);
+                Ok(())
             }
             Action::Profile(profile) => {
-                self.current = self
-                    .sessions
-                    .change_profile(profile.as_deref())
-                    .await?
-                    .session
+                let mut choices = self.selected_choices()?;
+                choices.model = self.sessions.resolve_turn_model(
+                    None,
+                    profile.as_deref(),
+                    Some(&choices.model),
+                )?;
+                choices.profile = profile;
+                self.selected.insert(number, choices);
+                Ok(())
             }
             Action::Agent(event) => {
-                return crate::team_bridge::handle(&self.current, &mut self.state.agents, event)
-                    .await;
+                crate::team_bridge::handle(&self.current, &mut self.state.agents, event).await
             }
             Action::WatchAgent(key, watch) => {
                 if watch {
@@ -360,7 +423,7 @@ impl Project {
                 } else {
                     self.state.agent_chats.remove(&key);
                 }
-                return Ok(());
+                Ok(())
             }
             Action::SendAgent(key, instance, text) => {
                 let coordination = self.agent_owner(key.owner)?.coordination();
@@ -375,7 +438,7 @@ impl Project {
                     }
                     phase => coordination.start(&id, command(&phase, text))?,
                 }
-                return Ok(());
+                Ok(())
             }
             Action::Queue(change) => {
                 use crate::conversation::QueueAction::*;
@@ -386,7 +449,7 @@ impl Project {
                 if session != number {
                     return Err("Session changed".into());
                 }
-                let id = match id {
+                match id {
                     QueueId::Input(input) => {
                         let pending = self.current.pending_input();
                         let changed = match text {
@@ -396,27 +459,31 @@ impl Project {
                         if !changed {
                             return Err("Message is no longer queued".into());
                         }
-                        return Ok(());
                     }
-                    QueueId::Command(id) => id,
-                };
-                let message = self
-                    .turns
-                    .get_mut(&session)
-                    .and_then(|t| t.get_mut(&id))
-                    .and_then(|r| r.message.as_mut())
-                    .ok_or("Message is no longer queued")?;
-                if let Some(text) = text {
-                    if !self.current.edit_queued(id, text.clone()) {
-                        return Err("Message is no longer queued".into());
+                    QueueId::FollowUp(id) => {
+                        let queue = self
+                            .follow_ups
+                            .get_mut(&session)
+                            .ok_or("Message is no longer queued")?;
+                        let index = queue
+                            .iter()
+                            .position(|item| item.id == id)
+                            .ok_or("Message is no longer queued")?;
+                        if let Some(text) = text {
+                            match &mut queue[index].request {
+                                SessionCommand::Send(body)
+                                | SessionCommand::SendImages { text: body, .. } => *body = text,
+                                _ => return Err("This command cannot be edited".into()),
+                            }
+                        } else {
+                            queue.remove(index);
+                            if queue.is_empty() {
+                                self.follow_ups.remove(&session);
+                            }
+                        }
                     }
-                    message.text = text;
-                } else {
-                    if !self.current.remove_queued(id) {
-                        return Err("Message is no longer queued".into());
-                    }
-                    self.take_receipt(session, id);
                 }
+                Ok(())
             }
             Action::Send(..) | Action::Answer(_) => {
                 let phase = self.current.phase();
@@ -454,40 +521,83 @@ impl Project {
                     }
                     _ => unreachable!(),
                 };
-                let body = match &request {
-                    SessionCommand::Send(text) => Some((text.clone(), 0)),
-                    SessionCommand::SendImages { text, images } => {
-                        Some((text.clone(), images.len()))
+                let choices = self.selected_choices()?;
+                if matches!(request, SessionCommand::Answer(_) | SessionCommand::Resume) {
+                    let owner = self.current.clone();
+                    let applied = TurnChoices {
+                        mode: self.sessions.mode(),
+                        model: self.sessions.model().ok_or("No selected model")?.to_owned(),
+                        profile: self.sessions.profile().map(str::to_owned),
+                    };
+                    let progress = self.progress(number, owner.clone(), notices.clone());
+                    let turn = self.sessions.submit_with_mode(request, None, progress)?;
+                    self.track(number, turn, "Answer".into(), applied, notices);
+                    return Ok(());
+                }
+                if let Some(turns) = self.turns.get(&number) {
+                    let pending = self.current.pending_input();
+                    let snapshot = self.current.snapshot();
+                    if !self.follow_ups.contains_key(&number)
+                        && !pending.is_paused()
+                        && snapshot.queued_commands.is_empty()
+                        && snapshot
+                            .active_command
+                            .and_then(|id| turns.get(&id))
+                            .is_some_and(|turn| turn.stop.is_some() && turn.choices == choices)
+                        && let SessionCommand::Send(text) = &request
+                    {
+                        pending.push(agentor_runtime::InputKind::Steer, text.clone())?;
+                    } else {
+                        self.next_follow_up += 1;
+                        self.follow_ups
+                            .entry(number)
+                            .or_default()
+                            .push_back(FollowUp {
+                                id: self.next_follow_up,
+                                request,
+                                choices,
+                            });
                     }
-                    _ => None,
-                };
-                let preview = match &request {
-                    SessionCommand::Send(text) => text.clone(),
-                    SessionCommand::SendImages { text, images } => {
-                        format!("{text} · {} image(s)", images.len())
-                    }
-                    _ => "Answer".into(),
-                };
-                let owner = self.current.clone();
-                // The owner pins model and profile; capture the permission mode with the message.
-                let mode = body.as_ref().map(|_| self.selected_mode(number));
-                let progress = self.progress(number, owner.clone(), notices.clone());
-                let turn = self.sessions.submit_with_mode(request, mode, progress)?;
-                self.track(number, owner, turn, preview, body, notices);
-                return Ok(());
+                    return Ok(());
+                }
+                self.start_message(number, request, choices, notices).await
             }
-            other => return self.handle_control(number, other).await,
+            other => self.handle_control(number, other).await,
         }
-        self.refresh()
+    }
+
+    async fn start_message(
+        &mut self,
+        number: i64,
+        request: SessionCommand,
+        choices: TurnChoices,
+        notices: &mpsc::Sender<Notice>,
+    ) -> Result<()> {
+        let owner = self
+            .sessions
+            .change_turn_configuration(number, &choices.model, choices.profile.as_deref())
+            .await?;
+        if number == self.sessions.current().number {
+            self.current = owner.clone();
+        }
+        let preview = match &request {
+            SessionCommand::Send(text) | SessionCommand::SendImages { text, .. } => text.clone(),
+            _ => "Skill".into(),
+        };
+        let progress = self.progress(number, owner.clone(), notices.clone());
+        let turn =
+            self.sessions
+                .submit_for_session(number, request, Some(choices.mode), progress)?;
+        self.track(number, turn, preview, choices, notices);
+        Ok(())
     }
 
     fn track(
         &mut self,
         number: i64,
-        owner: agentor_runtime::SessionHandle,
         mut turn: agentor_runtime::RunningTurn,
         preview: String,
-        body: Option<(String, usize)>,
+        choices: TurnChoices,
         notices: &mpsc::Sender<Notice>,
     ) {
         let id = turn.id();
@@ -497,13 +607,7 @@ impl Project {
             Receipt {
                 stop: Some(stop),
                 preview,
-                message: body.map(|(text, images)| {
-                    agentor_desktop_model::activity::QueuedMessage {
-                        id: QueueId::Command(id),
-                        text,
-                        images,
-                    }
-                }),
+                choices,
             },
         );
         let notices = notices.clone();
@@ -516,17 +620,13 @@ impl Project {
                 .send(Notice::Finished(
                     number,
                     id,
-                    if matches!(
+                    matches!(
                         &result,
                         Ok(agentor_protocol::CommandResult::Completed {
                             finish_reason: agentor_protocol::FinishReason::Stop,
                             ..
                         })
-                    ) {
-                        Some(Box::new(owner))
-                    } else {
-                        None
-                    },
+                    ),
                     result.err().map(|e| e.to_string()),
                 ))
                 .await;
@@ -546,6 +646,10 @@ impl Project {
                         .and_then(|turns| turns.get_mut(&id))
                     && let Some(stop) = receipt.stop.take()
                 {
+                    let pending = self.current.pending_input();
+                    if !pending.snapshot().1.is_empty() {
+                        pending.pause(true);
+                    }
                     let _ = stop.send(());
                 }
                 return Ok(());
@@ -561,7 +665,8 @@ impl Project {
                     self.current = next;
                 }
                 self.turns.remove(&target);
-                self.selected_modes.remove(&target);
+                self.selected.remove(&target);
+                self.follow_ups.remove(&target);
                 self.activity.remove(&target);
                 self.errors.remove(&target);
             }
@@ -612,18 +717,48 @@ impl Project {
     }
 
     // A final response has no further model step at which to consume steering.
-    fn continue_pending(
+    async fn continue_pending(
         &mut self,
         number: i64,
-        owner: agentor_runtime::SessionHandle,
+        owner: SessionHandle,
+        choices: TurnChoices,
+        drain_steering: bool,
         notices: &mpsc::Sender<Notice>,
     ) -> Result<()> {
-        if let Some(input) = owner.pending_input().take_next()? {
+        if matches!(
+            owner.phase(),
+            SessionPhase::WaitingForAnswer(_) | SessionPhase::Failed
+        ) {
+            return Ok(());
+        }
+        if drain_steering && let Some(input) = owner.pending_input().take_next()? {
             let turn = owner.try_submit_pending_with_progress(
                 input.id,
                 self.progress(number, owner.clone(), notices.clone()),
             )?;
-            self.track(number, owner, turn, input.text, None, notices);
+            self.track(number, turn, input.text, choices, notices);
+            return Ok(());
+        }
+        while let Some(queue) = self.follow_ups.get_mut(&number) {
+            let next = queue.pop_front();
+            if queue.is_empty() {
+                self.follow_ups.remove(&number);
+            }
+            if let Some(next) = next {
+                let preview = next.message().map_or_else(|| "Skill".into(), |m| m.text);
+                match self
+                    .start_message(number, next.request, next.choices, notices)
+                    .await
+                {
+                    Ok(()) => break,
+                    Err(error) => {
+                        self.errors.insert(
+                            number,
+                            format!("{}: {error}", preview.chars().take(100).collect::<String>()),
+                        );
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -645,6 +780,7 @@ impl Project {
         team_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         self.publish(updates);
         loop {
+            let instance = self.current.snapshot().instance_id;
             tokio::select! {
                 Some(_) = events.recv() => {}
                 Ok(()) = context.changed() => {
@@ -680,7 +816,7 @@ impl Project {
                         action => action,
                     };
                     self.errors.remove(&self.sessions.current().number);
-                    let reconnect = matches!(action,Action::Switch(_) | Action::Create(..) | Action::Fork(..) | Action::Model(_) | Action::Profile(_) | Action::Delete(_));
+                    let reconnect = matches!(action,Action::Switch(_) | Action::Create(..) | Action::Fork(..) | Action::Delete(_));
                     let leaves_preview = match &action {
                         Action::Delete(number) => self.state.preview.as_ref().is_some_and(|(target, _)| target == number),
                         _ => reconnect,
@@ -690,20 +826,17 @@ impl Project {
                     } else if leaves_preview {
                         self.state.preview = None;
                     }
-                    if reconnect {
-                        permissions = self.current.permissions().subscribe();
-                        self.state.requests = permissions.snapshot();
-                        events = self.current.updates();
-                        context = crate::context_bridge::subscribe(&self.current, &mut self.state.context);
-                    }
                     self.state.ack += 1;
                 }
                 Some(notice) = rx.recv() => {
-                    if let Notice::Finished(number, id, owner, mut error) = notice {
+                    if let Notice::Finished(number, id, completed, mut error) = notice {
                         let Some(receipt) = self.take_receipt(number, id) else { continue };
-                        if let Some(owner) = owner && receipt.stop.is_some() && !self.turns.contains_key(&number)
-                            && let Err(err) = self.continue_pending(number, *owner, &tx) {
+                        if !self.turns.contains_key(&number) {
+                            let drain_steering = completed && receipt.stop.is_some();
+                            if let Ok(owner) = self.agent_owner(number)
+                                && let Err(err) = self.continue_pending(number, owner, receipt.choices, drain_steering, &tx).await {
                                 error = Some(err.to_string());
+                            }
                         }
                         if !self.turns.contains_key(&number) && receipt.stop.is_some() {
                             self.state.inbox.finished(number, error.is_some());
@@ -717,6 +850,13 @@ impl Project {
                         }
                     }
                 }
+            }
+            if self.current.snapshot().instance_id != instance {
+                permissions = self.current.permissions().subscribe();
+                self.state.requests = permissions.snapshot();
+                self.state.live_tools = self.current.live_tool_output().into_iter().collect();
+                events = self.current.updates();
+                context = crate::context_bridge::subscribe(&self.current, &mut self.state.context);
             }
             self.publish(updates);
         }
@@ -757,6 +897,7 @@ mod tests {
                 "from-cli",
                 "desktop-tools",
                 "first-desktop-reply",
+                "second-desktop-reply",
                 "from-desktop",
             ] {
                 let (mut stream, _) = server.accept()?;
@@ -777,16 +918,34 @@ mod tests {
                     gate.recv_timeout(std::time::Duration::from_secs(10))
                         .unwrap();
                 }
-                if reply == "first-desktop-reply" {
-                    assert!(!String::from_utf8_lossy(&request).contains("edited follow-up"));
-                }
-                if reply == "from-desktop" {
-                    let body = String::from_utf8_lossy(&request);
-                    assert!(
-                        body.contains("from-cli")
-                            && body.contains("edited follow-up")
-                            && !body.contains("discard me")
-                    );
+                let body = String::from_utf8_lossy(&request);
+                if matches!(
+                    reply,
+                    "first-desktop-reply" | "second-desktop-reply" | "from-desktop"
+                ) {
+                    let json: serde_json::Value = serde_json::from_slice(&request)?;
+                    assert!(body.contains("from-cli") && body.contains("edited follow-up"));
+                    assert!(!body.contains("discard me"));
+                    match reply {
+                        "first-desktop-reply" => {
+                            assert_eq!(json["model"], "local");
+                            assert!(!body.contains("with reviewer"));
+                        }
+                        "second-desktop-reply" => {
+                            assert_eq!(json["model"], "second");
+                            assert!(
+                                body.contains("Review changes") && body.contains("with reviewer")
+                            );
+                            assert!(!body.contains("without reviewer"));
+                        }
+                        _ => {
+                            assert_eq!(json["model"], "local");
+                            assert!(!body.contains("Review changes"));
+                            assert!(
+                                body.contains("with reviewer") && body.contains("without reviewer")
+                            );
+                        }
+                    }
                 }
                 let chunk = if matches!(reply, "tools" | "desktop-tools") {
                     serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"tool-1","type":"function","function":{"name":"glob","arguments":r#"{"pattern":"*.rs"}"#}}]},"finish_reason":"tool_calls"}]})
@@ -992,12 +1151,31 @@ mod tests {
                     .len(),
                 1
             );
-            assert!(owner.pending_input().snapshot().1.is_empty());
-            assert!(matches!(id, QueueId::Command(_)));
+            assert!(matches!(id, QueueId::Input(_)));
+            for action in [
+                Action::Profile(Some("reviewer".into())),
+                Action::Model(Some("fixture/second".into())),
+                Action::Send("with reviewer".into(), vec![]),
+                Action::Profile(None),
+                Action::Send("without reviewer".into(), vec![]),
+            ] {
+                actions.send(action).await.unwrap();
+            }
+            {
+                let s = tokio::time::timeout(limit, state.wait_for(|s| s.ack == 10))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(s.error.is_none(), "{:?}", s.error);
+                assert_eq!(s.activity.queued.len(), 3);
+                assert!(matches!(s.activity.queued[1].id, QueueId::FollowUp(_)));
+                assert_eq!(s.model.as_deref(), Some("fixture/default"));
+                assert_eq!(s.profile, None);
+            }
             release.send(()).unwrap();
-            state
-                .wait_for(|s| s.ack == 5 && !s.busy)
+            tokio::time::timeout(limit, state.wait_for(|s| s.ack == 10 && !s.busy))
                 .await
+                .unwrap()
                 .unwrap()
                 .clone()
         };
@@ -1006,9 +1184,9 @@ mod tests {
         assert!(final_state.error.is_none(), "{:?}", final_state.error);
         assert!(final_state.activity.queued.is_empty());
         let messages = final_state.snapshot.unwrap().messages;
-        assert_eq!(messages.len(), 6);
+        assert_eq!(messages.len(), 9);
         assert_eq!(
-            messages[4],
+            messages[3],
             agentor_protocol::DialogueMessage::User("edited follow-up".into())
         );
         let mut desktop = Project::open(root, home)?;
@@ -1046,10 +1224,11 @@ mod tests {
         desktop
             .handle(Action::Model(Some("fixture/second".into())), &tx)
             .await?;
-        assert_eq!(desktop.sessions.profile(), Some("reviewer"));
-        assert_eq!(desktop.sessions.model(), Some("fixture/second"));
+        let selected = desktop.selected_choices()?;
+        assert_eq!(selected.profile.as_deref(), Some("reviewer"));
+        assert_eq!(selected.model, "fixture/second");
         let saved = desktop.sessions.current().settings.clone();
-        assert_eq!(desktop.current.snapshot().messages.len(), 6);
+        assert_eq!(desktop.current.snapshot().messages.len(), 9);
         desktop
             .handle(Action::Rename(first, "Источник".into()), &tx)
             .await?;
@@ -1080,7 +1259,7 @@ mod tests {
             .handle(Action::Mode(agentor_runtime::PermissionMode::ReadOnly), &tx)
             .await?;
         assert_eq!(
-            desktop.selected_mode(first),
+            desktop.selected_choices()?.mode,
             agentor_runtime::PermissionMode::ReadOnly
         );
         desktop.handle(Action::Mode(elevated), &tx).await?;

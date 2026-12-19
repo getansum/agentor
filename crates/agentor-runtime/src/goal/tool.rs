@@ -33,7 +33,7 @@ pub(crate) fn definition(source_reports: bool) -> ToolDefinition {
     let mut tool = ToolDefinition {
         name: NAME.into(),
         description: Some(format!(
-            "get/checks: no extras needed; start: outcome + title. Others need id + revision. revise: outcome + constraints (plan only); progress: criterion_id + status, evidence for verified/failed/blocked, optional title; blocked: evidence; verify before complete: passed + evidence + coverage on success. {evidence} Only the operator cancels."
+            "get/checks: no extras needed; check the current goal before start. If a goal is active, revise it with its id and revision instead of starting another. start: outcome + title. Others need id + revision. revise: outcome and/or constraints (plan only); omitted fields are preserved. progress: criterion_id + status, scope acceptance or plan, evidence for verified/failed/blocked, optional title; blocked: evidence; verify before complete: passed + evidence + coverage on success. Plan progress never changes original acceptance. {evidence} Only the operator cancels."
         )),
         parameters: Map::from_iter([
             ("type".into(), json!("object")),
@@ -44,7 +44,8 @@ pub(crate) fn definition(source_reports: bool) -> ToolDefinition {
                 json!({
                     "action": {"enum": ["get", "checks", "start", "revise", "progress", "verify", "complete", "continue", "blocked"]},
                     "title": {"type":"string","maxLength":72,"description":"Topic in user's language; no secrets. Manual titles win."},
-                    "criterion_id": {"type":"integer", "minimum":1,"description":"One-based original constraint index."},
+                    "criterion_id": {"type":"integer", "minimum":1,"description":"One-based constraint index in the selected scope."},
+                    "scope": {"enum":["acceptance","plan"],"description":"Original acceptance (default), or current working specification. If acceptance is empty, a valid plan criterion is selected automatically."},
                     "status": {"enum":["pending","in_progress","verified","failed","blocked"]},
                     "id": {"type": "integer", "minimum": 1},
                     "revision": {"type": "integer", "minimum": 1},
@@ -100,14 +101,15 @@ enum Request {
     Revise {
         id: GoalId,
         revision: GoalRevision,
-        outcome: String,
-        constraints: Vec<String>,
+        outcome: Option<String>,
+        constraints: Option<Vec<String>>,
     },
     Progress {
         id: GoalId,
         revision: GoalRevision,
         criterion_id: usize,
         status: CriterionStatus,
+        scope: Option<ProgressScope>,
         #[serde(default)]
         evidence: String,
         #[serde(default)]
@@ -137,6 +139,29 @@ enum Request {
         id: GoalId,
         revision: GoalRevision,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ProgressScope {
+    Acceptance,
+    Plan,
+}
+
+fn progress_scope(
+    requested: Option<ProgressScope>,
+    snapshot: &GoalSnapshot,
+    criterion_id: usize,
+) -> ProgressScope {
+    requested.unwrap_or_else(|| {
+        if snapshot.acceptance().constraints.is_empty()
+            && (1..=snapshot.spec.constraints.len()).contains(&criterion_id)
+        {
+            ProgressScope::Plan
+        } else {
+            ProgressScope::Acceptance
+        }
+    })
 }
 
 /// Returns the current state even after an error, so a stale call can recover.
@@ -218,9 +243,37 @@ pub(crate) fn invoke(
         };
     }
     let start = matches!(request, Request::Start { .. });
+    let partial_revision = matches!(
+        &request,
+        Request::Revise {
+            outcome,
+            constraints,
+            ..
+        } if outcome.is_some() != constraints.is_some()
+    );
+    let scope = match &request {
+        Request::Progress {
+            criterion_id,
+            scope,
+            ..
+        } => before.as_ref().map(|snapshot| {
+            (
+                progress_scope(*scope, snapshot, *criterion_id),
+                scope.is_none(),
+            )
+        }),
+        _ => None,
+    };
     let mut goal = match apply(before.as_ref(), request, journal, report_workspace) {
         Ok(Some(goal)) => goal,
-        Ok(None) => return (json!({"goal":before}), None),
+        Ok(None) => {
+            let mut result = json!({"goal":before});
+            if partial_revision {
+                result["argument_adjustments"] =
+                    json!(["Preserved the omitted field of the current working goal."]);
+            }
+            return (result, None);
+        }
         Err(error) => {
             return failure(
                 "goal_rejected",
@@ -241,7 +294,23 @@ pub(crate) fn invoke(
         );
     }
     session.set_goal(goal);
-    (json!({"goal":snapshot}), Some(snapshot))
+    let mut result = json!({"goal":snapshot});
+    if partial_revision {
+        result["argument_adjustments"] =
+            json!(["Preserved the omitted field of the current working goal."]);
+    }
+    if let Some((scope, inferred)) = scope {
+        result["progress_scope"] = json!(match scope {
+            ProgressScope::Acceptance => "acceptance",
+            ProgressScope::Plan => "plan",
+        });
+        if inferred && scope == ProgressScope::Plan {
+            result["argument_adjustments"] = json!([
+                "Selected working-plan progress because original acceptance has no criteria."
+            ]);
+        }
+    }
+    (result, Some(snapshot))
 }
 
 fn apply(
@@ -290,6 +359,11 @@ fn apply(
             constraints,
         } => {
             let mut goal = current(previous, id)?;
+            if outcome.is_none() && constraints.is_none() {
+                return Err("revise requires outcome or constraints".into());
+            }
+            let outcome = outcome.unwrap_or_else(|| goal.spec().outcome.clone());
+            let constraints = constraints.unwrap_or_else(|| goal.spec().constraints.clone());
             let spec = spec(outcome, constraints)?;
             if goal.spec() == &spec
                 && goal.revision() == revision
@@ -306,6 +380,7 @@ fn apply(
             revision,
             criterion_id,
             status,
+            scope,
             evidence,
             check_ids,
             sources,
@@ -343,16 +418,17 @@ fn apply(
                 )?;
             }
             let mut goal = current(previous, id)?;
-            goal.record_progress(
-                revision,
-                CriterionProgress {
-                    criterion_id,
-                    status,
-                    evidence,
-                    check_ids,
-                    sources,
-                },
-            )
+            let item = CriterionProgress {
+                criterion_id,
+                status,
+                evidence,
+                check_ids,
+                sources,
+            };
+            match progress_scope(scope, snapshot, criterion_id) {
+                ProgressScope::Acceptance => goal.record_progress(revision, item),
+                ProgressScope::Plan => goal.record_plan_progress(revision, item),
+            }
             .map_err(|err| err.to_string())?;
             Ok(Some(goal))
         }
@@ -727,6 +803,191 @@ fn spec(outcome: String, constraints: Vec<String>) -> Result<GoalSpec, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revise_preserves_omitted_fields_and_original_acceptance() {
+        fn run(session: &mut Session, args: Value) -> Value {
+            invoke(
+                session,
+                &ToolCall {
+                    id: "revise".into(),
+                    name: NAME.into(),
+                    arguments: args.as_object().unwrap().clone(),
+                },
+                None,
+                None,
+                |_| Ok(()),
+            )
+            .0
+        }
+
+        let mut goal = Goal::new(
+            GoalId(1),
+            GoalSpec {
+                outcome: "Original".into(),
+                constraints: vec!["Original criterion".into()],
+            },
+        );
+        goal.bind_assignment("Original request".into());
+        let mut session = Session::new(String::new(), String::new(), vec![]);
+        session.set_goal(goal);
+
+        let result = run(
+            &mut session,
+            json!({"action":"revise","id":1,"revision":1,"constraints":["Working criterion"]}),
+        );
+        assert_eq!(result["goal"]["spec"]["outcome"], "Original");
+        assert!(result["argument_adjustments"].is_array());
+        let result = run(
+            &mut session,
+            json!({"action":"revise","id":1,"revision":2,"outcome":"Updated"}),
+        );
+        assert_eq!(
+            result["goal"]["spec"]["constraints"],
+            json!(["Working criterion"])
+        );
+        let snapshot = session.goal().unwrap().snapshot();
+        assert_eq!(snapshot.acceptance().outcome, "Original");
+        assert_eq!(snapshot.acceptance().constraints, ["Original criterion"]);
+
+        for args in [
+            json!({"action":"revise","id":1,"revision":2,"constraints":[]}),
+            json!({"action":"revise","id":1,"revision":3}),
+            json!({"action":"revise","id":1,"revision":3,"outcome":""}),
+            json!({"action":"start","constraints":[]}),
+        ] {
+            assert!(run(&mut session, args)["error"].is_string());
+        }
+        let result = run(
+            &mut session,
+            json!({"action":"revise","id":1,"revision":3,"constraints":[]}),
+        );
+        assert_eq!(result["goal"]["spec"]["outcome"], "Updated");
+        assert_eq!(result["goal"]["spec"]["constraints"], json!([]));
+        assert_eq!(
+            session.goal().unwrap().snapshot().acceptance().constraints,
+            ["Original criterion"]
+        );
+    }
+
+    #[test]
+    fn progress_for_revised_plan_is_separate_from_original_acceptance() {
+        let mut goal = Goal::new(
+            GoalId(1),
+            GoalSpec {
+                outcome: "Original task".into(),
+                constraints: vec![],
+            },
+        );
+        goal.bind_assignment("Original request".into());
+        goal.replace_spec(
+            GoalRevision(1),
+            GoalSpec {
+                outcome: "Working plan".into(),
+                constraints: (1..=5).map(|id| format!("Task {id}")).collect(),
+            },
+        )
+        .unwrap();
+        let mut session = Session::new(String::new(), String::new(), vec![]);
+        session.set_goal(goal);
+        for id in 1..=5 {
+            let args = json!({"action":"progress","id":1,"revision":2,
+                "criterion_id":id,"status":"in_progress"});
+            let (result, _) = invoke(
+                &mut session,
+                &ToolCall {
+                    id: format!("progress-{id}"),
+                    name: NAME.into(),
+                    arguments: args.as_object().unwrap().clone(),
+                },
+                None,
+                None,
+                |_| Ok(()),
+            );
+            assert_eq!(result["progress_scope"], "plan");
+            assert!(result["argument_adjustments"].is_array());
+        }
+        let snapshot = session.goal().unwrap().snapshot();
+        assert!(snapshot.acceptance().constraints.is_empty());
+        assert!(snapshot.progress.is_empty());
+        assert_eq!(snapshot.plan_progress.len(), 5);
+        let restored: GoalSnapshot =
+            serde_json::from_slice(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        let mut goal = Goal::from_snapshot(restored).unwrap();
+        assert!(
+            apply(
+                Some(&goal.snapshot()),
+                serde_json::from_value(json!({"action":"complete","id":1,"revision":2})).unwrap(),
+                None,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            apply(
+                Some(&goal.snapshot()),
+                serde_json::from_value(json!({"action":"progress","id":1,"revision":2,
+                "criterion_id":1,"status":"verified","scope":"plan"}))
+                .unwrap(),
+                None,
+                None,
+            )
+            .is_err()
+        );
+        let mut invalid = goal.snapshot();
+        invalid.plan_progress[0].criterion_id = 6;
+        assert!(Goal::from_snapshot(invalid).is_err());
+        goal.replace_spec(
+            GoalRevision(2),
+            GoalSpec {
+                outcome: "Revised again".into(),
+                constraints: vec!["New task".into()],
+            },
+        )
+        .unwrap();
+        assert!(goal.snapshot().plan_progress.is_empty());
+    }
+
+    #[test]
+    fn explicit_plan_scope_does_not_change_original_acceptance_progress() {
+        let mut goal = Goal::new(
+            GoalId(1),
+            GoalSpec {
+                outcome: "Original".into(),
+                constraints: vec!["Original criterion".into()],
+            },
+        );
+        goal.bind_assignment("Request".into());
+        goal.replace_spec(
+            GoalRevision(1),
+            GoalSpec {
+                outcome: "Working plan".into(),
+                constraints: vec!["Plan criterion".into()],
+            },
+        )
+        .unwrap();
+        let update = |scope: &str| {
+            serde_json::from_value(json!({"action":"progress","id":1,"revision":2,
+                "criterion_id":1,"status":"verified","scope":scope,"evidence":"checked"}))
+            .unwrap()
+        };
+        let goal = apply(Some(&goal.snapshot()), update("plan"), None, None)
+            .unwrap()
+            .unwrap();
+        assert!(goal.snapshot().progress.is_empty());
+        assert_eq!(goal.snapshot().plan_progress.len(), 1);
+        assert_eq!(
+            goal.snapshot().criteria().next().unwrap().1,
+            CriterionStatus::Pending
+        );
+        let mut goal = apply(Some(&goal.snapshot()), update("acceptance"), None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(goal.snapshot().progress.len(), 1);
+        goal.invalidate_checks(None);
+        assert!(goal.snapshot().progress.is_empty());
+        assert!(goal.snapshot().plan_progress.is_empty());
+    }
 
     #[test]
     fn criterion_progress_is_revision_scoped_and_never_completes_the_goal() {

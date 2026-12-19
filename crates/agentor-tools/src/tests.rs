@@ -277,6 +277,73 @@ fn grep_basename_filters_are_recursive_but_paths_are_scoped() {
 }
 
 #[test]
+fn grep_file_scope_preserves_ignore_and_workspace_boundaries() {
+    let (outside, _) = workspace(&[("outside.rs", b"hit")]);
+    let (_inside, workspace) = workspace(&[
+        (".gitignore", b"ignored.rs\n"),
+        ("src/ignored.rs", b"hit"),
+        ("src/visible.rs", b"hit"),
+        (".git/config", b"hit"),
+        (".agentor/local/db", b"hit"),
+    ]);
+    let options = |path: PathBuf| GrepOptions {
+        search: SearchOptions {
+            directory: path,
+            ..SearchOptions::default()
+        },
+        ..GrepOptions::default()
+    };
+    for path in ["src/ignored.rs", ".git/config"] {
+        assert!(
+            workspace
+                .grep("hit", options(path.into()))
+                .unwrap()
+                .items
+                .is_empty()
+        );
+    }
+    assert_eq!(
+        workspace
+            .grep("hit", options(".agentor/local/db".into()))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        workspace
+            .grep("hit", options(outside.path().join("outside.rs")))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        workspace
+            .grep("hit", options("src/missing.rs".into()))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::NotFound
+    );
+    assert_eq!(
+        workspace
+            .glob(
+                "*",
+                SearchOptions {
+                    directory: "src/visible.rs".into(),
+                    ..SearchOptions::default()
+                }
+            )
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::NotADirectory
+    );
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("src/visible.rs", workspace.root().join("link.rs")).unwrap();
+        assert!(workspace.grep("hit", options("link.rs".into())).is_err());
+    }
+}
+
+#[test]
 fn grep_supports_patterns_filters_and_merged_context() {
     let (_directory, workspace) = workspace(&[
         (".gitignore", b"ignored.txt\n"),

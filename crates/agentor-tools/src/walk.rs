@@ -28,6 +28,31 @@ impl<'a> SearchWalk<'a> {
                 "search directory",
             ));
         }
+        Self::with_scope(workspace, scope, include)
+    }
+
+    pub(crate) fn file(workspace: &'a Workspace, path: &Path) -> io::Result<Self> {
+        let scope = workspace.resolve(path)?;
+        if fs::symlink_metadata(workspace.root().join(path))?
+            .file_type()
+            .is_symlink()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "search does not follow file symlinks",
+            ));
+        }
+        if !fs::metadata(&scope)?.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "search file"));
+        }
+        Self::with_scope(workspace, scope, None)
+    }
+
+    fn with_scope(
+        workspace: &'a Workspace,
+        scope: PathBuf,
+        include: Option<GlobMatcher>,
+    ) -> io::Result<Self> {
         Ok(Self {
             workspace,
             scope,

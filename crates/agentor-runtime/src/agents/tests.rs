@@ -639,6 +639,24 @@ async fn managed_named_memory_reopens_and_uses_only_the_exact_identity_scope() {
         profile: None,
         model: "fixture/default".into(),
     });
+    let result = delegate.start(
+        &agentor_tools::Workspace::new(path).unwrap(),
+        read_only_policy(),
+        agentor_tools::builtin::delegation::Start {
+            include_images: false,
+            images: vec![],
+            id: "wrong-profile".into(),
+            prompt: "needle".into(),
+            profile: Some("other".into()),
+            item: None,
+            paths: Vec::new(),
+        },
+        None,
+    );
+    assert!(matches!(
+        result,
+        Err(crate::coordination::CoordinationError::ProfileOverride)
+    ));
     delegate
         .start(
             &agentor_tools::Workspace::new(path).unwrap(),
@@ -648,7 +666,7 @@ async fn managed_named_memory_reopens_and_uses_only_the_exact_identity_scope() {
                 images: vec![],
                 id: "Reviewer".into(),
                 prompt: "needle".into(),
-                profile: None,
+                profile: Some(String::new()),
                 item: None,
                 paths: Vec::new(),
             },

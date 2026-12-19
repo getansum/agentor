@@ -58,11 +58,12 @@ async fn lists_metadata_and_loads_the_chosen_skill_by_its_existing_id() {
     let chosen = invoke(
         &mut dispatcher,
         "skill_read",
-        json!({"id":page["metadata"][0]["id"]}),
+        json!({"id":page["metadata"][0]["id"],"path":"SKILL.md","arguments":""}),
     )
     .await;
     assert_eq!(chosen["id"], "Testing_v2");
     assert_eq!(chosen["text"], "DETAILS");
+    assert!(chosen["argument_adjustments"].is_array());
     assert!(
         dispatcher
             .invoke(&call("skill_read", json!({"id":"../Testing_v2"})))

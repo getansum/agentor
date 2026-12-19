@@ -8,6 +8,7 @@ use agentor_desktop_model::sessions::Group;
 
 pub(super) enum Navigation {
     Add(PathBuf),
+    RemoveFolder(PathBuf),
     Activate(PathBuf, Option<i64>),
     Delete(PathBuf, i64),
     Rename(PathBuf, i64, String),
@@ -21,6 +22,8 @@ pub struct Folders {
     active: Option<usize>,
     saved: Vec<Group>,
     registry_dir: Option<PathBuf>,
+    registry_write: bool,
+    removed_during_restore: Option<std::collections::HashSet<PathBuf>>,
     empty: Entity<Coordinator>,
     renames: std::collections::HashMap<EntityId, Entity<Coordinator>>,
 }
@@ -47,12 +50,15 @@ impl Folders {
             active: None,
             saved: Vec::new(),
             registry_dir,
+            registry_write: false,
+            removed_during_restore: None,
             empty,
             renames: Default::default(),
         }
     }
 
-    fn restore(&self, dir: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
+    fn restore(&mut self, dir: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
+        self.removed_during_restore = Some(Default::default());
         let scan = cx.background_spawn(async move {
             Registry::open(&dir)?
                 .restore(&dir)
@@ -60,9 +66,15 @@ impl Folders {
         });
         cx.spawn_in(w, async move |folders, cx| {
             let result = scan.await;
-            let _ = folders.update_in(cx, |folders, w, cx| match result {
-                Ok(groups) => folders.merge(groups, cx),
-                Err(error) => Self::error(&folders.empty, error.to_string(), w, cx),
+            let _ = folders.update_in(cx, |folders, w, cx| {
+                let removed = folders.removed_during_restore.take().unwrap_or_default();
+                match result {
+                    Ok(mut groups) => {
+                        groups.retain(|group| !removed.contains(&group.directory));
+                        folders.merge(groups, cx);
+                    }
+                    Err(error) => Self::error(folders.active_host(), error.to_string(), w, cx),
+                }
             });
         })
         .detach();
@@ -88,8 +100,7 @@ impl Folders {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(dir) = self.registry_dir.clone() else {
-            Self::error(source, "Desktop registry is unavailable".into(), w, cx);
+        let Some(dir) = self.begin_registry_write(source, w, cx) else {
             return;
         };
         let register = cx.background_spawn(async move {
@@ -101,24 +112,104 @@ impl Folders {
         });
         cx.spawn_in(w, async move |folders, cx| {
             let result = register.await;
-            let _ = folders.update_in(cx, |folders, w, cx| match result {
-                Ok(group) => {
-                    let path = group.directory.clone();
-                    if let Some(previous) = folders
-                        .saved
-                        .iter_mut()
-                        .find(|saved| saved.directory == path)
-                    {
-                        *previous = group;
-                    } else {
-                        folders.saved.push(group);
+            let _ = folders.update_in(cx, |folders, w, cx| {
+                folders.registry_write = false;
+                match result {
+                    Ok(group) => {
+                        let path = group.directory.clone();
+                        if let Some(previous) = folders
+                            .saved
+                            .iter_mut()
+                            .find(|saved| saved.directory == path)
+                        {
+                            *previous = group;
+                        } else {
+                            folders.saved.push(group);
+                        }
+                        folders.activate(path, None, w, cx);
                     }
-                    folders.activate(path, None, w, cx);
+                    Err(error) => Self::error(folders.active_host(), error, w, cx),
                 }
-                Err(error) => Self::error(folders.active_host(), error, w, cx),
             });
         })
         .detach();
+    }
+
+    fn begin_registry_write(
+        &mut self,
+        source: &Entity<Coordinator>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PathBuf> {
+        if self.registry_write {
+            Self::error(source, "Another folder change is pending.".into(), w, cx);
+            return None;
+        }
+        let Some(dir) = self.registry_dir.clone() else {
+            Self::error(source, "Desktop registry is unavailable".into(), w, cx);
+            return None;
+        };
+        self.registry_write = true;
+        Some(dir)
+    }
+
+    fn remove(
+        &mut self,
+        source: &Entity<Coordinator>,
+        path: PathBuf,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dir) = self.begin_registry_write(source, w, cx) else {
+            return;
+        };
+        let unregister = cx.background_spawn(async move {
+            Registry::open(&dir)?.unregister(&path)?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(path)
+        });
+        cx.spawn_in(w, async move |folders, cx| {
+            let result = unregister.await;
+            let _ = folders.update_in(cx, |folders, w, cx| {
+                folders.registry_write = false;
+                match result {
+                    Ok(path) => folders.detach_folder(path, w, cx),
+                    Err(error) => Self::error(folders.active_host(), error.to_string(), w, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn detach_folder(&mut self, path: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
+        self.saved.retain(|group| group.directory != path);
+        if let Some(removed) = &mut self.removed_during_restore {
+            removed.insert(path.clone());
+        }
+        if let Some(index) = self
+            .hosts
+            .iter()
+            .position(|host| host.read(cx).directory == path)
+        {
+            let removed = self.hosts.remove(index);
+            self.active = match self.active {
+                Some(active) if active == index => None,
+                Some(active) if active > index => Some(active - 1),
+                active => active,
+            };
+            let id = removed.entity_id();
+            let requester = self.renames.remove(&id);
+            self.renames
+                .retain(|_, requester| requester.entity_id() != id);
+            if let Some(requester) = requester {
+                requester.update(cx, |host, cx| {
+                    host.remote_rename_pending = false;
+                    host.notice = Some("The folder was removed before renaming completed.".into());
+                    host.sync(Some(false), w, cx);
+                });
+            }
+        }
+        self.refresh(cx);
+        cx.notify();
     }
 
     fn error(host: &Entity<Coordinator>, error: String, w: &mut Window, cx: &mut Context<Self>) {
@@ -134,6 +225,7 @@ impl Folders {
             w,
             |this, source, event: &Navigation, w, cx| match event {
                 Navigation::Add(path) => this.add(source, path.clone(), w, cx),
+                Navigation::RemoveFolder(path) => this.remove(source, path.clone(), w, cx),
                 Navigation::Activate(path, n) => this.activate(path.clone(), *n, w, cx),
                 Navigation::Delete(path, n) => {
                     let (_, host) = this.host(path.clone(), w, cx);

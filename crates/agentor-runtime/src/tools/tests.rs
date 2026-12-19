@@ -215,14 +215,56 @@ async fn model_shell_can_omit_the_executable_path() {
     } else {
         "printf '%s\\n' 'default shell'"
     };
-    let result = invoke(&mut dispatcher, "shell", json!({"script":script}))
+    for args in [
+        json!({"script":script}),
+        json!({"script":script, "shell":""}),
+    ] {
+        let result = invoke(&mut dispatcher, "shell", args).await.unwrap();
+        assert_eq!(result["success"], true, "{result}");
+        assert_eq!(
+            result["stdout"]["text"].as_str().unwrap().trim(),
+            "default shell"
+        );
+    }
+    assert!(
+        invoke(
+            &mut dispatcher,
+            "shell",
+            json!({"script":script, "shell":"unsupported-shell"})
+        )
         .await
-        .unwrap();
-    assert_eq!(result["success"], true, "{result}");
-    assert_eq!(
-        result["stdout"]["text"].as_str().unwrap().trim(),
-        "default shell"
+        .is_err()
     );
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn empty_shell_still_requires_command_approval() {
+    use agentor_protocol::{PermissionOperation, PermissionResponse};
+
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = Workspace::new(directory.path()).unwrap();
+    let mut dispatcher = Dispatcher::new(&workspace, policy(PermissionMode::ReadWrite));
+    let permissions = PermissionRequests::default();
+    dispatcher.attach_permissions(permissions.clone());
+    let mut requests = permissions.subscribe();
+    let invocation = invoke(
+        &mut dispatcher,
+        "shell",
+        json!({"script":"echo approval", "shell":""}),
+    );
+    let deny = async {
+        let pending = requests.changed().await.unwrap();
+        assert!(matches!(
+            &pending[0].operation,
+            PermissionOperation::LocalCommand { .. }
+        ));
+        permissions
+            .resolve(pending[0].id, PermissionResponse::Deny)
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(invocation, deny);
+    assert!(result.is_err());
 }
 
 #[cfg(windows)]
@@ -293,6 +335,233 @@ async fn directory_read_and_scoped_search_are_model_tools() {
             .collect::<Vec<_>>(),
         [false, true, false]
     );
+}
+
+#[tokio::test]
+async fn ordinary_reads_normalize_reversed_line_bounds_but_edits_do_not() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = (1..=230).map(|n| format!("line {n}\n")).collect::<String>();
+    fs::write(directory.path().join("source.txt"), source).unwrap();
+    let workspace = Workspace::new(directory.path()).unwrap();
+    let mut dispatcher = Dispatcher::new(&workspace, policy(PermissionMode::Bypass));
+    let page = invoke(
+        &mut dispatcher,
+        "read",
+        json!({"path":"source.txt", "start_line":220, "end_line":100}),
+    )
+    .await
+    .unwrap();
+    let lines = page["lines"].as_array().unwrap();
+    assert_eq!(lines.first().unwrap()["number"], 100);
+    assert_eq!(lines.last().unwrap()["number"], 220);
+    assert!(page["argument_adjustments"].is_array());
+
+    let batch = invoke(
+        &mut dispatcher,
+        "read_batch",
+        json!({"paths":["source.txt"], "start_line":180, "end_line":140}),
+    )
+    .await
+    .unwrap();
+    let lines = batch["results"][0]["result"]["lines"].as_array().unwrap();
+    assert_eq!(lines.first().unwrap()["number"], 140);
+    assert_eq!(lines.last().unwrap()["number"], 180);
+    assert!(batch["argument_adjustments"].is_array());
+
+    for args in [
+        json!({"path":"source.txt", "for_edit":true, "start_line":220, "end_line":100}),
+        json!({"path":"source.txt", "start_line":1, "end_line":0}),
+    ] {
+        assert!(invoke(&mut dispatcher, "read", args).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn ordinary_read_ignores_only_unissued_zero_placeholders() {
+    let directory = tempfile::tempdir().unwrap();
+    fs::write(directory.path().join("source.txt"), "first\nsecond\n").unwrap();
+    let workspace = Workspace::new(directory.path()).unwrap();
+    for policy in [read_only_policy(), policy(PermissionMode::Bypass)] {
+        let mut dispatcher = Dispatcher::new(&workspace, policy);
+        let page = invoke(
+            &mut dispatcher,
+            "read",
+            json!({"path":"source.txt", "for_edit":false, "start_line":2, "end_line":2,
+                "after":"", "start_byte":0, "snapshot_id":"0".repeat(32),
+                "if_unchanged":"0".repeat(32)}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(page["lines"][0]["text"], "second");
+        assert!(page["snapshot_id"].is_null());
+        assert_eq!(page["argument_adjustments"].as_array().unwrap().len(), 3);
+        for args in [
+            json!({"path":"source.txt", "start_byte":1}),
+            json!({"path":"source.txt", "snapshot_id":"a".repeat(32)}),
+            json!({"path":"source.txt", "if_unchanged":"a".repeat(32)}),
+            json!({"path":"source.txt", "snapshot_id":"0".repeat(32), "if_unchanged":"a".repeat(32)}),
+        ] {
+            assert!(invoke(&mut dispatcher, "read", args).await.is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn first_edit_read_recovers_from_redundant_placeholder_arguments() {
+    let directory = tempfile::tempdir().unwrap();
+    fs::write(directory.path().join("source.txt"), "first\nsecond\n").unwrap();
+    let workspace = Workspace::new(directory.path()).unwrap();
+    let mut dispatcher = Dispatcher::new(&workspace, policy(PermissionMode::Bypass));
+    let page = invoke(
+        &mut dispatcher,
+        "read",
+        json!({
+            "path":"source.txt", "for_edit":true, "start_line":1, "end_line":2,
+            "after":"", "start_byte":0, "snapshot_id":"0".repeat(32),
+            "if_unchanged":"0".repeat(32)
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(page["text"], "first\nsecond\n");
+    assert!(page["snapshot_id"].is_string());
+    assert_ne!(page["snapshot_id"], "0".repeat(32));
+    assert_eq!(page["argument_adjustments"].as_array().unwrap().len(), 2);
+    invoke(
+        &mut dispatcher,
+        "edit",
+        json!({"path":"source.txt", "snapshot_id":page["snapshot_id"],
+               "changes":[{"old":"first", "new":"updated"}]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(directory.path().join("source.txt")).unwrap(),
+        "updated\nsecond\n"
+    );
+}
+
+#[tokio::test]
+async fn read_rejects_ambiguous_cursors_and_still_guards_edits() {
+    let directory = tempfile::tempdir().unwrap();
+    fs::write(directory.path().join("source.txt"), "first\nsecond\n").unwrap();
+    let workspace = Workspace::new(directory.path()).unwrap();
+    let mut dispatcher = Dispatcher::new(&workspace, policy(PermissionMode::Bypass));
+    for args in [
+        json!({"path":"source.txt", "for_edit":true, "after":"nonempty"}),
+        json!({"path":"source.txt", "for_edit":true, "snapshot_id":"a".repeat(32), "if_unchanged":"b".repeat(32)}),
+        json!({"path":"source.txt", "for_edit":true, "start_line":2, "snapshot_id":"a".repeat(32), "if_unchanged":"a".repeat(32)}),
+        json!({"path":"source.txt", "for_edit":true, "start_byte":1, "snapshot_id":"a".repeat(32), "if_unchanged":"a".repeat(32)}),
+    ] {
+        assert!(invoke(&mut dispatcher, "read", args).await.is_err());
+    }
+    let page = invoke(
+        &mut dispatcher,
+        "read",
+        json!({"path":"source.txt", "for_edit":true, "after":""}),
+    )
+    .await
+    .unwrap();
+    fs::write(directory.path().join("source.txt"), "changed\n").unwrap();
+    assert!(
+        invoke(
+            &mut dispatcher,
+            "edit",
+            json!({"path":"source.txt", "snapshot_id":page["snapshot_id"],
+                   "changes":[{"old":"first", "new":"updated"}]}),
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        fs::read_to_string(directory.path().join("source.txt")).unwrap(),
+        "changed\n"
+    );
+    let page = invoke(
+        &mut dispatcher,
+        "read",
+        json!({"path":"source.txt", "after":""}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(page["lines"][0]["text"], "changed");
+    assert!(page["argument_adjustments"].is_array());
+}
+
+#[tokio::test]
+async fn patch_combines_repeated_file_entries_without_weakening_validation() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    fs::write(root.join("file.txt"), "alpha\nbeta\n").unwrap();
+    let workspace = Workspace::new(root).unwrap();
+    let mut dispatcher = Dispatcher::new(&workspace, policy(PermissionMode::Bypass));
+    let page = invoke(
+        &mut dispatcher,
+        "read",
+        json!({"path":"file.txt", "for_edit":true}),
+    )
+    .await
+    .unwrap();
+    let snapshot = &page["snapshot_id"];
+    let conflicting_snapshots = json!({"files":[
+        {"path":"file.txt", "snapshot_id":snapshot, "changes":[{"old":"alpha", "new":"one"}]},
+        {"path":"file.txt", "snapshot_id":"0".repeat(32), "changes":[{"old":"beta", "new":"two"}]}
+    ]});
+    assert!(
+        invoke(&mut dispatcher, "apply_patch", conflicting_snapshots)
+            .await
+            .is_err()
+    );
+    let conflict = json!({"files":[
+        {"path":"file.txt", "snapshot_id":snapshot, "changes":[{"old":"alpha", "new":"one"}]},
+        {"path":"file.txt", "snapshot_id":snapshot, "changes":[{"old":"alpha", "new":"two"}]}
+    ]});
+    assert!(
+        invoke(&mut dispatcher, "apply_patch", conflict)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("file.txt")).unwrap(),
+        "alpha\nbeta\n"
+    );
+    let patch = json!({"files":[
+        {"path":"file.txt", "snapshot_id":snapshot, "changes":[{"old":"alpha", "new":"one"}]},
+        {"path":"file.txt", "snapshot_id":snapshot, "changes":[{"old":"beta", "new":"two"}]}
+    ]});
+    let result = invoke(&mut dispatcher, "apply_patch", patch).await.unwrap();
+    assert!(result["argument_adjustments"].is_array());
+    assert_eq!(
+        fs::read_to_string(root.join("file.txt")).unwrap(),
+        "one\ntwo\n"
+    );
+}
+
+#[test]
+fn automatic_delegation_catalog_does_not_offer_profile_override() {
+    for automatic in [false, true] {
+        let definitions = session_definitions(
+            read_only_policy(),
+            EditFormat::Exact,
+            Extensions {
+                delegation: true,
+                automatic_delegation: automatic,
+                ..Extensions::default()
+            },
+        )
+        .unwrap();
+        let tool = definitions
+            .iter()
+            .find(|tool| tool.name == "agent_start")
+            .unwrap();
+        assert_eq!(
+            tool.parameters["properties"].get("profile").is_some(),
+            !automatic
+        );
+        if automatic {
+            assert!(tool.description.as_deref().unwrap().contains("inherit"));
+        }
+    }
 }
 
 #[tokio::test]
@@ -627,6 +896,10 @@ async fn conditional_read_requires_a_live_identical_page_and_whole_file() {
     assert_eq!(same["unchanged"], true);
     assert!(same.get("text").is_none());
     assert_eq!(same["snapshot_id"], first["snapshot_id"]);
+    args["snapshot_id"] = first["snapshot_id"].clone();
+    let same = invoke(&mut dispatcher, "read", args.clone()).await.unwrap();
+    assert_eq!(same["unchanged"], true);
+    assert!(same["argument_adjustments"].is_array());
     fs::write(root.join("file"), "one\nchanged\n").unwrap();
     let fresh = invoke(&mut dispatcher, "read", args).await.unwrap();
     assert_eq!(fresh["text"], "one\n");
@@ -719,6 +992,14 @@ async fn read_only_hides_and_rejects_file_mutations() {
     let target = directory.path().join("existing.txt");
     fs::write(&target, "old").unwrap();
     let mut dispatcher = Dispatcher::new(&workspace, read_only_policy());
+    let result = invoke(
+        &mut dispatcher,
+        "read",
+        json!({"path":"existing.txt", "for_edit":false, "snapshot_id":null}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["lines"][0]["text"], "old");
 
     let catalog = definitions().unwrap();
     let names = catalog

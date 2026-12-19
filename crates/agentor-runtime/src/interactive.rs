@@ -147,6 +147,7 @@ pub struct InteractiveSessions {
 
 #[derive(Clone)]
 struct CachedSettings {
+    choices: Choices,
     policy: Arc<std::sync::Mutex<(String, PermissionMode)>>,
     model_info: String,
 }
@@ -587,6 +588,7 @@ impl InteractiveSessions {
                 view.clone(),
                 CachedSettings {
                     model_info,
+                    choices: choices.clone(),
                     policy: Arc::new(std::sync::Mutex::new((
                         entry.settings.clone(),
                         choices.mode,
@@ -594,8 +596,10 @@ impl InteractiveSessions {
                 },
             ),
         );
-        self.current = entry;
-        self.choices = choices;
+        if select || number == self.current.number {
+            self.current = entry;
+            self.choices = choices;
+        }
         Ok(view)
     }
 
@@ -670,17 +674,60 @@ impl InteractiveSessions {
             .collect()
     }
 
-    async fn reconfigure(&mut self, choices: Choices) -> Result<ConfiguredSession> {
-        let (previous, cache) = self
-            .open
-            .get(&self.current.number)
-            .ok_or(crate::RuntimeError::Closed)?;
+    /// Resolve a selection to a concrete model before accepting a queued message.
+    pub fn resolve_turn_model(
+        &self,
+        model: Option<&str>,
+        profile: Option<&str>,
+        fallback: Option<&str>,
+    ) -> Result<String> {
+        let profile = profile
+            .map(|name| self.config.agent_profile(name).ok_or("Unknown profile"))
+            .transpose()?;
+        let key = match model {
+            Some(key) => key.to_owned(),
+            None => match profile
+                .map(|p| p.model())
+                .or_else(|| self.config.default_model())
+            {
+                Some(model) => format!("{}/{}", model.provider_name, model.alias),
+                None => fallback.ok_or("No default model")?.to_owned(),
+            },
+        };
+        let (model, _) = self.config.model(&key).ok_or("Unknown selected model")?;
+        self.models.snapshot.check_compatible(model)?;
+        Ok(key)
+    }
+
+    /// Apply the captured model and profile together at an idle turn boundary.
+    pub async fn change_turn_configuration(
+        &mut self,
+        number: i64,
+        model: &str,
+        profile: Option<&str>,
+    ) -> Result<crate::SessionHandle> {
+        let (view, cache) = self.open.get(&number).ok_or(crate::RuntimeError::Closed)?;
+        if cache.choices.model.as_deref() == Some(model)
+            && cache.choices.profile.as_deref() == profile
+        {
+            return Ok(view.session.clone());
+        }
+        let choices = Choices {
+            model: Some(self.resolve_turn_model(Some(model), profile, None)?),
+            profile: profile.map(str::to_owned),
+            ..cache.choices.clone()
+        };
+        Ok(self.reconfigure(number, choices).await?.session)
+    }
+
+    async fn reconfigure(&mut self, number: i64, choices: Choices) -> Result<ConfiguredSession> {
+        let (previous, cache) = self.open.get(&number).ok_or(crate::RuntimeError::Closed)?;
         let previous = previous.session.clone();
         let expected = cache.policy().clone();
         let entry = self
             .list()?
             .into_iter()
-            .find(|entry| entry.id == self.current.id && entry.settings == expected.0)
+            .find(|entry| entry.number == number && entry.settings == expected.0)
             .ok_or("Session settings changed; reopen the session")?;
         let prepared = self.prepare(
             entry,
@@ -701,26 +748,64 @@ impl InteractiveSessions {
             .session
             .adapt_model(&previous, model.vision)
             .await?;
+        if previous.snapshot().phase != agentor_protocol::SessionPhase::Idle {
+            let Prepared {
+                mut entry,
+                choices,
+                view,
+                model_info,
+                ..
+            } = prepared;
+            let settings = choices.encode(self.catalog.mode_key.as_ref(), entry.id.as_str())?;
+            let settings_cache = settings.clone();
+            let database = self.catalog.database.clone();
+            let key = self.catalog.key.clone();
+            self.current = entry.clone();
+            self.choices = choices.clone();
+            let mut replacement = view.session.prepared_model()?;
+            replacement.commit = Box::new(move |_| {
+                entry.settings = settings;
+                let mut store = agentor_storage::SessionStore::open(&database)
+                    .map_err(|error| error.to_string())?;
+                store
+                    .update_session(&key, &mut entry, false)
+                    .map_err(|error| error.to_string())?;
+                Ok(())
+            });
+            previous.queue_model(replacement)?;
+            if let Some((_, cache)) = self.open.get_mut(&number) {
+                cache.choices = choices.clone();
+                cache.model_info = model_info;
+                *cache.policy() = (settings_cache, choices.mode);
+            }
+            return Ok(view);
+        }
         self.publish(prepared, false, Some(changed))
     }
 
     /// Stage and validate the conversation before committing. Dropping cancels the switch.
     pub async fn change_model(&mut self, model: Option<&str>) -> Result<ConfiguredSession> {
         let view = self
-            .reconfigure(Choices {
-                model: model.map(str::to_owned),
-                ..self.choices.clone()
-            })
+            .reconfigure(
+                self.current.number,
+                Choices {
+                    model: model.map(str::to_owned),
+                    ..self.choices.clone()
+                },
+            )
             .await?;
         self.save_preferences(true, None);
         Ok(view)
     }
     pub async fn change_profile(&mut self, profile: Option<&str>) -> Result<ConfiguredSession> {
-        self.reconfigure(Choices {
-            profile: profile.map(str::to_owned),
-            model: None,
-            ..self.choices.clone()
-        })
+        self.reconfigure(
+            self.current.number,
+            Choices {
+                profile: profile.map(str::to_owned),
+                model: None,
+                ..self.choices.clone()
+            },
+        )
         .await
     }
     /// Grant trust after explicit operator confirmation for this live conversation only.
@@ -793,18 +878,31 @@ impl InteractiveSessions {
         + Send
         + 'static,
     ) -> Result<crate::RunningTurn> {
-        let (view, cache) = self
-            .open
-            .get(&self.current.number)
-            .ok_or(crate::RuntimeError::Closed)?;
+        self.submit_for_session(self.current.number, command, mode, progress)
+    }
+
+    /// Submit to an open conversation without changing project focus.
+    pub fn submit_for_session(
+        &self,
+        number: i64,
+        command: agentor_protocol::SessionCommand,
+        mode: Option<PermissionMode>,
+        progress: impl for<'a> FnMut(agentor_protocol::Progress<'a>) -> std::io::Result<()>
+        + Send
+        + 'static,
+    ) -> Result<crate::RunningTurn> {
+        let (view, cache) = self.open.get(&number).ok_or(crate::RuntimeError::Closed)?;
         let session = &view.session;
         let mode = mode
             .map(|mode| -> Result<_> {
-                let number = self.current.number;
-                let id = self.current.id.clone();
+                let id = session
+                    .snapshot()
+                    .session_id
+                    .clone()
+                    .ok_or(crate::RuntimeError::Closed)?;
                 let encoded = Choices {
                     mode,
-                    ..self.choices.clone()
+                    ..cache.choices.clone()
                 }
                 .encode(self.catalog.mode_key.as_ref(), id.as_str())?;
                 let database = self.catalog.database.clone();
@@ -816,7 +914,7 @@ impl InteractiveSessions {
                         let mut entry = store
                             .catalog(&key)?
                             .into_iter()
-                            .find(|entry| entry.number == number && entry.id == id)
+                            .find(|entry| entry.number == number && entry.id.as_str() == id)
                             .ok_or("Session no longer exists")?;
                         let mut cached = cache
                             .lock()
@@ -1096,7 +1194,7 @@ impl InteractiveSessions {
             .or_else(|| index.checked_sub(1).and_then(|i| entries.get(i)));
         let replacement = match next {
             Some(entry) => self.switch(entry.number)?,
-            None => self.create("Untitled", false)?,
+            None => self.create("", false)?,
         };
         if let Err(error) = self.delete(number) {
             self.switch(number)?;

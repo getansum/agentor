@@ -361,6 +361,25 @@ impl Session {
         Ok(())
     }
 
+    /// Change model configuration at a model-request boundary while retaining
+    /// conversation history, pending tool results, goal and request observers.
+    pub fn reconfigure(&mut self, configured: Session) -> Result<(), SessionError> {
+        if !self.pending.is_empty() {
+            return Err(SessionError::PendingTools);
+        }
+        self.request.model = configured.request.model;
+        self.request.instructions = configured.request.instructions;
+        self.request.tools = configured.request.tools;
+        self.request.generation = configured.request.generation;
+        self.deferred_tools = configured.deferred_tools;
+        self.selected_tools.clear();
+        self.context_budget = configured.context_budget;
+        self.last_context_report = None;
+        self.scoped_instructions = configured.scoped_instructions;
+        self.project_start = configured.project_start;
+        Ok(())
+    }
+
     /// Only completed call/result pairs, including the prefix of the current
     /// turn. Not a checkpoint: an in-flight tool batch may still be incomplete.
     pub fn tool_results(&self) -> impl Iterator<Item = (&str, &str)> {

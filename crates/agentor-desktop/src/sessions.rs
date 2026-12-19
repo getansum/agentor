@@ -139,6 +139,29 @@ impl Sessions {
         .detach();
     }
 
+    fn confirm_remove_folder(
+        path: std::path::PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Remove folder from Desktop?",
+            Some(&format!(
+                "{}\nAny running work in this folder will stop and unsent drafts will be discarded. Project files and saved session history will stay on disk.",
+                path.display()
+            )),
+            &["Cancel", "Remove"],
+            cx,
+        );
+        cx.spawn(async move |view, cx| {
+            if matches!(answer.await, Ok(1)) {
+                let _ = view.update(cx, |_, cx| cx.emit(Event::RemoveFolder(path)));
+            }
+        })
+        .detach();
+    }
+
     fn confirm(&self, cx: &mut Context<Self>) {
         if let Some(event) = self.vm.confirm(&self.name.read(cx).value()) {
             cx.emit(event);
@@ -180,22 +203,37 @@ impl Sessions {
         let active_group = group.directory == props.directory;
         let cell = if index == start {
             let path = group.directory.clone();
+            let remove_path = path.clone();
 
             row(40.)
                 .id("folder-heading")
-                .cursor_pointer()
+                .group("folder-row")
                 .px(px(6.))
                 .text_color(rgb(if active_group { ACCENT } else { MUTED }))
-                .child(icon(IconName::FolderOpen))
                 .child(
-                    div()
+                    row(40.)
+                        .id("open-folder")
                         .flex_1()
                         .min_w_0()
-                        .truncate()
-                        .child(group.label.clone()),
+                        .cursor_pointer()
+                        .child(icon(IconName::FolderOpen))
+                        .child(div().min_w_0().truncate().child(group.label.clone()))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(Event::Activate(path.clone(), None))
+                        })),
                 )
-                .on_click(
-                    cx.listener(move |_, _, _, cx| cx.emit(Event::Activate(path.clone(), None))),
+                .child(
+                    div()
+                        .id("folder-actions")
+                        .invisible()
+                        .group_hover("folder-row", |s| s.visible())
+                        .child(div().debug_selector(|| "remove-folder".into()).child(
+                            control("Remove folder", IconName::Delete, false).on_click(
+                                cx.listener(move |_, _, w, cx| {
+                                    Self::confirm_remove_folder(remove_path.clone(), w, cx)
+                                }),
+                            ),
+                        )),
                 )
                 .into_any_element()
         } else {
@@ -229,6 +267,7 @@ impl Sessions {
             row(SESSION)
                 .id(("session", n as usize))
                 .group("session-row")
+                .relative()
                 .w_full()
                 .rounded(px(4.))
                 .px(px(6.))
@@ -247,11 +286,6 @@ impl Sessions {
                         .border_color(transparent_black())
                         .focus(|s| s.border_color(rgb(ACCENT)))
                         .cursor_pointer()
-                        .child(
-                            div()
-                                .text_color(rgb(if active { ACCENT } else { DIM }))
-                                .child(format!("#{n}")),
-                        )
                         .child(div().min_w_0().truncate().child(entry.title.clone()))
                         .on_key_down(cx.listener(move |this, key: &KeyDownEvent, _, cx| {
                             if key.keystroke.key == "enter" {
@@ -261,10 +295,34 @@ impl Sessions {
                         }))
                         .on_click(cx.listener(move |this, _, _, cx| select(this, cx))),
                 )
-                .child(activity(entry))
+                .when(entry.busy || entry.waiting, |row| {
+                    // GPUI resolves group hover at paint time, so keep both positions laid out.
+                    row.child(
+                        div()
+                            .id("activity-with-actions")
+                            .invisible()
+                            .group_hover("session-row", |s| s.visible())
+                            .child(
+                                activity(entry).debug_selector(|| "activity-with-actions".into()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("activity-at-edge")
+                            .absolute()
+                            .right(px(6.))
+                            .top_0()
+                            .bottom_0()
+                            .flex()
+                            .items_center()
+                            .group_hover("session-row", |s| s.invisible())
+                            .child(activity(entry).debug_selector(|| "activity-at-edge".into())),
+                    )
+                })
                 .child(
                     div()
                         .id("session-actions")
+                        .debug_selector(|| "session-actions".into())
                         .flex()
                         .items_center()
                         .invisible()

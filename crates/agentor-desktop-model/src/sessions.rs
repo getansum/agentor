@@ -30,6 +30,7 @@ pub enum Event {
     Delete(PathBuf, i64),
     Toggle,
     PickFolder,
+    RemoveFolder(PathBuf),
     Activate(PathBuf, Option<i64>),
     /// Local change to the editor or tab strip; no acknowledgement needed.
     Changed,

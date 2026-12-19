@@ -69,6 +69,17 @@ pub trait TurnHost {
     }
 
     /// Called at a consistent boundary, before the next model request.
+    /// A host may replace the provider after reconfiguring the existing session.
+    fn before_model_provider(
+        &mut self,
+        session: &mut Session,
+        _provider: &dyn ModelProvider,
+    ) -> Result<Option<std::sync::Arc<dyn ModelProvider>>, SessionError> {
+        self.before_model(session)?;
+        Ok(None)
+    }
+
+    /// Called at a consistent boundary, before the next model request.
     fn before_model(&mut self, _session: &mut Session) -> Result<(), SessionError> {
         Ok(())
     }
@@ -193,7 +204,8 @@ impl Turn {
             }
 
             check_cancellation(cancellation)?;
-            host.before_model(session)?;
+            let replacement = host.before_model_provider(session, provider)?;
+            let provider = replacement.as_deref().unwrap_or(provider);
             self.requests = self.requests.saturating_add(1);
             let span = tracing::info_span!("model_step", request_index = self.requests);
             let started = std::time::Instant::now();

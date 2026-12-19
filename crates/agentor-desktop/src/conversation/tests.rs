@@ -149,6 +149,7 @@ fn process_status_stays_at_launch_across_turns() {
         Some(agentor_desktop_model::activity::ToolDetail {
             key: 0,
             id: "17".into(),
+            name: "shell".into(),
             arguments: "{}".into(),
             result: None,
             diff: None,

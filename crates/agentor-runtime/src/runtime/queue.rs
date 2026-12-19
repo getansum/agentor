@@ -348,6 +348,7 @@ impl SessionHandle {
         let executor = Handle::try_current().map_err(|_| RuntimeError::NoExecutor)?;
         let token = CancellationToken::new();
         let (id, receiver) = self.reserve(&command, &token, queue_if_busy)?;
+        let reconfigure = self.inner.reconfigure.clone();
         let view = self.inner.view.for_command(id);
         let (key, task) = self.register_turn_task()?;
         let task_handle = task.handle().clone();
@@ -400,11 +401,12 @@ impl SessionHandle {
                                 &view,
                                 &token,
                                 cancellation,
-                                (
-                                    attempt.as_ref().map(ExternalActionAttempt::id),
+                                super::RunOptions {
+                                    admission: attempt.as_ref().map(ExternalActionAttempt::id),
                                     handoff,
                                     mode,
-                                ),
+                                    reconfigure: &reconfigure,
+                                },
                                 progress,
                             )
                             .await;

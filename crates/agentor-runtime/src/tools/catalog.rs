@@ -140,6 +140,11 @@ pub(super) fn session_definitions(
         let mut tools = delegation::definitions()?;
         for tool in &mut tools {
             if tool.name == "agent_start" {
+                if extensions.automatic_delegation
+                    && let Some(properties) = tool.parameters["properties"].as_object_mut()
+                {
+                    properties.remove("profile");
+                }
                 let reason = if !extensions.automatic_delegation {
                     Some("automatic delegation is disabled")
                 } else if !extensions.project_journal {
@@ -155,8 +160,13 @@ pub(super) fn session_definitions(
                 };
                 if let Some(reason) = reason {
                     tool.description = Some(format!(
-                        "Research only: {reason}. Omit item and paths. Do not create implementation items until coding is available."
+                        "Research only: {reason}. Omit item; paths are optional research hints, not access restrictions. Do not create implementation items until coding is available."
                     ));
+                }
+                if extensions.automatic_delegation
+                    && let Some(description) = &mut tool.description
+                {
+                    description.push_str(" Workers inherit the foreground profile and model.");
                 }
             }
         }

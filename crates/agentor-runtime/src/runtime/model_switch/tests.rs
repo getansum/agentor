@@ -228,3 +228,66 @@ context_window=128
     assert!(reopened.goal().is_some());
     Ok(())
 }
+
+#[test]
+fn user_goal_names_automatic_sessions_without_overriding_manual_titles() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    std::fs::write(
+        root.join("config.toml"),
+        r#"
+[defaults]
+model='fixture/normal'
+[providers.fixture]
+type='openai-compatible'
+base_url='http://127.0.0.1:1/v1'
+api_key='fixture'
+[providers.fixture.models.normal]
+id='normal'
+context_window=100000
+"#,
+    )?;
+    let database = root.join("sessions.sqlite");
+    let (manager, configured) = InteractiveSessions::open(
+        BootstrapOptions {
+            directory: root,
+            home: None,
+            config_path: Some(Path::new("config.toml")),
+            profile: None,
+            policy: read_only_policy(),
+        },
+        SessionServices {
+            journal: Some(JournalOptions {
+                database: database.clone(),
+                id: "first".into(),
+            }),
+            ..Default::default()
+        },
+        None,
+    )?;
+    let workspace = configured.workspace.root().to_str().unwrap();
+    let session = manager.open_sessions().remove(0);
+    session.set_goal("  Improve the desktop activity panel  ")?;
+    let mut store = SessionStore::open(&database)?;
+    let catalog = store.catalog(workspace)?;
+    assert_eq!(catalog.len(), 1, "catalog after user goal: {catalog:?}");
+    assert_eq!(
+        store
+            .catalog(workspace)?
+            .first()
+            .map(|entry| entry.title.as_str()),
+        Some("Improve the desktop activity panel")
+    );
+    let mut entry = store.catalog(workspace)?.remove(0);
+    entry.title = "My session".into();
+    store.rename_session(workspace, &mut entry)?;
+    session.set_goal("A model may not replace this title")?;
+    assert_eq!(
+        store
+            .catalog(workspace)?
+            .first()
+            .map(|entry| entry.title.as_str()),
+        Some("My session")
+    );
+    Ok(())
+}

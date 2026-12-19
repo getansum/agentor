@@ -2,7 +2,6 @@
 mod folders;
 pub use folders::Folders;
 use folders::Navigation;
-mod palette;
 mod preferences;
 #[cfg(test)]
 mod tests;
@@ -20,7 +19,6 @@ use std::path::PathBuf;
 use tokio::sync::mpsc;
 
 pub struct Coordinator {
-    palette: Option<Entity<crate::commands::Palette>>,
     settings: Option<Entity<crate::settings::Settings>>,
     previous: Option<FocusHandle>,
     view: Entity<Workspace>,
@@ -60,7 +58,6 @@ impl Render for Coordinator {
         div()
             .size_full()
             .relative()
-            .on_action(cx.listener(Self::toggle_commands))
             .on_action(cx.listener(Self::toggle_settings))
             .child(self.view.clone())
             .children(self.settings.clone().map(|settings| {
@@ -74,17 +71,6 @@ impl Render for Coordinator {
                     .justify_center()
                     .p_4()
                     .child(settings)
-            }))
-            .children(self.palette.clone().map(|palette| {
-                div()
-                    .absolute()
-                    .inset_0()
-                    .occlude()
-                    .bg(rgba(0x00000066))
-                    .flex()
-                    .justify_center()
-                    .pt(px(44.))
-                    .child(palette)
             }))
     }
 }
@@ -205,7 +191,6 @@ impl Coordinator {
         cx.subscribe_in(&view, w, |host, _, event, w, cx| host.shell(event, w, cx))
             .detach();
         Self {
-            palette: None,
             settings: None,
             previous: None,
             view,
@@ -279,6 +264,7 @@ impl Coordinator {
             Delete(path, n) => return cx.emit(Navigation::Delete(path, n)),
             Toggle => return self.shell(&workspace::Event::ToggleSidebar, w, cx),
             PickFolder => return self.pick(cx),
+            RemoveFolder(path) => return cx.emit(Navigation::RemoveFolder(path)),
             Activate(path, number) => return cx.emit(Navigation::Activate(path, number)),
             Changed => return self.sync(None, w, cx),
         };
@@ -309,7 +295,6 @@ impl Coordinator {
                 self.dispatch(Action::WatchAgent(key.clone(), false), Origin::Other, w, cx);
                 return;
             }
-            ToggleNotifications => self.layout.notifications = !self.layout.notifications,
             OpenSession(number) => {
                 let sessions = self.view.read(cx).sessions.clone();
                 sessions.update(cx, |nav, cx| nav.select(*number, cx));
@@ -427,6 +412,8 @@ impl Coordinator {
             state.requests.clone(),
             state.agents.clone(),
             state.context.clone(),
+            std::mem::take(&mut state.goal),
+            std::mem::take(&mut state.tasks),
         );
         inspector.update(cx, |panel, cx| panel.sync(props, cx));
         let conversation = self.view.read(cx).conversation.clone();

@@ -177,6 +177,10 @@ impl PendingInput {
         state.save(entries)
     }
 
+    pub fn is_paused(&self) -> bool {
+        self.lock().paused
+    }
+
     pub fn snapshot(&self) -> (bool, Vec<PendingMessage>) {
         let state = self.lock();
         (state.paused, state.entries.messages.clone())

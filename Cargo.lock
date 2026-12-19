@@ -149,6 +149,7 @@ name = "agentor-desktop-model"
 version = "0.1.0"
 dependencies = [
  "agentor-protocol",
+ "serde_json",
 ]
 
 [[package]]
