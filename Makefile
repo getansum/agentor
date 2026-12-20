@@ -17,6 +17,7 @@ BIN_DIR ?= target
 OS := $(shell uname -s)
 DESKTOP = crates/agentor-desktop
 APP = $(BIN_DIR)/release/Agentor.app
+MACOS_SIGN_IDENTITY ?= -
 
 .PHONY: help build-cli build-desktop bundle-macos
 
@@ -38,6 +39,8 @@ endif
 # лежат в каталоге крейта рядом с agentor.ico и версионируются в репозитории.
 bundle-macos:
 	@mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources
-	cp $(BIN_DIR)/release/agentor-desktop $(APP)/Contents/MacOS/agentor-desktop
+	install -m 755 $(BIN_DIR)/release/agentor-desktop $(APP)/Contents/MacOS/agentor-desktop
 	cp $(DESKTOP)/Info.plist $(APP)/Contents/Info.plist
 	cp $(DESKTOP)/agentor.icns $(APP)/Contents/Resources/agentor.icns
+	codesign --force --sign "$(MACOS_SIGN_IDENTITY)" $(APP)
+	codesign --verify --strict $(APP)
