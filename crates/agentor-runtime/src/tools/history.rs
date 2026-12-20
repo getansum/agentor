@@ -130,7 +130,19 @@ impl HistoryRecording<'_> {
     ) -> Result<(), HistoryDispatchError> {
         let mut changed = changes
             .iter_mut()
-            .filter(|change| !matches!(change.versions, Versions::Unchanged));
+            // This journal can only restore project files, not external targets
+            // or live Agentor state. A cross-boundary move is not reversible here.
+            .filter(|change| {
+                let tracked = |path: &std::path::Path| {
+                    !path.is_absolute() && !agentor_tools::is_private_state(path)
+                };
+                tracked(&change.path)
+                    && match &change.versions {
+                        Versions::Unchanged => false,
+                        Versions::Moved { destination, .. } => tracked(destination),
+                        _ => true,
+                    }
+            });
         let Some(first) = changed.next() else {
             return Ok(());
         };

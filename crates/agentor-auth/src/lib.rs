@@ -1,6 +1,11 @@
-//! Encrypted local credentials and Yandex Cloud CLI token refresh.
+//! Encrypted local accounts and provider-specific sign-in and token refresh.
+mod account;
 mod chatgpt;
+mod error;
 mod vault;
 pub mod yandex;
-pub use chatgpt::{Account, AuthError, Credential, RESOURCE, login};
+
+pub use account::{Account, Credential};
+pub use chatgpt::{RESOURCE, login};
+pub use error::AuthError;
 pub use vault::{StorageError, Vault};

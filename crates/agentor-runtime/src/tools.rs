@@ -1,6 +1,7 @@
 mod catalog;
 mod commands;
 mod delegation;
+mod file_access;
 mod history;
 mod mcp_host;
 mod mcp_results;
@@ -716,9 +717,12 @@ impl Dispatcher {
     pub(crate) fn invoke_inspection(&mut self, call: &ToolCall) -> Result<Value, Box<dyn Error>> {
         let args = Value::Object(call.arguments.clone());
         match Tool::from_name(&call.name) {
-            Some(tool) => self
-                .builtins
-                .inspect(&self.workspace, tool, args, self.editing.format),
+            Some(tool) => self.builtins.inspect(
+                &self.workspace.for_file_tools(),
+                tool,
+                args,
+                self.editing.format,
+            ),
             None => inspect_symbols(&self.symbols, &call.name, args),
         }
     }
@@ -828,7 +832,9 @@ impl Dispatcher {
         }
         if call.name == "view_image" || crate::media::image_read(call) {
             authorize(self.policy, PermissionAction::ReadProject)?;
-            let workspace = self.workspace.clone();
+            let workspace = self
+                .file_workspace(call, Tool::from_name(&call.name))
+                .await?;
             let args = Value::Object(call.arguments.clone());
             let media = self.media_store();
             let data = tokio::task::spawn_blocking(move || media.view(&workspace, args)).await??;
@@ -1219,34 +1225,38 @@ impl Dispatcher {
             )
             .into());
         }
+        let confirm_delete = tool.access() == Access::Delete
+            && matches!(
+                self.policy.evaluate(PermissionAction::DeleteProject),
+                PermissionDecision::RequireConfirmation(_)
+            );
         match tool.access() {
             Access::Read => authorize(self.policy, PermissionAction::ReadProject)?,
             Access::Write => authorize(self.policy, PermissionAction::WriteProject)?,
-            Access::Delete
-                if matches!(
-                    self.policy.evaluate(PermissionAction::DeleteProject),
-                    PermissionDecision::RequireConfirmation(_)
-                ) =>
-            {
-                let permissions = self.permissions.as_ref().ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "this host cannot approve file deletion",
-                    )
-                })?;
-                let path = self
-                    .builtins
-                    .deletion_target(&self.workspace, &call.arguments)?;
-                permissions
-                    .confirm_file_deletion(
-                        self.workspace.root().to_path_buf(),
-                        path,
-                        &self.cancellation,
-                    )
-                    .await?;
+            Access::Delete if !confirm_delete => {
+                authorize(self.policy, PermissionAction::DeleteProject)?;
             }
-            Access::Delete => authorize(self.policy, PermissionAction::DeleteProject)?,
-            Access::Question => (),
+            Access::Delete | Access::Question => (),
+        }
+        if tool == Tool::WebDownload && call.arguments.get("path").is_some_and(Value::is_string) {
+            authorize(self.policy, PermissionAction::WriteProject)?;
+        }
+        let workspace = self.file_workspace(call, Some(tool)).await?;
+        if confirm_delete {
+            let permissions = self.permissions.as_ref().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "this host cannot approve file deletion",
+                )
+            })?;
+            let path = self.builtins.deletion_target(&workspace, &call.arguments)?;
+            permissions
+                .confirm_file_deletion(
+                    self.workspace.root().to_path_buf(),
+                    path,
+                    &self.cancellation,
+                )
+                .await?;
         }
         if matches!(tool, Tool::SkillsList | Tool::SkillRead)
             && let Some(result) = self
@@ -1261,7 +1271,7 @@ impl Dispatcher {
         let outcome = self
             .builtins
             .invoke(
-                &self.workspace,
+                &workspace,
                 tool,
                 Value::Object(call.arguments.clone()),
                 editing,

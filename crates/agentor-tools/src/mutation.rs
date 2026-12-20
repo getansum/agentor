@@ -375,28 +375,44 @@ impl Workspace {
                 Err(e) => return Err(e.into()),
             }
         }
-        let base = self.resolve(ancestor)?;
+        let base = ancestor.canonicalize()?;
         if !fs::metadata(&base)?.is_dir() {
             return Err(io::Error::new(io::ErrorKind::NotADirectory, "file parent").into());
         }
-        let existing = self.relative(&base)?;
-        let mut target = existing.to_owned();
+        let mut target = base.clone();
         target.extend(missing.iter().rev());
         target.push(name);
-        self.relative(&self.root().join(&target))?;
-        match check_target(self.root(), &target) {
+        let key = self.relative(&target)?;
+        match check_target(self.root(), key) {
             Ok(()) => return Err(MutationError::AlreadyExists),
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
             Err(e) => return Err(e.into()),
         }
-        self.check_before_write(&target)?;
+        self.check_before_write(key)?;
         if !missing.is_empty() {
-            let mut prefix = existing.to_owned();
+            let mut prefix = base;
+            let mut directories = Vec::new();
             for component in missing.into_iter().rev() {
                 prefix.push(component);
-                self.check_before_write(&prefix)?;
+                if prefix.starts_with(self.root()) {
+                    self.check_before_write(self.relative(&prefix)?)?;
+                }
+                directories.push(prefix.clone());
             }
-            self.ensure_directory(&prefix)?;
+            let _commit = commit_lock()?;
+            if self.file_tool_path(path)? != target {
+                return Err(MutationError::StaleRead);
+            }
+            for directory in directories {
+                match check_target(self.root(), &directory) {
+                    Ok(()) if directory.is_dir() => (),
+                    Ok(()) => return Err(MutationError::AlreadyExists),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        fs::create_dir(directory)?
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
         }
         self.write_confirmed(target, text, WriteMode::Create)
     }

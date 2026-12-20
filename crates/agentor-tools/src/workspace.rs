@@ -9,12 +9,19 @@ use agentor_hooks::{Event, EventOrigin, HookRegistry, ProjectPath, RestrictionDe
 use crate::MutationError;
 
 /// Корень для чтения, поиска и правки. Пути могут быть абсолютными или относительными к корню.
-/// Относительные пути с `..` и цели за пределами корня запрещены.
+/// По умолчанию цели за пределами корня запрещены; файловые инструменты могут расширить область.
 /// Проверка путей не заменяет изоляцию файловой системы при конкурентном изменении ссылок.
 #[derive(Clone)]
 pub struct Workspace {
     root: PathBuf,
     write_hooks: Option<Arc<HookRegistry>>,
+    file_tools: Option<FileToolPaths>,
+}
+
+#[derive(Clone)]
+struct FileToolPaths {
+    temp: Vec<PathBuf>,
+    approved: Vec<(PathBuf, bool)>,
 }
 
 impl fmt::Debug for Workspace {
@@ -38,7 +45,92 @@ impl Workspace {
         Ok(Self {
             root,
             write_hooks: None,
+            file_tools: None,
         })
+    }
+
+    /// Creates a scope for ordinary file tools without changing internal project consumers.
+    pub fn for_file_tools(&self) -> Self {
+        let mut workspace = self.clone();
+        let candidates = [std::env::temp_dir()];
+        #[cfg(unix)]
+        let candidates = candidates
+            .into_iter()
+            .chain(["/tmp".into(), "/var/tmp".into()]);
+        let temp = candidates
+            .into_iter()
+            .filter(|path| path.is_absolute())
+            .filter_map(|path| path.canonicalize().ok())
+            .filter(|path| path.parent().is_some() && path.is_dir())
+            .collect();
+        workspace.file_tools = Some(FileToolPaths {
+            temp,
+            approved: Vec::new(),
+        });
+        workspace
+    }
+
+    /// Extends this invocation's scope with the canonical paths approved by the operator.
+    pub fn with_approved_paths(mut self, paths: Vec<PathBuf>) -> Self {
+        if let Some(scope) = &mut self.file_tools {
+            scope.approved = paths
+                .into_iter()
+                .map(|path| {
+                    let directory = fs::symlink_metadata(&path).is_ok_and(|metadata| {
+                        metadata.is_dir() && !crate::snapshot_publication::is_link(&metadata)
+                    });
+                    (path, directory)
+                })
+                .collect();
+        }
+        self
+    }
+
+    /// Identifies a requested target for approval, including paths not created yet.
+    pub fn file_tool_path(&self, path: &Path) -> io::Result<PathBuf> {
+        let absolute = self.absolute(path)?;
+        match absolute.canonicalize() {
+            result @ Ok(_) => return result,
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            Err(_) => (),
+        }
+        let mut suffix = Vec::new();
+        let mut prefix = absolute.as_path();
+        loop {
+            match fs::symlink_metadata(prefix) {
+                Ok(_) => {
+                    let mut canonical = prefix.canonicalize()?;
+                    if !suffix.is_empty() && !canonical.is_dir() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotADirectory,
+                            "path ancestor",
+                        ));
+                    }
+                    canonical.extend(suffix.into_iter().rev());
+                    return Ok(canonical);
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    let Some((parent, name)) = prefix.parent().zip(prefix.file_name()) else {
+                        return Err(error);
+                    };
+                    if fs::symlink_metadata(parent.join(name)).is_ok() {
+                        return Err(error);
+                    }
+                    suffix.push(name);
+                    prefix = parent;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Checks an already canonical target against this scope without following links.
+    pub fn allows_file_tool_path(&self, canonical: &Path) -> bool {
+        self.relative(canonical).is_ok()
+    }
+
+    pub(crate) fn hides_private_state(&self) -> bool {
+        self.file_tools.is_none()
     }
 
     /// Подключает декларативные запреты `BeforeWrite` из явно выбранного реестра.
@@ -56,7 +148,11 @@ impl Workspace {
     }
 
     pub(crate) fn check_before_write(&self, relative: &Path) -> Result<(), MutationError> {
-        let Some(registry) = &self.write_hooks else {
+        let Some(registry) = self
+            .write_hooks
+            .as_ref()
+            .filter(|_| !relative.is_absolute())
+        else {
             return Ok(());
         };
         let path = ProjectPath::new(relative)
@@ -79,7 +175,7 @@ impl Workspace {
         &self.root
     }
 
-    /// Resolves an existing path within the workspace, excluding private Agentor state.
+    /// Resolves an existing path within this workspace's authorized scope.
     pub fn resolve(&self, path: &Path) -> io::Result<PathBuf> {
         let path = self.absolute(path)?.canonicalize()?;
         self.relative(&path)?;
@@ -112,11 +208,20 @@ impl Workspace {
     /// Разрешает только родительский каталог: конечный элемент может ещё не существовать.
     pub(crate) fn mutation_path(&self, path: &Path) -> io::Result<PathBuf> {
         let (parent, name) = self.mutation_parts(path)?;
-        let parent = self.resolve(&parent)?;
+        let parent = if self.file_tools.is_some() {
+            parent.canonicalize()?
+        } else {
+            self.resolve(&parent)?
+        };
         if !fs::metadata(&parent)?.is_dir() {
             return Err(io::Error::new(io::ErrorKind::NotADirectory, "file parent"));
         }
-        Ok(parent.join(name))
+        let target = parent.join(name);
+        if self.file_tools.is_some() {
+            self.relative(&self.file_tool_path(&target)?)?;
+            self.relative(&target)?;
+        }
+        Ok(target)
     }
 
     /// Validate the entire name before creating any missing parent.
@@ -162,10 +267,22 @@ impl Workspace {
     }
 
     pub(crate) fn relative<'a>(&self, path: &'a Path) -> io::Result<&'a Path> {
-        let relative = path
-            .strip_prefix(&self.root)
-            .map_err(|_| outside_workspace())?;
-        if is_private_state(relative) {
+        let relative = match path.strip_prefix(&self.root) {
+            Ok(relative) => relative,
+            Err(_)
+                if path.is_absolute()
+                    && self.file_tools.as_ref().is_some_and(|scope| {
+                        scope.temp.iter().any(|root| path.starts_with(root))
+                            || scope.approved.iter().any(|(target, directory)| {
+                                path == target || (*directory && path.starts_with(target))
+                            })
+                    }) =>
+            {
+                return Ok(path);
+            }
+            Err(_) => return Err(outside_workspace()),
+        };
+        if self.hides_private_state() && is_private_state(relative) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "Agentor local state is private",
@@ -191,7 +308,7 @@ impl Workspace {
     }
 }
 
-/// Private journals are neither source files nor valid inputs for model tools.
+/// Identifies local journals and runtime state for project indexing and publication filters.
 pub fn is_private_state(path: &Path) -> bool {
     let mut parts = path.components();
     while let Some(part) = parts.next() {

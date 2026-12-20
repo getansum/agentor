@@ -7,6 +7,9 @@ pub type ModelList = BTreeMap<String, ModelMetadata>;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelMetadata {
+    /// Optional display/configuration name for the canonical ID in the list key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
     pub window: Option<NonZeroU32>,
     pub max_window: Option<NonZeroU32>,
     pub output: Option<NonZeroU32>,
@@ -21,6 +24,9 @@ pub struct ModelMetadata {
 
 impl ModelMetadata {
     pub fn fill(&mut self, other: &Self) {
+        if self.alias.is_none() {
+            self.alias.clone_from(&other.alias);
+        }
         self.window = self.window.or(other.window);
         self.max_window = self.max_window.or(other.max_window);
         self.output = self.output.or(other.output);
@@ -72,6 +78,7 @@ impl ModelMetadata {
         .map(str::to_owned)
         .collect();
         Self {
+            alias: None,
             max_window: limit(&["/max_context_window"]),
             window: limit(&[
                 "/context_window",

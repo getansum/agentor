@@ -207,7 +207,16 @@ claude_md = {enabled}
         assert_eq!(result("counts")["counts"][0]["count"], 2);
         assert_eq!(result("empty"), json!({"lines":[], "truncated":false}));
         assert!(result("failed")["error"].is_string());
-        assert!(result("private")["error"].is_string());
+        assert!(
+            result("private")["paths"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|path| {
+                    path.as_str()
+                        .is_some_and(|path| path.ends_with("private.rs"))
+                })
+        );
 
         session.start_turn("New question".into()).unwrap();
         Execution::default()

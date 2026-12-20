@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, num::NonZeroU32, path::Path};
+use std::{collections::BTreeMap, num::NonZeroU32, path::Path, sync::Arc};
 
 use serde::Deserialize;
 use url::Url;
@@ -6,8 +6,10 @@ use url::Url;
 use crate::{
     AgentProfile, ApiKeySource, Config, ConfigError, EditConflictStrategy, EditFormat, ModelConfig,
     PromptOverride, PromptSection, ProviderKind, YandexConfig,
+    config::ModelEntry,
     layers::Sources,
     prompt::{self, ProjectPrompts},
+    yandex,
 };
 
 pub(crate) fn parse(path: &Path, contents: &str) -> Result<Config, ConfigError> {
@@ -344,11 +346,6 @@ impl ConfigInput {
                 "expected at least one provider",
             ));
         }
-        let mut agent_profiles = BTreeMap::new();
-        for (name, agent) in self.agents {
-            let profile = agent.resolve(sources, &name, &providers)?;
-            agent_profiles.insert(name, profile);
-        }
         let mut models = BTreeMap::new();
         for (name, provider) in &providers {
             for alias in provider.models.keys() {
@@ -363,14 +360,14 @@ impl ConfigInput {
             let provider = providers
                 .get(name)
                 .ok_or_else(|| default_error("the referenced provider is not configured"))?;
-            models.insert(key.clone(), provider.select_model(name, id));
+            models
+                .entry(key.clone())
+                .or_insert_with(|| provider.select_model(name, id));
         }
-        for profile in agent_profiles.values() {
-            let m = profile.model();
-            models.insert(
-                format!("{}/{}", m.provider_name, m.alias),
-                (m.clone(), profile.edit_format()),
-            );
+        let mut agent_profiles = BTreeMap::new();
+        for (name, agent) in self.agents {
+            let profile = agent.resolve(sources, &name, &providers, &mut models)?;
+            agent_profiles.insert(name, profile);
         }
         let base = self.prompts.resolve_base(sources, project)?;
         let files_path = sources.path(&["prompts", "files"]);
@@ -436,6 +433,7 @@ impl AgentInput {
         sources: &Sources<'_>,
         name: &str,
         providers: &BTreeMap<String, ValidatedProvider>,
+        models: &mut BTreeMap<String, Arc<ModelEntry>>,
     ) -> Result<AgentProfile, ConfigError> {
         if !valid_alias(name) {
             return Err(field_error(
@@ -455,7 +453,9 @@ impl AgentInput {
         let provider = providers
             .get(provider_name)
             .ok_or_else(|| model_error("the referenced provider is not configured"))?;
-        let (model, edit_format) = provider.select_model(provider_name, alias);
+        let model = models
+            .entry(self.model.clone())
+            .or_insert_with(|| provider.select_model(provider_name, alias));
         if self.instructions.trim().is_empty() {
             return Err(field_error(
                 sources.path(&["agents", name, "instructions"]),
@@ -463,7 +463,7 @@ impl AgentInput {
                 "expected non-blank instruction text",
             ));
         }
-        Ok(AgentProfile::new(model, edit_format, self.instructions))
+        Ok(AgentProfile::new(Arc::clone(model), self.instructions))
     }
 }
 
@@ -486,14 +486,37 @@ impl ProviderInput {
         }
         let native = self.kind == ProviderKind::OpenAi;
         let yandex = self.kind == ProviderKind::YandexAiStudio;
-        let protocol = self.protocol.unwrap_or(if native {
+        let local_protocol = self.kind.local_protocol();
+        let protocol = self.protocol.or(local_protocol).unwrap_or(if native {
             crate::Protocol::Responses
+        } else if yandex {
+            yandex::DEFAULT_PROTOCOL
         } else {
             crate::Protocol::ChatCompletions
         });
-        let url = match (native, self.base_url.as_deref()) {
+        match self.kind {
+            ProviderKind::Ollama if local_protocol != Some(protocol) => {
+                return Err(provider_error(".protocol", "Ollama uses ollama-native"));
+            }
+            ProviderKind::LlamaCpp if local_protocol != Some(protocol) => {
+                return Err(provider_error(
+                    ".protocol",
+                    "llama.cpp uses chat-completions",
+                ));
+            }
+            _ if local_protocol.is_none() && protocol == crate::Protocol::OllamaNative => {
+                return Err(provider_error(".protocol", "ollama-native requires Ollama"));
+            }
+            _ => {}
+        }
+        let url = match (
+            native,
+            self.base_url
+                .as_deref()
+                .or(self.kind.local_default_base_url()),
+        ) {
             (true, None | Some("https://api.openai.com/v1")) => "https://api.openai.com/v1",
-            (false, None) if yandex => "https://apps.ai.api.cloud.yandex.net/v1",
+            (false, None) if yandex => yandex::DEFAULT_BASE_URL,
             (false, Some(url)) => url,
             _ => {
                 return Err(provider_error(
@@ -559,6 +582,7 @@ impl ProviderInput {
                         "expected a non-empty API key with visible ASCII characters",
                     ));
                 }
+                (None, None) if local_protocol.is_some() => ApiKeySource::Anonymous,
                 _ => {
                     return Err(provider_error(
                         "",
@@ -567,46 +591,7 @@ impl ProviderInput {
                 }
             }
         };
-        if self.folder_id.is_some() != yandex {
-            return Err(provider_error(
-                if yandex { ".folder_id" } else { "" },
-                if yandex {
-                    "expected the Yandex Cloud folder id for a Yandex AI Studio provider"
-                } else {
-                    "folder_id is only valid for a Yandex AI Studio provider"
-                },
-            ));
-        }
-        let has_yc_profile = self.yc_profile.is_some();
-        let yandex = yandex
-            .then(|| {
-                let folder_id = self.folder_id.ok_or_else(|| {
-                    provider_error(".folder_id", "expected a Yandex Cloud folder id")
-                })?;
-                if !valid_name(&folder_id) {
-                    return Err(provider_error(
-                        ".folder_id",
-                        "invalid Yandex Cloud folder id",
-                    ));
-                }
-                if self.yc_profile.as_deref().is_some_and(|p| !valid_name(p)) {
-                    return Err(provider_error(
-                        ".yc_profile",
-                        "invalid Yandex Cloud CLI profile",
-                    ));
-                }
-                Ok(YandexConfig {
-                    folder_id: folder_id.into(),
-                    yc_profile: self.yc_profile.map(Into::into),
-                })
-            })
-            .transpose()?;
-        if yandex.is_none() && has_yc_profile {
-            return Err(provider_error(
-                ".yc_profile",
-                "yc_profile is only valid for a Yandex AI Studio provider",
-            ));
-        }
+        let yandex = yandex::validate(yandex, self.folder_id, self.yc_profile, provider_error)?;
         for (alias, model) in &self.models {
             if !valid_alias(alias) {
                 return Err(provider_error(".models", "invalid model alias"));
@@ -642,21 +627,20 @@ impl ProviderInput {
 }
 
 impl ValidatedProvider {
-    fn select_model(&self, name: &str, alias: &str) -> (ModelConfig, EditFormat) {
+    fn select_model(&self, name: &str, alias: &str) -> Arc<ModelEntry> {
         let model = self.models.get(alias);
-        let config = ModelConfig {
-            vision: model.and_then(|m| m.vision),
-            protocol: self.protocol,
-            provider_name: name.to_owned(),
-            alias: alias.to_owned(),
-            id: model.map_or_else(|| alias.to_owned(), |m| m.id.clone()),
-            context_window: model.and_then(|m| m.context_window),
-            max_output_tokens: model.and_then(|m| m.max_output_tokens),
-            base_url: self.base_url.clone(),
-            api_key: self.api_key.clone(),
-            yandex: self.yandex.clone(),
-        };
-        (config, model.map(|m| m.edit_format).unwrap_or_default())
+        Arc::new(ModelEntry {
+            model: ModelConfig {
+                vision: model.and_then(|m| m.vision),
+                provider_name: name.to_owned(),
+                alias: alias.to_owned(),
+                id: model.map_or_else(|| alias.to_owned(), |m| m.id.clone()),
+                context_window: model.and_then(|m| m.context_window),
+                max_output_tokens: model.and_then(|m| m.max_output_tokens),
+            },
+            edit_format: model.map(|m| m.edit_format).unwrap_or_default(),
+            needs_catalog_id: model.is_none(),
+        })
     }
 }
 
@@ -675,7 +659,7 @@ fn split_model_reference(reference: &str) -> Result<(&str, &str), &'static str> 
         .ok_or("expected a reference of the form provider/model")
 }
 
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty() && name.trim() == name && !name.chars().any(char::is_control)
 }
 

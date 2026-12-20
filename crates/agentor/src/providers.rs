@@ -18,6 +18,21 @@ enum Provider {
     Compatible,
     #[value(name = "yandex")]
     Yandex,
+    Ollama,
+    #[value(name = "llama-cpp", alias = "llama.cpp")]
+    LlamaCpp,
+}
+impl Provider {
+    fn kind(self) -> Kind {
+        match self {
+            Self::OpenAi => Kind::OpenAi,
+            Self::Opencodex => Kind::Opencodex,
+            Self::Compatible => Kind::Compatible,
+            Self::Yandex => Kind::Yandex,
+            Self::Ollama => Kind::Ollama,
+            Self::LlamaCpp => Kind::LlamaCpp,
+        }
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Auth {
@@ -31,6 +46,34 @@ enum Auth {
 enum Protocol {
     ChatCompletions,
     Responses,
+    OllamaNative,
+}
+impl Protocol {
+    fn valid_for(self, kind: Kind) -> Result<()> {
+        use auth::Protocol as ConfigProtocol;
+        let requested = match self {
+            Self::ChatCompletions => ConfigProtocol::ChatCompletions,
+            Self::Responses => ConfigProtocol::Responses,
+            Self::OllamaNative => ConfigProtocol::OllamaNative,
+        };
+        match kind.config_kind().local_protocol() {
+            Some(ConfigProtocol::OllamaNative) if requested != ConfigProtocol::OllamaNative => {
+                Err("Ollama uses --protocol ollama-native".into())
+            }
+            Some(ConfigProtocol::ChatCompletions)
+                if requested != ConfigProtocol::ChatCompletions =>
+            {
+                Err("llama.cpp uses --protocol chat-completions".into())
+            }
+            None if requested == ConfigProtocol::OllamaNative => {
+                Err("--protocol ollama-native requires Ollama".into())
+            }
+            _ if kind == Kind::OpenAi && requested != ConfigProtocol::Responses => {
+                Err("Native OpenAI uses Responses".into())
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Args)]
@@ -137,15 +180,14 @@ pub(crate) async fn connect(
     output: &mut impl Write,
 ) -> Result<String> {
     let kind = match args.provider {
-        Some(Provider::OpenAi) => Kind::OpenAi,
-        Some(Provider::Opencodex) => Kind::Opencodex,
-        Some(Provider::Compatible) => Kind::Compatible,
-        Some(Provider::Yandex) => Kind::Yandex,
+        Some(provider) => provider.kind(),
         None => [
             Kind::OpenAi,
             Kind::Opencodex,
             Kind::Compatible,
             Kind::Yandex,
+            Kind::Ollama,
+            Kind::LlamaCpp,
         ][choose(
             input,
             output,
@@ -155,11 +197,18 @@ pub(crate) async fn connect(
                 "opencodex · your server",
                 "OpenAI-compatible · custom endpoint",
                 "Yandex AI Studio · subscription via yc",
+                "Ollama · running server",
+                "llama.cpp · running llama-server",
             ],
         )?],
     };
+    if let Some(protocol) = args.protocol {
+        protocol.valid_for(kind)?;
+    }
+    let local_url = kind.config_kind().local_default_base_url();
     let name = match args.name {
         Some(s) => s,
+        None if local_url.is_some() => kind.name().into(),
         None if kind == Kind::OpenAi => "openai".into(),
         None if kind == Kind::Yandex => "yandex".into(),
         None => ask(
@@ -169,12 +218,19 @@ pub(crate) async fn connect(
             kind.name(),
         )?,
     };
-    let url = match (kind, args.url) {
-        (Kind::OpenAi, Some(_)) => return Err("OpenAI uses a fixed endpoint".into()),
-        (Kind::OpenAi, None) => String::new(),
-        (Kind::Yandex, None) => "https://apps.ai.api.cloud.yandex.net/v1".into(),
-        (_, Some(s)) => s,
-        (_, None) => ask(input, output, "API base URL (including /v1) > ", "")?,
+    let url = match (kind, args.url, local_url) {
+        (Kind::OpenAi, Some(_), _) => return Err("OpenAI uses a fixed endpoint".into()),
+        (Kind::OpenAi, None, _) => String::new(),
+        (Kind::Yandex, None, _) => "https://apps.ai.api.cloud.yandex.net/v1".into(),
+        (_, Some(s), _) => s,
+        (_, None, Some(default)) if args.provider.is_none() => ask(
+            input,
+            output,
+            &format!("Server root URL [{default}] > "),
+            default,
+        )?,
+        (_, None, Some(default)) => default.into(),
+        (_, None, None) => ask(input, output, "API base URL (including /v1) > ", "")?,
     };
     let method = match args.method {
         Some(m) => m,
@@ -187,6 +243,13 @@ pub(crate) async fn connect(
         )?],
         None if kind == Kind::Yandex => Auth::Yandex,
         None if kind == Kind::Opencodex => Auth::Key,
+        None if local_url.is_some() && args.provider.is_some() => Auth::None,
+        None if local_url.is_some() => [Auth::None, Auth::Key, Auth::Env][choose(
+            input,
+            output,
+            "Authentication > ",
+            &["None", "API key", "Environment variable"],
+        )?],
         None => [Auth::Key, Auth::Env, Auth::None][choose(
             input,
             output,
@@ -199,9 +262,6 @@ pub(crate) async fn connect(
     }
     let responses = match args.protocol {
         Some(Protocol::Responses) => true,
-        Some(Protocol::ChatCompletions) if kind == Kind::OpenAi => {
-            return Err("Native OpenAI uses Responses".into());
-        }
         Some(_) => false,
         None if kind == Kind::Compatible => {
             choose(
@@ -423,10 +483,9 @@ pub(crate) async fn slash(
             let provider = if arg.is_empty() {
                 None
             } else {
-                Some(
-                    Provider::from_str(arg, false)
-                        .map_err(|_| "Choose openai, opencodex, openai-compatible or yandex")?,
-                )
+                Some(Provider::from_str(arg, false).map_err(
+                    |_| "Choose openai, opencodex, openai-compatible, yandex, ollama or llama-cpp",
+                )?)
             };
             connect(
                 Login {

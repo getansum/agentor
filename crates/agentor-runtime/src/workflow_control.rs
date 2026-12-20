@@ -534,9 +534,9 @@ async fn run_configured(
         if cancellation.is_cancelled() {
             return Err(WorkflowStepRunError::Cancelled);
         }
-        let provider = provider_setup::connect(model)?;
+        let provider = provider_setup::connect(config, model)?;
         return inspection::run(
-            &provider,
+            provider.as_ref(),
             request,
             model.context_window,
             workspace,
@@ -555,8 +555,8 @@ async fn run_configured(
         return Err(WorkflowStepRunError::Cancelled);
     }
 
-    let provider = provider_setup::connect(model)?;
-    let result = text_generation::generate_prepared(&provider, request, cancellation).await;
+    let provider = provider_setup::connect(config, model)?;
+    let result = text_generation::generate_prepared(provider.as_ref(), request, cancellation).await;
     result.map_err(|error| match error {
         TextGenerationError::Cancelled => WorkflowStepRunError::Cancelled,
         error => WorkflowStepRunError::Generation(error),

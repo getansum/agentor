@@ -149,5 +149,26 @@ class AttemptMetricsTest(unittest.TestCase):
         self.assertEqual(result['coordinator']['turns'][0]['outcome'], 'cancelled')
 
 
+    def test_queued_admission_is_separate_from_turn_execution(self):
+        with closing(sqlite3.connect(self.root / 'sessions.sqlite3')) as db, db:
+            db.executemany('INSERT INTO external_actions VALUES (?, ?, ?, ?)', [
+                (4, 'owner', '{"kind":"queued_turn"}', '{"status":"failed","reply":"private"}'),
+                (5, 'owner', '{"kind":"queued_turn"}', '{"status":"completed"}'),
+                (6, 'owner', '{"kind":"continue_turn","parent_id":5}', '{"status":"completed"}'),
+                (7, 'owner', '{"kind":"queued_turn"}', None),
+            ])
+        report = analyze(self.root, 12)
+        self.assertEqual(report['coordinator']['turns'], [
+            dict(action=1, kind='turn', parent=None, outcome='cancelled'),
+            dict(action=6, kind='continue_turn', parent=5, outcome='completed'),
+        ])
+        self.assertEqual(report['coordinator']['queued_turns'], [
+            dict(action=4, outcome='failed'), dict(action=5, outcome='completed'),
+            dict(action=7, outcome=None),
+        ])
+        self.assertEqual([a['action'] for a in report['attempts']], [2, 3])
+        self.assertNotIn('private', json.dumps(report))
+
+
 if __name__ == '__main__':
     unittest.main()

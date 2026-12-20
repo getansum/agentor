@@ -47,6 +47,14 @@ impl Queue {
 pub fn details(op: &PermissionOperation) -> String {
     use PermissionOperation::*;
     match op {
+        ExternalPaths { tool, paths } => {
+            let mut text = format!("Tool: {tool:?}\nExternal paths:");
+            for path in paths {
+                use std::fmt::Write;
+                let _ = write!(text, "\n{path:?}");
+            }
+            text
+        }
         DeleteFile { directory, path } => {
             format!("Delete file: {path:?}\nWorking directory: {directory:?}")
         }
@@ -91,11 +99,12 @@ pub fn example() -> Vec<PermissionRequest> {
         PermissionRequest {
             id: PermissionRequestId(1),
             owner: None,
-            operation: PermissionOperation::LocalCommand {
-                directory: "project".into(),
-                program: "cargo".into(),
-                args: vec!["test".into()],
-                execution: CommandExecution::Foreground,
+            operation: PermissionOperation::ExternalPaths {
+                tool: "read_batch".into(),
+                paths: vec![
+                    "/shared/Project notes.md".into(),
+                    "/shared/reports/summary.md".into(),
+                ],
             },
         },
         PermissionRequest {
@@ -104,6 +113,16 @@ pub fn example() -> Vec<PermissionRequest> {
             operation: PermissionOperation::McpInput {
                 server: "issues".into(),
                 request: request.into(),
+            },
+        },
+        PermissionRequest {
+            id: PermissionRequestId(3),
+            owner: None,
+            operation: PermissionOperation::LocalCommand {
+                directory: "project".into(),
+                program: "cargo".into(),
+                args: vec!["test".into()],
+                execution: CommandExecution::Foreground,
             },
         },
     ]

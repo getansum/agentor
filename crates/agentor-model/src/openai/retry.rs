@@ -38,7 +38,7 @@ impl Rejection {
             .get(RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
             .and_then(retry_after);
-        Err(http_error(response).await)
+        Err(http_error(response, adapter.llama_cpp).await)
     }
 
     // A stalled error body must not turn e.g. a known HTTP 403 into a retry.
@@ -95,7 +95,7 @@ pub(super) fn stream(
             let response=rejection.send(&adapter,&request);
             let mut events = match &adapter.responses {
                 Some(state)=>super::responses::read(response,state,token.clone()),
-                None=>super::stream::read(response, token.clone()),
+                None=>super::stream::read(response, token.clone(), adapter.llama_cpp),
             };
             let mut offset = 0;
             let mut output = false;
@@ -144,16 +144,28 @@ pub(super) fn stream(
             };
             drop(events);
             let error = if error == ModelError::Stalled { rejection.stalled() } else { error };
-            if output && error != ModelError::Stalled { Err(error)?; }
-            let delay = match error {
-                ModelError::Network | ModelError::Interrupted | ModelError::Stalled | ModelError::RateLimited
-                | ModelError::HttpStatus(408 | 425 | 429 | 500 | 502..=504 | 520..=524) => backoff,
-                // A gateway can temporarily reject a previously working credential.
-                // Explicit invalid_api_key and forbidden responses never reach this arm.
-                ModelError::HttpStatus(401) if adapter.succeeded.load(Ordering::Relaxed) => backoff.max(Duration::from_secs(10)),
-                ModelError::HttpStatus(401) => Err(ModelError::Authentication)?,
-                other => Err(other)?,
-            }.max(rejection.minimum.unwrap_or_default());
+            let delay = if adapter.llama_cpp {
+                // Local servers can be loading or waking up. Bound retries, and never
+                // regenerate after emitting text or even provisional tool deltas.
+                if output || attempt >= 3 || !matches!(error,
+                    ModelError::Network | ModelError::Interrupted | ModelError::Stalled
+                    | ModelError::HttpStatus(502..=504)
+                ) {
+                    Err(error)?;
+                }
+                backoff.max(rejection.minimum.unwrap_or_default().min(Duration::from_secs(30)))
+            } else {
+                if output && error != ModelError::Stalled { Err(error)?; }
+                match error {
+                    ModelError::Network | ModelError::Interrupted | ModelError::Stalled | ModelError::RateLimited
+                    | ModelError::HttpStatus(408 | 425 | 429 | 500 | 502..=504 | 520..=524) => backoff,
+                    // A gateway can temporarily reject a previously working credential.
+                    // Explicit invalid_api_key and forbidden responses never reach this arm.
+                    ModelError::HttpStatus(401) if adapter.succeeded.load(Ordering::Relaxed) => backoff.max(Duration::from_secs(10)),
+                    ModelError::HttpStatus(401) => Err(ModelError::Authentication)?,
+                    other => Err(other)?,
+                }.max(rejection.minimum.unwrap_or_default())
+            };
             tracing::warn!(event="model_retry", attempt=attempt+1, reason=%error, delay_ms=delay.as_millis() as u64);
             yield ModelEvent::Retrying { error, delay };
             tokio::select! {

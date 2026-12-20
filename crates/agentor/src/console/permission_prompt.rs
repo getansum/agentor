@@ -25,6 +25,9 @@ fn confirm_request(
             args,
             execution,
         } => format!("Run in {directory:?} ({execution:?}): {program:?} {args:?}"),
+        PermissionOperation::ExternalPaths { tool, paths } => {
+            format!("Allow {tool:?} to access external paths once? {paths:?}")
+        }
         PermissionOperation::DeleteFile { directory, path } => {
             format!("Delete file {path:?} in {directory:?}")
         }

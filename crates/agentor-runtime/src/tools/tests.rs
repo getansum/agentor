@@ -203,6 +203,75 @@ fn policy(mode: PermissionMode) -> PermissionPolicy {
     PermissionPolicy::new(mode, DeletionPolicy::Deny, WorkspaceTrust::Undecided)
 }
 
+#[tokio::test]
+async fn local_state_and_system_temp_need_no_path_approval() {
+    let directory = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let workspace = Workspace::new(directory.path()).unwrap();
+    let mut dispatcher = Dispatcher::new(&workspace, policy(PermissionMode::ReadWrite));
+    let local = ".agentor/local/fixture.txt";
+    let temp = scratch.path().join("fixture.txt");
+    for path in [std::path::Path::new(local), temp.as_path()] {
+        invoke(
+            &mut dispatcher,
+            "write",
+            json!({"path":path,"text":"sample"}),
+        )
+        .await
+        .unwrap();
+        let value = invoke(
+            &mut dispatcher,
+            "grep",
+            json!({"directory":path,"pattern":"sample"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(value["lines"][0]["text"], "sample");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn external_path_requires_one_explicit_approval_even_in_bypass() {
+    use agentor_protocol::{PermissionOperation, PermissionResponse};
+    use std::{os::unix::fs::symlink, path::PathBuf, time::Duration};
+
+    let directory = tempfile::tempdir().unwrap();
+    symlink("/", directory.path().join("external")).unwrap();
+    let workspace = Workspace::new(directory.path()).unwrap();
+    let mut dispatcher = Dispatcher::new(&workspace, policy(PermissionMode::Bypass));
+    let args = json!({"path":"external"});
+    assert!(invoke(&mut dispatcher, "read", args.clone()).await.is_err());
+
+    let permissions = PermissionRequests::default();
+    dispatcher.attach_permissions(permissions.clone());
+    for decision in [
+        PermissionResponse::Deny,
+        PermissionResponse::Approve,
+        PermissionResponse::Deny,
+    ] {
+        let mut requests = permissions.subscribe();
+        let approve = decision == PermissionResponse::Approve;
+        let resolve = async {
+            let pending = tokio::time::timeout(Duration::from_secs(2), requests.changed())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(
+                pending[0].operation,
+                PermissionOperation::ExternalPaths {
+                    tool: "read".into(),
+                    paths: vec![PathBuf::from("/")],
+                }
+            );
+            permissions.resolve(pending[0].id, decision).unwrap();
+        };
+        let (result, ()) = tokio::join!(invoke(&mut dispatcher, "read", args.clone()), resolve);
+        assert_eq!(result.is_ok(), approve);
+    }
+}
+
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn model_shell_can_omit_the_executable_path() {
@@ -439,6 +508,34 @@ async fn first_edit_read_recovers_from_redundant_placeholder_arguments() {
         fs::read_to_string(directory.path().join("source.txt")).unwrap(),
         "updated\nsecond\n"
     );
+}
+
+#[tokio::test]
+async fn edit_read_of_later_lines_ignores_zero_snapshot_placeholders() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("source.txt");
+    fs::write(&path, "first\nsecond\nthird\n").unwrap();
+    let workspace = Workspace::new(directory.path()).unwrap();
+    let mut dispatcher = Dispatcher::new(&workspace, policy(PermissionMode::Bypass));
+    let zero = "0".repeat(32);
+    let args = json!({"path":"source.txt", "for_edit":true, "start_line":2, "end_line":2,
+        "after":"", "start_byte":0, "snapshot_id":zero, "if_unchanged":zero});
+    let page = invoke(&mut dispatcher, "read", args.clone()).await.unwrap();
+    assert_eq!(page["text"], "second\n");
+    assert_ne!(page["snapshot_id"], zero);
+    assert_eq!(page["argument_adjustments"].as_array().unwrap().len(), 2);
+    let mut recheck = args.clone();
+    recheck["if_unchanged"] = page["snapshot_id"].clone();
+    let unchanged = invoke(&mut dispatcher, "read", recheck.clone())
+        .await
+        .unwrap();
+    assert_eq!(unchanged["unchanged"], true);
+    fs::write(path, "first\nchanged\nthird\n").unwrap();
+    let changed = invoke(&mut dispatcher, "read", recheck).await.unwrap();
+    assert_eq!(changed["text"], "changed\n");
+    assert_ne!(changed["snapshot_id"], page["snapshot_id"]);
+    let mut read_only = Dispatcher::new(&workspace, read_only_policy());
+    assert!(invoke(&mut read_only, "read", args).await.is_err());
 }
 
 #[tokio::test]

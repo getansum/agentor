@@ -29,6 +29,115 @@ fn write_config(contents: &str) -> (tempfile::TempDir, PathBuf) {
 }
 
 #[test]
+fn local_providers_default_to_anonymous_server_roots_and_keep_model_aliases() {
+    use crate::{Protocol, ProviderKind};
+    for (kind, expected_kind, protocol, root) in [
+        (
+            "ollama",
+            ProviderKind::Ollama,
+            Protocol::OllamaNative,
+            "http://127.0.0.1:11434/",
+        ),
+        (
+            "llama-cpp",
+            ProviderKind::LlamaCpp,
+            Protocol::ChatCompletions,
+            "http://127.0.0.1:8080/",
+        ),
+    ] {
+        let contents = format!(
+            r#"
+[defaults]
+model = "local/fast"
+[providers.local]
+type = "{kind}"
+[providers.local.models.fast]
+id = "vendor/model:tag"
+"#
+        );
+        let config =
+            Config::validate_text(std::path::Path::new("agentor.toml"), &contents).unwrap();
+        let provider = config.provider("local").unwrap();
+        assert_eq!(provider.kind, expected_kind);
+        assert_eq!(provider.protocol, protocol);
+        assert_eq!(provider.base_url.as_str(), root);
+        assert!(provider.discovery);
+        assert!(provider.yandex.is_none());
+        assert!(matches!(provider.api_key, ApiKeySource::Anonymous));
+        assert_eq!(config.default_model().unwrap().id, "vendor/model:tag");
+    }
+}
+
+#[test]
+fn local_providers_accept_custom_roots_and_static_credential_sources() {
+    for (kind, protocol) in [
+        ("ollama", "ollama-native"),
+        ("llama-cpp", "chat-completions"),
+    ] {
+        for (fields, expected) in [
+            ("auth = 'none'", "anonymous"),
+            ("api_key_env = 'LOCAL_KEY'", "env"),
+            ("api_key = 'test-key'", "inline"),
+            (
+                "auth = 'stored'\naccount = 'default'\naccounts.default = 'key:some-id'",
+                "stored",
+            ),
+            ("auth = 'stored'", "disconnected"),
+        ] {
+            let contents = format!(
+                r#"
+[providers.local]
+type = "{kind}"
+base_url = "https://proxy.example.test/prefix"
+protocol = "{protocol}"
+{fields}
+"#
+            );
+            let config =
+                Config::validate_text(std::path::Path::new("agentor.toml"), &contents).unwrap();
+            let provider = config.provider("local").unwrap();
+            assert_eq!(
+                provider.base_url.as_str(),
+                "https://proxy.example.test/prefix"
+            );
+            let actual = match &provider.api_key {
+                ApiKeySource::Anonymous => "anonymous",
+                ApiKeySource::Env(var) if var == "LOCAL_KEY" => "env",
+                ApiKeySource::Inline(key) if key.as_ref() == "test-key" => "inline",
+                ApiKeySource::Stored { account, id }
+                    if account == "default" && id == "key:some-id" =>
+                {
+                    "stored"
+                }
+                ApiKeySource::Disconnected => "disconnected",
+                _ => panic!("Unexpected authentication source"),
+            };
+            assert_eq!(actual, expected);
+            assert_eq!(provider.discovery, expected != "disconnected");
+        }
+    }
+}
+
+#[test]
+fn local_protocols_cannot_be_overridden_or_used_by_other_providers() {
+    for (kind, protocol) in [
+        ("ollama", "responses"),
+        ("ollama", "chat-completions"),
+        ("llama-cpp", "responses"),
+        ("llama-cpp", "ollama-native"),
+        ("openai-compatible", "ollama-native"),
+        ("openai", "ollama-native"),
+        ("yandex-ai-studio", "ollama-native"),
+    ] {
+        let contents = format!("[providers.local]\ntype = '{kind}'\nprotocol = '{protocol}'\n");
+        assert!(matches!(
+            Config::validate_text(std::path::Path::new("agentor.toml"), &contents),
+            Err(ConfigError::InvalidField { field, .. }) if field == "providers.local.protocol"
+        ));
+    }
+}
+
+#[test]
 fn yandex_provider_uses_subscription_defaults_and_full_model_id() {
     let contents = r#"
 [defaults]
@@ -52,11 +161,22 @@ vision = true
     assert_eq!(model.alias, "fast");
     assert_eq!(model.id, "gpt://b1gfixture/deepseek-v4.1-flash/latest");
     assert_eq!(
-        model.base_url.as_str(),
+        config
+            .provider(&model.provider_name)
+            .unwrap()
+            .base_url
+            .as_str(),
         "https://apps.ai.api.cloud.yandex.net/v1"
     );
     assert_eq!(
-        model.yandex.as_ref().unwrap().folder_id.as_ref(),
+        config
+            .provider(&model.provider_name)
+            .unwrap()
+            .yandex
+            .as_ref()
+            .unwrap()
+            .folder_id
+            .as_ref(),
         "b1gfixture"
     );
     assert_eq!(model.vision, Some(true));
@@ -83,7 +203,7 @@ id = "gpt://b1gfixture/deepseek-v4.1-flash/latest"
 }
 
 #[test]
-fn yandex_catalog_alias_is_safe_for_provider_references() {
+fn yandex_catalog_resolves_the_same_id_and_metadata_for_default_and_profiles() {
     let contents = r#"
 [defaults]
 model = "yandex/deepseek-v4.1-flash"
@@ -92,19 +212,80 @@ model = "yandex/deepseek-v4.1-flash"
 type = "yandex-ai-studio"
 folder_id = "b1gfixture"
 api_key_env = "YC_IAM_TOKEN"
+
+[agents.review]
+model = "yandex/deepseek-v4.1-flash"
+instructions = "Review the changes."
+
+[agents.plan]
+model = "yandex/other"
+instructions = "Make a plan."
 "#;
     let (_dir, path) = write_config(contents);
-    let config = Config::load(path).unwrap();
-    let config = config.with_catalog(
-        [(
-            "yandex".to_owned(),
-            "gpt://b1gfixture/deepseek-v4.1-flash/latest".to_owned(),
-        )],
-        |_| {},
+    let base = Config::load(path).unwrap();
+    let config = base.with_catalog(
+        [
+            (
+                "yandex".into(),
+                "deepseek-v4.1-flash".into(),
+                "gpt://b1gfixture/deepseek-v4.1-flash/latest".into(),
+            ),
+            (
+                "yandex".into(),
+                "other".into(),
+                "gpt://b1gfixture/other/latest".into(),
+            ),
+        ],
+        |model| {
+            assert!(model.id.starts_with("gpt://"));
+            model.context_window = NonZeroU32::new(32_000);
+            model.max_output_tokens = NonZeroU32::new(4_000);
+            model.vision = Some(true);
+        },
     );
     let model = config.model("yandex/deepseek-v4.1-flash").unwrap().0;
     assert_eq!(model.alias, "deepseek-v4.1-flash");
     assert_eq!(model.id, "gpt://b1gfixture/deepseek-v4.1-flash/latest");
+    assert_eq!(model.context_window, NonZeroU32::new(32_000));
+    assert_eq!(model.max_output_tokens, NonZeroU32::new(4_000));
+    assert_eq!(model.vision, Some(true));
+    assert!(std::ptr::eq(config.default_model().unwrap(), model));
+    assert!(std::ptr::eq(
+        config.agent_profile("review").unwrap().model(),
+        model
+    ));
+    let other = config.model("yandex/other").unwrap().0;
+    assert_eq!(other.id, "gpt://b1gfixture/other/latest");
+    assert!(std::ptr::eq(
+        config.agent_profile("plan").unwrap().model(),
+        other
+    ));
+    assert_eq!(base.agent_profile("plan").unwrap().model().id, "other");
+}
+
+#[test]
+fn catalog_preserves_explicit_model_ids_even_when_equal_to_local_aliases() {
+    let contents = CONFIG.replace("vendor/example-primary", "primary")
+        + r#"
+[agents.review]
+model = "opencodex/primary"
+instructions = "Review the changes."
+"#;
+    let (_dir, path) = write_config(&contents);
+    let config = Config::load(path).unwrap().with_catalog(
+        [(
+            "opencodex".into(),
+            "primary".into(),
+            "vendor/other-primary".into(),
+        )],
+        |_| {},
+    );
+    let model = config.default_model().unwrap();
+    assert_eq!(model.id, "primary");
+    assert!(std::ptr::eq(
+        config.agent_profile("review").unwrap().model(),
+        model
+    ));
 }
 
 #[test]
@@ -135,8 +316,11 @@ id = "other-model"
     assert_eq!(model.id, "vendor/example-primary");
     assert_eq!(model.context_window, None);
     assert_eq!(model.max_output_tokens, None);
-    assert_eq!(model.base_url.as_str(), "http://localhost:8000/v1");
-    assert!(matches!(&model.api_key, ApiKeySource::Env(name) if name == "AGENTOR_TEST_UNSET_KEY"));
+    let provider = config.provider(&model.provider_name).unwrap();
+    assert_eq!(provider.base_url.as_str(), "http://localhost:8000/v1");
+    assert!(
+        matches!(&provider.api_key, ApiKeySource::Env(name) if name == "AGENTOR_TEST_UNSET_KEY")
+    );
 }
 
 #[test]
@@ -172,8 +356,9 @@ instructions = "prompts/nonexistent.md"
     assert_eq!(model.provider_name, "other");
     assert_eq!(model.alias, "primary");
     assert_eq!(model.id, "vendor/other-model");
-    assert_eq!(model.base_url.as_str(), "https://example.net/v1/");
-    assert!(matches!(&model.api_key, ApiKeySource::Env(name) if name == "OTHER_KEY"));
+    let provider = config.provider(&model.provider_name).unwrap();
+    assert_eq!(provider.base_url.as_str(), "https://example.net/v1/");
+    assert!(matches!(&provider.api_key, ApiKeySource::Env(name) if name == "OTHER_KEY"));
     assert_eq!(model.context_window.map(NonZeroU32::get), Some(32_000));
     assert_eq!(model.max_output_tokens.map(NonZeroU32::get), Some(4_000));
     assert_eq!(reviewer.edit_format(), EditFormat::Hashline);
@@ -517,10 +702,11 @@ fn inline_key_is_available_but_redacted_in_debug() {
     let (_dir, path) = write_config(&contents);
     let config = Config::load(path).unwrap();
     let model = config.default_model().unwrap();
+    let provider = config.provider(&model.provider_name).unwrap();
     assert!(
-        matches!(&model.api_key, ApiKeySource::Inline(key) if key.as_ref() == "inline-fixture-key")
+        matches!(&provider.api_key, ApiKeySource::Inline(key) if key.as_ref() == "inline-fixture-key")
     );
-    assert!(!format!("{config:?} {model:?}").contains("inline-fixture-key"));
+    assert!(!format!("{config:?} {model:?} {provider:?}").contains("inline-fixture-key"));
 }
 
 #[test]
@@ -631,12 +817,10 @@ fn discovers_and_merges_configs_using_the_prompt_origin() {
     let profile = config.agent_profile("check").unwrap();
     assert_eq!(profile.model().alias, "fast");
     assert_eq!(profile.instructions(), "Local instructions");
-    assert_eq!(
-        profile.model().base_url.as_str(),
-        "http://localhost:8000/v1"
-    );
+    let provider = config.provider(&profile.model().provider_name).unwrap();
+    assert_eq!(provider.base_url.as_str(), "http://localhost:8000/v1");
     assert!(
-        matches!(&profile.model().api_key, ApiKeySource::Inline(key) if key.as_ref() == "layer-fixture-key")
+        matches!(&provider.api_key, ApiKeySource::Inline(key) if key.as_ref() == "layer-fixture-key")
     );
     assert!(
         matches!(config.prompt_override(), Some(PromptOverride::Coding(text)) if text == "Project prompt")

@@ -13,6 +13,7 @@ pub(crate) struct SearchWalk<'a> {
     scope: PathBuf,
     include: Option<GlobMatcher>,
     directories: Vec<Directory>,
+    single: Option<PathBuf>,
 }
 
 impl<'a> SearchWalk<'a> {
@@ -45,6 +46,15 @@ impl<'a> SearchWalk<'a> {
         if !fs::metadata(&scope)?.is_file() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "search file"));
         }
+        if !scope.starts_with(workspace.root()) {
+            return Ok(Self {
+                workspace,
+                single: Some(scope.clone()),
+                scope,
+                include: None,
+                directories: Vec::new(),
+            });
+        }
         Self::with_scope(workspace, scope, None)
     }
 
@@ -53,16 +63,26 @@ impl<'a> SearchWalk<'a> {
         scope: PathBuf,
         include: Option<GlobMatcher>,
     ) -> io::Result<Self> {
+        let start = if scope.starts_with(workspace.root()) {
+            workspace.root()
+        } else {
+            &scope
+        };
+        let directories = vec![Directory::open(workspace, start)?];
         Ok(Self {
             workspace,
             scope,
             include,
-            directories: vec![Directory::open(workspace, workspace.root())?],
+            directories,
+            single: None,
         })
     }
 
     /// Yields workspace-relative regular file paths without traversing symlink entries.
     pub(crate) fn next_file(&mut self) -> io::Result<Option<PathBuf>> {
+        if let Some(path) = self.single.take() {
+            return Ok(Some(path));
+        }
         while let Some(directory) = self.directories.last_mut() {
             let Some(entry) = directory.entries.next() else {
                 self.directories.pop();
@@ -70,7 +90,8 @@ impl<'a> SearchWalk<'a> {
             };
             let path = entry.path();
             if entry.file_name().eq_ignore_ascii_case(".git")
-                || crate::workspace::is_private_state(&path)
+                || (self.workspace.hides_private_state()
+                    && crate::workspace::is_private_state(&path))
                 || !(path.starts_with(&self.scope) || self.scope.starts_with(&path))
             {
                 continue;

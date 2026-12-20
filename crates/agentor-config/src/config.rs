@@ -3,13 +3,13 @@ use std::{collections::BTreeMap, fmt, fs, num::NonZeroU32, path::Path, sync::Arc
 use serde::Deserialize;
 use url::Url;
 
-use crate::{ConfigError, PromptOverride, input, layers};
+use crate::{ConfigError, PromptOverride, YandexConfig, input, layers};
 
 /// Проверенная конфигурация с разрешёнными ссылками на модели.
 #[derive(Clone, Debug)]
 pub struct Config {
     providers: BTreeMap<String, ProviderConfig>,
-    models: BTreeMap<String, (ModelConfig, EditFormat)>,
+    models: BTreeMap<String, Arc<ModelEntry>>,
     default_model: Option<String>,
     prompts: Arc<crate::prompt::Prompts>,
     edit_conflict_strategy: EditConflictStrategy,
@@ -36,28 +36,27 @@ pub enum ProviderKind {
     OpenAiCompatible,
     #[serde(rename = "yandex-ai-studio")]
     YandexAiStudio,
+    Ollama,
+    LlamaCpp,
 }
 
-/// Yandex AI Studio settings shared by every model of a provider.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct YandexConfig {
-    pub folder_id: Arc<str>,
-    pub yc_profile: Option<Arc<str>>,
-}
-
-impl ProviderConfig {
-    fn model_alias(&self, id: &str) -> String {
-        if self.kind != ProviderKind::YandexAiStudio {
-            return id.to_owned();
+impl ProviderKind {
+    /// Server root for a local provider; its adapter adds the API path.
+    pub fn local_default_base_url(self) -> Option<&'static str> {
+        match self {
+            Self::Ollama => Some("http://127.0.0.1:11434"),
+            Self::LlamaCpp => Some("http://127.0.0.1:8080"),
+            _ => None,
         }
-        let Some(folder) = self.yandex.as_ref().map(|y| y.folder_id.as_ref()) else {
-            return id.to_owned();
-        };
-        let prefix = format!("gpt://{folder}/");
-        id.strip_prefix(&prefix)
-            .and_then(|rest| rest.strip_suffix("/latest").or(Some(rest)))
-            .filter(|alias| !alias.is_empty())
-            .map_or_else(|| id.to_owned(), str::to_owned)
+    }
+
+    /// Local providers only support their designated wire protocol.
+    pub fn local_protocol(self) -> Option<Protocol> {
+        match self {
+            Self::Ollama => Some(Protocol::OllamaNative),
+            Self::LlamaCpp => Some(Protocol::ChatCompletions),
+            _ => None,
+        }
     }
 }
 
@@ -67,6 +66,7 @@ pub enum Protocol {
     #[default]
     ChatCompletions,
     Responses,
+    OllamaNative,
 }
 
 /// Настроенная стратегия при изменении основы редактирования.
@@ -91,11 +91,10 @@ pub enum EditFormat {
     Hashline,
 }
 
-/// Модель и параметры её OpenAI-совместимого подключения.
+/// Модель и её метаданные; параметры подключения хранятся в `ProviderConfig`.
 #[derive(Clone, Debug)]
 pub struct ModelConfig {
     pub vision: Option<bool>,
-    pub protocol: Protocol,
     /// Имя подключения в `[providers]`.
     pub provider_name: String,
     /// Локальное имя: псевдоним или полный ID сервера.
@@ -107,11 +106,14 @@ pub struct ModelConfig {
     /// Настроенный предел ответа в токенах. При загрузке должен быть меньше
     /// размера контекстного окна, если указаны оба значения.
     pub max_output_tokens: Option<NonZeroU32>,
-    pub base_url: Url,
-    /// Источник авторизации. Переменная окружения не читается при загрузке.
-    pub api_key: ApiKeySource,
-    /// Yandex AI Studio routing data copied from the provider.
-    pub yandex: Option<YandexConfig>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ModelEntry {
+    pub model: ModelConfig,
+    pub edit_format: EditFormat,
+    /// An implicit reference initially uses its alias as a provisional ID.
+    pub needs_catalog_id: bool,
 }
 
 /// Ровно один источник ключа, заданный провайдеру в TOML.
@@ -144,28 +146,26 @@ impl fmt::Debug for ApiKeySource {
 /// Декларативный профиль с выбранной моделью и текстом инструкций.
 #[derive(Clone)]
 pub struct AgentProfile {
-    model: ModelConfig,
-    edit_format: EditFormat,
+    model: Arc<ModelEntry>,
     instructions: String,
 }
 
 impl AgentProfile {
-    pub(crate) fn new(model: ModelConfig, edit_format: EditFormat, instructions: String) -> Self {
+    pub(crate) fn new(model: Arc<ModelEntry>, instructions: String) -> Self {
         Self {
             model,
-            edit_format,
             instructions,
         }
     }
 
     /// Возвращает модель, на которую ссылается профиль.
     pub fn model(&self) -> &ModelConfig {
-        &self.model
+        &self.model.model
     }
 
     /// Возвращает `edit_format` модели профиля или `Exact`, если поле не задано.
     pub fn edit_format(&self) -> EditFormat {
-        self.edit_format
+        self.model.edit_format
     }
 
     /// Возвращает текст из TOML. Строка не интерпретируется как путь к файлу.
@@ -178,8 +178,8 @@ impl fmt::Debug for AgentProfile {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("AgentProfile")
-            .field("model", &self.model)
-            .field("edit_format", &self.edit_format)
+            .field("model", self.model())
+            .field("edit_format", &self.edit_format())
             .finish_non_exhaustive()
     }
 }
@@ -213,7 +213,7 @@ impl Config {
     }
 
     pub(crate) fn new(
-        models: BTreeMap<String, (ModelConfig, EditFormat)>,
+        models: BTreeMap<String, Arc<ModelEntry>>,
         default_model: Option<String>,
         prompts: crate::prompt::Prompts,
         edit_conflict_strategy: EditConflictStrategy,
@@ -234,15 +234,22 @@ impl Config {
     pub fn models(&self) -> impl Iterator<Item = &str> {
         self.models
             .iter()
-            .filter(|(_, (m, _))| !matches!(m.api_key, ApiKeySource::Disconnected))
+            .filter(|(_, entry)| self.is_connected(&entry.model))
             .map(|(key, _)| key.as_str())
     }
 
     pub fn model(&self, reference: &str) -> Option<(&ModelConfig, EditFormat)> {
         self.models
             .get(reference)
-            .filter(|(m, _)| !matches!(m.api_key, ApiKeySource::Disconnected))
-            .map(|(model, format)| (model, *format))
+            .filter(|entry| self.is_connected(&entry.model))
+            .map(|entry| (&entry.model, entry.edit_format))
+    }
+
+    fn is_connected(&self, model: &ModelConfig) -> bool {
+        !matches!(
+            self.providers[&model.provider_name].api_key,
+            ApiKeySource::Disconnected
+        )
     }
 
     pub fn default_model(&self) -> Option<&ModelConfig> {
@@ -253,62 +260,55 @@ impl Config {
         &self.providers
     }
 
-    /// A configuration-safe alias for a model discovered from the provider.
-    /// Yandex AI Studio exposes canonical `gpt://<folder>/<slug>/latest` ids,
-    /// which cannot be used as `provider/model` keys because of the empty
-    /// segment after `gpt://`.
-    pub fn model_alias(&self, provider: &str, id: &str) -> String {
-        self.providers
-            .get(provider)
-            .map_or_else(|| id.to_owned(), |p| p.model_alias(id))
+    pub fn provider(&self, name: &str) -> Option<&ProviderConfig> {
+        self.providers.get(name)
     }
 
-    /// Build a fresh snapshot from the original declarations. Aliases win collisions.
+    /// Resolve `(provider name, alias, remote ID)` rows supplied by provider adapters.
+    /// Explicit local model declarations win collisions; the first catalog row for an
+    /// otherwise undeclared alias wins. `enrich` fills model metadata, not its identity.
     pub fn with_catalog(
         &self,
-        ids: impl IntoIterator<Item = (String, String)>,
+        entries: impl IntoIterator<Item = (String, String, String)>,
         mut enrich: impl FnMut(&mut ModelConfig),
     ) -> Self {
         let mut next = self.clone();
-        for (name, id) in ids {
-            let Some(p) = self.providers.get(&name) else {
+        for (name, alias, id) in entries {
+            if !self.providers.contains_key(&name) {
                 continue;
-            };
-            let alias = p.model_alias(&id);
+            }
             let key = format!("{name}/{alias}");
-            if let Some((model, _)) = next.models.get_mut(&key) {
-                // A default or profile reference resolved before discovery has
-                // no explicit server id yet. Fill it once the catalog answers.
-                if model.id == model.alias {
-                    model.id = id;
-                    model.yandex = p.yandex.clone();
+            if let Some(entry) = next.models.get_mut(&key) {
+                if entry.needs_catalog_id {
+                    let entry = Arc::make_mut(entry);
+                    entry.model.id = id;
+                    entry.needs_catalog_id = false;
                 }
             } else {
                 next.models.insert(
                     key,
-                    (
-                        ModelConfig {
+                    Arc::new(ModelEntry {
+                        model: ModelConfig {
                             vision: None,
-                            protocol: p.protocol,
                             provider_name: name,
                             alias,
                             id,
                             context_window: None,
                             max_output_tokens: None,
-                            base_url: p.base_url.clone(),
-                            api_key: p.api_key.clone(),
-                            yandex: p.yandex.clone(),
                         },
-                        EditFormat::Exact,
-                    ),
+                        edit_format: EditFormat::Exact,
+                        needs_catalog_id: false,
+                    }),
                 );
             }
         }
-        for (model, _) in next.models.values_mut() {
-            enrich(model);
+        for entry in next.models.values_mut() {
+            enrich(&mut Arc::make_mut(entry).model);
         }
         for profile in next.agent_profiles.values_mut() {
-            enrich(&mut profile.model);
+            let model = profile.model();
+            profile.model =
+                next.models[&format!("{}/{}", model.provider_name, model.alias)].clone();
         }
         next
     }

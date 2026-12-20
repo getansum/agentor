@@ -62,10 +62,6 @@ impl Default for PermissionRequests {
 
 #[derive(Debug, thiserror::Error)]
 pub enum PermissionError {
-    #[error(
-        "Agentor local state is private; ask the operator for a session quality report instead"
-    )]
-    PrivateState,
     #[error("permission request is no longer pending")]
     NotPending,
     #[error("permission request ID limit reached")]
@@ -120,13 +116,6 @@ impl PermissionRequests {
         command: LocalCommand,
         execution: CommandExecution,
     ) -> Result<PreparedLocalCommand, PermissionError> {
-        // Guard against accidental direct references, not arbitrary child process behaviour.
-        if std::iter::once(command.program().as_os_str())
-            .chain(command.args().iter().map(|arg| arg.as_os_str()))
-            .any(mentions_private_state)
-        {
-            return Err(PermissionError::PrivateState);
-        }
         let approval = match LocalCommand::permission(policy) {
             PermissionDecision::Deny(reason) => return Err(ProcessError::Denied(reason).into()),
             PermissionDecision::Allow => None,
@@ -145,6 +134,17 @@ impl PermissionRequests {
             command,
             approval,
         })
+    }
+
+    pub(crate) async fn confirm_external_paths(
+        &self,
+        tool: String,
+        paths: Vec<PathBuf>,
+        cancellation: &CancellationToken,
+    ) -> Result<(), PermissionError> {
+        self.issue(PermissionOperation::ExternalPaths { tool, paths })?
+            .wait(cancellation)
+            .await
     }
 
     pub(crate) async fn confirm_file_deletion(
@@ -365,29 +365,11 @@ impl AuthorizedLocalCommand {
     }
 }
 
-fn mentions_private_state(value: &std::ffi::OsStr) -> bool {
-    let text = value.to_string_lossy().replace('\\', "/");
-    text.split(|c: char| c.is_whitespace() || "\"'`=;|()<>?,".contains(c))
-        .any(|word| agentor_tools::is_private_state(std::path::Path::new(word)))
-}
-
 #[cfg(test)]
 mod tests {
     use agentor_core::{DeletionPolicy, PermissionMode, WorkspaceTrust};
 
     use super::*;
-
-    #[test]
-    fn private_command_paths_are_component_based() {
-        for script in [
-            r"cat '.AGENTOR\local\db'",
-            "--db=.agentor/local/data",
-            "ls .agentor/local",
-        ] {
-            assert!(mentions_private_state(script.as_ref()));
-        }
-        assert!(!mentions_private_state("ls .agentor/locales".as_ref()));
-    }
 
     fn prepare(queue: &PermissionRequests, program: &str) -> PreparedLocalCommand {
         queue

@@ -210,7 +210,7 @@ pub(super) fn read<'a>(
                 },
                 Some("error"|"response.failed")=>{
                     let error=if data["response"]["error"].is_object(){&data["response"]["error"]}else if data["error"].is_object(){&data["error"]}else{&data};
-                    Err(serde_json::from_value::<super::wire::ProviderError>(error.clone()).map_or(ModelError::Provider,|e|e.kind()))?;
+                    Err(serde_json::from_value::<super::wire::ProviderError>(error.clone()).map_or(ModelError::Provider,|e|e.kind(false)))?;
                 },
                 _=>yield None,
             }

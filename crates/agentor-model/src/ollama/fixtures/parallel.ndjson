@@ -1,0 +1,3 @@
+{"message":{"role":"assistant","content":"Привет ","thinking":"not assistant text"},"done":false}
+{"message":{"role":"assistant","content":"","tool_calls":[{"id":"call_native","function":{"index":0,"name":"lookup","arguments":{"city":"Paris"}}}]},"done":false}
+{"message":{"role":"assistant","content":"!","tool_calls":[{"function":{"index":0,"name":"lookup","arguments":{"city":"Rome"}}}]},"done":true,"done_reason":"stop","prompt_eval_count":123,"prompt_eval_cached_count":0,"eval_count":10}

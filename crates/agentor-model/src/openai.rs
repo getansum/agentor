@@ -5,8 +5,11 @@ mod retry;
 mod stream;
 mod wire;
 
-use reqwest::{Client, StatusCode, Url, header::HeaderValue, redirect::Policy};
-use std::sync::Arc;
+use reqwest::{
+    Client, StatusCode, Url,
+    header::{HeaderMap, HeaderValue},
+    redirect::Policy,
+};
 use thiserror::Error;
 
 use crate::{CancellationToken, ModelError, ModelProvider, ModelRequest, ModelStream};
@@ -15,7 +18,8 @@ use crate::{CancellationToken, ModelError, ModelProvider, ModelRequest, ModelStr
 #[derive(Clone)]
 pub struct OpenAiCompatible {
     vision: Option<bool>,
-    yandex_folder: Option<Arc<str>>,
+    llama_cpp: bool,
+    inference_headers: HeaderMap,
     client: Client,
     endpoint: Url,
     base: Url,
@@ -31,8 +35,8 @@ pub enum OpenAiConfigError {
     InvalidBaseUrl,
     #[error("invalid model API key")]
     InvalidApiKey,
-    #[error("invalid Yandex Cloud folder id")]
-    InvalidFolder,
+    #[error("invalid model routing scope")]
+    InvalidRoutingScope,
     #[error("could not initialize model HTTP client")]
     Client,
 }
@@ -40,6 +44,21 @@ pub enum OpenAiConfigError {
 impl OpenAiCompatible {
     /// `base_url` — адрес API до `/chat/completions`, например `http://localhost:8000/v1`.
     pub fn new(base_url: &str, api_key: Option<&str>) -> Result<Self, OpenAiConfigError> {
+        Self::chat(base_url, api_key, false)
+    }
+
+    pub(crate) fn llama_cpp(
+        base_url: &str,
+        api_key: Option<&str>,
+    ) -> Result<Self, OpenAiConfigError> {
+        Self::chat(base_url, api_key, true)
+    }
+
+    fn chat(
+        base_url: &str,
+        api_key: Option<&str>,
+        llama_cpp: bool,
+    ) -> Result<Self, OpenAiConfigError> {
         let mut endpoint = Url::parse(base_url).map_err(|_| OpenAiConfigError::InvalidBaseUrl)?;
         if !matches!(endpoint.scheme(), "http" | "https")
             || !endpoint.username().is_empty()
@@ -50,11 +69,16 @@ impl OpenAiCompatible {
             return Err(OpenAiConfigError::InvalidBaseUrl);
         }
         let base = endpoint.clone();
-        endpoint
-            .path_segments_mut()
-            .map_err(|_| OpenAiConfigError::InvalidBaseUrl)?
-            .pop_if_empty()
-            .extend(["chat", "completions"]);
+        {
+            let mut path = endpoint
+                .path_segments_mut()
+                .map_err(|_| OpenAiConfigError::InvalidBaseUrl)?;
+            path.pop_if_empty();
+            if llama_cpp {
+                path.push("v1");
+            }
+            path.extend(["chat", "completions"]);
+        }
 
         let authorization = api_key.map(bearer_header).transpose()?;
         let client = Client::builder()
@@ -66,7 +90,8 @@ impl OpenAiCompatible {
 
         Ok(Self {
             vision: None,
-            yandex_folder: None,
+            llama_cpp,
+            inference_headers: HeaderMap::new(),
             base,
             account: None,
             responses: None,
@@ -82,18 +107,13 @@ impl OpenAiCompatible {
         self
     }
 
-    /// Route the ChatGPT-shaped transport to a Yandex AI Studio subscription.
-    /// The folder is sent as `OpenAI-Project` for Chat Completions; Responses
-    /// already carries it inside the `gpt://` model id.
-    pub fn with_yandex(mut self, folder: &str) -> Result<Self, OpenAiConfigError> {
-        if folder.is_empty()
-            || folder.trim() != folder
-            || !folder.bytes().all(|byte| byte.is_ascii_graphic())
-        {
-            return Err(OpenAiConfigError::InvalidFolder);
-        }
-        self.yandex_folder = Some(Arc::from(folder));
-        Ok(self)
+    pub(crate) fn with_inference_headers(mut self, headers: HeaderMap) -> Self {
+        self.inference_headers = headers;
+        self
+    }
+
+    pub(crate) fn base_url(&self) -> &Url {
+        &self.base
     }
 
     pub fn with_account(
@@ -132,10 +152,6 @@ impl OpenAiCompatible {
         if let Some(account) = &self.account {
             let auth_error = |e| match e {
                 agentor_auth::AuthError::Network => ModelError::Network,
-                agentor_auth::AuthError::YandexCli => ModelError::YandexCli,
-                agentor_auth::AuthError::YandexSignIn | agentor_auth::AuthError::YandexExpired => {
-                    ModelError::YandexExpired
-                }
                 _ => ModelError::Authentication,
             };
             let token = account.token(None).await.map_err(auth_error)?;
@@ -164,54 +180,61 @@ impl OpenAiCompatible {
         send(request).await
     }
 
+    pub(crate) async fn get_json(&self, path: &[&str]) -> Option<serde_json::Value> {
+        let response = self.get_at_path(path, HeaderMap::new(), &[]).await?;
+        crate::catalog::json(response).await
+    }
+
     /// A failed or malformed response must not replace a previously successful list.
     pub async fn list_models(&self) -> Option<crate::ModelList> {
-        if let Some(folder) = &self.yandex_folder {
-            return self.list_yandex(folder).await;
-        }
-        let mut url = self.base.clone();
-        url.path_segments_mut().ok()?.pop_if_empty().push("models");
-        let get = |url: Url| {
-            self.authorized(
-                self.client
-                    .get(url)
-                    .timeout(std::time::Duration::from_secs(10)),
-            )
-        };
-        let response = get(url.clone()).await.ok()?;
+        let response = self.get_catalog("models", HeaderMap::new(), &[]).await?;
         let opencodex = response.headers().contains_key("x-opencodex-served-by");
         let data = crate::catalog::json(response).await?;
         let mut models = crate::catalog::parse_list(&data)?;
         if opencodex && data["data"].is_array() {
             // opencodex selects the Codex catalog by the presence of client_version.
-            url.query_pairs_mut()
-                .append_pair("client_version", env!("CARGO_PKG_VERSION"));
-            let catalog = match get(url).await {
-                Ok(response) => crate::catalog::json(response).await,
-                Err(_) => None,
+            let catalog = match self
+                .get_catalog(
+                    "models",
+                    HeaderMap::new(),
+                    &[("client_version", env!("CARGO_PKG_VERSION"))],
+                )
+                .await
+            {
+                Some(response) => crate::catalog::json(response).await,
+                None => None,
             };
             crate::catalog::apply_opencodex_windows(&mut models, &data, catalog.as_ref());
         }
         Some(models)
     }
 
-    async fn list_yandex(&self, folder: &str) -> Option<crate::ModelList> {
+    pub(crate) async fn get_catalog(
+        &self,
+        segment: &str,
+        headers: HeaderMap,
+        query: &[(&str, &str)],
+    ) -> Option<reqwest::Response> {
+        self.get_at_path(&[segment], headers, query).await
+    }
+
+    async fn get_at_path(
+        &self,
+        path: &[&str],
+        headers: HeaderMap,
+        query: &[(&str, &str)],
+    ) -> Option<reqwest::Response> {
         let mut url = self.base.clone();
-        url.path_segments_mut()
-            .ok()?
-            .pop_if_empty()
-            .push("models-codex");
-        let response = self
-            .authorized(
-                self.client
-                    .get(url)
-                    .header("x-folder-id", folder)
-                    .timeout(std::time::Duration::from_secs(10)),
-            )
-            .await
-            .ok()?;
-        let data = crate::catalog::json(response).await?;
-        crate::yandex::models(&data, folder)
+        url.path_segments_mut().ok()?.pop_if_empty().extend(path);
+        self.authorized(
+            self.client
+                .get(url)
+                .headers(headers)
+                .query(query)
+                .timeout(std::time::Duration::from_secs(10)),
+        )
+        .await
+        .ok()
     }
 
     async fn send(&self, request: &ModelRequest) -> Result<reqwest::Response, ModelError> {
@@ -227,6 +250,7 @@ impl OpenAiCompatible {
         let http_request = self
             .client
             .post(self.endpoint.clone())
+            .headers(self.inference_headers.clone())
             .header(reqwest::header::ACCEPT, "text/event-stream");
         let http_request = match &self.responses {
             Some(state)
@@ -249,7 +273,7 @@ impl OpenAiCompatible {
             state => {
                 let json = match state {
                     Some(state) => serde_json::to_vec(&state.body(request)),
-                    None => serde_json::to_vec(&wire::Request::from(request)),
+                    None => serde_json::to_vec(&wire::Request::chat(request, self.llama_cpp)),
                 }
                 .map_err(|_| ModelError::InvalidRequest)?;
                 crate::prefix::capture(request, &json, state.is_some());
@@ -257,10 +281,6 @@ impl OpenAiCompatible {
                     .header(reqwest::header::CONTENT_TYPE, "application/json")
                     .body(json)
             }
-        };
-        let http_request = match (&self.yandex_folder, &self.responses) {
-            (Some(folder), None) => http_request.header("OpenAI-Project", folder.as_ref()),
-            _ => http_request,
         };
         let response = self.authorized(http_request).await?;
         tracing::info!(
@@ -293,8 +313,11 @@ impl ModelProvider for OpenAiCompatible {
     }
 }
 
-async fn http_error(mut response: reqwest::Response) -> ModelError {
+async fn http_error(mut response: reqwest::Response, llama_cpp: bool) -> ModelError {
     let status = response.status();
+    if llama_cpp && matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        return ModelError::Authentication;
+    }
     // Ограничиваем объём недоверенного тела, которое читаем для классификации.
     const MAX_ERROR_BYTES: usize = 8 * 1024;
     let mut body = Vec::new();
@@ -307,7 +330,7 @@ async fn http_error(mut response: reqwest::Response) -> ModelError {
     let classified = serde_json::from_slice::<wire::Chunk>(&body)
         .ok()
         .and_then(|chunk| chunk.error)
-        .map(|error| error.kind())
+        .map(|error| error.kind(llama_cpp))
         .unwrap_or(ModelError::Provider);
     tracing::warn!(event="model_http_rejected", status=status.as_u16(), classification=?classified);
     match status {

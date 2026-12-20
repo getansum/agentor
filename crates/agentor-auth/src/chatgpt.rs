@@ -1,5 +1,5 @@
 //! ChatGPT delegated access. The issuer, resource and redirect host are not configurable.
-use crate::{StorageError, Vault, yandex};
+use crate::{AuthError, Credential, account::now};
 use axum::{
     Router,
     http::{StatusCode, Uri},
@@ -8,256 +8,63 @@ use axum::{
 use oauth2::{CsrfToken, PkceCodeChallenge};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 pub const RESOURCE: &str = "https://api.openai.com/v1";
 const ISSUER: &str = "https://auth.openai.com";
 const SHARING: &str = "chatgpt.tokens.use.direct";
 
-#[derive(Debug, thiserror::Error)]
-pub enum AuthError {
-    #[error(transparent)]
-    Storage(#[from] StorageError),
-    #[error("Unable to open browser or receive the local callback")]
-    Browser,
-    #[error("Sign-in timed out or was declined")]
-    Denied,
-    #[error("ChatGPT did not grant subscription access to Agentor")]
-    Grant,
-    #[error("OpenAI rejected the token exchange (HTTP {0}). Sign-in was not saved.")]
-    Exchange(u16),
-    #[error(
-        "OpenAI rejected the network region (HTTP 403: unsupported_country_region_territory). Check the network settings used by the terminal."
-    )]
-    Region,
-    #[error("ChatGPT did not return a client ID. Sign-in was not saved.")]
-    MissingClient,
-    #[error("OpenAI identity verification failed. Sign-in was not saved.")]
-    Identity,
-    #[error("Invalid OpenAI identity or authorization response")]
-    Invalid,
-    #[error("Sign-in expired or revoked; run agentor auth login again")]
-    Expired,
-    #[error("Could not reach the authorization service")]
-    Network,
-    #[error("Yandex Cloud CLI is not available. Install yc and run agentor auth login yandex.")]
-    YandexCli,
-    #[error(
-        "Yandex Cloud sign-in timed out. Complete it in the browser or run agentor auth login yandex."
-    )]
-    YandexSignIn,
-    #[error("Yandex Cloud session expired. Run agentor auth login yandex.")]
-    YandexExpired,
-}
 type Result<T> = std::result::Result<T, AuthError>;
 
-#[derive(Serialize, Deserialize, Clone)]
-pub struct Credential {
-    access: String,
-    oauth: Option<Refresh>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    yandex: Option<YandexRefresh>,
+pub(crate) fn validate_resource(resource: &str) -> Result<()> {
+    if resource != RESOURCE {
+        return Err(AuthError::Invalid);
+    }
+    Ok(())
 }
+
 #[derive(Serialize, Deserialize, Clone)]
-struct Refresh {
+pub(crate) struct Refresh {
     client: String,
     refresh: String,
     expires: u64,
 }
-#[derive(Serialize, Deserialize, Clone)]
-struct YandexRefresh {
-    profile: Option<String>,
-    expires: u64,
-}
 
-impl Credential {
-    pub fn key(access: String) -> Self {
-        Self {
-            access,
-            oauth: None,
-            yandex: None,
-        }
-    }
-    pub fn yandex_cli(access: String, profile: Option<String>, expires: u64) -> Self {
-        Self {
-            access,
-            oauth: None,
-            yandex: Some(YandexRefresh { profile, expires }),
-        }
-    }
-    pub fn access(&self) -> &str {
-        &self.access
-    }
-    pub fn subscription(&self) -> bool {
-        self.oauth.is_some()
+impl Refresh {
+    pub(crate) fn is_due(&self, access: &str, rejected: Option<&str>) -> bool {
+        self.expires <= now() + 90 || rejected == Some(access)
     }
 
-    pub fn yandex(&self) -> bool {
-        self.yandex.is_some()
+    pub(crate) async fn rotate(&mut self) -> Result<String> {
+        let response = exchange(&[
+            ("grant_type", "refresh_token"),
+            ("client_id", &self.client),
+            ("refresh_token", &self.refresh),
+            ("resource", RESOURCE),
+        ])
+        .await?;
+        if let Some(next) = response.refresh_token {
+            self.refresh = next;
+        }
+        self.expires = now().saturating_add(response.expires_in.unwrap_or(3600));
+        Ok(response.access_token)
     }
-}
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    ChatGpt,
-    Yandex,
-    Key,
-}
-
-#[derive(Clone)]
-pub struct Account {
-    kind: Kind,
-    vault: Vault,
-    resource: String,
-}
-impl Account {
-    pub fn subscription(&self) -> bool {
-        self.kind == Kind::ChatGpt
-    }
-    pub fn yandex(&self) -> bool {
-        self.kind == Kind::Yandex
-    }
-    pub fn resource(&self) -> &str {
-        &self.resource
-    }
-    pub fn new(id: &str, resource: &str) -> Result<Self> {
-        let kind = if id.starts_with("chatgpt:") {
-            Kind::ChatGpt
-        } else if id.starts_with("yandex:") {
-            Kind::Yandex
-        } else {
-            Kind::Key
-        };
-        Ok(Self {
-            kind,
-            vault: Vault::new("agentor.models.v1", &format!("models:{id}"), resource)?,
-            resource: resource.into(),
-        })
-    }
-    pub fn new_id() -> String {
-        uuid::Uuid::new_v4().to_string()
-    }
-    pub fn exists(&self) -> Result<bool> {
-        Ok(self.vault.exists()?)
-    }
-    pub async fn save(&self, value: Credential) -> Result<()> {
-        if self.kind == Kind::ChatGpt && (self.resource != RESOURCE || !value.subscription()) {
-            return Err(AuthError::Invalid);
-        }
-        if self.kind == Kind::Yandex && !value.yandex() {
-            return Err(AuthError::Invalid);
-        }
-        if self.kind == Kind::Key && (value.subscription() || value.yandex()) {
-            return Err(AuthError::Invalid);
-        }
-        let _guard = self.vault.lock().await?;
-        self.vault.write(value.clone()).await?;
-        if self.vault.read::<Credential>().await?.access != value.access {
-            return Err(AuthError::Invalid);
-        }
-        Ok(())
-    }
-    async fn locked(&self) -> Result<std::fs::File> {
-        tokio::time::timeout(Duration::from_secs(25), async {
-            loop {
-                match self.vault.lock().await {
-                    Ok(file) => return Ok(file),
-                    Err(StorageError::Busy) => tokio::time::sleep(Duration::from_millis(80)).await,
-                    Err(e) => return Err(e.into()),
-                }
-            }
-        })
-        .await
-        .map_err(|_| StorageError::Busy)?
-    }
-    /// Re-read under the interprocess lock; another worker may have rotated already.
-    pub async fn token(&self, rejected: Option<&str>) -> Result<String> {
-        let _guard = self.locked().await?;
-        if !self.exists()? {
-            return Err(if self.kind == Kind::Yandex {
-                AuthError::YandexExpired
-            } else {
-                AuthError::Expired
-            });
-        }
-        let mut record = self.vault.read::<Credential>().await?;
-        if self.kind == Kind::Yandex {
-            let refresh = record.yandex.as_mut().ok_or(AuthError::Invalid)?;
-            if refresh.expires > now() + 90 && rejected != Some(record.access.as_str()) {
-                return Ok(record.access);
-            }
-            let token = yandex::token(refresh.profile.as_deref(), false).await?;
-            refresh.expires = now().saturating_add(yandex::TOKEN_TTL_SECONDS);
-            record.access = token;
-            self.vault.write(record.clone()).await?;
-            return Ok(record.access);
-        }
-        let Some(ref mut oauth) = record.oauth else {
-            return if rejected.is_some() {
-                Err(AuthError::Expired)
-            } else {
-                Ok(record.access)
-            };
-        };
-        if self.resource != RESOURCE {
-            return Err(AuthError::Invalid);
-        }
-        if oauth.expires > now() + 90 && rejected != Some(record.access.as_str()) {
-            return Ok(record.access);
-        }
-        // Once rotation starts, finish saving even if the requesting turn is cancelled.
-        let vault = self.vault.clone();
-        tokio::spawn(async move {
-            let _lock = _guard;
-            let oauth = record.oauth.as_mut().ok_or(AuthError::Invalid)?;
-            let response = exchange(&[
-                ("grant_type", "refresh_token"),
-                ("client_id", &oauth.client),
-                ("refresh_token", &oauth.refresh),
-                ("resource", RESOURCE),
+    pub(crate) async fn revoke(&self) -> Result<bool> {
+        Ok(client()?
+            .post(format!("{ISSUER}/api/accounts/oauth/revoke"))
+            .timeout(Duration::from_secs(5))
+            .form(&[
+                ("token", self.refresh.as_str()),
+                ("token_type_hint", "refresh_token"),
+                ("client_id", &self.client),
             ])
-            .await?;
-            if let Some(next) = response.refresh_token {
-                oauth.refresh = next;
-            }
-            oauth.expires = now().saturating_add(response.expires_in.unwrap_or(3600));
-            record.access = response.access_token;
-            vault.write(record.clone()).await?;
-            Ok(record.access)
-        })
-        .await
-        .map_err(|_| AuthError::Network)?
-    }
-    /// Always remove local access. False indicates remote revocation could not be confirmed.
-    pub async fn logout(self) -> Result<bool> {
-        let guard = self.locked().await?;
-        let mut revoked = true;
-        if self.exists()?
-            && let Some(oauth) = self.vault.read::<Credential>().await?.oauth
-        {
-            revoked = client()?
-                .post(format!("{ISSUER}/api/accounts/oauth/revoke"))
-                .timeout(Duration::from_secs(5))
-                .form(&[
-                    ("token", oauth.refresh.as_str()),
-                    ("token_type_hint", "refresh_token"),
-                    ("client_id", &oauth.client),
-                ])
-                .send()
-                .await
-                .is_ok_and(|r| r.status().is_success());
-        }
-        self.vault.remove_locked(guard).await?;
-        Ok(revoked)
+            .send()
+            .await
+            .is_ok_and(|response| response.status().is_success()))
     }
 }
 
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
 fn client() -> Result<Client> {
     Client::builder()
         .user_agent(concat!("Agentor/", env!("CARGO_PKG_VERSION")))
@@ -401,15 +208,6 @@ fn callback_requires_matching_unique_state_and_issued_client()
     Ok(())
 }
 
-#[test]
-fn legacy_credentials_without_yandex_fields_still_load() {
-    let credential: Credential =
-        serde_json::from_str(r#"{"access":"fixture","oauth":null}"#).unwrap();
-    assert_eq!(credential.access(), "fixture");
-    assert!(!credential.yandex());
-    assert!(!credential.subscription());
-}
-
 /// Starts only on explicit operator request. Dropping the future closes the listener.
 pub async fn login(host: &str) -> Result<Credential> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -487,13 +285,12 @@ pub async fn login(host: &str) -> Result<Credential> {
         AuthError::Invalid => AuthError::Identity,
         other => other,
     })?;
-    Ok(Credential {
-        access: tokens.access_token,
-        oauth: Some(Refresh {
+    Ok(Credential::chatgpt(
+        tokens.access_token,
+        Refresh {
             client: id,
             refresh: tokens.refresh_token.ok_or(AuthError::Grant)?,
             expires: now().saturating_add(tokens.expires_in.unwrap_or(3600)),
-        }),
-        yandex: None,
-    })
+        },
+    ))
 }

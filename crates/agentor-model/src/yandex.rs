@@ -1,8 +1,98 @@
-//! Yandex AI Studio subscription helpers: catalog shape and folder discovery.
-use crate::{ModelError, ModelList, catalog::ModelMetadata};
-use reqwest::{Client, StatusCode, Url};
+//! Yandex AI Studio inference, catalog and subscription discovery.
+use crate::{
+    CancellationToken, ModelError, ModelList, ModelProvider, ModelRequest, ModelStream,
+    OpenAiCompatible, OpenAiConfigError, catalog::ModelMetadata,
+};
+use agentor_auth::Account;
+use reqwest::{
+    Client, StatusCode, Url,
+    header::{HeaderMap, HeaderValue},
+};
 use serde_json::Value;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
+
+/// A Yandex AI Studio connection with a fixed folder and OpenAI-compatible transport.
+#[derive(Clone)]
+pub struct YandexAiStudio {
+    transport: OpenAiCompatible,
+    folder: Arc<str>,
+    folder_header: HeaderValue,
+}
+
+impl YandexAiStudio {
+    /// `token` is supplied by the caller. Use `with_account` for managed IAM credentials.
+    pub fn new(base: &str, token: Option<&str>, folder: &str) -> Result<Self, OpenAiConfigError> {
+        if folder.is_empty()
+            || !folder
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            return Err(OpenAiConfigError::InvalidRoutingScope);
+        }
+        let folder_header =
+            HeaderValue::from_str(folder).map_err(|_| OpenAiConfigError::InvalidRoutingScope)?;
+        let mut headers = HeaderMap::new();
+        headers.insert("openai-project", folder_header.clone());
+        Ok(Self {
+            transport: OpenAiCompatible::new(base, token)?.with_inference_headers(headers),
+            folder: Arc::from(folder),
+            folder_header,
+        })
+    }
+
+    pub fn with_account(mut self, account: Account) -> Result<Self, OpenAiConfigError> {
+        // Paths are appended to this immutable base, and the transport never follows
+        // redirects. Validate the outgoing destination before the token can be acquired.
+        if account.yandex() {
+            agentor_auth::yandex::validate_managed_url(self.transport.base_url().as_str())
+                .map_err(|_| OpenAiConfigError::InvalidBaseUrl)?;
+        }
+        self.transport = self.transport.with_account(account)?;
+        Ok(self)
+    }
+
+    pub fn with_vision(mut self, vision: Option<bool>) -> Self {
+        self.transport = self.transport.with_vision(vision);
+        self
+    }
+
+    /// Select the experimental Responses API, where the model URI carries the folder.
+    pub fn responses(mut self) -> Self {
+        self.transport = self
+            .transport
+            .responses()
+            .with_inference_headers(HeaderMap::new());
+        self
+    }
+
+    /// Read the Codex-shaped catalog for this connection's folder.
+    pub async fn list_models(&self) -> Option<ModelList> {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-folder-id", self.folder_header.clone());
+        let response = self
+            .transport
+            .get_catalog("models-codex", headers, &[])
+            .await?;
+        let data = crate::catalog::json(response).await?;
+        models(&data, &self.folder)
+    }
+}
+
+impl ModelProvider for YandexAiStudio {
+    fn stream(&self, request: ModelRequest, cancellation: CancellationToken) -> ModelStream {
+        let model = request.model.trim();
+        if model
+            .get(..6)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("gpt://"))
+            && model[6..].split('/').next() != Some(self.folder.as_ref())
+        {
+            return Box::pin(futures_util::stream::once(async {
+                Err(ModelError::InvalidRequest)
+            }));
+        }
+        self.transport.stream(request, cancellation)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Subscription {
@@ -16,8 +106,10 @@ fn endpoint(mut base: Url, segment: &str) -> Option<Url> {
     Some(base)
 }
 
+/// Discover subscriptions on the official AI Studio endpoint using an IAM token.
 /// The endpoint is flaky upstream, so retry only transient failures.
 pub async fn subscriptions(base: &str, token: &str) -> Result<Vec<Subscription>, ModelError> {
+    agentor_auth::yandex::validate_managed_url(base).map_err(|_| ModelError::InvalidRequest)?;
     let base = Url::parse(base).map_err(|_| ModelError::InvalidRequest)?;
     let url = endpoint(base, "subscriptions").ok_or(ModelError::InvalidRequest)?;
     let client = Client::builder()
@@ -71,7 +163,7 @@ pub async fn subscriptions(base: &str, token: &str) -> Result<Vec<Subscription>,
 }
 
 /// The Codex catalog returns slugs; the API expects full model URIs.
-pub(crate) fn models(value: &Value, folder: &str) -> Option<ModelList> {
+fn models(value: &Value, folder: &str) -> Option<ModelList> {
     let rows = value["models"].as_array()?;
     let mut models = ModelList::new();
     for row in rows {
@@ -91,9 +183,10 @@ pub(crate) fn models(value: &Value, folder: &str) -> Option<ModelList> {
             continue;
         };
         let mut metadata = ModelMetadata::parse(row);
-        metadata.chat = Some(true);
-        metadata.stream = Some(true);
-        metadata.tools = Some(true);
+        metadata.alias = Some(slug.to_owned());
+        metadata.chat.get_or_insert(true);
+        metadata.stream.get_or_insert(true);
+        metadata.tools.get_or_insert(true);
         models.insert(format!("gpt://{folder}/{slug}/latest"), metadata);
     }
     (!models.is_empty()).then_some(models)
@@ -119,6 +212,95 @@ mod tests {
         assert_eq!(model.efforts, ["low", "high"]);
     }
 
+    #[test]
+    fn catalog_preserves_explicit_false_and_alias_round_trips() {
+        let data = json!({"models": [{
+            "slug": "no-tools",
+            "api_types": ["responses"],
+            "supports_streaming": false,
+            "supports_tool_use": false,
+            "supports_vision": false,
+            "supports_reasoning": false
+        }]});
+        let model = &models(&data, "b1gfixture").unwrap()["gpt://b1gfixture/no-tools/latest"];
+        assert_eq!(model.alias.as_deref(), Some("no-tools"));
+        assert_eq!(model.responses, Some(true));
+        for flag in [
+            model.chat,
+            model.stream,
+            model.tools,
+            model.vision,
+            model.reasoning,
+        ] {
+            assert_eq!(flag, Some(false));
+        }
+        let mut serialized = serde_json::to_value(model).unwrap();
+        assert_eq!(
+            &serde_json::from_value::<ModelMetadata>(serialized.clone()).unwrap(),
+            model
+        );
+        serialized.as_object_mut().unwrap().remove("alias");
+        assert_eq!(
+            serde_json::from_value::<ModelMetadata>(serialized)
+                .unwrap()
+                .alias,
+            None
+        );
+    }
+
+    #[test]
+    fn managed_account_is_only_accepted_at_the_official_https_base() {
+        for base in [
+            "http://apps.ai.api.cloud.yandex.net/v1",
+            "https://apps.ai.api.cloud.yandex.net.example/v1",
+            "https://apps.ai.api.cloud.yandex.net:8443/v1",
+            "https://apps.ai.api.cloud.yandex.net/another-path",
+            "http://127.0.0.1:8123/v1",
+        ] {
+            let adapter = YandexAiStudio::new(base, None, "b1gfixture").unwrap();
+            let account = Account::new("yandex:test", base).unwrap();
+            assert!(matches!(
+                adapter.with_account(account),
+                Err(OpenAiConfigError::InvalidBaseUrl)
+            ));
+        }
+        let base = "https://apps.ai.api.cloud.yandex.net/v1";
+        let adapter = YandexAiStudio::new(base, None, "b1gfixture").unwrap();
+        let account = Account::new("yandex:test", base).unwrap();
+        assert!(adapter.with_account(account).is_ok());
+    }
+
+    #[tokio::test]
+    async fn subscription_discovery_rejects_non_official_destination() {
+        assert_eq!(
+            subscriptions("http://127.0.0.1:8123/v1", "mock-iam-token").await,
+            Err(ModelError::InvalidRequest)
+        );
+    }
+
+    #[tokio::test]
+    async fn responses_rejects_model_uri_from_another_folder() {
+        use futures_util::StreamExt;
+
+        let adapter = YandexAiStudio::new("http://127.0.0.1:8123/v1", None, "b1gfixture")
+            .unwrap()
+            .responses();
+        let request = ModelRequest {
+            images: Default::default(),
+            model: "gpt://another-folder/model/latest".into(),
+            instructions: None,
+            messages: Vec::new(),
+            tools: Vec::new(),
+            generation: Default::default(),
+        };
+        let mut events = adapter.stream(request, CancellationToken::new());
+        assert!(matches!(
+            events.next().await,
+            Some(Err(ModelError::InvalidRequest))
+        ));
+        assert!(events.next().await.is_none());
+    }
+
     #[tokio::test]
     async fn list_models_uses_codex_catalog_and_folder_header() {
         use axum::{Router, http::HeaderMap, routing::get};
@@ -128,6 +310,7 @@ mod tests {
             "/v1/models-codex",
             get(|headers: HeaderMap| async move {
                 assert_eq!(headers["x-folder-id"], "b1gfixture");
+                assert_eq!(headers["authorization"], "Bearer token");
                 axum::Json(json!({"models": [{
                     "slug": "deepseek-v4.1-flash",
                     "context_window": 1048576,
@@ -140,10 +323,9 @@ mod tests {
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        let provider = crate::OpenAiCompatible::new(&format!("http://{address}/v1"), Some("token"))
-            .unwrap()
-            .with_yandex("b1gfixture")
-            .unwrap();
+        let provider =
+            YandexAiStudio::new(&format!("http://{address}/v1"), Some("token"), "b1gfixture")
+                .unwrap();
         let models = provider.list_models().await.unwrap();
         assert!(models.contains_key("gpt://b1gfixture/deepseek-v4.1-flash/latest"));
     }
@@ -161,6 +343,7 @@ mod tests {
             "/v1/chat/completions",
             post(|headers: HeaderMap| async move {
                 assert_eq!(headers["OpenAI-Project"], "b1gfixture");
+                assert_eq!(headers["authorization"], "Bearer token");
                 (
                     [("content-type", "text/event-stream")],
                     "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
@@ -171,10 +354,9 @@ mod tests {
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        let provider = crate::OpenAiCompatible::new(&format!("http://{address}/v1"), Some("token"))
-            .unwrap()
-            .with_yandex("b1gfixture")
-            .unwrap();
+        let provider =
+            YandexAiStudio::new(&format!("http://{address}/v1"), Some("token"), "b1gfixture")
+                .unwrap();
         let request = ModelRequest {
             images: Default::default(),
             model: "gpt://b1gfixture/deepseek-v4.1-flash/latest".into(),
@@ -192,5 +374,53 @@ mod tests {
                 .iter()
                 .any(|event| { matches!(event, Ok(ModelEvent::TextDelta(text)) if text == "ok") })
         );
+    }
+
+    #[tokio::test]
+    async fn experimental_responses_routes_by_model_uri_without_project_header() {
+        use axum::{Json, Router, http::HeaderMap, routing::post};
+        use futures_util::StreamExt;
+        use tokio::net::TcpListener;
+
+        const MODEL: &str = "gpt://b1gfixture/deepseek-v4.1-flash/latest";
+        let app = Router::new().route(
+            "/v1/responses",
+            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                assert!(!headers.contains_key("openai-project"));
+                assert_eq!(headers["authorization"], "Bearer token");
+                assert_eq!(body["model"], MODEL);
+                (
+                    [("content-type", "text/event-stream")],
+                    concat!(
+                        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+                        "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"content\":[{\"text\":\"ok\"}]}]}}\n\n"
+                    ),
+                )
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let provider =
+            YandexAiStudio::new(&format!("http://{address}/v1"), Some("token"), "b1gfixture")
+                .unwrap()
+                .responses();
+        let request = ModelRequest {
+            images: Default::default(),
+            model: MODEL.into(),
+            instructions: None,
+            messages: Vec::new(),
+            tools: Vec::new(),
+            generation: Default::default(),
+        };
+        let events: Vec<_> = provider
+            .stream(request, CancellationToken::new())
+            .collect()
+            .await;
+        assert!(matches!(
+            events.last(),
+            Some(Ok(crate::ModelEvent::Completed(_)))
+        ));
     }
 }

@@ -698,7 +698,7 @@ impl InteractiveSessions {
             },
         };
         let (model, _) = self.config.model(&key).ok_or("Unknown selected model")?;
-        self.models.snapshot.check_compatible(model)?;
+        self.models.snapshot.check_compatible(&self.config, model)?;
         Ok(key)
     }
 
@@ -745,7 +745,7 @@ impl InteractiveSessions {
             .as_deref()
             .ok_or("No selected model")?;
         let (model, _) = self.config.model(name).ok_or("Unknown selected model")?;
-        self.models.snapshot.check_compatible(model)?;
+        self.models.snapshot.check_compatible(&self.config, model)?;
         let changed = prepared
             .view
             .session

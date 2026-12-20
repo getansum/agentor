@@ -7,9 +7,22 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn fixture() -> Result<(tempfile::TempDir, String)> {
+    let (home, root) = catalog_fixture(
+        "GET /v1/models ",
+        true,
+        r#"{"data":[{"id":"sample","context_window":32000,"max_output_tokens":1000}]}"#,
+    )?;
+    Ok((home, format!("{root}/v1")))
+}
+
+fn catalog_fixture(
+    request_line: &'static str,
+    require_key: bool,
+    body: &'static str,
+) -> Result<(tempfile::TempDir, String)> {
     let home = tempfile::tempdir()?;
     let listener = TcpListener::bind("127.0.0.1:0")?;
-    let url = format!("http://{}/v1", listener.local_addr()?);
+    let url = format!("http://{}", listener.local_addr()?);
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
             let headers = BufReader::new(&stream)
@@ -17,15 +30,18 @@ fn fixture() -> Result<(tempfile::TempDir, String)> {
                 .map_while(std::result::Result::ok)
                 .take_while(|line| !line.is_empty())
                 .collect::<Vec<_>>();
-            let valid = headers
-                .first()
-                .is_some_and(|s| s.starts_with("GET /v1/models "))
-                && headers
-                    .iter()
-                    .any(|s| s.eq_ignore_ascii_case("authorization: Bearer fixture"));
-            let status = if valid { "200 OK" } else { "401 Unauthorized" };
-            let body =
-                r#"{"data":[{"id":"sample","context_window":32000,"max_output_tokens":1000}]}"#;
+            let authorization = headers.iter().find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("authorization")
+                    .then_some(value.trim())
+            });
+            let status = if !headers.first().is_some_and(|s| s.starts_with(request_line)) {
+                "404 Not Found"
+            } else if authorization == require_key.then_some("Bearer fixture") {
+                "200 OK"
+            } else {
+                "401 Unauthorized"
+            };
             let _ = write!(
                 stream,
                 "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
@@ -112,6 +128,55 @@ fn opencodex_first_connection_validates_and_seeds_models() -> Result<()> {
     cli(&home, &["models", "use", "office/sample"])?;
     let saved = fs::read_to_string(path)?;
     assert!(saved.contains("office/sample") && !saved.contains("fixture"));
+    Ok(())
+}
+
+#[test]
+fn local_login_verifies_catalog_and_selects_discovered_model() -> Result<()> {
+    for (kind, request, body, expected_protocol, model, require_key) in [
+        (
+            "ollama",
+            "GET /api/tags ",
+            r#"{"models":[{"name":"vendor/sample:tag","model":"vendor/sample:tag"}]}"#,
+            "ollama-native",
+            "ollama/vendor/sample:tag",
+            false,
+        ),
+        (
+            "llama-cpp",
+            "GET /v1/models ",
+            r#"{"data":[{"id":"sample"}]}"#,
+            "chat-completions",
+            "llama-cpp/sample",
+            true,
+        ),
+    ] {
+        let (home, url) = catalog_fixture(request, require_key, body)?;
+        let path = home.path().join(".config/agentor/config.toml");
+        let mut args = vec!["auth", "login", kind, "--url", &url];
+        let mut bad_args = args.clone();
+        bad_args.extend(["--protocol", "responses"]);
+        assert!(
+            cli(&home, &bad_args)
+                .unwrap_err()
+                .to_string()
+                .contains("uses --protocol")
+        );
+        assert!(!path.exists());
+        if require_key {
+            assert!(cli(&home, &args).is_err());
+            assert!(!path.exists());
+            args.extend(["--env", "TEST_AUTH_KEY"]);
+        }
+        cli(&home, &args)?;
+        assert!(cli(&home, &["auth", "status", "--json"])?.contains("connected"));
+        assert!(cli(&home, &["models", "list", kind, "--json"])?.contains(model));
+        cli(&home, &["models", "use", model])?;
+        let saved = fs::read_to_string(path)?;
+        assert!(saved.contains(&format!("protocol = \"{expected_protocol}\"")));
+        assert!(saved.contains(&format!("model = \"{model}\"")));
+        assert!(!saved.contains("fixture"));
+    }
     Ok(())
 }
 

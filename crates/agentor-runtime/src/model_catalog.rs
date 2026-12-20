@@ -49,6 +49,13 @@ fn cache_path(home: &Path, p: &ProviderConfig) -> Option<PathBuf> {
     hash.update(p.base_url.as_str().as_bytes())
         .update(&[0])
         .update(key.as_deref().unwrap_or_default().as_bytes());
+    let (dialect, scope) = provider_setup::catalog_scope(p);
+    if let Some(scope) = scope {
+        hash.update(&[0])
+            .update(dialect.as_bytes())
+            .update(&[0])
+            .update(scope.as_bytes());
+    }
     Some(
         home.join(".cache/agentor/models")
             .join(format!("{}.json", hash.finalize().to_hex())),
@@ -106,9 +113,17 @@ impl Snapshot {
         self.entries.get(&(m.provider_name.clone(), m.id.clone()))
     }
 
-    pub fn check_compatible(&self, model: &ModelConfig) -> Result<(), &'static str> {
+    pub fn check_compatible(
+        &self,
+        config: &Config,
+        model: &ModelConfig,
+    ) -> Result<(), &'static str> {
+        let provider = config
+            .providers()
+            .get(&model.provider_name)
+            .ok_or("Unknown model connection")?;
         if let Some(e) = self.entry(model)
-            && !compatible(&e.data, model.protocol)
+            && !compatible(&e.data, provider.protocol)
         {
             return Err(
                 "The selected model does not support the configured protocol, streaming or tools",
@@ -122,7 +137,13 @@ impl Snapshot {
             .entries
             .iter()
             .filter(|((provider, _), e)| compatible(&e.data, base.providers()[provider].protocol))
-            .map(|(key, _)| key.clone());
+            .map(|((provider, id), entry)| {
+                (
+                    provider.clone(),
+                    entry.data.alias.clone().unwrap_or_else(|| id.clone()),
+                    id.clone(),
+                )
+            });
         base.with_catalog(ids, |m| {
             if let Some(e) = self.entry(m) {
                 m.context_window = m.context_window.or(e.data.window);
@@ -184,7 +205,9 @@ enum Mode {
 fn compatible(data: &ModelMetadata, protocol: agentor_config::Protocol) -> bool {
     let supported = match protocol {
         agentor_config::Protocol::Responses => data.responses,
-        agentor_config::Protocol::ChatCompletions => data.chat,
+        agentor_config::Protocol::ChatCompletions | agentor_config::Protocol::OllamaNative => {
+            data.chat
+        }
     };
     supported != Some(false) && data.stream != Some(false) && data.tools != Some(false)
 }
@@ -203,12 +226,7 @@ async fn load(config: &Config, home: Option<&Path>, mode: Mode) -> Snapshot {
                 let fetch =
                     cached.is_none() || mode == Mode::Force || (mode == Mode::Update && expired);
                 let live = if fetch {
-                    match provider_setup::connection(
-                        p.base_url.as_str(),
-                        &p.api_key,
-                        p.protocol,
-                        p.yandex.as_ref(),
-                    ) {
+                    match provider_setup::connection(p, None) {
                         Ok(client) => client.list_models().await,
                         Err(_) => None,
                     }
@@ -255,11 +273,16 @@ async fn load(config: &Config, home: Option<&Path>, mode: Mode) -> Snapshot {
             tracing::warn!(event = "model_cache_write_failed");
         }
     }
+    let uses_reference = |name: &str| {
+        config
+            .providers()
+            .get(name)
+            .is_some_and(provider_setup::uses_reference_catalog)
+    };
     if let Some(home) = home
-        && snapshot
-            .entries
-            .values()
-            .any(|e| e.data.window.is_none() || e.data.output.is_none())
+        && snapshot.entries.iter().any(|((name, _), e)| {
+            uses_reference(name) && (e.data.window.is_none() || e.data.output.is_none())
+        })
     {
         let path = home.join(".cache/agentor/models/reference.json");
         let mut index = read::<Index>(&path);
@@ -273,7 +296,9 @@ async fn load(config: &Config, home: Option<&Path>, mode: Mode) -> Snapshot {
         }
         if let Some(index) = index {
             for ((name, id), entry) in &mut snapshot.entries {
-                if let Some(row) = reference(&index, name, id) {
+                if uses_reference(name)
+                    && let Some(row) = reference(&index, name, id)
+                {
                     entry.inherit(row, "models.dev");
                 }
             }
@@ -475,6 +500,97 @@ mod tests {
         let mut p = config.providers()["router"].clone();
         p.api_key = agentor_config::ApiKeySource::Inline("other-account".into());
         assert_ne!(cache_path(home.path(), &p).unwrap(), cache);
+    }
+
+    #[tokio::test]
+    async fn local_catalogs_do_not_apply_reference_metadata() {
+        let home = tempfile::tempdir().unwrap();
+        let config = Config::validate_text(
+            Path::new("fixture.toml"),
+            "[providers.local]\ntype = 'ollama'\n[providers.cpp]\ntype = 'llama-cpp'\n",
+        )
+        .unwrap();
+        let cloud_only = ModelMetadata {
+            window: NonZeroU32::new(12345),
+            output: NonZeroU32::new(1000),
+            tools: Some(false),
+            ..Default::default()
+        };
+        let model = "same-id".to_owned();
+        let index = Index::from([(
+            "local".to_owned(),
+            ModelList::from([(model.clone(), cloud_only)]),
+        )]);
+        save(
+            &home.path().join(".cache/agentor/models/reference.json"),
+            &index,
+        )
+        .unwrap();
+        for provider in config.providers().values() {
+            let path = cache_path(home.path(), provider).unwrap();
+            save(
+                &path,
+                &ModelList::from([(model.clone(), ModelMetadata::default())]),
+            )
+            .unwrap();
+        }
+        let snapshot = load(&config, Some(home.path()), Mode::Initial).await;
+        assert_eq!(snapshot.entries.len(), 2);
+        assert!(
+            snapshot.entries.values().all(|e| e.data.window.is_none()
+                && e.data.output.is_none()
+                && e.data.tools.is_none())
+        );
+    }
+
+    #[test]
+    fn catalog_cache_keeps_folders_and_discovered_profile_ids_separate() {
+        let home = tempfile::tempdir().unwrap();
+        let config = Config::validate_text(
+            std::path::Path::new("fixture.toml"),
+            r#"
+            [providers.first]
+            type = 'yandex-ai-studio'
+            folder_id = 'folder-a'
+            api_key = 'shared-token'
+            [providers.second]
+            type = 'yandex-ai-studio'
+            folder_id = 'folder-b'
+            api_key = 'shared-token'
+            [agents.reader]
+            model = 'first/deepseek'
+            instructions = 'Read.'
+        "#,
+        )
+        .unwrap();
+        let providers = config.providers();
+        assert_ne!(
+            cache_path(home.path(), &providers["first"]),
+            cache_path(home.path(), &providers["second"])
+        );
+        for (name, folder) in [("first", "folder-a"), ("second", "folder-b")] {
+            seed(
+                home.path(),
+                &providers[name],
+                &ModelList::from([(
+                    format!("gpt://{folder}/deepseek/latest"),
+                    ModelMetadata {
+                        alias: Some("deepseek".into()),
+                        window: NonZeroU32::new(12345),
+                        ..Default::default()
+                    },
+                )]),
+            );
+        }
+        let pin = |name: &str| format!("gpt://{name}/deepseek/latest");
+        let resolved = Catalog::open(config, Some(home.path())).config();
+        let (first, _) = resolved.model("first/deepseek").unwrap();
+        let (second, _) = resolved.model("second/deepseek").unwrap();
+        assert_eq!(first.id, pin("folder-a"));
+        assert_eq!(second.id, pin("folder-b"));
+        let reader = resolved.agent_profile("reader").unwrap().model();
+        assert!(std::ptr::eq(first, reader));
+        assert_eq!(reader.context_window.unwrap().get(), 12345);
     }
 
     #[test]

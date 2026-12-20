@@ -241,7 +241,7 @@ impl Runtime {
         let session = SessionHandle::restore(
             runtime,
             state,
-            Arc::new(setup.provider),
+            setup.provider,
             workspace.clone(),
             dispatcher,
             Some(journal),

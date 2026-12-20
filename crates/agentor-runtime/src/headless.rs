@@ -208,7 +208,7 @@ pub async fn run(
     };
     execute(
         setup.session,
-        &setup.provider,
+        setup.provider.as_ref(),
         (&setup.workspace, setup.skill_home),
         input,
         cancellation,

@@ -95,6 +95,7 @@ impl Render for Permissions {
         let form = form_schema(op).is_some();
         let title = match op {
             PermissionOperation::LocalCommand { .. } => "Run this command?",
+            PermissionOperation::ExternalPaths { .. } => "Allow access outside the workspace?",
             PermissionOperation::DeleteFile { .. } => "Delete this file?",
             PermissionOperation::McpInput { .. } => "Respond to this server?",
             PermissionOperation::McpSampling { .. } => "Generate a response?",

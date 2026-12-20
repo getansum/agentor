@@ -1,8 +1,52 @@
-use std::{borrow::Cow, env};
+use std::{borrow::Cow, env, sync::Arc};
 
-use agentor_config::{ApiKeySource, ModelConfig, Protocol, YandexConfig};
-use agentor_model::{OpenAiCompatible, OpenAiConfigError};
+use agentor_config::{ApiKeySource, Config, ModelConfig, Protocol, ProviderConfig, ProviderKind};
+use agentor_model::{
+    LlamaCpp, ModelList, ModelProvider, Ollama, OpenAiCompatible, OpenAiConfigError,
+    yandex::YandexAiStudio,
+};
 use thiserror::Error;
+use toml_edit::Item;
+
+use crate::auth::Method;
+
+mod yandex;
+
+pub(super) struct LoginSetup(Option<yandex::Prepared>);
+
+impl LoginSetup {
+    pub(super) fn apply(&self, provider: &mut Item) {
+        if let Some(setup) = &self.0 {
+            setup.apply(provider);
+        }
+    }
+
+    pub(super) fn account_namespace(&self) -> Option<&'static str> {
+        self.0.as_ref()?.credential.as_ref().map(|_| "yandex")
+    }
+
+    pub(super) fn into_credential(self) -> Option<agentor_auth::Credential> {
+        self.0?.credential
+    }
+}
+
+pub(super) async fn prepare_login(
+    kind: ProviderKind,
+    url: &str,
+    method: &Method,
+    folder: Option<&str>,
+    existing: Option<&ProviderConfig>,
+) -> Result<LoginSetup, Box<dyn std::error::Error>> {
+    match kind {
+        ProviderKind::YandexAiStudio => Ok(LoginSetup(Some(
+            yandex::prepare(url, method, folder, existing).await?,
+        ))),
+        _ if matches!(method, Method::Yandex { .. }) || folder.is_some() => {
+            Err("yc sign-in and --folder require the Yandex AI Studio provider".into())
+        }
+        _ => Ok(LoginSetup(None)),
+    }
+}
 
 /// A provider initialization failure. Neither variant contains the API key.
 #[derive(Debug, Error)]
@@ -13,45 +57,140 @@ pub enum ProviderSetupError {
     Account(#[from] agentor_auth::AuthError),
     #[error("API key is not Unicode")]
     NonUnicodeApiKey,
+    #[error("Unknown model connection")]
+    UnknownConnection,
     #[error(transparent)]
     Provider(#[from] OpenAiConfigError),
 }
 
-/// Builds the provider for the selected model without sending a request.
-/// Uses the inline key or reads the configured environment variable. An unset
-/// or empty API key variable means the provider uses no authentication.
-pub fn connect(model: &ModelConfig) -> Result<OpenAiCompatible, ProviderSetupError> {
-    connection(
-        model.base_url.as_str(),
-        &model.api_key,
-        model.protocol,
-        model.yandex.as_ref(),
-    )
-    .map(|p| p.with_vision(model.vision))
+/// Builds a fresh inference adapter for a session without sending a request.
+pub fn connect(
+    config: &Config,
+    model: &ModelConfig,
+) -> Result<Arc<dyn ModelProvider>, ProviderSetupError> {
+    let provider = config
+        .providers()
+        .get(&model.provider_name)
+        .ok_or(ProviderSetupError::UnknownConnection)?;
+    Ok(connection(provider, None)?.inference(model))
 }
 
-pub(super) fn connection(
-    url: &str,
-    source: &ApiKeySource,
-    protocol: Protocol,
-    yandex: Option<&YandexConfig>,
-) -> Result<OpenAiCompatible, ProviderSetupError> {
-    let mut client = if let ApiKeySource::Stored { id, .. } = source {
-        let account = agentor_auth::Account::new(id, url)?;
-        if !account.exists()? {
-            return Err(ProviderSetupError::Disconnected);
+pub(super) enum Connection {
+    OpenAi(OpenAiCompatible),
+    Yandex(YandexAiStudio),
+    Ollama(Ollama),
+    LlamaCpp(LlamaCpp),
+}
+
+impl Connection {
+    fn inference(self, model: &ModelConfig) -> Arc<dyn ModelProvider> {
+        let vision = model.vision;
+        match self {
+            Self::OpenAi(client) => Arc::new(client.with_vision(vision)),
+            Self::Yandex(client) => Arc::new(client.with_vision(vision)),
+            Self::Ollama(client) => Arc::new(
+                client
+                    .with_vision(vision)
+                    .with_context_window(model.context_window),
+            ),
+            Self::LlamaCpp(client) => Arc::new(client.with_vision(vision)),
         }
-        OpenAiCompatible::new(url, None)?.with_account(account)?
-    } else {
-        OpenAiCompatible::new(url, key(source)?.as_deref())?
+    }
+
+    pub(super) async fn list_models(&self) -> Option<ModelList> {
+        match self {
+            Self::OpenAi(client) => client.list_models().await,
+            Self::Yandex(client) => client.list_models().await,
+            Self::Ollama(client) => client.list_models().await,
+            Self::LlamaCpp(client) => client.list_models().await,
+        }
+    }
+}
+
+/// An override verifies a newly obtained credential before it is persisted.
+pub(super) fn connection(
+    p: &ProviderConfig,
+    pending_token: Option<&str>,
+) -> Result<Connection, ProviderSetupError> {
+    let url = p.base_url.as_str();
+    let (token, account) = match (pending_token, &p.api_key) {
+        (Some(token), _) => (Some(Cow::Borrowed(token)), None),
+        (None, ApiKeySource::Stored { id, .. }) => {
+            let account = agentor_auth::Account::new(id, url)?;
+            if !account.exists()? {
+                return Err(ProviderSetupError::Disconnected);
+            }
+            (None, Some(account))
+        }
+        (None, source) => (key(source)?, None),
     };
-    if protocol == Protocol::Responses {
-        client = client.responses();
+    let responses = p.protocol == Protocol::Responses;
+    Ok(match p.kind {
+        ProviderKind::YandexAiStudio => {
+            let folder = &p
+                .yandex
+                .as_ref()
+                .ok_or(ProviderSetupError::UnknownConnection)?
+                .folder_id;
+            let mut client = YandexAiStudio::new(url, token.as_deref(), folder)?;
+            if let Some(account) = account {
+                client = client.with_account(account)?;
+            }
+            Connection::Yandex(if responses {
+                client.responses()
+            } else {
+                client
+            })
+        }
+        ProviderKind::Ollama => {
+            let mut client = Ollama::new(url, token.as_deref())?;
+            if let Some(account) = account {
+                client = client.with_account(account)?;
+            }
+            Connection::Ollama(client)
+        }
+        ProviderKind::LlamaCpp => {
+            let mut client = LlamaCpp::new(url, token.as_deref())?;
+            if let Some(account) = account {
+                client = client.with_account(account)?;
+            }
+            Connection::LlamaCpp(client)
+        }
+        ProviderKind::OpenAi | ProviderKind::OpenAiCompatible => {
+            let mut client = OpenAiCompatible::new(url, token.as_deref())?;
+            if let Some(account) = account {
+                client = client.with_account(account)?;
+            }
+            Connection::OpenAi(if responses {
+                client.responses()
+            } else {
+                client
+            })
+        }
+    })
+}
+
+/// Provider-specific routing dimensions beyond the credential and endpoint.
+pub(super) fn catalog_scope(p: &ProviderConfig) -> (&'static str, Option<&str>) {
+    match p.kind {
+        ProviderKind::YandexAiStudio => (
+            "yandex-ai-studio",
+            p.yandex.as_ref().map(|y| y.folder_id.as_ref()),
+        ),
+        ProviderKind::OpenAi | ProviderKind::OpenAiCompatible => ("openai", None),
+        ProviderKind::Ollama => ("ollama", None),
+        ProviderKind::LlamaCpp => ("llama-cpp", None),
     }
-    if let Some(yandex) = yandex {
-        client = client.with_yandex(&yandex.folder_id)?;
+}
+
+/// Local endpoints are authoritative for their model identities and capabilities.
+pub(super) fn uses_reference_catalog(p: &ProviderConfig) -> bool {
+    match p.kind {
+        ProviderKind::OpenAi | ProviderKind::OpenAiCompatible | ProviderKind::YandexAiStudio => {
+            true
+        }
+        ProviderKind::Ollama | ProviderKind::LlamaCpp => false,
     }
-    Ok(client)
 }
 
 pub(super) fn key(source: &ApiKeySource) -> Result<Option<Cow<'_, str>>, ProviderSetupError> {
@@ -108,23 +247,22 @@ mod tests {
 
     #[test]
     fn connect_uses_the_configured_url_and_preserves_constructor_errors() {
-        let mut model = ModelConfig {
-            vision: None,
-            protocol: Protocol::ChatCompletions,
-            provider_name: "fixture".into(),
-            alias: "fixture".into(),
-            id: "fixture".into(),
-            context_window: None,
-            max_output_tokens: None,
-            base_url: "http://localhost/v1".parse().unwrap(),
-            api_key: ApiKeySource::Inline("fixture-key".into()),
-            yandex: None,
-        };
-        assert!(connect(&model).is_ok());
+        let config = Config::validate_text(
+            std::path::Path::new("fixture.toml"),
+            r#"
+            [providers.fixture]
+            type = 'openai-compatible'
+            base_url = 'http://localhost/v1'
+            api_key = 'fixture-key'
+        "#,
+        )
+        .unwrap();
+        let mut provider = config.providers()["fixture"].clone();
+        assert!(connection(&provider, None).is_ok());
 
-        model.base_url = "file:///unused".parse().unwrap();
+        provider.base_url = "file:///unused".parse().unwrap();
         assert!(matches!(
-            connect(&model),
+            connection(&provider, None),
             Err(ProviderSetupError::Provider(
                 OpenAiConfigError::InvalidBaseUrl
             ))

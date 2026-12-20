@@ -41,7 +41,7 @@ pub(crate) const USAGE: &str =
        agentor workflow snapshot-ready PATH
        agentor workflow snapshot-step PATH ID
        agentor workflow snapshot-init --confirm WORKFLOW_PATH OUTPUT_PATH
-       agentor auth login [opencodex|openai|openai-compatible|yandex] [--name NAME] [--url URL] [--account NAME] [--method key|chatgpt|yandex|env|none] [--env VAR] [--folder ID] [--yc-profile NAME] [--protocol chat-completions|responses]
+       agentor auth login [opencodex|openai|openai-compatible|yandex|ollama|llama-cpp] [--name NAME] [--url URL] [--account NAME] [--method key|chatgpt|yandex|env|none] [--env VAR] [--folder ID] [--yc-profile NAME] [--protocol chat-completions|responses|ollama-native]
        agentor auth list [--json]
        agentor auth status [--json]
        agentor auth switch PROVIDER ACCOUNT

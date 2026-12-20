@@ -13,6 +13,10 @@ pub(super) struct Request<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     max_completion_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    return_progress: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     top_p: Option<f32>,
@@ -20,8 +24,8 @@ pub(super) struct Request<'a> {
     messages: Vec<ChatMessage<'a>>,
 }
 
-impl<'a> From<&'a ModelRequest> for Request<'a> {
-    fn from(request: &'a ModelRequest) -> Self {
+impl<'a> Request<'a> {
+    pub(super) fn chat(request: &'a ModelRequest, llama_cpp: bool) -> Self {
         let mut messages: Vec<_> = request
             .instructions
             .as_deref()
@@ -75,7 +79,9 @@ impl<'a> From<&'a ModelRequest> for Request<'a> {
                     function: tool,
                 })
                 .collect(),
-            max_completion_tokens: request.generation.max_output_tokens,
+            max_completion_tokens: request.generation.max_output_tokens.filter(|_| !llama_cpp),
+            max_tokens: request.generation.max_output_tokens.filter(|_| llama_cpp),
+            return_progress: llama_cpp.then_some(true),
             temperature: request.generation.temperature,
             top_p: request.generation.top_p,
         }
@@ -178,6 +184,7 @@ pub(super) struct Chunk {
     #[serde(default)]
     pub(super) choices: Vec<Choice>,
     pub(super) usage: Option<Usage>,
+    pub(super) prompt_progress: Option<Value>,
     pub(super) error: Option<ProviderError>,
 }
 
@@ -262,6 +269,7 @@ impl From<Usage> for TokenUsage {
 pub(super) struct ProviderError {
     message: Option<Value>,
     max_context_length: Option<Value>,
+    n_ctx: Option<Value>,
     context_window: Option<Value>,
     code: Option<Value>,
     #[serde(rename = "type")]
@@ -298,7 +306,33 @@ impl ProviderError {
                 .flatten()
         })
     }
-    pub(super) fn kind(&self) -> ModelError {
+    pub(super) fn kind(&self, llama_cpp: bool) -> ModelError {
+        if llama_cpp {
+            let message = self
+                .message
+                .as_ref()
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            match self.kind.as_deref() {
+                Some("exceed_context_size_error") => {
+                    return self
+                        .n_ctx
+                        .as_ref()
+                        .and_then(Value::as_u64)
+                        .and_then(|n| u32::try_from(n).ok())
+                        .and_then(std::num::NonZeroU32::new)
+                        .map_or(ModelError::ContextLengthExceeded, ModelError::ContextWindow);
+                }
+                Some("invalid_request_error" | "server_error" | "not_supported_error")
+                    if message.starts_with("image input is not supported")
+                        || message
+                            == "Multimodal data provided, but model does not support multimodal requests." =>
+                {
+                    return ModelError::VisionUnsupported;
+                }
+                _ => {}
+            }
+        }
         for code in [
             self.code.as_ref().and_then(Value::as_str),
             self.kind.as_deref(),

@@ -15,24 +15,28 @@ def journal(db, number):
     owner = row[0]
     workers = dict(db.execute("SELECT agent,id FROM session_workers WHERE owner=?", (owner,)))
     calls = defaultdict(list)
-    turns, attempts = [], {}
+    turns, queued, attempts = [], [], {}
     for action, intent, outcome in db.execute(
         "SELECT id,intent,outcome FROM external_actions WHERE session_id=? ORDER BY id", (owner,)
     ):
         data = json.loads(intent)
-        if data.get("kind") not in ("turn", "agent_turn"):
+        kind = data.get("kind")
+        if kind not in ("turn", "continue_turn", "queued_turn", "agent_turn"):
             continue
         status = json.loads(outcome).get("status") if outcome is not None else None
         entry = {"action": action, "outcome": status}
-        if data["kind"] == "turn":
-            turns.append(entry)
+        if kind == "queued_turn":
+            queued.append(entry)
+            continue
+        if kind in ("turn", "continue_turn"):
+            turns.append(dict(entry, kind=kind, parent=data.get("parent_id")))
             continue
         agent = data.get("executor")
         attempts[action] = dict(entry, agent=agent, parent=data.get("parent_id"))
         call = data.get("tool_call_id")
         if agent in workers and call:
             calls[workers[agent], call].append(action)
-    return owner, turns, attempts, calls
+    return owner, turns, queued, attempts, calls
 
 
 def records(files, issues):
@@ -223,7 +227,7 @@ def analyze(root, number):
     uri = (root / "sessions.sqlite3").resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True)) as db:
         db.execute("BEGIN")
-        owner, turns, attempts, calls = journal(db, number)
+        owner, turns, queued, attempts, calls = journal(db, number)
     files = sorted(root.glob("agentor.*.jsonl")) or sorted((root / "logs").glob("agentor.*.jsonl"))
     coordinator = Metrics()
     workers = {action: Metrics() for action in attempts}
@@ -246,7 +250,7 @@ def analyze(root, number):
         workers[matches[0]].observe(spans, fields)
     return {
         "session": number, "log_files": len(files), "issues": issues,
-        "coordinator": {"turns": turns, **coordinator.report()},
+        "coordinator": {"turns": turns, "queued_turns": queued, **coordinator.report()},
         "attempts": [{**entry, **workers[action].report()} for action, entry in attempts.items()],
     }
 

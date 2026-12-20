@@ -329,7 +329,7 @@ impl Runtime {
         let handle = SessionHandle::restore(
             Arc::new(self.clone()),
             setup.session,
-            Arc::new(setup.provider),
+            setup.provider,
             setup.workspace,
             dispatcher,
             journal,

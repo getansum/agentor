@@ -283,6 +283,9 @@ where
     }
 
     fn can_batch(&self, call: &ToolCall) -> bool {
+        if self.dispatcher.inspection_needs_dispatch(call) {
+            return false;
+        }
         match call.name.as_str() {
             "read" => {
                 !crate::media::image_read(call)

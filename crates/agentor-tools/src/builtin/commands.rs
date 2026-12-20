@@ -7,11 +7,11 @@ use super::decode;
 
 pub fn definitions() -> [Value; 8] {
     [
-        json!({"name":"exec","description":"Run an absolute executable in the workspace without a shell. Not sandboxed. Never access private .agentor/local. Avoid prompts; use git --no-pager. May need approval.","parameters":{
+        json!({"name":"exec","description":"Run an absolute executable in the workspace without a shell. Not sandboxed. Use file tools for access outside the workspace. Avoid prompts; use git --no-pager. May need approval.","parameters":{
             "type":"object","required":["program","args"],"additionalProperties":false,
             "properties":{"program":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"background":{"type":"boolean"},"pty":{"type":"boolean","description":"Defaults to false. Set true only when the command needs a terminal."}}
         }}),
-        json!({"name":"shell","description":format!("Workspace commands (default {}). Not sandboxed. Never access private .agentor/local. Prefer read/glob/grep for inspection. Avoid prompts and pagers. Background independent work; process_wait only when blocked. May need approval.", default_shell_name()),"parameters":{
+        json!({"name":"shell","description":format!("Workspace commands (default {}). Not sandboxed. Use file tools for access outside the workspace and for inspection. Avoid prompts and pagers. Background independent work; process_wait only when blocked. May need approval.", default_shell_name()),"parameters":{
             "type":"object","required":["script"],"additionalProperties":false,
             "properties":{"shell":{"type":"string","description":"Optional absolute path to a supported shell executable."},"script":{"type":"string"},"background":{"type":"boolean"},"pty":{"type":"boolean","description":"Defaults to false. Set true only when the command needs a terminal."}}
         }}),

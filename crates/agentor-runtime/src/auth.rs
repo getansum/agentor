@@ -2,8 +2,8 @@
 //! Secrets never pass through command arguments or structured status reports.
 use crate::{model_catalog, provider_setup};
 use agentor_auth::{Account, Credential, RESOURCE};
+pub use agentor_config::Protocol;
 use agentor_config::{ApiKeySource, Config, ProviderConfig};
-use agentor_model::OpenAiCompatible;
 use serde::Serialize;
 use std::{
     error::Error,
@@ -104,14 +104,39 @@ pub enum Kind {
     Opencodex,
     Compatible,
     Yandex,
+    Ollama,
+    LlamaCpp,
 }
 impl Kind {
+    pub fn config_kind(self) -> agentor_config::ProviderKind {
+        use agentor_config::ProviderKind;
+        match self {
+            Self::OpenAi => ProviderKind::OpenAi,
+            Self::Opencodex | Self::Compatible => ProviderKind::OpenAiCompatible,
+            Self::Yandex => ProviderKind::YandexAiStudio,
+            Self::Ollama => ProviderKind::Ollama,
+            Self::LlamaCpp => ProviderKind::LlamaCpp,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::OpenAi => "openai",
             Self::Opencodex => "opencodex",
             Self::Compatible => "openai-compatible",
             Self::Yandex => "yandex-ai-studio",
+            Self::Ollama => "ollama",
+            Self::LlamaCpp => "llama-cpp",
+        }
+    }
+
+    fn login_protocol(self, responses: bool) -> Result<&'static str> {
+        use agentor_config::Protocol;
+        match (self.config_kind().local_protocol(), responses) {
+            (Some(_), true) => Err("Local providers do not support Responses".into()),
+            (Some(Protocol::OllamaNative), false) => Ok("ollama-native"),
+            _ if responses || self == Self::OpenAi => Ok("responses"),
+            _ => Ok("chat-completions"),
         }
     }
 }
@@ -180,7 +205,7 @@ fn label(s: &str) -> Result<()> {
     Ok(())
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -201,18 +226,16 @@ pub async fn login(options: Login<'_>) -> Result<Option<usize>> {
     } = options;
     label(name)?;
     label(account)?;
-    let mut doc = Document::open()?;
+    let protocol = kind.login_protocol(responses)?;
     let url = if kind == Kind::OpenAi {
         RESOURCE
+    } else if url.is_empty() {
+        kind.config_kind().local_default_base_url().unwrap_or(url)
     } else {
         url.trim_end_matches('/')
     };
+    let mut doc = Document::open()?;
     let oauth = matches!(method, Method::ChatGpt);
-    let yandex = kind == Kind::Yandex;
-    let yandex_cli = matches!(method, Method::Yandex { .. });
-    if yandex_cli && !yandex {
-        return Err("yc sign-in requires the Yandex AI Studio provider".into());
-    }
     if matches!(&method,Method::Key(s) if s.trim().is_empty()) {
         return Err("API key is empty".into());
     }
@@ -224,10 +247,13 @@ pub async fn login(options: Login<'_>) -> Result<Option<usize>> {
         Method::ChatGpt | Method::Key(_) | Method::Yandex { .. }
     );
     let mut previous = None;
+    let mut existing = None;
     if let Ok(old) = doc.provider(name) {
         let config = doc.config()?;
         let current = &config.providers()[name];
-        if current.base_url.as_str().trim_end_matches('/') != url {
+        if current.kind != kind.config_kind()
+            || current.base_url.as_str().trim_end_matches('/') != url
+        {
             return Err(
                 "This name belongs to a different URL. Choose another connection name.".into(),
             );
@@ -252,24 +278,11 @@ pub async fn login(options: Login<'_>) -> Result<Option<usize>> {
         {
             previous = Some(Account::new(id, current.base_url.as_str())?);
         }
+        existing = Some(current.clone());
     }
-    if yandex_cli {
-        let profile = match &method {
-            Method::Yandex { profile } => profile.as_deref(),
-            _ => None,
-        };
-        return login_yandex(YandexLogin {
-            doc,
-            name,
-            url,
-            account,
-            profile,
-            folder,
-            responses,
-            previous,
-        })
-        .await;
-    }
+    let setup =
+        provider_setup::prepare_login(kind.config_kind(), url, &method, folder, existing.as_ref())
+            .await?;
     if doc
         .data
         .get("providers")
@@ -286,18 +299,8 @@ pub async fn login(options: Login<'_>) -> Result<Option<usize>> {
     let p = &mut doc.data["providers"][name];
     p["type"] = value(kind.name());
     p["base_url"] = value(url);
-    if yandex {
-        p["folder_id"] = value(
-            folder
-                .filter(|folder| !folder.trim().is_empty())
-                .ok_or("--folder is required for Yandex AI Studio without yc")?,
-        );
-    }
-    p["protocol"] = value(if responses || kind == Kind::OpenAi {
-        "responses"
-    } else {
-        "chat-completions"
-    });
+    setup.apply(p);
+    p["protocol"] = value(protocol);
     match &method {
         Method::Anonymous => p["auth"] = value("none"),
         Method::Environment(var) => p["api_key_env"] = value(var),
@@ -305,7 +308,9 @@ pub async fn login(options: Login<'_>) -> Result<Option<usize>> {
             p,
             account,
             &Account::new_id(),
-            if oauth { "chatgpt" } else { "key" },
+            setup
+                .account_namespace()
+                .unwrap_or(if oauth { "chatgpt" } else { "key" }),
         ),
     }
     let config = doc.config()?;
@@ -313,31 +318,19 @@ pub async fn login(options: Login<'_>) -> Result<Option<usize>> {
     let credential = match method {
         Method::Key(key) => Some(Credential::key(key)),
         Method::ChatGpt => Some(agentor_auth::login(&host_id()?).await?),
-        Method::Yandex { .. } => None,
+        Method::Yandex { .. } => setup.into_credential(),
         Method::Environment(var) if std::env::var(&var).unwrap_or_default().is_empty() => {
             return Err("The selected environment variable is empty".into());
         }
         _ => None,
     };
-    let client = if let Some(c) = &credential {
-        OpenAiCompatible::new(p.base_url.as_str(), Some(c.access()))?
-    } else {
-        provider_setup::connection(
-            p.base_url.as_str(),
-            &p.api_key,
-            p.protocol,
-            p.yandex.as_ref(),
-        )?
-    };
+    let client = provider_setup::connection(p, credential.as_ref().map(Credential::access))?;
     let models = if oauth {
         None
     } else {
-        Some(
-            client
-                .list_models()
-                .await
-                .ok_or("Could not verify GET /models. Check the URL and credentials.")?,
-        )
+        Some(client.list_models().await.ok_or(
+            "Could not verify the provider catalog. Check the connection settings and credentials.",
+        )?)
     };
     let saved = if let Some(c) = credential {
         let vault = stored(p)?;
@@ -364,105 +357,6 @@ pub async fn login(options: Login<'_>) -> Result<Option<usize>> {
             None => return Ok(None),
         },
     };
-    model_catalog::seed(&home()?, p, &models);
-    Ok(Some(models.len()))
-}
-
-/// Signs in through the Yandex Cloud CLI, resolves the subscription folder and
-/// publishes the connection only after the catalog request succeeds.
-struct YandexLogin<'a> {
-    doc: Document,
-    name: &'a str,
-    url: &'a str,
-    account: &'a str,
-    profile: Option<&'a str>,
-    folder: Option<&'a str>,
-    responses: bool,
-    previous: Option<Account>,
-}
-
-async fn login_yandex(login: YandexLogin<'_>) -> Result<Option<usize>> {
-    let YandexLogin {
-        mut doc,
-        name,
-        url,
-        account,
-        profile,
-        folder,
-        responses,
-        previous,
-    } = login;
-    let token = agentor_auth::yandex::token(profile, true).await?;
-    let folder = match folder.map(str::trim).filter(|folder| !folder.is_empty()) {
-        Some(folder) => folder.to_owned(),
-        None => {
-            let from_subscriptions = agentor_model::yandex::subscriptions(url, &token)
-                .await
-                .ok()
-                .and_then(|subscriptions| {
-                    subscriptions
-                        .first()
-                        .map(|subscription| subscription.folder_id.clone())
-                });
-            match from_subscriptions {
-                Some(folder) => folder,
-                None => agentor_auth::yandex::folder(profile)
-                    .await?
-                    .ok_or("No active AI Studio subscription or folder found. Pass --folder.")?,
-            }
-        }
-    };
-    let client = OpenAiCompatible::new(url, Some(&token))?.with_yandex(&folder)?;
-    let models = client.list_models().await.ok_or(
-        "Could not verify the Yandex AI Studio catalog. Check the folder, subscription and yc profile.",
-    )?;
-
-    if doc
-        .data
-        .get("providers")
-        .is_some_and(|providers| !providers.is_table_like())
-    {
-        return Err("Invalid providers table".into());
-    }
-    if !doc.data.contains_key("providers") {
-        doc.data["providers"] = Item::Table(Table::new());
-    }
-    if doc.data["providers"].get(name).is_none() {
-        doc.data["providers"][name] = Item::Table(Table::new());
-    }
-    let p = &mut doc.data["providers"][name];
-    p["type"] = value("yandex-ai-studio");
-    p["base_url"] = value(url);
-    p["folder_id"] = value(&folder);
-    if let Some(profile) = profile {
-        p["yc_profile"] = value(profile);
-    }
-    p["protocol"] = value(if responses {
-        "responses"
-    } else {
-        "chat-completions"
-    });
-    set_account(p, account, &Account::new_id(), "yandex");
-
-    let config = doc.config()?;
-    let p = &config.providers()[name];
-    let vault = stored(p)?;
-    vault
-        .save(Credential::yandex_cli(
-            token,
-            profile.map(str::to_owned),
-            now().saturating_add(agentor_auth::yandex::TOKEN_TTL_SECONDS),
-        ))
-        .await?;
-    if let Err(error) = doc.save() {
-        let _ = vault.logout().await;
-        return Err(error);
-    }
-    if let Some(old) = previous
-        && old.logout().await.is_err()
-    {
-        return Err("Connected; previous credential cleanup failed".into());
-    }
     model_catalog::seed(&home()?, p, &models);
     Ok(Some(models.len()))
 }
@@ -585,12 +479,7 @@ pub async fn list(check: bool) -> Result<Vec<Status>> {
         };
         let mut status = "configured";
         if check {
-            status = match provider_setup::connection(
-                p.base_url.as_str(),
-                &p.api_key,
-                p.protocol,
-                p.yandex.as_ref(),
-            ) {
+            status = match provider_setup::connection(p, None) {
                 Ok(client) if client.list_models().await.is_some() => "connected",
                 _ => "unavailable",
             };
@@ -669,17 +558,16 @@ pub fn models(directory: &Path, filter: Option<&str>, refresh: bool) -> Result<V
         .filter_map(|name| {
             let (m, _) = config.model(name)?;
             if filter.is_some_and(|p| p != m.provider_name)
-                || matches!(m.api_key, ApiKeySource::Disconnected)
+                || matches!(
+                    config.providers()[&m.provider_name].api_key,
+                    ApiKeySource::Disconnected
+                )
             {
                 return None;
             }
             Some(Model {
                 name: name.to_owned(),
-                id: if m.yandex.is_some() {
-                    m.alias.clone()
-                } else {
-                    m.id.clone()
-                },
+                id: m.id.clone(),
                 context_window: m.context_window.map(|n| n.get()),
                 max_output_tokens: m.max_output_tokens.map(|n| n.get()),
             })
@@ -699,4 +587,20 @@ pub fn set_default(directory: &Path, key: &str) -> Result<()> {
     }
     doc.data["defaults"]["model"] = value(key);
     doc.save()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Kind;
+
+    #[test]
+    fn local_logins_use_the_provider_protocol_and_reject_responses() {
+        for (kind, expected) in [
+            (Kind::Ollama, "ollama-native"),
+            (Kind::LlamaCpp, "chat-completions"),
+        ] {
+            assert_eq!(kind.login_protocol(false).unwrap(), expected);
+            assert!(kind.login_protocol(true).is_err());
+        }
+    }
 }

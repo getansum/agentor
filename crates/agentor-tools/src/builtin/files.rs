@@ -253,25 +253,31 @@ impl Snapshots {
         format: EditFormat,
     ) -> Result<Value, Box<dyn Error>> {
         let mut adjustments = Vec::new();
-        if args
-            .get("for_edit")
-            .is_none_or(|value| value == &Value::Bool(false))
-            && let Some(fields) = args.as_object_mut()
-        {
-            if fields.get("start_byte") == Some(&json!(0)) {
+        if let Some(fields) = args.as_object_mut() {
+            let for_edit = fields.get("for_edit");
+            let editing = for_edit == Some(&Value::Bool(true));
+            let ordinary = for_edit.is_none_or(|value| value == &Value::Bool(false));
+            if ordinary && fields.get("start_byte") == Some(&json!(0)) {
                 fields.remove("start_byte");
                 adjustments.push("Ignored zero byte offset for an ordinary read.");
             }
             const EMPTY_SNAPSHOT: &str = "00000000000000000000000000000000";
-            if fields.get("snapshot_id").and_then(Value::as_str) == Some(EMPTY_SNAPSHOT)
-                && fields.get("if_unchanged").and_then(Value::as_str) == Some(EMPTY_SNAPSHOT)
+            let is_placeholder =
+                |field| fields.get(field).and_then(Value::as_str) == Some(EMPTY_SNAPSHOT);
+            let snapshot_placeholder = is_placeholder("snapshot_id");
+            let recheck_placeholder = is_placeholder("if_unchanged");
+            if ((editing && (snapshot_placeholder || recheck_placeholder))
+                || (ordinary && snapshot_placeholder && recheck_placeholder))
                 && !self.0.iter().any(|snapshot| snapshot.id == EMPTY_SNAPSHOT)
                 && !self.1.contains_key(EMPTY_SNAPSHOT)
             {
-                fields.remove("snapshot_id");
-                fields.remove("if_unchanged");
-                adjustments
-                    .push("Ignored unissued zero snapshot placeholders for an ordinary read.");
+                if snapshot_placeholder {
+                    fields.remove("snapshot_id");
+                }
+                if recheck_placeholder {
+                    fields.remove("if_unchanged");
+                }
+                adjustments.push("Ignored unissued zero snapshot placeholders.");
             }
         }
         if !can_edit
@@ -298,7 +304,6 @@ impl Snapshots {
             end_line = args.end_line
         );
         if args.for_edit {
-            let mut adjustments = Vec::new();
             if args.after.as_deref() == Some("") {
                 args.after = None;
                 adjustments.push("Ignored empty directory cursor for a file edit read.");
@@ -312,8 +317,16 @@ impl Snapshots {
                 adjustments
                     .push("Treated matching snapshot_id and if_unchanged as a first-page recheck.");
             }
-            if args.after.is_some() || (args.if_unchanged.is_some() && args.snapshot_id.is_some()) {
+            if args.after.is_some() {
                 return Err(invalid_read_options().into());
+            }
+            if args.if_unchanged.is_some() && args.snapshot_id.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "use snapshot_id alone with the returned cursor to continue, \
+                     or if_unchanged alone with the original range to recheck; omit both for a fresh snapshot",
+                )
+                .into());
             }
             let mut output = self.capture(workspace, args, format)?;
             if !adjustments.is_empty() {

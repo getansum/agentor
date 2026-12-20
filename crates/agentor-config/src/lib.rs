@@ -39,14 +39,16 @@ mod error;
 mod input;
 mod layers;
 mod prompt;
+mod yandex;
 
 pub use config::{
     AgentProfile, ApiKeySource, Config, EditConflictStrategy, EditFormat, ModelConfig, Protocol,
-    ProviderConfig, ProviderKind, YandexConfig,
+    ProviderConfig, ProviderKind,
 };
 pub use error::{ConfigError, PromptFileError};
 pub use layers::project_root;
 pub use prompt::{PromptOverride, PromptSection, project_instructions, read_project_instructions};
+pub use yandex::YandexConfig;
 
 #[cfg(test)]
 mod tests;

@@ -6,7 +6,7 @@ use std::{
 
 use agentor_config::{AgentProfile, Config, ConfigError, EditFormat, ModelConfig};
 use agentor_core::{PermissionPolicy, Session};
-use agentor_model::OpenAiCompatible;
+use agentor_model::ModelProvider;
 use agentor_tools::Workspace;
 use agentor_workspace::{WorkspaceRoot, WorkspaceRootError};
 use thiserror::Error;
@@ -30,7 +30,7 @@ pub struct BootstrapOptions<'a> {
 /// Runtime services prepared for a client launch.
 pub struct Setup {
     pub session: Session,
-    pub provider: OpenAiCompatible,
+    pub provider: Arc<dyn ModelProvider>,
     pub workspace: Workspace,
     pub root: WorkspaceRoot,
     pub editing: tools::Editing,
@@ -234,7 +234,7 @@ fn prepare(
         format,
         conflicts: config.edit_conflict_strategy(),
     };
-    let provider = provider_setup::connect(model).inspect_err(
+    let provider = provider_setup::connect(config, model).inspect_err(
         |error| tracing::warn!(event = "setup_failed", stage = "provider", error = %error),
     )?;
     let root = WorkspaceRoot::new(directory).inspect_err(

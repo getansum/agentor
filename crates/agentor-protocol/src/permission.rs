@@ -21,6 +21,11 @@ pub enum PermissionOperation {
         tool: String,
         arguments_json: String,
     },
+    /// One invocation's canonical filesystem targets outside its default scope.
+    ExternalPaths {
+        tool: String,
+        paths: Vec<PathBuf>,
+    },
     DeleteFile {
         directory: PathBuf,
         path: PathBuf,

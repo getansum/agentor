@@ -33,7 +33,9 @@ impl Workspace {
         let relative = self.relative(&path)?;
         for entry in fs::read_dir(&path)? {
             let entry = entry?;
-            if crate::is_private_state(&relative.join(entry.file_name())) {
+            if self.hides_private_state()
+                && crate::is_private_state(&relative.join(entry.file_name()))
+            {
                 continue;
             }
             let name = entry.file_name().into_string().map_err(|_| {

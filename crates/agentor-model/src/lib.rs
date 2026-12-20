@@ -1,9 +1,11 @@
-//! Переносимый контракт моделей и адаптеры OpenAI и Yandex AI Studio.
+//! Переносимый контракт моделей и адаптеры облачных и локальных серверов.
 
 mod catalog;
 mod contract;
 pub use catalog::{ModelList, ModelMetadata, load_reference};
 mod embeddings;
+mod llama_cpp;
+mod ollama;
 mod openai;
 mod prefix;
 pub mod yandex;
@@ -19,6 +21,8 @@ pub use contract::{
 };
 pub use embeddings::{EmbeddingError, EmbeddingProvider, HttpEmbeddings};
 pub use futures_util::StreamExt;
+pub use llama_cpp::LlamaCpp;
+pub use ollama::Ollama;
 pub use openai::{OpenAiCompatible, OpenAiConfigError};
 pub use tokio_util::sync::CancellationToken;
-pub use yandex::Subscription;
+pub use yandex::{Subscription, YandexAiStudio};

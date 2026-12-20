@@ -14,6 +14,7 @@ use crate::{
 pub(super) fn read<'a>(
     response: impl Future<Output = Result<reqwest::Response, ModelError>> + Send + 'a,
     cancellation: CancellationToken,
+    llama_cpp: bool,
 ) -> futures_util::stream::BoxStream<'a, Result<Option<ModelEvent>, ModelError>> {
     let stream = try_stream! {
         let started = std::time::Instant::now();
@@ -52,7 +53,10 @@ pub(super) fn read<'a>(
             let chunk: wire::Chunk = serde_json::from_str(&event.data)
                 .map_err(|_| ModelError::InvalidStream)?;
             if let Some(error) = chunk.error {
-                Err(error.kind())?;
+                Err(error.kind(llama_cpp))?;
+            }
+            if llama_cpp && chunk.prompt_progress.as_ref().is_some_and(serde_json::Value::is_object) {
+                yield None;
             }
             if let Some(usage) = chunk.usage {
                 completion.usage = Some(usage.into());
