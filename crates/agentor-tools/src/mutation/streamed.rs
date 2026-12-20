@@ -68,19 +68,44 @@ pub struct PlannedEdit {
 impl Workspace {
     /// Captures without a file-size limit using a private temporary file.
     pub fn capture_edit_file(&self, path: impl AsRef<Path>) -> Result<EditFile, MutationError> {
-        let path = self.mutation_path(path.as_ref())?;
-        let (mut source, _) = open_regular(&path)?;
+        self.capture_edit_file_with_limit(path.as_ref(), None)?
+            .ok_or_else(|| io::Error::other("unbounded snapshot unexpectedly skipped").into())
+    }
+
+    #[cfg(feature = "builtin")]
+    pub(crate) fn capture_small_edit_file(
+        &self,
+        path: &Path,
+        limit: u64,
+    ) -> Result<Option<EditFile>, MutationError> {
+        self.capture_edit_file_with_limit(path, Some(limit))
+    }
+
+    fn capture_edit_file_with_limit(
+        &self,
+        path: &Path,
+        limit: Option<u64>,
+    ) -> Result<Option<EditFile>, MutationError> {
+        let path = self.mutation_path(path)?;
+        let (source, metadata) = open_regular(&path)?;
+        if limit.is_some_and(|limit| metadata.len() > limit) {
+            return Ok(None);
+        }
         let mut bytes = tempfile()?;
+        let mut source = source.take(limit.map_or(u64::MAX, |limit| limit.saturating_add(1)));
         let digest = capture_utf8(&mut source, &mut bytes)?;
+        if limit.is_some() && source.limit() == 0 {
+            return Ok(None);
+        }
         tracing::debug!(event = "edit_snapshot_captured", backend = "streamed", path = %path.display(), bytes = bytes.metadata().ok().map(|metadata| metadata.len()));
-        Ok(EditFile {
+        Ok(Some(EditFile {
             version: EditFileVersion {
                 root: self.root().to_owned(),
                 path,
                 digest,
             },
             bytes,
-        })
+        }))
     }
 
     /// Publishes literal unique replacements, comparing the full live file against the snapshot.
@@ -611,7 +636,7 @@ fn digest(file: &mut File) -> io::Result<blake3::Hash> {
     Ok(hash.finalize())
 }
 
-fn capture_utf8(source: &mut File, target: &mut File) -> io::Result<blake3::Hash> {
+fn capture_utf8(source: &mut impl Read, target: &mut File) -> io::Result<blake3::Hash> {
     let mut reader = BufReader::with_capacity(BUFFER, source);
     let mut hash = blake3::Hasher::new();
     let mut chunk = Vec::with_capacity(BUFFER + 3);

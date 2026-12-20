@@ -1,7 +1,7 @@
 //! A question stays in scrollback. Only the choices, hint and draft are live.
 use super::{
-    Color, TerminalStatus, UnicodeWidthStr, accent, fit, io, key_hint, markdown, submitted_prompt,
-    terminal, wrap_tail,
+    TerminalStatus, UnicodeWidthStr, fit, io, markdown, panel::Panel, submitted_prompt, terminal,
+    wrap_tail,
 };
 use crate::Question;
 
@@ -15,10 +15,13 @@ impl TerminalStatus {
     pub fn begin_question(&self, question: Question<'_>) -> io::Result<()> {
         let width = usize::from(terminal::size()?.0.saturating_sub(1));
         let heading = fit(&format!("  ? Question #{}", question.id), width);
-        let mut rows = vec![accent(&heading, Color::Yellow)];
+        let panel = Panel::Question;
+        let mut rows = vec![String::new(), panel.row(&heading, width, true)];
         let indent = if width > 8 { "    " } else { "" };
-        for line in markdown::render(question.text, width - indent.len()) {
-            rows.push(format!("{indent}{line}"));
+        if width > 0 {
+            for line in markdown::render(question.text, width - indent.len()) {
+                rows.push(panel.row(&format!("{indent}{line}"), width, false));
+            }
         }
         let mut screen = self.screen()?;
         screen.question = Some(Choices {
@@ -89,12 +92,7 @@ impl Choices {
                 } else {
                     lines.get(line).cloned().unwrap_or_default()
                 };
-                let text = if active {
-                    accent(&text, Color::Cyan)
-                } else {
-                    text
-                };
-                rows.push(format!("{}{text}", accent(&lead, Color::Cyan)));
+                rows.push(Panel::Question.row(&format!("{lead}{text}"), width, active));
             }
         }
         if rows.len() < room {
@@ -109,7 +107,8 @@ impl Choices {
             } else {
                 String::new()
             };
-            rows.push(key_hint(&format!("    {page_info}{hint}"), width));
+            let hint = fit(&format!("    {page_info}{hint}"), width);
+            rows.push(Panel::Question.row(&hint, width, false));
         }
         rows
     }

@@ -707,6 +707,14 @@ impl Dispatcher {
         self.policy
     }
 
+    pub(crate) fn expose_reads(&mut self) {
+        self.builtins.expose_reads();
+    }
+
+    pub(crate) fn can_prepare_edits(&self) -> bool {
+        allows(self.policy, PermissionAction::WriteProject)
+    }
+
     pub(crate) fn read_only_fork(&self) -> Self {
         let mut fork =
             Self::with_symbols(&self.workspace, read_only_policy(), self.symbols.clone());

@@ -5,5 +5,6 @@
 - Prefer glob/grep over shell rg (mode=files or count). For Rust use symbols or discover project_map via tool_search; filter by name then read matching ranges.
 - Reuse results; resume via next_line. Batch same ranges with read_batch, parallelize other independent reads. Start edits with for_edit:true. Refresh only missing/stale ranges; finish mutating commands before editing and refresh formatted ranges.
 - Use editing tools. Reserve shell/exec for builds, tests, VCS and unsupported operations. Use platform syntax and independently checkable commands. Avoid prompts, editors and pagers (git --no-pager diff --cached --check). Only set pty:true if necessary; inspect process_output and use process_input for interaction.
+- Do not create Git commits unless the user explicitly asks you to commit.
 - Queued isn't passed: track ID and verify completion and exit status. Find process_wait/process_output via tool_search. Don't rerun for truncated output.
 - Investigate unfamiliar files/changes as possible user work before deleting or overwriting. Follow local structure, naming and style. Prefer simple root fixes. Update docs as needed.

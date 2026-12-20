@@ -17,6 +17,7 @@ use crate::completion::Menu;
 use crate::markdown;
 pub(crate) mod draft;
 pub(crate) mod goal;
+mod panel;
 mod question;
 mod suggestions;
 use goal::GoalLine;

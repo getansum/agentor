@@ -192,6 +192,7 @@ where
         provider: &dyn ModelProvider,
     ) -> Result<Option<std::sync::Arc<dyn ModelProvider>>, SessionError> {
         self.before_model(session)?;
+        self.dispatcher.expose_reads();
         if let Some(reconfigure) = self.reconfigure.as_deref_mut() {
             return reconfigure.apply(session, provider);
         }
@@ -288,7 +289,9 @@ where
         }
         match call.name.as_str() {
             "read" => {
-                !crate::media::image_read(call)
+                // Writable reads prepare a snapshot in the owning dispatcher.
+                !self.dispatcher.can_prepare_edits()
+                    && !crate::media::image_read(call)
                     && !call.arguments.contains_key("for_edit")
                     && !call.arguments.contains_key("snapshot_id")
             }
@@ -616,8 +619,12 @@ where
                         .and_then(|cause| cause.downcast_ref::<io::Error>())
                 });
                 tracing::warn!(event = "tool_failed", stage = "before_publication", io_kind = ?io_error.map(io::Error::kind), os_code = io_error.and_then(io::Error::raw_os_error));
-                agentor_tools::builtin::file_error(&call.name, error.as_ref())
-                    .unwrap_or_else(|| json!({"error": error.to_string()}))
+                agentor_tools::builtin::file_error(
+                    &call.name,
+                    call.arguments.get("path").and_then(Value::as_str),
+                    error.as_ref(),
+                )
+                .unwrap_or_else(|| json!({"error": error.to_string()}))
             }
             Err(
                 ref error @ HistoryDispatchError::AfterPublication {

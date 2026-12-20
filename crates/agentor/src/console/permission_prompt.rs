@@ -6,13 +6,10 @@ use agentor_protocol::{PermissionRequest, PermissionResponse};
 use agentor_runtime::PermissionOperation;
 use agentor_tui::{PromptInput, TerminalEvent, TerminalRenderer, TerminalState};
 
-use super::confirm;
+use super::read_confirmation;
 
-fn confirm_request(
-    renderer: &mut TerminalRenderer<impl Write>,
-    operation: &PermissionOperation,
-) -> io::Result<()> {
-    let description = match operation {
+fn describe_request(operation: &PermissionOperation) -> String {
+    match operation {
         PermissionOperation::McpInput { server, request } => {
             format!("MCP input requested by {server:?}: {request}")
         }
@@ -36,8 +33,7 @@ fn confirm_request(
             tool,
             arguments_json,
         } => format!("Call MCP {server:?}/{tool:?} with {arguments_json:?}"),
-    };
-    renderer.render(TerminalEvent::Result(&description))
+    }
 }
 
 /// The runtime-wide queue can include operations requested by other sessions.
@@ -47,19 +43,25 @@ pub(super) fn confirm_pending_request(
     request: &PermissionRequest,
     foreground: bool,
 ) -> io::Result<Option<PermissionResponse>> {
-    renderer.render(TerminalEvent::Result(&format!(
-        "Runtime permission request #{}",
-        request.id.0
-    )))?;
-    confirm_request(renderer, &request.operation)?;
     let form = matches!(&request.operation,PermissionOperation::McpInput{request,..} if !serde_json::from_str::<serde_json::Value>(request).is_ok_and(|v|v["mode"]=="url"));
     let instruction = if form {
         "Enter a JSON object to send to this server, or leave blank to decline. Do not enter secrets."
     } else {
         "Type yes to approve this operation. Any other response cancels."
     };
+    let title = format!("Runtime permission request #{}", request.id.0);
+    let description = describe_request(&request.operation);
+    if let Some(status) = input.status() {
+        renderer.finish()?;
+        status.activity(TerminalState::WaitingForApproval, None)?;
+        status.approval_panel(&title, &[&description, instruction])?;
+    } else {
+        for text in [&*title, &description, instruction] {
+            renderer.render(TerminalEvent::Result(text))?;
+        }
+    }
     if !foreground && !form {
-        return confirm(input, renderer.output_mut(), instruction).map(|yes| {
+        return read_confirmation(input, renderer.output_mut()).map(|yes| {
             Some(if yes {
                 PermissionResponse::Approve
             } else {
@@ -67,10 +69,6 @@ pub(super) fn confirm_pending_request(
             })
         });
     }
-    if let Some(status) = input.status() {
-        status.activity(TerminalState::WaitingForApproval, None)?;
-    }
-    renderer.render(TerminalEvent::Result(instruction))?;
     let mut read = || input.read_turn_confirmation(renderer.output_mut());
     let answer = if tokio::runtime::Handle::current().runtime_flavor()
         == tokio::runtime::RuntimeFlavor::MultiThread

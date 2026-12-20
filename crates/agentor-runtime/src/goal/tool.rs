@@ -28,12 +28,12 @@ pub(crate) fn definition(source_reports: bool) -> ToolDefinition {
     let evidence = if source_reports {
         "Passing reports require sources instead of check_ids."
     } else {
-        "Use checks to inspect journal results. If a repeatable check has an unknown outcome, first confirm it is no longer running and safe to repeat, rerun it, then include the new passing ID in check_ids and link the old ID with check_replacements. Never use this for unconfirmed side effects."
+        "After the last change, call checks before verify with check_ids. Use only relevant eligible_check_ids for a passing result; look up specific IDs with checks if needed. If a repeatable check has an unknown outcome, first confirm it is no longer running and safe to repeat, rerun it, then include the new passing ID in check_ids and link the old ID with check_replacements. Never use this for unconfirmed side effects."
     };
     let mut tool = ToolDefinition {
         name: NAME.into(),
         description: Some(format!(
-            "get/checks: no extras needed; check the current goal before start. If a goal is active, revise it with its id and revision instead of starting another. start: outcome + title. Others need id + revision. revise: outcome and/or constraints (plan only); omitted fields are preserved. progress: criterion_id + status, scope acceptance or plan, evidence for verified/failed/blocked, optional title; blocked: evidence; verify before complete: passed + evidence + coverage on success. Plan progress never changes original acceptance. {evidence} Only the operator cancels."
+            "get: read the current goal. checks: list its journal checks, optionally with check_ids or before_check_id. Omit id and revision for get and checks; neither targets another goal or revision. Check the current goal before start. If a goal is active, revise it with its id and revision instead of starting another. start: outcome + title. revise/progress/verify/complete/continue/blocked require id + revision. revise: outcome and/or constraints (plan only); omitted fields are preserved. progress: criterion_id + status, scope acceptance or plan, evidence for verified/failed/blocked, optional title; blocked: evidence; verify before complete: passed + evidence + coverage on success. Plan progress never changes original acceptance. {evidence} Only the operator cancels."
         )),
         parameters: Map::from_iter([
             ("type".into(), json!("object")),
@@ -47,8 +47,8 @@ pub(crate) fn definition(source_reports: bool) -> ToolDefinition {
                     "criterion_id": {"type":"integer", "minimum":1,"description":"One-based constraint index in the selected scope."},
                     "scope": {"enum":["acceptance","plan"],"description":"Original acceptance (default), or current working specification. If acceptance is empty, a valid plan criterion is selected automatically."},
                     "status": {"enum":["pending","in_progress","verified","failed","blocked"]},
-                    "id": {"type": "integer", "minimum": 1},
-                    "revision": {"type": "integer", "minimum": 1},
+                    "id": {"type": "integer", "minimum": 1, "description":"Goal ID; omit for start, get and checks."},
+                    "revision": {"type": "integer", "minimum": 1, "description":"Goal revision; omit for start, get and checks."},
                     "outcome": {"type": "string", "minLength":1, "maxLength":OUTCOME_CHARS, "description": "Requested result in user's language."},
                     "check_ids": {"type":"array","maxItems":16,"uniqueItems":true,"items":{"type":"integer","minimum":1},"description":"Journal IDs: progress, verify or exact checks lookup."},
                     "check_replacements": {"type":"array","maxItems":16,"items":{"type":"object","additionalProperties":false,"required":["unknown_id","passed_id","evidence"],"properties":{"unknown_id":{"type":"integer","minimum":1},"passed_id":{"type":"integer","minimum":1},"evidence":{"type":"string","maxLength":512,"description":"Explain how you know the old attempt stopped and this rerun safely verifies the same result."}}}},
@@ -175,22 +175,33 @@ pub(crate) fn invoke(
     let before = session.goal().map(Goal::snapshot);
     let failure = |code: &str, error: String, hint: &str| {
         let mut data = json!({"goal":before,"error":error,"code":code,"recovery":{"hint":hint}});
-        if call.arguments.get("action").and_then(Value::as_str) == Some("verify")
-            && code != "goal_persist"
-        {
-            diagnostics::verify(
-                &mut data,
-                &call.arguments,
-                before.as_ref(),
-                journal,
-                report_workspace.is_some(),
-            );
+        if code != "goal_persist" {
+            match call.arguments.get("action").and_then(Value::as_str) {
+                Some("verify") => diagnostics::verify(
+                    &mut data,
+                    &call.arguments,
+                    before.as_ref(),
+                    journal,
+                    report_workspace.is_some(),
+                ),
+                Some("progress") => diagnostics::progress(&mut data, before.as_ref()),
+                _ => {}
+            }
         }
         (data, None)
     };
     // Optional display metadata is not part of the goal or its revision.
     let mut arguments = call.arguments.clone();
     arguments.remove("title");
+    if let Some(next_call) = diagnostics::goal_read_retry(&arguments) {
+        let (mut data, _) = failure(
+            "invalid_arguments",
+            "get and checks use the current goal and do not accept id or revision".into(),
+            "Retry without id or revision; the call will use the current goal.",
+        );
+        data["recovery"]["next_call"] = next_call;
+        return (data, None);
+    }
     let request = match serde_json::from_value::<Request>(Value::Object(arguments)) {
         Ok(request) => request,
         Err(error) => {

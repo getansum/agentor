@@ -80,7 +80,27 @@ fn older_checks_are_discoverable_but_not_implicitly_included() -> Result<(), Box
     let second_page =
         run(json!({"action":"checks", "before_check_id":first_page["next_before_check_id"]}));
     assert_eq!(second_page["checks"].as_array().unwrap().len(), 8);
-    let exact = run(json!({"action":"checks", "check_ids":[ids[0]]}));
+    let rejected_checks = run(json!({"action":"checks", "id":999, "revision":999,
+        "check_ids":[ids[0]], "before_check_id":first_page["next_before_check_id"]}));
+    assert_eq!(rejected_checks["code"], "invalid_arguments");
+    assert!(rejected_checks.get("checks").is_none());
+    assert_eq!(
+        rejected_checks["recovery"]["next_call"],
+        json!({
+            "name":NAME,"arguments":{"action":"checks","check_ids":[ids[0]],
+                "before_check_id":first_page["next_before_check_id"]}
+        })
+    );
+    let exact = run(rejected_checks["recovery"]["next_call"]["arguments"].clone());
+    let rejected_get = run(json!({"action":"get", "revision":999}));
+    assert_eq!(rejected_get["code"], "invalid_arguments");
+    assert_eq!(
+        rejected_get["recovery"]["next_call"],
+        json!({"name":NAME,"arguments":{"action":"get"}})
+    );
+    let invalid_filter = run(json!({"action":"checks","id":1,"check_ids":[1,1]}));
+    assert_eq!(invalid_filter["code"], "invalid_arguments");
+    assert!(invalid_filter["recovery"].get("next_call").is_none());
     assert_eq!(exact["checks"][0]["id"], ids[0]);
     assert_eq!(exact["eligible_check_ids"], json!([ids[0]]));
     assert_eq!(
@@ -120,6 +140,72 @@ fn older_checks_are_discoverable_but_not_implicitly_included() -> Result<(), Box
     assert!(manual["goal"]["verification"].get("check_ids").is_none());
     let completed = run(json!({"action":"complete", "id":1,"revision":1}));
     assert!(completed["error"].is_null(), "{completed}");
+    Ok(())
+}
+
+#[test]
+fn checks_explain_which_passed_results_are_still_current() -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let root = WorkspaceRoot::new(dir.path())?;
+    let journal = Journal::open(dir.path().join("sessions.db"), "owner", root)?;
+    let mut session = Session::new(String::new(), String::new(), vec![]);
+    let mut goal = new_goal(
+        None,
+        GoalSpec {
+            outcome: "Verify edits".into(),
+            constraints: vec![],
+        },
+    )?;
+    session.set_goal(Goal::from_snapshot(goal.snapshot())?);
+    let scope = journal.action_scope(&session, None, None);
+    let shell = || -> Result<i64, Box<dyn Error>> {
+        let attempt = scope.begin(
+            ExternalActionKind::Shell,
+            CommandExecution::Foreground,
+            None,
+        )?;
+        let id = attempt.id();
+        attempt.finish(ExternalActionStatus::Exited {
+            success: true,
+            exit_code: Some(0),
+        })?;
+        Ok(id)
+    };
+    let stale = shell()?;
+    goal.invalidate_checks(Some(stale));
+    session.set_goal(goal);
+    let fresh = shell()?;
+    let mut run = |args: Value| {
+        invoke(
+            &mut session,
+            &ToolCall {
+                id: "test".into(),
+                name: NAME.into(),
+                arguments: args.as_object().unwrap().clone(),
+            },
+            Some(&scope),
+            None,
+            |_| Ok(()),
+        )
+        .0
+    };
+    let report = run(json!({"action":"checks", "check_ids":[stale, fresh]}));
+    assert_eq!(report["eligible_check_ids"], json!([fresh]));
+    assert_eq!(report["stale_check_ids"], json!([stale]));
+    assert_eq!(
+        report["stale_check_reasons"][stale.to_string()],
+        "predates_later_operation"
+    );
+    let no_criteria = run(
+        json!({"action":"progress","id":1,"revision":1,"criterion_id":1,"status":"in_progress"}),
+    );
+    assert_eq!(
+        no_criteria["recovery"]["criterion_ids"],
+        json!({"acceptance":[], "plan":[]})
+    );
+    let verified = run(json!({"action":"verify","id":1,"revision":1,"passed":true,
+        "evidence":"Current tests passed", "check_ids":report["eligible_check_ids"]}));
+    assert!(verified["error"].is_null(), "{verified}");
     Ok(())
 }
 

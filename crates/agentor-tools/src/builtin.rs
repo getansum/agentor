@@ -64,6 +64,11 @@ impl State {
         self.snapshots = files::Snapshots::default();
     }
 
+    /// Allow implicit edits from reads returned on a previous model step.
+    pub fn expose_reads(&mut self) {
+        self.snapshots.expose_reads();
+    }
+
     pub fn artifacts(&self) -> impl Iterator<Item = (&str, &str)> {
         self.artifacts.entries()
     }

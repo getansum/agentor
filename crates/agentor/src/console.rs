@@ -1012,8 +1012,14 @@ fn confirm(
 ) -> io::Result<bool> {
     if let Some(status) = input.status() {
         status.activity(TerminalState::WaitingForApproval, None)?;
+        status.approval_panel("Approval required", &[prompt])?;
+    } else {
+        TerminalRenderer::new(&mut *output).render(TerminalEvent::Result(prompt))?;
     }
-    TerminalRenderer::new(&mut *output).render(TerminalEvent::Result(prompt))?;
+    read_confirmation(input, output)
+}
+
+fn read_confirmation(input: &mut impl PromptInput, output: &mut impl Write) -> io::Result<bool> {
     let prompt = if input.is_interactive() {
         "Confirm > "
     } else {

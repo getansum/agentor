@@ -71,6 +71,7 @@ pub const PROMPT_LICENSES: &str = concat!(
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PromptSource {
+    Runtime,
     BuiltIn,
     Override,
     /// `prompts.files` in configuration order, followed by the selected model's instructions.
@@ -174,13 +175,31 @@ pub(crate) fn build(
     model: &ModelConfig,
     profile: Option<&str>,
     project: &WorkspaceInstructions,
+    root: &Path,
 ) -> (String, usize) {
-    render_with_boundary(&assemble(
+    let context = command_workspace_context(root);
+    let mut blocks = assemble(
         config,
         model,
         profile.map(|text| ("profile", text)),
         project.entries(),
-    ))
+    );
+    blocks.insert(0, workspace_context_block(&context));
+    render_with_boundary(&blocks)
+}
+
+fn command_workspace_context(root: &Path) -> String {
+    // Debug-quote the path so unusual directory names cannot add instruction lines.
+    format!("Session workspace: {root:?}")
+}
+
+fn workspace_context_block(context: &str) -> Block<'_> {
+    Block {
+        source: PromptSource::Runtime,
+        name: "workspace".into(),
+        scope: None,
+        text: context,
+    }
 }
 
 /// Workflow steps have no session, delegation, editing or memory tools. Keep
@@ -199,8 +218,11 @@ pub(crate) fn inspect(
     model: &ModelConfig,
     profile: Option<(&str, &str)>,
     project: &WorkspaceInstructions,
+    root: &Path,
 ) -> PromptInspection {
-    let blocks = assemble(config, model, profile, project.entries());
+    let context = command_workspace_context(root);
+    let mut blocks = assemble(config, model, profile, project.entries());
+    blocks.insert(0, workspace_context_block(&context));
     PromptInspection {
         system_text: render(&blocks),
         sections: blocks

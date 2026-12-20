@@ -225,7 +225,8 @@ async fn tool_discovery_guidance_tracks_the_installed_catalog() {
     let directory = tempfile::tempdir().unwrap();
     let workspace = Workspace::new(directory.path()).unwrap();
     let mut session = fixture_session();
-    let mut dispatcher = tools::Dispatcher::new(&workspace, tools::read_only_policy());
+    let policy = tools::read_only_policy().with_workspace_trust(crate::WorkspaceTrust::Trusted);
+    let mut dispatcher = tools::Dispatcher::new(&workspace, policy);
     for mode in [
         crate::PermissionMode::ReadOnly,
         crate::PermissionMode::ReadWrite,
@@ -253,6 +254,13 @@ async fn tool_discovery_guidance_tracks_the_installed_catalog() {
             can_edit
         );
         assert!(!request.tools.iter().any(|tool| tool.name == "exec"));
+        let status = request
+            .tools
+            .iter()
+            .find(|tool| tool.name == "git_status")
+            .unwrap();
+        assert_eq!(status.parameters["properties"], json!({}));
+        assert_eq!(status.parameters["additionalProperties"], json!(false));
         assert!(!guidance.contains("load semantic_search"));
         assert!(!guidance.contains("load agent_start"));
         assert!(!request.tools.iter().any(|tool| tool.name == "apply_patch"));

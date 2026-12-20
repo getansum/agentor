@@ -25,6 +25,8 @@ xcrun metal --version
 
 На Windows после `cargo build --locked -p agentor-desktop` можно открыть `target\debug\agentor-desktop.exe` из Проводника без окна терминала. Значок встроен в EXE. Чтобы ярлык открывал конкретный проект, укажите путь к папке проекта в кавычках после пути к EXE.
 
+На macOS релизную сборку собирает `make build-desktop` из корня репозитория: cargo кладёт бинарник в `target/release`, а цель `bundle-macos` раскладывает его в `target/release/Agentor.app` (`Contents/MacOS`, `Info.plist`, `Contents/Resources/agentor.icns`). Значок и `Info.plist` версионируются рядом с `agentor.ico`, поэтому их можно править в репозитории. Бандл не подписан: первый запуск выполняйте через `open target/release/Agentor.app`, иначе Gatekeeper покажет предупреждение для файла из внешнего источника. Чтобы ярлык открывал конкретный проект, перетащите папку на иконку приложения или запустите бинарник внутри бандла с путём к папке в аргументе.
+
 Из корня репозитория с [настроенным провайдером](configuration.md):
 
 ```sh

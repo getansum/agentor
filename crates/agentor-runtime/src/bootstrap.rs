@@ -120,11 +120,13 @@ pub fn inspect_prompt(
     let project = load_project(&config, &options)?;
     let profile = select_profile(&config, options.profile)?;
     let (model, _) = select_model(&config, profile, None)?;
+    let root = WorkspaceRoot::new(options.directory)?;
     Ok(instructions::inspect(
         &config,
         model,
         options.profile.zip(profile.map(AgentProfile::instructions)),
         &project,
+        root.as_path(),
     ))
 }
 
@@ -248,6 +250,7 @@ fn prepare(
         model,
         profile.map(AgentProfile::instructions),
         project,
+        workspace.root(),
     );
     let mut session = Session::new(model.id.clone(), system, Vec::new())
         .with_project_instruction_start(project_start)
@@ -322,14 +325,21 @@ instructions = "Private profile"
             policy: tools::read_only_policy(),
         })
         .unwrap();
+        let (context, configured) = inspection.system_text().split_once("\n\n").unwrap();
+        let canonical = WorkspaceRoot::new(&nested).unwrap();
         assert_eq!(
-            inspection.system_text().replace('\\', "/"),
+            context.lines().next().unwrap(),
+            format!("Session workspace: {:?}", canonical.as_path())
+        );
+        assert_eq!(
+            configured.replace('\\', "/"),
             "Custom system\n\nFirst\n\nSecond\n\nReview model\n\nPrivate profile\n\nProject instructions from AGENTS.md:\nRoot\n\nProject instructions from module/AGENTS.md:\nModule"
         );
         let metadata = serde_json::to_value(&inspection).unwrap();
         assert_eq!(
             metadata,
             serde_json::json!({"sections": [
+                {"source":"runtime", "name":"workspace", "bytes":context.len()},
                 {"source":"override", "name":"system", "bytes":13},
                 {"source":"configured_addition", "name":"1", "bytes":5},
                 {"source":"configured_addition", "name":"2", "bytes":6},

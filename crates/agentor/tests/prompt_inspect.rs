@@ -51,6 +51,7 @@ validation = "validation.md"
     let text = String::from_utf8_lossy(&text.stdout);
     for instruction in [
         "git --no-pager diff --cached --check",
+        "Do not create Git commits unless the user explicitly asks you to commit.",
         "Validation override fixture",
         "Profile instruction fixture",
         "Project instruction fixture",

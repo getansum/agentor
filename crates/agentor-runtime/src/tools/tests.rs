@@ -1294,6 +1294,101 @@ async fn writable_modes_can_create_but_never_overwrite_with_write() {
 }
 
 #[tokio::test]
+async fn ordinary_read_prepares_only_the_shown_range_for_a_later_edit() {
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = Workspace::new(directory.path()).unwrap();
+    let path = directory.path().join("build.rs");
+    let mut dispatcher = Dispatcher::new(&workspace, policy(PermissionMode::ReadWrite));
+    let read = json!({"path":"build.rs", "end_line":1});
+    let edit = |old, new| json!({"path":"build.rs","changes":[{"old":old,"new":new}]});
+    fs::write(&path, "before\r\nfooter\r\n").unwrap();
+    let page = invoke(&mut dispatcher, "read", read.clone()).await.unwrap();
+    assert_eq!(page["edit_ready"], true);
+    assert!(page.get("snapshot_id").is_none());
+    assert_eq!(page["lines"][0]["ending"], "\r\n");
+    assert!(
+        invoke(&mut dispatcher, "edit", edit("before", "after"))
+            .await
+            .is_err()
+    );
+    dispatcher.expose_reads();
+    assert!(
+        invoke(&mut dispatcher, "edit", edit("footer", "changed"))
+            .await
+            .is_err()
+    );
+    let mut wrong_id = edit("before", "after");
+    wrong_id["snapshot_id"] = json!("0".repeat(32));
+    assert!(invoke(&mut dispatcher, "edit", wrong_id).await.is_err());
+    fs::write(&path, "before\r\nexternal\r\n").unwrap();
+    let error = invoke(&mut dispatcher, "edit", edit("before", "after"))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<agentor_tools::MutationError>(),
+        Some(agentor_tools::MutationError::StaleRead)
+    ));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "before\r\nexternal\r\n");
+    invoke(&mut dispatcher, "read", read.clone()).await.unwrap();
+    dispatcher.expose_reads();
+    assert!(
+        invoke(
+            &mut dispatcher,
+            "write",
+            json!({"path":"build.rs","text":"overwrite"})
+        )
+        .await
+        .is_err()
+    );
+    invoke(&mut dispatcher, "edit", edit("before", "after"))
+        .await
+        .unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "after\r\nexternal\r\n");
+    assert!(
+        invoke(&mut dispatcher, "edit", edit("after", "again"))
+            .await
+            .is_err()
+    );
+    invoke(&mut dispatcher, "read", read).await.unwrap();
+    dispatcher.expose_reads();
+    dispatcher.reset_turn();
+    assert!(
+        invoke(&mut dispatcher, "edit", edit("after", "again"))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn ordinary_hashline_read_prepares_an_edit_without_a_snapshot_id() {
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = Workspace::new(directory.path()).unwrap();
+    let path = directory.path().join("notes.txt");
+    fs::write(&path, "before\n").unwrap();
+    let mut dispatcher = Dispatcher::new(&workspace, policy(PermissionMode::ReadWrite))
+        .with_editing(Editing {
+            format: EditFormat::Hashline,
+            ..Editing::default()
+        });
+    let page = invoke(&mut dispatcher, "read", json!({"path":"notes.txt"}))
+        .await
+        .unwrap();
+    assert_eq!(page["edit_ready"], true);
+    let label = &page["lines"][0]["label"];
+    dispatcher.expose_reads();
+    invoke(
+        &mut dispatcher,
+        "edit",
+        json!({"path":"notes.txt","changes":[
+            {"first":label,"last":label,"new":"after\n"}
+        ]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fs::read_to_string(path).unwrap(), "after\n");
+}
+
+#[tokio::test]
 async fn edit_requires_a_current_snapshot_from_this_dispatcher() {
     let directory = tempfile::tempdir().unwrap();
     let workspace = Workspace::new(directory.path()).unwrap();
@@ -1474,7 +1569,8 @@ async fn batch_uses_read_limits_for_each_path_and_rejects_edit_options() {
     let mut dispatcher = Dispatcher::new(&workspace, policy(PermissionMode::ReadWrite));
 
     let options = json!({"path":path, "start_line":2, "end_line":204});
-    let single = invoke(&mut dispatcher, "read", options).await.unwrap();
+    let mut reader = Dispatcher::new(&workspace, policy(PermissionMode::ReadOnly));
+    let single = invoke(&mut reader, "read", options).await.unwrap();
     assert_eq!(single["next_line"], 202);
     let batch = invoke(
         &mut dispatcher,

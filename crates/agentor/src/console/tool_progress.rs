@@ -452,6 +452,7 @@ fn tool_label(name: &str, arguments: &str) -> String {
         "file_redo" => target("Reapply changes in", path()),
         "file_restore" => target("Restore", path()),
         "session_goal" => match get("action").as_deref() {
+            Some("checks") => "List goal checks",
             Some("start") => "Set session goal",
             Some("revise") => "Update session goal",
             Some("progress") => "Update criterion",
@@ -580,6 +581,18 @@ fn preview(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn goal_checks_have_a_distinct_label() {
+        assert_eq!(
+            tool_label("session_goal", r#"{"action":"get"}"#),
+            "Read session goal"
+        );
+        assert_eq!(
+            tool_label("session_goal", r#"{"action":"checks","id":1}"#),
+            "List goal checks"
+        );
+    }
 
     #[test]
     fn tool_labels_show_paths_and_commands_without_json_wrappers() {

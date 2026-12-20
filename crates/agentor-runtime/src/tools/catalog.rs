@@ -217,7 +217,7 @@ pub(super) fn install_catalog(
         }
         matches!(
             tool.name.as_str(),
-            "symbols" | "shell" | crate::goal::tool::NAME
+            "symbols" | "shell" | "git_status" | crate::goal::tool::NAME
         ) || extensions.mailbox
             && matches!(
                 tool.name.as_str(),

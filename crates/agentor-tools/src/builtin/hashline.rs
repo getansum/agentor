@@ -9,7 +9,7 @@ use super::decode;
 pub(super) fn definition() -> (&'static str, Value) {
     let label = json!({"type":"string", "pattern":"^[1-9][0-9]*#[0-9a-f]{32}$"});
     (
-        "Replace inclusive, non-overlapping ranges of whole lines. Copy first and last labels, path, and snapshot_id from read with for_edit in this turn. Set first and last to the same label for a single line. New text is literal: include any required line endings.",
+        "Replace inclusive, non-overlapping ranges of whole lines. Copy first and last labels from the latest ordinary read (edit_ready:true) of the same path in this turn, or pass the explicit snapshot_id from read with for_edit:true. Set first and last to the same label for a single line. New text is literal: include any required line endings.",
         json!({"type":"object", "required":["first","last","new"], "additionalProperties":false,
             "properties":{"first":label, "last":label, "new":{"type":"string"}}}),
     )
