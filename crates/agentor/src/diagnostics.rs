@@ -1,130 +1,126 @@
-use agentor_runtime::project_data::ProjectLogs;
-use std::{env, fs, io, path::PathBuf, sync::Mutex};
-use tracing_subscriber::fmt::writer::BoxMakeWriter;
+//! Process-local CLI options and read/clear commands. Never record report access.
+use agentor_diagnostics::preference;
+use std::{
+    ffi::OsString,
+    io::{self, IsTerminal, Write},
+};
 
-use tracing::level_filters::LevelFilter;
-use tracing_appender::rolling::{RollingFileAppender, Rotation};
-use tracing_subscriber::{filter::filter_fn, layer::SubscriberExt, util::SubscriberInitExt};
+use agentor_diagnostics::{self as diagnostics, Guard, Mode};
 
-/// The CLI owns the subscriber. Library users can install their own.
-pub(crate) fn init(session: bool) -> io::Result<()> {
-    let level = env::var_os("AGENTOR_LOG").unwrap_or_else(|| "info".into());
-    let level = level
-        .to_str()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "AGENTOR_LOG must be UTF-8"))?
-        .parse::<LevelFilter>()
-        .map_err(io::Error::other)?;
-    if level == LevelFilter::OFF {
-        return Ok(());
+pub(crate) fn options(args: &[OsString]) -> io::Result<(Option<Mode>, &[OsString])> {
+    if let [flag, rest @ ..] = args
+        && let Some(value) = flag.to_str().and_then(|s| s.strip_prefix("--diagnostics="))
+    {
+        return Ok((Some(Mode::parse(value)?), rest));
     }
-    let writer = match env::var_os("AGENTOR_LOG_DIR") {
-        Some(path) => BoxMakeWriter::new(explicit_directory(PathBuf::from(path))?),
-        None if session => BoxMakeWriter::new(Mutex::new(DailyLog::open()?)),
-        None => return Ok(()),
+    Ok((None, args))
+}
+
+pub(crate) fn choose(flag: Option<Mode>, interactive: bool) -> io::Result<Mode> {
+    let prompt = interactive && io::stdin().is_terminal() && io::stdout().is_terminal();
+    if let Some(mode) = preference::resolve(flag, prompt)? {
+        return Ok(mode);
+    }
+    let Some(mode) = ask(&mut io::stdin().lock(), &mut io::stdout().lock())? else {
+        return Ok(Mode::Standard);
     };
-    let format = tracing_subscriber::fmt::layer()
-        .json()
-        .with_ansi(false)
-        .with_writer(writer)
-        .with_current_span(false)
-        .with_span_list(true)
-        .log_internal_errors(true);
-    tracing_subscriber::registry()
-        .with(filter_fn(move |metadata| {
-            (metadata.target() == "agentor"
-                || metadata.target().starts_with("agentor::")
-                || metadata.target().starts_with("agentor_"))
-                && (metadata.is_span() || *metadata.level() <= level)
-        }))
-        .with(format)
-        .try_init()
-        .map_err(io::Error::other)?;
-    let previous_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |panic| {
-        let location = panic.location();
-        tracing::error!(
-            event = "panic",
-            file = location.map(std::panic::Location::file),
-            line = location.map(std::panic::Location::line),
-            column = location.map(std::panic::Location::column)
-        );
-        previous_hook(panic);
-    }));
+    preference::save(mode)?;
+    Ok(mode)
+}
+
+#[test]
+fn first_launch_requires_a_choice_for_full() -> io::Result<()> {
+    for (text, expected) in [
+        ("", None),
+        ("\n", Some(Mode::Standard)),
+        ("2\n", Some(Mode::Off)),
+        ("invalid\nfull\n", Some(Mode::Full)),
+    ] {
+        let mut output = Vec::new();
+        assert_eq!(ask(&mut text.as_bytes(), &mut output)?, expected);
+        assert!(String::from_utf8_lossy(&output).contains("secrets"));
+    }
     Ok(())
 }
 
-fn explicit_directory(directory: PathBuf) -> io::Result<RollingFileAppender> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(&directory)?;
-    RollingFileAppender::builder()
-        .rotation(Rotation::DAILY)
-        .filename_prefix("agentor")
-        .filename_suffix("jsonl")
-        .max_log_files(14)
-        .build(directory)
-        .map_err(io::Error::other)
-}
-
-struct DailyLog {
-    logs: ProjectLogs,
-    day: i64,
-    file: fs::File,
-}
-
-impl DailyLog {
-    fn open() -> io::Result<Self> {
-        let logs = ProjectLogs::prepare(&env::current_dir()?)
-            .map_err(|e| io::Error::other(e.to_string()))?;
-        let now = jiff::Timestamp::now();
-        let file = logs.open_day(&now.strftime("%Y-%m-%d").to_string())?;
-        Ok(Self {
-            logs,
-            day: now.as_second().div_euclid(86400),
-            file,
-        })
-    }
-}
-
-impl io::Write for DailyLog {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let now = jiff::Timestamp::now();
-        let day = now.as_second().div_euclid(86400);
-        if self.day != day {
-            self.file = self.logs.open_day(&now.strftime("%Y-%m-%d").to_string())?;
-            self.day = day;
+fn ask(input: &mut impl io::BufRead, out: &mut impl Write) -> io::Result<Option<Mode>> {
+    writeln!(
+        out,
+        "Local diagnostics · all projects, CLI and Desktop\n1. Standard — events and timing only\n2. Off — no recording\n3. Full — include content. {}",
+        preference::WARNING
+    )?;
+    loop {
+        write!(out, "Save a mode [1/2/3, Enter for Standard]: ")?;
+        out.flush()?;
+        let mut line = String::new();
+        if input.read_line(&mut line)? == 0 {
+            return Ok(None);
         }
-        self.file.write(buf)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
+        return Ok(Some(match line.trim() {
+            "" | "1" | "standard" => Mode::Standard,
+            "2" | "off" => Mode::Off,
+            "3" | "full" => Mode::Full,
+            _ => continue,
+        }));
     }
 }
 
-pub(crate) fn run_span() -> tracing::Span {
-    let binary = env::current_exe().and_then(fs::metadata).ok();
-    let built = binary
-        .as_ref()
-        .and_then(|meta| meta.modified().ok())
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
-    let mut random = [0_u8; 16];
-    let run_id = getrandom::fill(&mut random)
+pub(crate) fn start(mode: Mode) -> Option<Guard> {
+    match mode {
+        Mode::Off => return None,
+        Mode::Full => eprintln!(
+            "Warning: Full diagnostics may store prompts, files, and secrets locally for this run."
+        ),
+        Mode::Standard => {}
+    }
+    diagnostics::directory()
+        .and_then(|dir| diagnostics::start(&dir, mode))
+        .inspect_err(|error| eprintln!("Could not start diagnostics: {error}"))
         .ok()
-        .map(|()| format!("{:032x}", u128::from_be_bytes(random)));
-    tracing::info_span!(
-        "run",
-        run_id,
-        pid = std::process::id(),
-        version = env!("CARGO_PKG_VERSION"),
-        binary_bytes = binary.as_ref().map(fs::Metadata::len),
-        binary_mtime_ms = built.map(|time| time.as_millis() as u64),
-        debug_build = cfg!(debug_assertions),
-        revision = option_env!("AGENTOR_BUILD_REVISION"),
-        session_id = tracing::field::Empty
-    )
+}
+
+const USAGE: &str =
+    "Usage: agentor diagnostics show [--include-content] | agentor diagnostics clear
+       agentor diagnostics status | agentor diagnostics set off|standard|full
+Show or clear reports, or manage the saved mode for future CLI and Desktop launches.
+Full may store prompts, files, tool output and secrets locally.
+--include-content prints sensitive local data from a Full run. Do not share this output.";
+
+pub(crate) fn command(args: &[OsString]) -> io::Result<()> {
+    let include_content = match args {
+        [help] | [_, help] if help == "--help" || help == "-h" => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        [action] if action == "status" => {
+            println!(
+                "Saved diagnostics mode: {}",
+                preference::saved()?.map_or("unset", Mode::name)
+            );
+            return Ok(());
+        }
+        [action, value] if action == "set" => {
+            let mode = Mode::parse(value.to_str().unwrap_or_default())?;
+            if mode == Mode::Full {
+                eprintln!("Warning: {}", preference::WARNING);
+            }
+            preference::save(mode)?;
+            println!(
+                "Saved diagnostics mode: {} (next CLI and Desktop launches)",
+                mode.name()
+            );
+            return Ok(());
+        }
+        [action] if action == "clear" => return diagnostics::clear(&diagnostics::directory()?),
+        [action] if action == "show" => false,
+        [action, flag] if action == "show" && flag == "--include-content" => true,
+        _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE)),
+    };
+    if include_content {
+        eprintln!("Warning: This output may contain secrets. Do not share it.");
+    }
+    let report = diagnostics::report(&diagnostics::directory()?, include_content)?;
+    serde_json::to_writer_pretty(io::stdout().lock(), &report)?;
+    println!();
+    Ok(())
 }

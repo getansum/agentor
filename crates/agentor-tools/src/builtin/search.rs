@@ -93,7 +93,7 @@ pub(super) fn glob(workspace: &Workspace, args: Value) -> Result<Value, Box<dyn 
             ..SearchOptions::default()
         },
     )?;
-    tracing::debug!(
+    agentor_diagnostics::debug!(
         event = "glob_completed",
         matches = result.items.len(),
         truncated = result.truncated
@@ -144,7 +144,7 @@ pub(super) fn grep(workspace: &Workspace, args: Value) -> Result<Value, Box<dyn 
         args.mode,
         args.offset,
     )?;
-    tracing::debug!(
+    agentor_diagnostics::debug!(
         event = "grep_completed",
         rows = result.rows.len(),
         truncated = result.truncated

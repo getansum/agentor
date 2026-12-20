@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+agentor-diagnostics.workspace = true
 agentor-desktop-model.workspace = true
 agentor-ui.workspace = true
 agentor-runtime.workspace = true

@@ -123,7 +123,7 @@ fn check_file(path: &Path) -> io::Result<()> {
     }
 }
 
-fn database_path(local: &Path, name: &str) -> io::Result<PathBuf> {
+pub(crate) fn database_path(local: &Path, name: &str) -> io::Result<PathBuf> {
     for suffix in ["", "-journal", "-shm", "-wal"] {
         check_file(&local.join(format!("{name}.sqlite3{suffix}")))?;
     }
@@ -216,9 +216,6 @@ pub(crate) fn prepare_project_memory_database(root: &WorkspaceRoot) -> io::Resul
     database_path(&prepare_local_directory(root)?, "memory")
 }
 
-mod logs;
-pub use logs::ProjectLogs;
-
 fn prepare_local_directory(root: &WorkspaceRoot) -> io::Result<PathBuf> {
     let project = root.as_path().join(".agentor");
     ensure_directory(&project)?;
@@ -257,7 +254,7 @@ impl ProjectData {
         if services.memory.is_none() {
             services.memory = database_path(&local, "memory")
                 .map(|database| MemoryOptions { database, scope })
-                .inspect_err(|_| tracing::warn!(event = "project_memory_unavailable"))
+                .inspect_err(|_| agentor_diagnostics::warn!(event = "project_memory_unavailable"))
                 .ok();
         }
         let database = database_path(&local, "sessions")?;

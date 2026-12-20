@@ -205,10 +205,14 @@ async fn startup_retry_is_bounded_and_cancellable() {
     ));
     let token = CancellationToken::new();
     let mut events = provider.stream(request(), token.clone());
-    assert!(matches!(
-        events.next().await,
-        Some(Ok(ModelEvent::Retrying { .. }))
-    ));
+    // With paused time the idle notice can arrive before the loopback response.
+    loop {
+        match events.next().await {
+            Some(Ok(ModelEvent::Waiting { .. })) => continue,
+            Some(Ok(ModelEvent::Retrying { .. })) => break,
+            _ => panic!("expected a startup retry"),
+        }
+    }
     token.cancel();
     assert!(matches!(
         events.next().await,

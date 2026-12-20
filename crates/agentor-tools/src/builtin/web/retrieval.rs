@@ -17,11 +17,13 @@ use crate::builtin::Tool;
 const FETCH_LIMIT: usize = 2 * 1024 * 1024;
 const DOWNLOAD_LIMIT: usize = 32 * 1024 * 1024;
 const PAGE_LINES: usize = 80;
+const PAGE_BYTES: usize = 16 * 1024;
+const FRAGMENT_BYTES: usize = 2048;
 
 pub(in crate::builtin) fn fetch_definition() -> Value {
-    json!({"name":Tool::WebFetch.name(),"description":"Read a public web page as text with its title and final URL. Optionally filter lines by a phrase or page with offset.","parameters":{
+    json!({"name":Tool::WebFetch.name(),"description":"Read a public web page as text, optionally filtering lines by a phrase. Continue with next_offset as offset and next_start_byte as start_byte (if returned); keep the same URL and query.","parameters":{
         "type":"object","required":["url"],"additionalProperties":false,"properties":{
-            "url":{"type":"string"},"offset":{"type":"integer","minimum":0},"query":{"type":"string"}
+            "url":{"type":"string"},"offset":{"type":"integer","minimum":0},"start_byte":{"type":"integer","minimum":0},"query":{"type":"string"}
         }
     }})
 }
@@ -44,6 +46,8 @@ struct FetchArgs {
     url: String,
     #[serde(default)]
     offset: usize,
+    #[serde(default)]
+    start_byte: usize,
     query: Option<String>,
 }
 
@@ -61,19 +65,25 @@ pub(in crate::builtin) async fn fetch(
 ) -> Result<Value, Box<dyn Error>> {
     let args: FetchArgs = super::super::decode(args)?;
     let url = parse_url(&args.url)?;
-    if args.offset == 0 || !cache.as_ref().is_some_and(|page| page.requested_url == url) {
+    if (args.offset == 0 && args.start_byte == 0)
+        || !cache.as_ref().is_some_and(|page| page.requested_url == url)
+    {
         *cache = Some(load_page(url).await?);
     }
     let cached = cache
         .as_ref()
         .ok_or_else(|| io::Error::other("web page unavailable"))?;
+    page(cached, &args).map_err(Into::into)
+}
+
+fn page(cached: &FetchedPage, args: &FetchArgs) -> io::Result<Value> {
     let query = args
         .query
         .as_deref()
         .map(str::trim)
         .filter(|query| !query.is_empty())
         .map(str::to_lowercase);
-    let mut lines = cached
+    let lines = cached
         .text
         .lines()
         .enumerate()
@@ -83,17 +93,52 @@ pub(in crate::builtin) async fn fetch(
                 .is_none_or(|query| line.to_lowercase().contains(query))
         })
         .skip(args.offset);
-    let page: Vec<_> = lines
-        .by_ref()
-        .take(PAGE_LINES)
-        .map(|(index, line)| {
-            let trimmed = line.floor_char_boundary(line.len().min(512));
-            json!({"line":index+1,"text":&line[..trimmed],"truncated":trimmed < line.len()})
-        })
-        .collect();
-    let next = lines.next().map(|_| args.offset + page.len());
-    Ok(
-        json!({"url":cached.final_url.as_str(),"media_type":cached.media,"title":cached.title,"lines":page,"next_offset":next}),
+    let mut page = Vec::new();
+    let mut used = 0;
+    let mut offset = args.offset;
+    let mut start = args.start_byte;
+    let mut lines = lines.peekable();
+    if start != 0 && lines.peek().is_none() {
+        return Err(invalid_byte_cursor());
+    }
+    while page.len() < PAGE_LINES {
+        let Some(&(index, line)) = lines.peek() else {
+            break;
+        };
+        if start != 0 && (start >= line.len() || !line.is_char_boundary(start)) {
+            return Err(invalid_byte_cursor());
+        }
+        let end = line.floor_char_boundary((start + FRAGMENT_BYTES).min(line.len()));
+        let mut row = json!({"line":index+1,"text":&line[start..end],"truncated":end < line.len()});
+        if start != 0 {
+            row["start_byte"] = json!(start);
+        }
+        let size = row.to_string().len() + 1;
+        if used + size > PAGE_BYTES {
+            break;
+        }
+        used += size;
+        page.push(row);
+        if end < line.len() {
+            start = end;
+            break;
+        }
+        lines.next();
+        offset += 1;
+        start = 0;
+    }
+    let next = lines.peek().map(|_| offset);
+    let mut output = json!({"url":cached.final_url.as_str(),"media_type":cached.media,"title":cached.title,"lines":page,"next_offset":next});
+    if start != 0 {
+        output["next_start_byte"] = json!(start);
+    }
+    Ok(output)
+}
+
+fn invalid_byte_cursor() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "invalid web line UTF-8 byte offset",
     )
 }
 
@@ -178,6 +223,43 @@ fn page_text(source: &str) -> io::Result<(Option<String>, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pages_by_serialized_bytes_and_preserves_a_long_matching_line() {
+        let url = parse_url("https://example.invalid/").unwrap();
+        let body = format!("needle😀{}tail", "\u{1}".repeat(13_000));
+        let mut cache = Some(FetchedPage {
+            requested_url: url.clone(),
+            final_url: url.clone(),
+            media: "text/plain".into(),
+            title: None,
+            text: format!("ignored\n{body}\nneedle again"),
+        });
+        let args = |offset, start_byte| json!({"url":url.as_str(),"offset":offset,"start_byte":start_byte,"query":"needle"});
+        assert!(fetch(&mut cache, args(0, 7)).await.is_err()); // inside the emoji
+        let mut offset = 0;
+        let mut byte = 1;
+        let mut restored = body[..1].to_owned();
+        let mut last = None;
+        loop {
+            let result = fetch(&mut cache, args(offset, byte)).await.unwrap();
+            assert!(result.to_string().len() < PAGE_BYTES + 512);
+            for row in result["lines"].as_array().unwrap() {
+                if row["line"] == 2 {
+                    restored.push_str(row["text"].as_str().unwrap());
+                } else {
+                    last = row["text"].as_str().map(str::to_owned);
+                }
+            }
+            let Some(next) = result["next_offset"].as_u64() else {
+                break;
+            };
+            offset = next;
+            byte = result["next_start_byte"].as_u64().unwrap_or(0);
+        }
+        assert_eq!(restored, body);
+        assert_eq!(last.as_deref(), Some("needle again"));
+    }
 
     #[tokio::test]
     async fn continues_the_cached_page_without_another_request() {

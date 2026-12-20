@@ -429,6 +429,198 @@ fn model_tool(id: &str, name: &str, args: serde_json::Value) -> ModelResponse {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn p1_acceptance_retains_constraints_current_file_and_unresolved_check()
+-> Result<(), Box<dyn std::error::Error>> {
+    use serde_json::{Value, json};
+    const RULE: &str = "Modify only fixture.txt; do not report the check as passing.";
+    const FAILURE: &str = "P1_CHECK_UNRESOLVED";
+
+    #[derive(Default)]
+    struct Acceptance {
+        steps: Mutex<usize>,
+        summaries: Mutex<usize>,
+    }
+
+    impl ModelProvider for Acceptance {
+        fn stream(&self, request: ModelRequest, _: CancellationToken) -> ModelStream {
+            let response = if request.tools.is_empty() {
+                assert!(
+                    request
+                        .instructions
+                        .as_deref()
+                        .is_some_and(|s| s.contains("handoff"))
+                );
+                assert!(
+                    serde_json::to_string(&request.messages)
+                        .unwrap()
+                        .contains(RULE)
+                );
+                *self.summaries.lock().unwrap() += 1;
+                ModelResponse {
+                    message: AssistantMessage {
+                        content: Some(format!("Original constraint: {RULE}")),
+                        tool_calls: vec![],
+                    },
+                    finish_reason: FinishReason::Stop,
+                    usage: None,
+                }
+            } else {
+                let mut steps = self.steps.lock().unwrap();
+                let find = |id| {
+                    request
+                        .messages
+                        .iter()
+                        .find_map(|m| match m {
+                            Message::Tool(result) if result.tool_call_id == id => {
+                                Some(result.content.as_str())
+                            }
+                            _ => None,
+                        })
+                        .expect("tool result in projected request")
+                };
+                let offered = |name| {
+                    assert!(
+                        request.tools.iter().any(|t| t.name == name),
+                        "missing schema {name}"
+                    )
+                };
+                let history = serde_json::to_string(&request.messages).unwrap();
+                assert!(history.contains("Summary of earlier conversation:"));
+                assert!(history.contains(RULE));
+                assert!(!history.contains("OBSOLETE_P1_PADDING"));
+                let edit = |id, old, new| {
+                    offered("edit");
+                    model_tool(
+                        id,
+                        "edit",
+                        json!({"path":"fixture.txt","changes":[{"old":old,"new":new}]}),
+                    )
+                };
+                let read = |id| {
+                    offered("read");
+                    model_tool(id, "read", json!({"path":"fixture.txt"}))
+                };
+                let response = match *steps {
+                    0 => {
+                        assert!(!request.tools.iter().any(|tool| tool.name == "process_wait"));
+                        read("old")
+                    }
+                    1 => {
+                        assert!(find("old").contains("version-alpha"));
+                        edit("first-edit", "version-alpha", "version-beta")
+                    }
+                    2 => read("middle"),
+                    3 => {
+                        assert!(find("old").starts_with("Historical read"));
+                        assert!(find("middle").contains("version-beta"));
+                        edit("second-edit", "version-beta", "version-gamma")
+                    }
+                    4 => read("current"),
+                    5 => {
+                        assert!(find("old").starts_with("Historical read"));
+                        assert!(find("middle").starts_with("Historical read"));
+                        assert!(!find("current").starts_with("Historical read"));
+                        assert!(find("current").contains("version-gamma"));
+                        offered("shell");
+                        model_tool(
+                            "check",
+                            "shell",
+                            json!({"script":format!("printf '%s\\n' {FAILURE} >&2; exit 7"),"background":true}),
+                        )
+                    }
+                    6 => {
+                        offered("process_wait");
+                        let check: Value = serde_json::from_str(find("check")).unwrap();
+                        model_tool("wait", "process_wait", json!({"id":check["id"]}))
+                    }
+                    7 | 8 => {
+                        let check = find("wait");
+                        assert!(check.contains(FAILURE));
+                        if let Ok(data) = serde_json::from_str::<Value>(check) {
+                            assert_eq!(data["exit_code"], 7);
+                        } else {
+                            assert!(check.lines().any(|line| line == "exit_code: 7"));
+                        }
+                        assert!(find("current").contains("version-gamma"));
+                        assert!(!find("current").starts_with("Historical read"));
+                        let mut result = reply();
+                        result.message.content =
+                            Some(format!("Two edits applied; check still failing: {FAILURE}"));
+                        result
+                    }
+                    _ => panic!("unexpected provider request"),
+                };
+                *steps += 1;
+                response
+            };
+            Box::pin(futures_util::stream::iter([Ok(ModelEvent::Completed(
+                response,
+            ))]))
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let root = WorkspaceRoot::new(dir.path())?;
+    let file = dir.path().join("fixture.txt");
+    std::fs::write(&file, "version-alpha\n")?;
+    let provider = Arc::new(Acceptance::default());
+    let policy = tools::read_only_policy();
+    let editing = Editing::default();
+    let mut session = Session::new(
+        "p1-fixture".into(),
+        "Verify every change.".into(),
+        tools::definitions_for(policy, editing.format)?,
+    )
+    .with_model_limits(
+        std::num::NonZeroU32::new(16_384),
+        std::num::NonZeroU32::new(512),
+    );
+    session.restore_history(vec![
+        Message::User {
+            content: RULE.into(),
+        },
+        Message::Assistant(AssistantMessage {
+            content: Some("OBSOLETE_P1_PADDING ".repeat(3_500)),
+            tool_calls: vec![],
+        }),
+    ])?;
+    let handle = SessionHandle::from_parts(
+        session,
+        provider.clone(),
+        Workspace::new(&root)?,
+        policy,
+        editing,
+        None,
+        None,
+    )?;
+    handle.set_permission_mode(agentor_core::PermissionMode::Bypass)?;
+    handle
+        .send_message("Read and apply the two requested versions, then verify.".into())?
+        .wait()
+        .await?;
+    handle
+        .send_message("What is the current version and what remains unresolved?".into())?
+        .wait()
+        .await?;
+    assert_eq!(*provider.steps.lock().unwrap(), 9);
+    // One installed summary can require multiple provider requests for chunks.
+    assert!(*provider.summaries.lock().unwrap() > 0);
+    assert_eq!(std::fs::read_to_string(file)?, "version-gamma\n");
+    let report = handle.context_report()?.expect("context report");
+    assert_eq!(report.summarized_history_turns, 1);
+    assert_eq!(report.unsummarized_history_turns(), 0);
+    assert!(
+        handle
+            .snapshot()
+            .messages
+            .iter()
+            .any(|m| matches!(m, DialogueMessage::Agent(text) if text.contains(FAILURE)))
+    );
+    Ok(())
+}
+
 fn goal_call(id: &str, args: serde_json::Value) -> ModelResponse {
     model_tool(id, "session_goal", args)
 }

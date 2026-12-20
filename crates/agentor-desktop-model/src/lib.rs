@@ -6,6 +6,7 @@ pub mod context;
 pub mod contracts;
 pub mod conversation;
 mod delivery;
+pub mod diagnostics;
 pub mod notifications;
 pub mod permissions;
 pub mod questions;

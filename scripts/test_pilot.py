@@ -1,6 +1,5 @@
 import json
 from pathlib import Path
-import tempfile
 import unittest
 
 from pilot import DEFAULTS, EXPECTED, RepeatedRepair, first_request_costs, measure, run
@@ -34,18 +33,17 @@ class RepeatTests(unittest.TestCase):
 
 class TraceTests(unittest.TestCase):
     def test_step_order_batch_and_redaction(self):
-        spans = [dict(name='run', run_id='private'), dict(name='turn', turn_id=1)]
-        events = []
+        events = [dict(operation=1, parent=0, name='operation_started', fields=dict(kind='turn'))]
         for index in (2, 1):
-            events.append(dict(spans=spans + [dict(name='model_step', request_index=index)],
-                               fields=dict(event='model_stream_completed', input_tokens=index, output_tokens=5)))
+            events.append(dict(operation=index + 1, parent=1, name='operation_started',
+                               fields=dict(kind='model_step', request_index=index)))
+            events.append(dict(operation=index + 1, parent=1, name='model_stream_completed',
+                               fields=dict(input_tokens=index, output_tokens=5), content='private'))
         for kind, action in [('read', None), ('session_goal', 'verify'), ('session_goal', 'private'),
                              ('private', 'get')]:
-            events.append(dict(spans=spans, fields=dict(event='step_tool', request_index=1, ok=False,
+            events.append(dict(operation=1, parent=0, name='step_tool', fields=dict(request_index=1, ok=False,
                                kind=kind, action=action, arguments='private', result_bytes=10)))
-        with tempfile.TemporaryDirectory() as root:
-            Path(root, 'events.jsonl').write_text('\n'.join(map(json.dumps, events)))
-            report = measure(Path(root))
+        report = measure(events)
         self.assertNotIn('private', json.dumps(report))
         first, last = report['steps']
         self.assertEqual([t['kind'] for t in first['tools']],

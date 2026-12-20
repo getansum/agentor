@@ -30,7 +30,7 @@ impl<const HOT: usize> Seen<HOT> {
             match ObservationIndex::with_keys(keys.iter().copied()) {
                 Ok(index) => self.0 = Index::Spill(index),
                 Err(error) => {
-                    tracing::warn!(%error, "cannot spill turn observation index");
+                    agentor_diagnostics::warn!(event = "index_spill_failed", %error);
                     self.0 = Index::Unavailable;
                 }
             }
@@ -39,7 +39,7 @@ impl<const HOT: usize> Seen<HOT> {
             match index.insert(key) {
                 Ok(new) => return new,
                 Err(error) => {
-                    tracing::warn!(%error, "cannot update turn observation index");
+                    agentor_diagnostics::warn!(event = "index_update_failed", %error);
                     self.0 = Index::Unavailable;
                 }
             }

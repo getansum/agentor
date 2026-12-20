@@ -48,7 +48,7 @@ pub(super) async fn run(
         command,
         cancellation,
         request.timeout,
-        request.output_limit,
+        (0, request.output_limit),
         request.output_limit,
         false,
         mirrors,
@@ -60,7 +60,7 @@ pub(super) async fn supervise(
     mut command: Command,
     cancellation: CancellationToken,
     time_limit: Option<Duration>,
-    stdout_limit: usize,
+    stdout_window: (u64, usize),
     stderr_limit: usize,
     stop_on_overflow: bool,
     mirrors: Option<(&mut OutputMirror<'_>, &mut OutputMirror<'_>)>,
@@ -114,7 +114,7 @@ pub(super) async fn supervise(
                     capture(
                         stdout,
                         &mut outcome.stdout,
-                        stdout_limit,
+                        stdout_window,
                         stdout_mirror,
                         stop_on_overflow.then_some(&cancellation),
                     )
@@ -125,7 +125,7 @@ pub(super) async fn supervise(
                     capture(
                         stderr,
                         &mut outcome.stderr,
-                        stderr_limit,
+                        (0, stderr_limit),
                         stderr_mirror,
                         None,
                     )
@@ -179,13 +179,19 @@ pub(super) async fn supervise(
     outcome.termination = termination;
     outcome.status = Some(status);
     outcome.elapsed = started.elapsed();
+    agentor_diagnostics::capture(agentor_diagnostics::ArtifactKind::Stdout, || {
+        outcome.stdout.bytes.clone()
+    });
+    agentor_diagnostics::capture(agentor_diagnostics::ArtifactKind::Stderr, || {
+        outcome.stderr.bytes.clone()
+    });
     Ok(outcome)
 }
 
 async fn capture(
     mut pipe: impl AsyncRead + Unpin,
     output: &mut CapturedOutput,
-    limit: usize,
+    (mut skip, limit): (u64, usize),
     mut mirror: Option<&mut OutputMirror<'_>>,
     stop_on_overflow: Option<&CancellationToken>,
 ) -> io::Result<()> {
@@ -196,9 +202,12 @@ async fn capture(
             output.reached_eof = true;
             return Ok(());
         }
-        let retained = count.min(limit - output.bytes.len());
-        output.bytes.extend_from_slice(&buffer[..retained]);
-        output.truncated |= retained < count;
+        let skipped = skip.min(count as u64) as usize;
+        skip -= skipped as u64;
+        let window = &buffer[skipped..count];
+        let retained = window.len().min(limit - output.bytes.len());
+        output.bytes.extend_from_slice(&window[..retained]);
+        output.truncated |= retained < window.len();
         if output.truncated
             && let Some(stop) = stop_on_overflow
         {

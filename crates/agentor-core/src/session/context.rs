@@ -36,10 +36,20 @@ pub struct ContextReport {
     pub omitted_history_turns: usize,
     /// Omitted turns represented by the installed summary in this request.
     pub summarized_history_turns: usize,
+    /// Automatic summarization was attempted in this turn but did not cover the omitted history.
+    pub automatic_summary_failed: bool,
     /// Output cap passed to the provider, even when the model window is unknown.
     pub max_output_tokens: Option<u32>,
     /// `None` means the model window is unknown and no history is trimmed by the budget.
     pub budget: Option<ContextReportBudget>,
+}
+
+impl ContextReport {
+    /// Previous turns omitted without an installed summary, even if their user messages fit.
+    pub fn unsummarized_history_turns(&self) -> usize {
+        self.omitted_history_turns
+            .saturating_sub(self.summarized_history_turns)
+    }
 }
 
 /// Byte diagnostics are independent of model token estimates.
@@ -123,7 +133,40 @@ pub(super) fn build_request(
     summary: Option<&InstalledSummary>,
     turn_context: Option<&TurnContextSource>,
 ) -> Result<(ModelRequest, ContextReport), SessionError> {
-    let (mut request, current_goal) = request_envelope(full, goal, summary, true);
+    build_request_with_status(full, goal, budget, summary, turn_context, None)
+}
+
+/// `Some` enables late system messages; an empty string still moves the goal.
+pub(super) fn build_request_with_status(
+    full: &ModelRequest,
+    goal: Option<&Goal>,
+    budget: Option<ContextBudget>,
+    summary: Option<&InstalledSummary>,
+    turn_context: Option<&TurnContextSource>,
+    late_team: Option<&str>,
+) -> Result<(ModelRequest, ContextReport), SessionError> {
+    let envelope = |overlap| {
+        let (mut request, goal) = request_envelope(full, goal, summary, overlap);
+        if let Some(team) = late_team.filter(|team| !team.is_empty()) {
+            request.messages.insert(
+                usize::from(goal.is_some()),
+                Message::System {
+                    content: team.to_owned(),
+                },
+            );
+        }
+        (request, goal)
+    };
+    let (mut request, current_goal) = envelope(true);
+    let late_count = late_team.map_or(0, |team| {
+        usize::from(current_goal.is_some()) + usize::from(!team.is_empty())
+    });
+    // Count the blocks as required before selecting history, then move only the
+    // request-only system messages, not the summary or any dialogue messages.
+    let place_status = |request: &mut ModelRequest| {
+        let status: Vec<_> = request.messages.drain(..late_count).collect();
+        request.messages.extend(status);
+    };
     let (covered_messages, summarized_history_turns) = summary.map_or((0, 0), |summary| {
         (summary.covered_messages, summary.snapshot.covered_turns)
     });
@@ -132,8 +175,11 @@ pub(super) fn build_request(
     let max_output_tokens = request.generation.max_output_tokens;
 
     let Some(budget) = budget else {
+        let view = input::presentation::project(tail, tail.into());
+        let (history, current) = view.split_at(history.len());
         let required = required_cost(&request, current);
         request.messages.extend_from_slice(history);
+        place_status(&mut request);
         let optional_context_json_bytes = include_optional_context(
             &mut request,
             current,
@@ -168,6 +214,7 @@ pub(super) fn build_request(
                 included_history_turns: turns(history).count(),
                 omitted_history_turns: summarized_history_turns,
                 summarized_history_turns,
+                automatic_summary_failed: false,
                 max_output_tokens,
                 budget: None,
             },
@@ -180,8 +227,11 @@ pub(super) fn build_request(
         .and_then(|left| left.checked_sub(budget.protocol_reserve))
         .ok_or(BudgetError::ReservesExceedWindow)?;
     let counter = Counter::new(&request.model);
-    if summary.is_some() && counter.required(&request, current)? > available_input_tokens {
-        request = request_envelope(full, goal, summary, false).0;
+    if summary.is_some() {
+        let view = input::presentation::project(current, current.into());
+        if counter.required(&request, &view)? > available_input_tokens {
+            request = envelope(false).0;
+        }
     }
     // Reduce observations across the entire unsummarized conversation before
     // dropping a turn. The journal and compaction candidate always use originals.
@@ -215,7 +265,23 @@ pub(super) fn build_request(
         }
         omitted = end;
     };
+    // Warn without displacing already selected history or exact user input.
+    let notice = Message::System {
+        content: "Earlier turns omitted without a summary. Verify missing details before relying on them.".into(),
+    };
+    let notice_tokens = counter.messages(std::slice::from_ref(&notice))?;
+    let show_notice =
+        omitted > 0 && notice_tokens <= available_input_tokens - selected.input_tokens;
+    let notice_index = if late_team.is_some() {
+        request.messages.len()
+    } else {
+        usize::from(current_goal.is_some())
+    };
+    if show_notice {
+        request.messages.insert(notice_index, notice);
+    }
     let required_json_bytes = required_cost(&request, current)?;
+    let required_tokens = selected.input_tokens + if show_notice { notice_tokens } else { 0 };
     let selected_history_json_bytes = selected.history.iter().try_fold(0u64, |sum, group| {
         message_cost(group.messages()).map(|bytes| sum.saturating_add(bytes))
     })?;
@@ -226,13 +292,20 @@ pub(super) fn build_request(
             .flat_map(|group| group.messages())
             .cloned(),
     );
+    if show_notice && late_team.is_some() {
+        let notice = request.messages.remove(notice_index);
+        place_status(&mut request);
+        request.messages.push(notice);
+    } else {
+        place_status(&mut request);
+    }
     let before = request.messages.len();
     let optional_context_json_bytes = include_optional_context(
         &mut request,
         current,
         turn_context,
         goal,
-        (available_input_tokens - selected.input_tokens).min(OPTIONAL_CONTEXT_LIMIT),
+        (available_input_tokens - required_tokens).min(OPTIONAL_CONTEXT_LIMIT),
     );
     let optional_tokens = request.messages[before..]
         .iter()
@@ -242,7 +315,7 @@ pub(super) fn build_request(
                 .map(|tokens| sum.saturating_add(tokens))
         })?;
     request.messages.extend_from_slice(current);
-    let used = selected.input_tokens + optional_tokens;
+    let used = required_tokens + optional_tokens;
     let remaining = budget
         .window
         .saturating_sub(budget.protocol_reserve)
@@ -266,6 +339,7 @@ pub(super) fn build_request(
             included_history_turns: selected.history.len(),
             omitted_history_turns: summarized_history_turns + omitted,
             summarized_history_turns,
+            automatic_summary_failed: false,
             max_output_tokens,
             budget: Some(ContextReportBudget {
                 window_tokens: budget.window,
@@ -354,7 +428,7 @@ fn include_optional_context(
             included += 1;
         }
     }
-    tracing::debug!(
+    agentor_diagnostics::debug!(
         event = "optional_context_budget",
         offered,
         included,
@@ -374,12 +448,17 @@ pub(super) fn validate_compaction_budget(
 ) -> Result<(), SessionError> {
     let (envelope, current_goal) = request_envelope(full, goal, Some(summary), false);
     let counter = Counter::new(&envelope.model);
-    let input_tokens =
-        retained_history
-            .iter()
-            .try_fold(counter.required(&envelope, current)?, |sum, group| {
-                Ok::<_, serde_json::Error>(sum.saturating_add(counter.messages(group.messages())?))
-            })?;
+    // Validate against the same baseline presentation used for model requests,
+    // without relying on additional pressure-based reductions.
+    let current = input::presentation::project(current, current.into());
+    let input_tokens = retained_history.iter().try_fold(
+        counter.required(&envelope, &current)?,
+        |sum, group| {
+            let messages = group.messages();
+            let view = input::presentation::project(messages, messages.into());
+            Ok::<_, serde_json::Error>(sum.saturating_add(counter.messages(&view)?))
+        },
+    )?;
     match budget.select(
         RequiredContext {
             instructions: envelope.instructions.as_deref().unwrap_or_default(),
@@ -480,6 +559,74 @@ mod tests {
     use super::*;
     use crate::{GoalId, GoalSpec};
     use agentor_model::GenerationOptions;
+
+    #[test]
+    fn changing_status_keeps_completed_history_and_counts_as_required() {
+        let full = ModelRequest {
+            images: Default::default(),
+            model: "fixture".into(),
+            instructions: Some("Stable rules".into()),
+            tools: vec![],
+            generation: GenerationOptions::default(),
+            messages: vec![
+                Message::User {
+                    content: "previous".into(),
+                },
+                Message::Assistant(agentor_model::AssistantMessage {
+                    content: Some("done".into()),
+                    tool_calls: vec![],
+                }),
+                Message::User {
+                    content: "current".into(),
+                },
+            ],
+        };
+        for budget in [
+            None,
+            Some(ContextBudget {
+                window: 8192,
+                response_reserve: 128,
+                protocol_reserve: 32,
+            }),
+        ] {
+            for (outcome, team) in [
+                ("old", "Team inbox: 1 unread"),
+                ("new", "Team inbox: 2 unread"),
+            ] {
+                let goal = Goal::new(
+                    GoalId(1),
+                    GoalSpec {
+                        outcome: outcome.into(),
+                        constraints: vec!["Keep logs".into()],
+                    },
+                );
+                let (request, report) =
+                    build_request_with_status(&full, Some(&goal), budget, None, None, Some(team))
+                        .unwrap();
+                assert_eq!(request.instructions, full.instructions);
+                assert!(request.messages[..2] == full.messages[..2]);
+                assert!(
+                    matches!(&request.messages[2], Message::System { content } if content.contains(outcome) && content.contains("Keep logs"))
+                );
+                assert!(
+                    matches!(&request.messages[3], Message::System { content } if content == team)
+                );
+                assert!(request.messages[4] == full.messages[2]);
+                let (legacy, _) =
+                    build_request_with_status(&full, Some(&goal), budget, None, None, None)
+                        .unwrap();
+                assert!(matches!(&legacy.messages[0], Message::System { .. }));
+                let (without_team, bare) =
+                    build_request_with_status(&full, Some(&goal), budget, None, None, Some(""))
+                        .unwrap();
+                assert!(without_team.messages[..2] == full.messages[..2]);
+                assert!(
+                    report.estimate.unwrap().required_json_bytes
+                        > bare.estimate.unwrap().required_json_bytes
+                );
+            }
+        }
+    }
 
     #[test]
     fn optional_turn_context_uses_only_space_left_by_the_goal_and_current_turn() {
@@ -591,7 +738,17 @@ mod tests {
         };
         let (request, report) = build_request(&full, None, Some(budget), None, None).unwrap();
         assert_eq!(report.omitted_history_turns, 1);
-        assert!(request.messages == full.messages[2..]);
+        assert_eq!(report.unsummarized_history_turns(), 1);
+        assert!(!report.automatic_summary_failed);
+        assert!(
+            matches!(&request.messages[0], Message::System { content } if content.contains("omitted without a summary"))
+        );
+        assert!(request.messages[1..] == full.messages[2..]);
+        let (unbounded, report) = build_request(&full, None, None, None, None).unwrap();
+        assert!(report.budget.is_none());
+        assert_eq!(report.unsummarized_history_turns(), 0);
+        assert!(!report.automatic_summary_failed);
+        assert!(unbounded.messages == full.messages);
         assert_eq!(full.messages.len(), 3);
         assert!(matches!(
             build_request(

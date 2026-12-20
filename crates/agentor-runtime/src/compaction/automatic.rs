@@ -49,7 +49,7 @@ pub(crate) fn before_model<'a>(
                         | EmptySummary,
                     ) => "invalid_response",
                 };
-                tracing::debug!(event = "summary_unavailable", reason);
+                agentor_diagnostics::debug!(event = "summary_unavailable", reason);
             })
             .ok()
     })

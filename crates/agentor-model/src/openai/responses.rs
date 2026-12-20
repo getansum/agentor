@@ -12,9 +12,17 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-type ReasoningHistory = VecDeque<(String, Vec<Value>)>;
+struct Entry {
+    model: String,
+    message: AssistantMessage,
+    items: Vec<Value>,
+}
+
 #[derive(Clone, Default)]
-pub(super) struct State(Arc<Mutex<ReasoningHistory>>);
+pub(super) struct State {
+    history: Arc<Mutex<VecDeque<Entry>>>,
+    pub(super) require_live: bool,
+}
 
 // A struct rather than a JSON map keeps growing input last regardless of map ordering.
 #[derive(serde::Serialize)]
@@ -36,7 +44,16 @@ pub(super) struct Request<'a> {
 }
 
 impl State {
-    pub fn body<'a>(&self, request: &'a ModelRequest) -> Request<'a> {
+    pub fn body<'a>(&self, request: &'a ModelRequest) -> Result<Request<'a>, ModelError> {
+        let active_start = request
+            .messages
+            .iter()
+            .rposition(|m| matches!(m, Message::User { .. } | Message::UserMedia { .. }))
+            .unwrap_or(0);
+        let history = self
+            .history
+            .lock()
+            .map_err(|_| ModelError::ContinuationUnavailable)?;
         let mut input = Vec::new();
         for (index, message) in request.messages.iter().enumerate() {
             match message {
@@ -73,11 +90,20 @@ impl State {
                     input.push(json!({"type":"function_call_output", "call_id":result.tool_call_id, "output":output}));
                 }
                 Message::Assistant(a) => {
-                    if let Some(call) = a.tool_calls.first()
-                        && let Ok(history) = self.0.lock()
-                        && let Some((_, items)) = history.iter().find(|(id, _)| *id == call.id)
-                    {
-                        input.extend(items.iter().cloned());
+                    if !a.tool_calls.is_empty() {
+                        let mut entries = history
+                            .iter()
+                            .filter(|entry| entry.model == request.model && entry.message == *a);
+                        if let Some(entry) = entries.next() {
+                            if entries.any(|other| other.items != entry.items) {
+                                return Err(ModelError::ContinuationUnavailable);
+                            }
+                            input.extend(entry.items.iter().cloned());
+                            continue;
+                        }
+                        if self.require_live && index >= active_start {
+                            return Err(ModelError::ContinuationUnavailable);
+                        }
                     }
                     if let Some(text) = &a.content
                         && !text.is_empty()
@@ -97,7 +123,7 @@ impl State {
             "type":"function", "name":t.name, "description":t.description.as_deref().unwrap_or_default(),
             "parameters":t.parameters, "strict":false
         })).collect();
-        Request {
+        Ok(Request {
             model: &request.model,
             stream: true,
             store: false,
@@ -108,14 +134,19 @@ impl State {
             tools,
             instructions: request.instructions.as_deref(),
             input,
-        }
+        })
     }
 
-    fn finish(&self, response: &Value, incomplete: bool) -> Result<ModelResponse, ModelError> {
+    fn finish(
+        &self,
+        response: &Value,
+        incomplete: bool,
+    ) -> Result<(ModelResponse, Vec<Value>), ModelError> {
         let mut calls = Vec::new();
         let mut ids = HashSet::new();
         let mut text = String::new();
-        let mut reasoning = Vec::new();
+        let mut items = Vec::new();
+        let mut missing_reasoning = false;
         for item in response["output"]
             .as_array()
             .ok_or(ModelError::InvalidStream)?
@@ -125,18 +156,21 @@ impl State {
                     for part in item["content"].as_array().ok_or(ModelError::InvalidStream)? {
                         if let Some(s) = part["text"].as_str().or_else(|| part["refusal"].as_str()) {
                             text.push_str(s);
+                            items.push(json!({"role":"assistant","content":s}));
                         }
                     }
                 }
-                Some("reasoning") if item["encrypted_content"].is_string() => reasoning.push(json!({
+                Some("reasoning") if item["encrypted_content"].as_str().is_some_and(|s| !s.is_empty()) => items.push(json!({
                     "type":"reasoning", "encrypted_content":item["encrypted_content"], "summary":[]
                 })),
+                Some("reasoning") => missing_reasoning = true,
                 Some("function_call") if !incomplete => {
                     let field = |k: &str| item[k].as_str().filter(|s| !s.is_empty()).ok_or(ModelError::InvalidStream);
                     let id = field("call_id")?;
                     if !ids.insert(id) || item["status"].as_str().is_some_and(|s| s != "completed") {
                         return Err(ModelError::InvalidStream);
                     }
+                    items.push(json!({"type":"function_call", "call_id":id, "name":field("name")?, "arguments":field("arguments")?}));
                     calls.push(ToolCall {
                         id: id.into(), name: field("name")?.into(),
                         arguments: serde_json::from_str(field("arguments")?).map_err(|_| ModelError::InvalidStream)?,
@@ -151,12 +185,9 @@ impl State {
             } else {
                 FinishReason::Length
             }
-        } else if let Some(call) = calls.first() {
-            if !reasoning.is_empty()
-                && let Ok(mut history) = self.0.lock()
-            {
-                history.push_front((call.id.clone(), reasoning));
-                history.truncate(16);
+        } else if !calls.is_empty() {
+            if self.require_live && missing_reasoning {
+                return Err(ModelError::ContinuationUnavailable);
             }
             FinishReason::ToolCalls
         } else if text.is_empty() {
@@ -172,20 +203,43 @@ impl State {
             cached_input_tokens: u["input_tokens_details"]["cached_tokens"].as_u64(),
             cost_microusd: None,
         });
-        Ok(ModelResponse {
-            message: AssistantMessage {
-                content: (!text.is_empty()).then_some(text),
-                tool_calls: calls,
+        Ok((
+            ModelResponse {
+                message: AssistantMessage {
+                    content: (!text.is_empty()).then_some(text),
+                    tool_calls: calls,
+                },
+                finish_reason,
+                usage,
             },
-            finish_reason,
-            usage,
-        })
+            items,
+        ))
+    }
+
+    fn remember(
+        &self,
+        model: &str,
+        message: &AssistantMessage,
+        items: Vec<Value>,
+    ) -> Result<(), ModelError> {
+        let mut history = self
+            .history
+            .lock()
+            .map_err(|_| ModelError::ContinuationUnavailable)?;
+        history.push_front(Entry {
+            model: model.to_owned(),
+            message: message.clone(),
+            items,
+        });
+        history.truncate(32);
+        Ok(())
     }
 }
 
 pub(super) fn read<'a>(
     response: impl Future<Output = Result<reqwest::Response, ModelError>> + Send + 'a,
     state: &'a State,
+    model: &'a str,
     token: CancellationToken,
 ) -> BoxStream<'a, Result<Option<ModelEvent>, ModelError>> {
     Box::pin(async_stream::try_stream! {
@@ -195,6 +249,7 @@ pub(super) fn read<'a>(
         loop {
             let frame=tokio::select!{biased;()=token.cancelled()=>Err(ModelError::Cancelled),frame=events.next()=>frame.ok_or(ModelError::Interrupted)}?;
             let frame=frame.map_err(|_|ModelError::Interrupted)?;
+            agentor_diagnostics::capture(agentor_diagnostics::ArtifactKind::StreamChunk, || frame.data.as_bytes().to_vec());
             if frame.data.trim().is_empty()||frame.event=="ping"{continue;}
             let data:Value=serde_json::from_str(&frame.data).map_err(|_|ModelError::InvalidStream)?;
             match data["type"].as_str(){
@@ -203,9 +258,12 @@ pub(super) fn read<'a>(
                     published.push_str(delta);yield Some(ModelEvent::TextDelta(delta.into()));
                 },
                 Some("response.completed"|"response.incomplete")=>{
-                    let response=state.finish(&data["response"],data["type"]=="response.incomplete")?;
+                    let (response, items)=state.finish(&data["response"],data["type"]=="response.incomplete")?;
                     let suffix=response.message.content.as_deref().unwrap_or_default().strip_prefix(&published).ok_or(ModelError::Diverged)?;
                     if !suffix.is_empty(){yield Some(ModelEvent::TextDelta(suffix.into()));}
+                    if !response.message.tool_calls.is_empty() {
+                        state.remember(model, &response.message, items)?;
+                    }
                     yield Some(ModelEvent::Completed(response));return;
                 },
                 Some("error"|"response.failed")=>{

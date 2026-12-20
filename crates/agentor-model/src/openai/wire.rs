@@ -20,12 +20,18 @@ pub(super) struct Request<'a> {
     temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     top_p: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking: Option<Value>,
     // Serialize growing history last, after stable settings and schemas.
     messages: Vec<ChatMessage<'a>>,
 }
 
 impl<'a> Request<'a> {
-    pub(super) fn chat(request: &'a ModelRequest, llama_cpp: bool) -> Self {
+    pub(super) fn chat(
+        request: &'a ModelRequest,
+        llama_cpp: bool,
+        reasoning: Option<&'a [Option<String>]>,
+    ) -> Self {
         let mut messages: Vec<_> = request
             .instructions
             .as_deref()
@@ -50,7 +56,14 @@ impl<'a> Request<'a> {
                 messages.push(ChatMessage::Images { content: parts });
                 continue;
             }
-            messages.push(ChatMessage::from(message));
+            let mut wire = ChatMessage::from(message);
+            if let ChatMessage::Assistant {
+                reasoning_content, ..
+            } = &mut wire
+            {
+                *reasoning_content = reasoning.and_then(|r| r[index].as_deref());
+            }
+            messages.push(wire);
             if let Message::Tool(t) = message
                 && let Some(urls) = request.images.get(&index)
             {
@@ -79,8 +92,15 @@ impl<'a> Request<'a> {
                     function: tool,
                 })
                 .collect(),
-            max_completion_tokens: request.generation.max_output_tokens.filter(|_| !llama_cpp),
-            max_tokens: request.generation.max_output_tokens.filter(|_| llama_cpp),
+            max_completion_tokens: request
+                .generation
+                .max_output_tokens
+                .filter(|_| !llama_cpp && reasoning.is_none()),
+            max_tokens: request
+                .generation
+                .max_output_tokens
+                .filter(|_| llama_cpp || reasoning.is_some()),
+            thinking: reasoning.map(|_| serde_json::json!({"type":"enabled"})),
             return_progress: llama_cpp.then_some(true),
             temperature: request.generation.temperature,
             top_p: request.generation.top_p,
@@ -117,6 +137,8 @@ enum ChatMessage<'a> {
         content: Option<&'a str>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         tool_calls: Vec<ChatToolCall<'a>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reasoning_content: Option<&'a str>,
     },
     Tool {
         tool_call_id: &'a str,
@@ -133,6 +155,7 @@ impl<'a> From<&'a Message> for ChatMessage<'a> {
             | Message::Steering { content } => Self::User { content },
             Message::Assistant(message) => Self::Assistant {
                 content: message.content.as_deref(),
+                reasoning_content: None,
                 tool_calls: message.tool_calls.iter().map(ChatToolCall::from).collect(),
             },
             Message::Tool(result) => Self::Tool {

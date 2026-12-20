@@ -97,7 +97,7 @@ impl Workspace {
         if limit.is_some() && source.limit() == 0 {
             return Ok(None);
         }
-        tracing::debug!(event = "edit_snapshot_captured", backend = "streamed", path = %path.display(), bytes = bytes.metadata().ok().map(|metadata| metadata.len()));
+        agentor_diagnostics::debug!(event = "edit_snapshot_captured", backend = "streamed", path = %path.display(), bytes = bytes.metadata().ok().map(|metadata| metadata.len()));
         Ok(Some(EditFile {
             version: EditFileVersion {
                 root: self.root().to_owned(),
@@ -151,7 +151,7 @@ impl Workspace {
                     MutationError::AmbiguousMatch { lines, .. } => Some(*lines),
                     _ => None,
                 };
-                tracing::warn!(
+                agentor_diagnostics::warn!(
                     event = "edit_replacement_rejected",
                     backend = "streamed",
                     reason,
@@ -195,12 +195,12 @@ impl Workspace {
                 HashlineRef::parse_snapshot(base.version.digest, label).ok_or_else(|| io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!("invalid {side} label in edit {index}; copy labels from the specified snapshot"),
-                )).inspect_err(|_| tracing::warn!(event = "hashline_edit_rejected", backend = "streamed", replacement_index = index, side, reason = "invalid_label"))
+                )).inspect_err(|_| agentor_diagnostics::warn!(event = "hashline_edit_rejected", backend = "streamed", replacement_index = index, side, reason = "invalid_label"))
             };
             let first = label(change.first, "first")?.number();
             let last = label(change.last, "last")?.number();
             let range = line_range(&mut base.bytes, first, last)?.ok_or_else(|| {
-                tracing::warn!(
+                agentor_diagnostics::warn!(
                     event = "hashline_edit_rejected",
                     backend = "streamed",
                     replacement_index = index,
@@ -342,7 +342,7 @@ impl Workspace {
             let mut cursor = 0;
             for (range, new, index) in edits {
                 if range.start < cursor {
-                    tracing::warn!(
+                    agentor_diagnostics::warn!(
                         event = "edit_replacement_rejected",
                         backend = "streamed",
                         replacement_index = index,
@@ -444,7 +444,7 @@ impl Workspace {
         let relative = self.relative(target)?.to_owned();
         let (mut live, metadata) = open_regular(target).map_err(stale_target)?;
         if digest(&mut live)? != version.digest {
-            tracing::warn!(event = "file_verification_failed", backend = "streamed", path = %relative.display(), reason = "content_changed");
+            agentor_diagnostics::warn!(event = "file_verification_failed", backend = "streamed", path = %relative.display(), reason = "content_changed");
             return Err(MutationError::StaleRead);
         }
         drop(live);
@@ -452,9 +452,9 @@ impl Workspace {
             self.check_before_write(&relative)?;
             preserve_permissions(&staged, &metadata)?;
             staged.persist(target).map_err(|error| error.error)?;
-            tracing::info!(event = "file_published", backend = "streamed", path = %relative.display(), replaced = true);
+            agentor_diagnostics::info!(event = "file_published", backend = "streamed", path = %relative.display(), replaced = true);
         } else {
-            tracing::info!(event = "file_unchanged", backend = "streamed", path = %relative.display());
+            agentor_diagnostics::info!(event = "file_unchanged", backend = "streamed", path = %relative.display());
         }
         Ok(StreamEdit {
             path: relative,
@@ -473,7 +473,7 @@ impl EditFile {
     pub fn load_for_merge(&mut self, max_bytes: usize) -> io::Result<FileSnapshot> {
         let bytes = self.bytes.metadata()?.len();
         if bytes > max_bytes as u64 {
-            tracing::warn!(event = "edit_merge_budget_exceeded", path = %self.version.path.display(), bytes, limit_bytes = max_bytes);
+            agentor_diagnostics::warn!(event = "edit_merge_budget_exceeded", path = %self.version.path.display(), bytes, limit_bytes = max_bytes);
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(

@@ -35,7 +35,13 @@ impl Queue {
         id: PermissionRequestId,
         response: PermissionResponse,
     ) -> Option<Event> {
-        if self.current()?.0 != id {
+        let (current, operation, _) = self.current()?;
+        if let PermissionResponse::Remember { scope, .. } = &response
+            && !matches!(operation, PermissionOperation::ExternalPaths { scopes, .. } if scopes.contains(scope))
+        {
+            return None;
+        }
+        if current != id {
             return None;
         }
         self.pending.remove(&id);
@@ -47,8 +53,13 @@ impl Queue {
 pub fn details(op: &PermissionOperation) -> String {
     use PermissionOperation::*;
     match op {
-        ExternalPaths { tool, paths } => {
-            let mut text = format!("Tool: {tool:?}\nExternal paths:");
+        ExternalPaths {
+            tool,
+            paths,
+            access,
+            ..
+        } => {
+            let mut text = format!("Tool: {tool:?}\nExternal {access} access:");
             for path in paths {
                 use std::fmt::Write;
                 let _ = write!(text, "\n{path:?}");
@@ -101,6 +112,11 @@ pub fn example() -> Vec<PermissionRequest> {
             owner: None,
             operation: PermissionOperation::ExternalPaths {
                 tool: "read_batch".into(),
+                access: agentor_protocol::PathAccess::Read,
+                scopes: vec![agentor_protocol::PathScope {
+                    path: "/shared".into(),
+                    recursive: true,
+                }],
                 paths: vec![
                     "/shared/Project notes.md".into(),
                     "/shared/reports/summary.md".into(),
@@ -131,6 +147,29 @@ pub fn example() -> Vec<PermissionRequest> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn remember_only_offered_scopes() {
+        let mut queue = Queue::default();
+        queue.sync(example());
+        let remember = |path: &str| PermissionResponse::Remember {
+            scope: agentor_protocol::PathScope {
+                path: path.into(),
+                recursive: true,
+            },
+            allow: false,
+        };
+        let id = PermissionRequestId(1);
+        assert!(queue.decide(id, remember("/")).is_none());
+        assert_eq!(
+            queue.decide(id, remember("/shared")).unwrap().response,
+            remember("/shared")
+        );
+        assert!(
+            queue
+                .decide(PermissionRequestId(2), remember("/shared"))
+                .is_none()
+        );
+    }
     #[test]
     fn stale_clicks_and_snapshots_cannot_answer_another_request() {
         let mut queue = Queue::default();

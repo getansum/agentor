@@ -22,16 +22,16 @@ pub(crate) fn connect(path: &Path, flags: OpenFlags) -> Result<Connection, Datab
     let path_bytes = path.as_os_str().as_encoded_bytes();
     // Bundled SQLite recognizes file: URIs even without SQLITE_OPEN_URI.
     if path_bytes.is_empty() || path_bytes == b":memory:" || path_bytes.starts_with(b"file:") {
-        tracing::warn!(event = "database_open_rejected", reason = "invalid_path");
+        agentor_diagnostics::warn!(event = "database_open_rejected", reason = "invalid_path");
         return Err(DatabaseOpenError::InvalidPath);
     }
 
     let connection = Connection::open_with_flags(path, flags).inspect_err(|error| {
         // An absent optional database is normal; record the SQLite code at debug.
-        tracing::debug!(event = "database_open_failed", path = %path.display(), code = ?error.sqlite_error_code());
+        agentor_diagnostics::debug!(event = "database_open_failed", path = %path.display(), code = ?error.sqlite_error_code());
     })?;
     connection.busy_timeout(Duration::from_secs(5))?;
-    tracing::debug!(event = "database_connected", path = %path.display(), read_only = flags.contains(OpenFlags::SQLITE_OPEN_READ_ONLY));
+    agentor_diagnostics::debug!(event = "database_connected", path = %path.display(), read_only = flags.contains(OpenFlags::SQLITE_OPEN_READ_ONLY));
     Ok(connection)
 }
 
@@ -83,7 +83,7 @@ fn validate_header(
     application_id: i32,
 ) -> Result<(), DatabaseOpenError> {
     if found_id != application_id {
-        tracing::warn!(
+        agentor_diagnostics::warn!(
             event = "database_rejected",
             reason = "foreign_application",
             application_id,

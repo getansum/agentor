@@ -87,7 +87,7 @@ impl PrefixTracker {
         mut stream: ModelStream,
     ) -> impl futures_util::Stream<Item = Result<ModelEvent, crate::ModelError>> + Unpin + 'a {
         let mut pending = None;
-        let mut observing = tracing::enabled!(tracing::Level::DEBUG);
+        let mut observing = agentor_diagnostics::enabled!(target: "agentor_diagnostics", agentor_diagnostics::Level::DEBUG);
         poll_fn(move |cx| {
             if !observing {
                 return stream.poll_next_unpin(cx);
@@ -116,7 +116,7 @@ impl PrefixTracker {
                 .previous
                 .as_ref()
                 .filter(|p| p.model == current.model && p.responses == current.responses);
-            tracing::debug!(
+            agentor_diagnostics::debug!(
                 event = "request_prefix",
                 adapter = if current.responses {
                     "responses"

@@ -2,6 +2,7 @@
 mod folders;
 pub use folders::Folders;
 use folders::Navigation;
+mod inspection;
 mod preferences;
 #[cfg(test)]
 mod tests;
@@ -20,6 +21,7 @@ use tokio::sync::mpsc;
 
 pub struct Coordinator {
     settings: Option<Entity<crate::settings::Settings>>,
+    execution: Option<Entity<crate::execution::Execution>>,
     previous: Option<FocusHandle>,
     view: Entity<Workspace>,
     directory: PathBuf,
@@ -32,9 +34,14 @@ pub struct Coordinator {
     notice: Option<String>,
 }
 
-pub fn connect(directory: PathBuf, w: &mut Window, cx: &mut Context<Coordinator>) -> Coordinator {
+fn connect(
+    directory: PathBuf,
+    selection: agentor_runtime::interactive::LaunchSession,
+    w: &mut Window,
+    cx: &mut Context<Coordinator>,
+) -> Coordinator {
     let layout = layout::load(&directory);
-    let (actions, mut updates) = session::connect(directory.clone());
+    let (actions, mut updates) = session::connect(directory.clone(), selection);
     cx.spawn_in(w, async move |host, cx| {
         loop {
             let state = updates.borrow_and_update().clone();
@@ -60,18 +67,24 @@ impl Render for Coordinator {
             .relative()
             .on_action(cx.listener(Self::toggle_settings))
             .child(self.view.clone())
-            .children(self.settings.clone().map(|settings| {
-                div()
-                    .absolute()
-                    .inset_0()
-                    .occlude()
-                    .bg(rgba(0x00000080))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .p_4()
-                    .child(settings)
-            }))
+            .children(
+                self.execution
+                    .clone()
+                    .map(AnyView::from)
+                    .or_else(|| self.settings.clone().map(AnyView::from))
+                    .map(|settings| {
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .occlude()
+                            .bg(rgba(0x00000080))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .p_4()
+                            .child(settings)
+                    }),
+            )
     }
 }
 
@@ -192,6 +205,7 @@ impl Coordinator {
             .detach();
         Self {
             settings: None,
+            execution: None,
             previous: None,
             view,
             directory,
@@ -257,7 +271,6 @@ impl Coordinator {
                 Action::Preview(n)
             }
 
-            Create(name) => Action::Create(name),
             Rename(path, n, name) if path == self.directory => Action::Rename(n, name),
             Rename(path, n, name) => return cx.emit(Navigation::Rename(path, n, name)),
             Delete(path, n) if path == self.directory => Action::Delete(n),
@@ -265,7 +278,8 @@ impl Coordinator {
             Toggle => return self.shell(&workspace::Event::ToggleSidebar, w, cx),
             PickFolder => return self.pick(cx),
             RemoveFolder(path) => return cx.emit(Navigation::RemoveFolder(path)),
-            Activate(path, number) => return cx.emit(Navigation::Activate(path, number)),
+            NewSession(path) => return cx.emit(Navigation::NewSession(path)),
+            OpenSaved(path, number) => return cx.emit(Navigation::OpenSaved(path, number)),
             Changed => return self.sync(None, w, cx),
         };
         self.dispatch(action, Origin::Navigation, w, cx);

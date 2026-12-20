@@ -108,6 +108,49 @@ fn removing_a_folder_only_updates_the_desktop_registry(cx: &mut gpui::TestAppCon
 }
 
 #[gpui::test]
+fn show_transfers_catalogue_scroll_between_folders(cx: &mut gpui::TestAppContext) {
+    cx.update(gpui_component::init);
+    let (folders, cx) = cx.add_window_view(|w, cx| Folders::empty(None, w, cx));
+    cx.update(|w, cx| {
+        folders.update(cx, |folders, cx| {
+            for path in ["first", "second"] {
+                let host =
+                    cx.new(|cx| Coordinator::bind(path.into(), Layout::default(), None, w, cx));
+                folders.hosts.push(host);
+                folders.saved.push(super::Group {
+                    directory: path.into(),
+                    label: path.into(),
+                    entries: (1..=20)
+                        .map(|number| agentor_desktop_model::contracts::Entry {
+                            number,
+                            title: format!("Session {number}"),
+                            busy: false,
+                            waiting: false,
+                        })
+                        .collect(),
+                });
+            }
+            folders.show(0, cx);
+            let source = folders.hosts[0].read(cx).view.read(cx).sessions.clone();
+            let target = folders.hosts[1].read(cx).view.read(cx).sessions.clone();
+            source.read(cx).scroll_catalogue_to(gpui::ListOffset {
+                item_ix: 3,
+                offset_in_item: gpui::px(5.),
+            });
+            let before = source.read(cx).catalogue_offset();
+            assert_ne!(target.read(cx).catalogue_offset().item_ix, before.item_ix);
+
+            folders.show(1, cx);
+
+            assert_eq!(folders.active_host(), &folders.hosts[1]);
+            let after = target.read(cx).catalogue_offset();
+            assert_eq!(after.item_ix, before.item_ix);
+            assert_eq!(after.offset_in_item, before.offset_in_item);
+        });
+    });
+}
+
+#[gpui::test]
 fn session_number_is_local_to_folder(cx: &mut gpui::TestAppContext) {
     cx.update(gpui_component::init);
     let (folders, cx) = cx.add_window_view(|w, cx| Folders::empty(None, w, cx));
@@ -135,7 +178,7 @@ fn session_number_is_local_to_folder(cx: &mut gpui::TestAppContext) {
                 });
                 folders.hosts.push(host);
             }
-            folders.activate("second".into(), Some(1), w, cx);
+            folders.open_saved("second".into(), 1, w, cx);
             assert_eq!(folders.active, Some(1));
         });
     });
@@ -144,11 +187,35 @@ fn session_number_is_local_to_folder(cx: &mut gpui::TestAppContext) {
     assert!(matches!(receivers[1].try_recv(), Ok(Action::Preview(1))));
     cx.update(|w, cx| {
         folders.update(cx, |folders, cx| {
-            folders.activate("first".into(), Some(1), w, cx);
+            folders.open_saved("first".into(), 1, w, cx);
             assert_eq!(folders.active, Some(0));
             assert_eq!(folders.hosts.len(), 2);
         });
     });
     cx.run_until_parked();
     assert!(matches!(receivers[0].try_recv(), Ok(Action::Preview(1))));
+    cx.update(|w, cx| {
+        folders.update(cx, |folders, cx| {
+            let target = folders.hosts[1].clone();
+            target.update(cx, |host, cx| {
+                host.receive(
+                    super::State {
+                        ack: 1,
+                        ..host.state.clone()
+                    },
+                    w,
+                    cx,
+                );
+            });
+            let source = folders.active_host().clone();
+            Folders::subscribe(&source, w, cx);
+            source.update(cx, |host, cx| {
+                host.navigate(crate::sessions::Event::NewSession("second".into()), w, cx);
+            });
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| assert_eq!(folders.read(cx).active, Some(1)));
+    assert!(receivers[0].try_recv().is_err());
+    assert!(matches!(receivers[1].try_recv(), Ok(Action::Create(title)) if title.is_empty()));
 }

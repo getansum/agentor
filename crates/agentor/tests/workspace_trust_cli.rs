@@ -312,7 +312,7 @@ fn isolated_git_command(program: &str, root: &Path) -> Command {
 
 fn git_command(root: &Path, subcommand: &str) -> Command {
     let mut command = isolated_git_command(env!("CARGO_BIN_EXE_agentor"), root);
-    command.args(["git", subcommand]);
+    command.args(["--diagnostics=off", "git", subcommand]);
     command
 }
 
@@ -329,7 +329,7 @@ fn trust_command(root: &Path, database: &Path, action: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_agentor"));
     command
         .current_dir(root)
-        .args(["workspace", action, "--trust-db"])
+        .args(["--diagnostics=off", "workspace", action, "--trust-db"])
         .arg(database);
     command
 }

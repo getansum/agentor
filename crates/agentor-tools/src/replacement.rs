@@ -11,7 +11,7 @@ pub(crate) fn apply(original: &str, changes: &[Replacement<'_>]) -> Result<Strin
     let mut planned = Vec::with_capacity(changes.len());
     for (index, change) in changes.iter().enumerate() {
         if change.old.is_empty() {
-            tracing::warn!(
+            agentor_diagnostics::warn!(
                 event = "edit_replacement_rejected",
                 reason = "empty_match",
                 replacement_index = index
@@ -19,7 +19,7 @@ pub(crate) fn apply(original: &str, changes: &[Replacement<'_>]) -> Result<Strin
             return Err(MutationError::EmptyMatch { index });
         }
         let Some(start) = original.find(change.old) else {
-            tracing::warn!(
+            agentor_diagnostics::warn!(
                 event = "edit_replacement_rejected",
                 reason = "match_not_found",
                 replacement_index = index,
@@ -36,7 +36,7 @@ pub(crate) fn apply(original: &str, changes: &[Replacement<'_>]) -> Result<Strin
         // Начинаем со следующего символа, чтобы обнаружить и перекрывающиеся совпадения.
         let next = original.ceil_char_boundary(start + 1);
         if let Some(offset) = original[next..].find(change.old) {
-            tracing::warn!(
+            agentor_diagnostics::warn!(
                 event = "edit_replacement_rejected",
                 reason = "ambiguous_match",
                 replacement_index = index,
@@ -56,7 +56,7 @@ pub(crate) fn apply(original: &str, changes: &[Replacement<'_>]) -> Result<Strin
     let mut cursor = 0;
     for (start, end, index, new) in planned {
         if start < cursor {
-            tracing::warn!(
+            agentor_diagnostics::warn!(
                 event = "edit_replacement_rejected",
                 reason = "overlapping_match",
                 replacement_index = index

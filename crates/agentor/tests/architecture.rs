@@ -37,9 +37,20 @@ struct Dependency {
 
 fn allowed(from: &str, dependency: &Dependency, packages: &[Package]) -> bool {
     let to = dependency.name.as_str();
+    if matches!(to, "tracing" | "tracing-appender" | "tracing-subscriber") {
+        return from == "agentor-diagnostics" && to != "tracing-appender";
+    }
+    if from == "agentor-diagnostics" && to.starts_with("agentor") {
+        return false;
+    }
     let (internal, external): (&[&str], &[&str]) = match from {
         "agentor" => (
-            &["agentor-runtime", "agentor-protocol", "agentor-tui"],
+            &[
+                "agentor-runtime",
+                "agentor-protocol",
+                "agentor-tui",
+                "agentor-diagnostics",
+            ],
             &[
                 "getrandom",
                 "jiff",
@@ -48,12 +59,9 @@ fn allowed(from: &str, dependency: &Dependency, packages: &[Package]) -> bool {
                 "serde_json",
                 "thiserror",
                 "tokio",
-                "tracing",
-                "tracing-appender",
-                "tracing-subscriber",
             ],
         ),
-        "agentor-desktop-model" => (&["agentor-protocol"], &[]),
+        "agentor-desktop-model" => (&["agentor-protocol"], &["serde_json", "similar"]),
         "agentor-ui" => (&[], &["gpui", "gpui-component"]),
         "agentor-desktop"
             if dependency.kind.as_deref() == Some("build")
@@ -66,6 +74,7 @@ fn allowed(from: &str, dependency: &Dependency, packages: &[Package]) -> bool {
                 "agentor-runtime",
                 "agentor-protocol",
                 "agentor-desktop-model",
+                "agentor-diagnostics",
                 "agentor-ui",
             ],
             &[

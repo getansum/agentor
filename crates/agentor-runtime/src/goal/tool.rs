@@ -33,7 +33,7 @@ pub(crate) fn definition(source_reports: bool) -> ToolDefinition {
     let mut tool = ToolDefinition {
         name: NAME.into(),
         description: Some(format!(
-            "get: read the current goal. checks: list its journal checks, optionally with check_ids or before_check_id. Omit id and revision for get and checks; neither targets another goal or revision. Check the current goal before start. If a goal is active, revise it with its id and revision instead of starting another. start: outcome + title. revise/progress/verify/complete/continue/blocked require id + revision. revise: outcome and/or constraints (plan only); omitted fields are preserved. progress: criterion_id + status, scope acceptance or plan, evidence for verified/failed/blocked, optional title; blocked: evidence; verify before complete: passed + evidence + coverage on success. Plan progress never changes original acceptance. {evidence} Only the operator cancels."
+            "get: read the current goal. checks: list its journal checks, optionally with check_ids or before_check_id. Omit id and revision for get and checks; neither targets another goal or revision. Check the current goal before start. No active goal: start with outcome + title. Active goal: revise outcome for the next phase, not start. complete requests a final check at turn end; send the final answer next. revise/progress/verify/complete/continue/blocked require id + revision. revise: outcome and/or constraints (plan only); omitted fields are preserved. progress: criterion_id + status, scope acceptance or plan, evidence for verified/failed/blocked, optional title; blocked: evidence; verify before complete: passed + evidence + coverage on success. Plan progress never changes original acceptance. {evidence} Only the operator cancels."
         )),
         parameters: Map::from_iter([
             ("type".into(), json!("object")),
@@ -254,6 +254,7 @@ pub(crate) fn invoke(
         };
     }
     let start = matches!(request, Request::Start { .. });
+    let completing = matches!(request, Request::Complete { .. });
     let partial_revision = matches!(
         &request,
         Request::Revise {
@@ -279,6 +280,12 @@ pub(crate) fn invoke(
         Ok(Some(goal)) => goal,
         Ok(None) => {
             let mut result = json!({"goal":before});
+            if completing {
+                result["completion"] = json!({
+                    "status":"requested",
+                    "hint":"Send your final answer now. The goal stays active until the final check. If more work remains, revise this goal instead of starting another."
+                });
+            }
             if partial_revision {
                 result["argument_adjustments"] =
                     json!(["Preserved the omitted field of the current working goal."]);
@@ -286,6 +293,20 @@ pub(crate) fn invoke(
             return (result, None);
         }
         Err(error) => {
+            if start && let Some(goal) = before.as_ref().filter(|g| g.status == GoalStatus::Active)
+            {
+                let (mut data, _) = failure(
+                    "goal_rejected",
+                    error,
+                    "For the next step of this assignment, use revise. Original acceptance stays unchanged.",
+                );
+                let mut args = call.arguments.clone();
+                args.insert("action".into(), json!("revise"));
+                args.insert("id".into(), json!(goal.id));
+                args.insert("revision".into(), json!(goal.revision));
+                data["recovery"]["next_call"] = json!({"name":NAME,"arguments":args});
+                return (data, None);
+            }
             return failure(
                 "goal_rejected",
                 error,
@@ -354,10 +375,7 @@ fn apply(
             constraints,
         } => {
             if previous.is_some_and(|goal| goal.status == GoalStatus::Active) {
-                return Err(
-                    "an active goal already exists; revise it or request operator cancellation"
-                        .into(),
-                );
+                return Err("an active goal already exists; use revise for the next step".into());
             }
             new_goal(previous.map(|goal| goal.id), spec(outcome, constraints)?)
                 .map(Some)

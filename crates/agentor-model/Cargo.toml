@@ -10,7 +10,7 @@ agentor-auth.workspace = true
 zstd = { version = "0.14", default-features = false }
 backon = { version = "1.7.1", default-features = false, features = ["std"] }
 httpdate = "1"
-tracing.workspace = true
+agentor-diagnostics.workspace = true
 async-stream = "0.3"
 eventsource-stream = "0.2"
 futures-util = { version = "0.3", default-features = false, features = ["std", "async-await"] }

@@ -932,7 +932,12 @@ fn workflow_order_prints_dependency_order_without_prompts() {
     .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_agentor"))
         .current_dir(directory.path())
-        .args(["workflow", "order", "local workflow.toml"])
+        .args([
+            "--diagnostics=off",
+            "workflow",
+            "order",
+            "local workflow.toml",
+        ])
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -972,7 +977,13 @@ instructions = "private instructions"
         .unwrap();
         Command::new(env!("CARGO_BIN_EXE_agentor"))
             .current_dir(directory.path())
-            .args(["workflow", "profiles", "local workflow.toml", "config.toml"])
+            .args([
+                "--diagnostics=off",
+                "workflow",
+                "profiles",
+                "local workflow.toml",
+                "config.toml",
+            ])
             .output()
             .unwrap()
     };
@@ -990,6 +1001,14 @@ instructions = "private instructions"
     let diagnostic = String::from_utf8(failure.stderr).unwrap();
     assert!(diagnostic.contains("step \"last\" needs profile \"reader\""));
     assert!(!diagnostic.contains("private"));
+}
+
+fn workspace_prompt(root: &Path, instructions: &str) -> String {
+    format!(
+        "Session workspace: {:?}\n\n{instructions}",
+        root.canonicalize()
+            .unwrap_or_else(|error| panic!("fixture workspace: {error}"))
+    )
 }
 
 fn profile_model_fixture(directory: &Path) -> io::Result<TcpListener> {
@@ -1253,7 +1272,10 @@ fn selects_an_agent_profile_interactively_and_in_workflow_steps() {
         }));
         assert_eq!(request["model"], model);
         assert_eq!(request["max_completion_tokens"], max_tokens);
-        assert_eq!(request["messages"][0]["content"], instructions);
+        assert_eq!(
+            request["messages"][0]["content"],
+            workspace_prompt(directory.path(), instructions)
+        );
         assert_eq!(request["messages"][1]["content"], "Hello");
         let edit = request["tools"]
             .as_array()
@@ -1363,13 +1385,16 @@ fn interactive_choices_follow_the_session_across_processes() -> io::Result<()> {
     assert_eq!(second["messages"].as_array().unwrap().len(), 2);
     let next = run("Again")?;
     assert_eq!(next["model"], "profile-fixture");
-    assert_eq!(next["messages"][0]["content"], "Configured system");
+    assert_eq!(
+        next["messages"][0]["content"],
+        workspace_prompt(directory.path(), "Configured system")
+    );
     assert_eq!(next["messages"][1]["content"], "Second");
     let original = run("/session switch 1\nBack")?;
     assert_eq!(original["model"], "default-fixture");
     assert_eq!(
         original["messages"][0]["content"],
-        "Configured system\n\n  Review fixture.\n"
+        workspace_prompt(directory.path(), "Configured system\n\n  Review fixture.\n")
     );
     assert_eq!(original["messages"][1]["content"], "First");
     assert_eq!(original["tools"], first["tools"]);
@@ -1393,7 +1418,10 @@ fn interactive_choices_follow_the_session_across_processes() -> io::Result<()> {
     let recovered =
         run("/model missing/alias\n/compact-generate 1\n/compact-generate 2\nAfter config change")?;
     assert_eq!(recovered["model"], "replacement-fixture");
-    assert_eq!(recovered["messages"][0]["content"], "Configured system");
+    assert_eq!(
+        recovered["messages"][0]["content"],
+        workspace_prompt(directory.path(), "Configured system")
+    );
     assert_eq!(
         recovered["messages"].as_array().unwrap().last().unwrap()["content"],
         "After config change"
@@ -1561,7 +1589,15 @@ instructions = "model.md""#,
             .replace('\\', "/");
         assert_eq!(
             system,
-            "Code\n\nTalk\n\nExtra\n\nModel\n\n  Review fixture.\n\n\nProject instructions from AGENTS.md:\nRoot rules\n\nProject instructions from module/AGENTS.md:\nModule rules"
+            workspace_prompt(
+                if headless { &module } else { root },
+                concat!(
+                    "Code\n\nTalk\n\nExtra\n\nModel\n\n  Review fixture.\n\n\n",
+                    "Project instructions from AGENTS.md:\nRoot rules\n\n",
+                    "Project instructions from module/AGENTS.md:\nModule rules",
+                )
+            )
+            .replace('\\', "/")
         );
     }
     Ok(())
@@ -1605,7 +1641,7 @@ fn headless_run_and_resume_select_only_an_explicit_agent_profile() -> io::Result
         let (_, follow_up) = serve_model_fixture(&listener, &mut child)?;
         let output = wait_without_model_request(&listener, child)?;
         assert_completed_headless_output(format, output)?;
-        assert_profile_request(&headers, &request);
+        assert_profile_request(directory.path(), &headers, &request);
         assert_read_only_tools(&request)?;
         assert_eq!(
             request["messages"][1],
@@ -1639,7 +1675,7 @@ fn headless_run_and_resume_select_only_an_explicit_agent_profile() -> io::Result
         assert_read_only_tools(&request)?;
         assert_eq!(
             request["messages"][0],
-            json!({"role":"system", "content":"Configured system"})
+            json!({"role":"system", "content":workspace_prompt(directory.path(), "Configured system")})
         );
         assert_eq!(output.status.code(), Some(2), "{output:?}");
         assert_eq!(
@@ -1661,7 +1697,7 @@ fn headless_run_and_resume_select_only_an_explicit_agent_profile() -> io::Result
         let (headers, request) = serve_model_fixture(&listener, &mut child)?;
         let output = wait_without_model_request(&listener, child)?;
         assert_completed_headless_output(format, output)?;
-        assert_profile_request(&headers, &request);
+        assert_profile_request(directory.path(), &headers, &request);
         assert_read_only_tools(&request)?;
         let messages = request["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 8);
@@ -1714,7 +1750,7 @@ fn assert_completed_headless_output(format: &str, output: Output) -> io::Result<
     Ok(())
 }
 
-fn assert_profile_request(headers: &[String], request: &Value) {
+fn assert_profile_request(root: &Path, headers: &[String], request: &Value) {
     assert!(headers[0].starts_with("POST /profile/chat/completions "));
     assert!(
         headers
@@ -1725,7 +1761,7 @@ fn assert_profile_request(headers: &[String], request: &Value) {
     assert_eq!(request["max_completion_tokens"], 256);
     assert_eq!(
         request["messages"][0],
-        json!({"role":"system", "content":"Configured system\n\n  Review fixture.\n"})
+        json!({"role":"system", "content":workspace_prompt(root, "Configured system\n\n  Review fixture.\n")})
     );
 }
 
@@ -1754,16 +1790,19 @@ fn assert_read_only_tools(request: &Value) -> io::Result<()> {
 const STALL_REPEATS: usize = 8;
 
 fn result(request: &Value, id: &str) -> io::Result<Value> {
+    Ok(serde_json::from_str(tool_content(request, id)?)?)
+}
+
+fn tool_content<'a>(request: &'a Value, id: &str) -> io::Result<&'a str> {
     let message = request["messages"]
         .as_array()
         .into_iter()
         .flatten()
         .find(|message| message["tool_call_id"] == id)
         .ok_or_else(|| io::Error::other(format!("missing result for {id}")))?;
-    let content = message["content"]
+    message["content"]
         .as_str()
-        .ok_or_else(|| io::Error::other("missing tool content"))?;
-    Ok(serde_json::from_str(content)?)
+        .ok_or_else(|| io::Error::other("missing tool content"))
 }
 
 fn fixture_tool_call(name: &str, id: &str, arguments: Value) -> String {
@@ -1950,6 +1989,7 @@ mod native {
         let terminal = Terminal::spawn(
             Path::new(env!("CARGO_BIN_EXE_agentor")),
             &[
+                "--diagnostics=off".into(),
                 "--config".into(),
                 config.to_string_lossy().into_owned(),
                 "--mode".into(),
@@ -1995,8 +2035,8 @@ mod native {
                     goal = result(&request, "goal-start")?["goal"].clone();
                 } else {
                     assert_eq!(
-                        result(&request, &format!("read-{}", index - 1))?["lines"][0]["text"],
-                        "unchanged evidence"
+                        tool_content(&request, &format!("read-{}", index - 1))?,
+                        "read \"result.txt\"\nedit_ready: true\n1 [LF] | unchanged evidence\n"
                     );
                 }
             }
@@ -2030,8 +2070,8 @@ mod native {
             let request = exchange(accept(&listener).await?, "shell", "check".into(),
                 json!({"script":script})).await?;
             assert_eq!(
-                result(&request, "final")?["lines"][0]["text"],
-                "confirmed copper"
+                tool_content(&request, "final")?,
+                "read \"final.txt\"\nedit_ready: true\n1 [LF] | confirmed copper\n"
             );
             let request = exchange(
                 accept(&listener).await?,
@@ -2042,8 +2082,8 @@ mod native {
                     "evidence":"final.txt contains confirmed copper", "coverage":["confirmed copper"]
                 }),
             ).await?;
-            let check = result(&request,"check")?;
-            assert_eq!(check["exit_code"], 0, "{check}");
+            let check = tool_content(&request, "check")?;
+            assert!(check.lines().any(|line| line == "exit_code: 0"), "{check}");
             let request = exchange(
                 accept(&listener).await?,
                 "session_goal",
@@ -2127,7 +2167,11 @@ mod native {
         )?;
         let terminal = Terminal::spawn(
             Path::new(env!("CARGO_BIN_EXE_agentor")),
-            &["--config".into(), "config.toml".into()],
+            &[
+                "--diagnostics=off".into(),
+                "--config".into(),
+                "config.toml".into(),
+            ],
             root,
         )
         .await?;
@@ -2187,7 +2231,7 @@ mod native {
 }
 
 #[test]
-fn session_diagnostics_follow_the_project_root_and_respect_off() -> io::Result<()> {
+fn diagnostics_respect_off_and_clear_without_project_logs() -> io::Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
     let nested = root.join("src");
@@ -2195,86 +2239,96 @@ fn session_diagnostics_follow_the_project_root_and_respect_off() -> io::Result<(
     std::fs::create_dir(root.join(".git"))?;
     let _listener = session_model_fixture(root)?;
     let home = fixture_home(root)?;
-    let run = |level: &str, args: &[&str]| -> io::Result<()> {
-        let mut command = session_fixture_command(&nested);
-        set_fixture_home(&mut command, &home);
-        let output = command
-            .env_remove("AGENTOR_LOG_DIR")
-            .env("AGENTOR_LOG", level)
-            .args(args)
-            .stdin(Stdio::null())
-            .output()?;
-        assert!(output.status.success(), "{output:?}");
-        Ok(())
-    };
+    let run = |args: &[&str]| diagnostic_command(&nested, &home, args);
     let local = root.join(".agentor/local");
-    run("info", &["sessions"])?;
-    assert!(!local.exists());
-    run("off", &[])?;
+    let diagnostics = home.join(".local/state/agentor/diagnostics");
+    run(&["--diagnostics=off"])?;
     assert!(local.join("sessions.sqlite3").is_file());
+    assert!(!diagnostics.exists());
+    run(&[])?;
+    assert!(diagnostics.is_dir());
+    assert_eq!(
+        run(&["diagnostics", "status"])?,
+        b"Saved diagnostics mode: unset\n"
+    );
+    run(&["diagnostics", "set", "off"])?;
+    run(&["diagnostics", "clear"])?;
+    run(&[])?;
+    assert_eq!(
+        diagnostic_report(&nested, &home, false)?["events"],
+        json!([])
+    );
+    run(&["--diagnostics=standard"])?;
+    assert_eq!(
+        run(&["diagnostics", "status"])?,
+        b"Saved diagnostics mode: off\n"
+    );
+    assert!(
+        !home.join(".agentor").exists(),
+        "unexpected workspace marker"
+    );
+    let report = diagnostic_report(&nested, &home, false)?.to_string();
+    assert!(report.contains("run_started") && report.contains("run_finished"));
+    run(&["diagnostics", "clear"])?;
+    let empty = diagnostic_report(&nested, &home, false)?;
+    assert_eq!(empty["events"], json!([]));
     assert!(!local.join("logs").exists());
-    run("info", &[])?;
-    let mut events = Vec::new();
-    for file in std::fs::read_dir(local.join("logs"))? {
-        let path = file?.path();
-        assert_eq!(path.extension().unwrap(), "jsonl");
-        for line in std::fs::read_to_string(path)?.lines() {
-            let record: Value = serde_json::from_str(line)?;
-            events.push(record["fields"]["event"].clone());
-        }
-    }
-    assert!(events.contains(&json!("run_started")) && events.contains(&json!("run_finished")));
+    assert!(!local.join("diagnostics").exists());
     assert!(!nested.join(".agentor").exists());
     assert!(!home.join(".config/agentor/logs").exists());
     Ok(())
 }
 
-#[test]
-fn diagnostic_log_correlates_an_edit_failure_without_recording_payloads() -> io::Result<()> {
-    let directory = tempfile::tempdir()?;
-    let listener = session_model_fixture(directory.path())?;
-    let home = fixture_home(directory.path())?;
-    let log_dir = directory.path().join("diagnostics");
-    let output = session_fixture_command(directory.path())
-        .env("AGENTOR_LOG", "off")
-        .env("AGENTOR_LOG_DIR", &log_dir)
-        .arg("--help")
-        .output()?;
-    assert!(output.status.success());
-    assert!(!log_dir.exists());
+fn diagnostic_command(root: &Path, home: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
+    let mut command = session_fixture_command(root);
+    set_fixture_home(&mut command, home);
+    let output = command.args(args).stdin(Stdio::null()).output()?;
+    assert!(output.status.success(), "{output:?}");
+    Ok(output.stdout)
+}
+
+fn diagnostic_report(root: &Path, home: &Path, include_content: bool) -> io::Result<Value> {
+    let mut args = vec!["diagnostics", "show"];
+    if include_content {
+        args.push("--include-content");
+    }
+    Ok(serde_json::from_slice(&diagnostic_command(
+        root, home, &args,
+    )?)?)
+}
+
+fn diagnostic_edit_failure(
+    root: &Path,
+    home: &Path,
+    listener: &TcpListener,
+    full: bool,
+) -> io::Result<()> {
     let file_name = "diagnostic-edit.txt";
     let original = "unchanged private file text\nline two\n";
-    std::fs::write(directory.path().join(file_name), original)?;
-    let mut command = session_fixture_command(directory.path());
-    set_fixture_home(&mut command, &home);
+    std::fs::write(root.join(file_name), original)?;
+    let mut command = session_fixture_command(root);
+    set_fixture_home(&mut command, home);
+    if full {
+        command.arg("--diagnostics=full");
+    }
     let mut child = command
-        .env("AGENTOR_LOG", "debug")
-        .env("AGENTOR_LOG_DIR", &log_dir)
         .args(["--mode", "read-write"])
         .stdin(Stdio::piped())
         .spawn_fixture()?;
     child
         .stdin
         .take()
-        .unwrap()
+        .ok_or_else(|| io::Error::other("missing fixture stdin"))?
         .write_all(b"private fixture prompt\n/exit\n")?;
-    let read = fixture_tool_call(
-        "read",
-        "fixture-read",
-        json!({"path":file_name, "for_edit":true}),
-    );
-    serve_model_fixture_response(&listener, &mut child, &read)?;
-    serve_model_fixture_with(&listener, &mut child, |request| {
-        let messages = request["messages"].as_array().unwrap();
-        let read_result = messages.last().unwrap()["content"].as_str().unwrap();
-        let read_result: Value = serde_json::from_str(read_result)?;
-        let snapshot_id = read_result["snapshot_id"].as_str().unwrap();
+    let read = fixture_tool_call("read", "fixture-read", json!({"path":file_name}));
+    serve_model_fixture_response(listener, &mut child, &read)?;
+    serve_model_fixture_with(listener, &mut child, |request| {
+        assert!(tool_content(request, "fixture-read")?.contains("unchanged private file text"));
         Ok(fixture_tool_call(
             "edit",
             "fixture-edit",
             json!({
                 "path": file_name,
-                "snapshot_id": snapshot_id,
                 "changes": [
                     {"old": "unchanged private file text", "new": "private proposed replacement"},
                     {"old": "line two", "new": "other wording"},
@@ -2283,77 +2337,47 @@ fn diagnostic_log_correlates_an_edit_failure_without_recording_payloads() -> io:
             }),
         ))
     })?;
-    let (_, request) = serve_model_fixture(&listener, &mut child)?;
-    let output = wait_without_model_request(&listener, child)?;
+    let (_, request) = serve_model_fixture(listener, &mut child)?;
+    let output = wait_without_model_request(listener, child)?;
     assert!(output.status.success(), "{output:?}");
-    assert!(
-        request["messages"].as_array().unwrap().last().unwrap()["content"]
-            .as_str()
-            .unwrap()
-            .contains("replacement 2 was not found")
-    );
-    assert_eq!(
-        std::fs::read_to_string(directory.path().join(file_name))?,
-        original
-    );
+    assert!(tool_content(&request, "fixture-edit")?.contains("replacement 2 was not found"));
+    assert_eq!(std::fs::read_to_string(root.join(file_name))?, original);
+    Ok(())
+}
 
-    let log_path = std::fs::read_dir(log_dir)?.next().unwrap()?.path();
-    let log = std::fs::read_to_string(log_path)?;
-    for secret in [
+#[test]
+fn diagnostics_capture_content_only_with_per_run_consent_and_explicit_display() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let listener = session_model_fixture(root)?;
+    let home = fixture_home(root)?;
+    let payloads = [
+        "diagnostic-edit.txt",
         "private fixture prompt",
-        "auto-fixture-key",
         "unchanged private file text",
         "private proposed replacement",
         "private missing fragment",
         "Fixture response",
-    ] {
-        assert!(!log.contains(secret));
+    ];
+    for full in [true, false] {
+        diagnostic_edit_failure(root, &home, &listener, full)?;
+        let report = diagnostic_report(root, &home, false)?.to_string();
+        for event in [
+            "context_prepared",
+            "model_stream_completed",
+            "edit_replacement_rejected",
+            "session_saved",
+        ] {
+            assert!(report.contains(event), "missing {event}");
+        }
+        let local = diagnostic_report(root, &home, true)?.to_string();
+        for payload in payloads {
+            assert!(!report.contains(payload), "report exposed {payload}");
+            assert_eq!(local.contains(payload), full, "local capture: {payload}");
+        }
+        assert!(!report.contains("auto-fixture-key"));
+        assert!(!local.contains("auto-fixture-key"));
     }
-    let records: Vec<Value> = log
-        .lines()
-        .map(serde_json::from_str)
-        .collect::<Result<_, _>>()?;
-    let find = |event: &str| {
-        records
-            .iter()
-            .find(|record| record["fields"]["event"] == event)
-            .unwrap()
-    };
-    let read_event = find("read_requested");
-    assert_eq!(read_event["fields"]["path"], file_name);
-    let spans = read_event["spans"].as_array().unwrap();
-    assert!(
-        spans
-            .iter()
-            .any(|span| span["run_id"].is_string() && span["session_id"].is_string())
-    );
-    assert!(spans.iter().any(|span| span["turn_id"].is_number()));
-    assert!(
-        spans
-            .iter()
-            .any(|span| span["tool_call_id"] == "fixture-read")
-    );
-    let failure = find("edit_replacement_rejected");
-    assert_eq!(failure["fields"]["reason"], "match_not_found");
-    assert_eq!(failure["fields"]["replacement_index"], 2);
-    assert!(
-        failure["spans"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|span| span["tool_call_id"] == "fixture-edit" && span["path"] == file_name)
-    );
-    assert!(
-        failure["spans"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|span| span["request_index"] == 2)
-    );
-    assert_eq!(find("model_http_response")["fields"]["status"], 200);
-    find("context_prepared");
-    find("model_stream_completed");
-    find("session_saved");
     Ok(())
 }
 
@@ -2938,7 +2962,7 @@ prompt = "private text"
     .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_agentor"))
         .current_dir(directory.path())
-        .args(["workflow", "check", "workflow.toml"])
+        .args(["--diagnostics=off", "workflow", "check", "workflow.toml"])
         .output()
         .unwrap();
     assert!(output.status.success());

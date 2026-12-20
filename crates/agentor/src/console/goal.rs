@@ -32,10 +32,25 @@ pub(super) fn line(goal: &GoalSnapshot) -> GoalLine {
     };
     GoalLine {
         id: goal.id.0,
-        title: single(&goal.acceptance().outcome),
+        title: single(&goal.spec.outcome),
         state,
         criteria,
     }
+}
+
+#[test]
+fn revised_goal_shows_current_work_without_replacing_acceptance() {
+    let goal: GoalSnapshot = serde_json::from_value(serde_json::json!({
+        "id":3, "revision":2, "status":"active",
+        "spec":{"outcome":"P1: freshness", "constraints":[]},
+        "assignment":{"user_request":"P0 and P1", "acceptance":{
+            "outcome":"P0", "constraints":["Keep retries bounded"]
+        }}
+    }))
+    .unwrap();
+    let label = line(&goal);
+    assert_eq!(label.title, "P1: freshness");
+    assert_eq!(label.criteria[0].1, "Keep retries bounded");
 }
 
 const NO_GOAL: &str = "No goal set. Use /goal <outcome> to set one.";

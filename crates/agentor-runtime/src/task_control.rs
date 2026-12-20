@@ -83,7 +83,7 @@ impl SessionHandle {
             .await
             .is_err()
         {
-            tracing::warn!(event = "task_shutdown_timed_out");
+            agentor_diagnostics::warn!(event = "task_shutdown_timed_out");
         }
         Ok(())
     }

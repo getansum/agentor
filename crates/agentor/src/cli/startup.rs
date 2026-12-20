@@ -18,7 +18,13 @@ Usage: agentor [OPTIONS] | agentor <COMMAND> [ARGS]
   agentor models list        Show models from all connections
   agentor models use         Choose the default model
 
+  agentor diagnostics show   Show the latest anonymized report (--include-content for private data)
+  agentor diagnostics clear  Delete local diagnostics
+
 Launch options: --config PATH, --agent NAME, --mode MODE
+Diagnostics: agentor diagnostics status | agentor diagnostics set off|standard|full
+Put --diagnostics=off, --diagnostics=standard or --diagnostics=full first for this run.
+Full stores potentially sensitive prompts and files locally.
 
 Run 'agentor <command> --help' for command details. See 'agentor new --help' for launch options.";
 

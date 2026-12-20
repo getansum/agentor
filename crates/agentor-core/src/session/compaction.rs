@@ -298,7 +298,7 @@ impl Session {
     }
 
     fn publish_compaction(&mut self, summary: InstalledSummary) {
-        tracing::info!(
+        agentor_diagnostics::info!(
             event = "compaction_installed",
             turns = summary.snapshot.covered_turns,
             messages = summary.covered_messages,

@@ -442,7 +442,7 @@ async fn run_graph_inner(
             for (attempt, status) in unpublished.drain(..) {
                 attempt.finish_turn(status);
             }
-            tracing::info!(event = "workflow_batch_checkpointed", batch = batch_number, path = %path.display());
+            agentor_diagnostics::info!(event = "workflow_batch_checkpointed", batch = batch_number, path = %path.display());
         } else {
             snapshot.check_size()?;
         }

@@ -17,9 +17,48 @@ pub fn bounded_output(
     stderr_limit: usize,
     cancellation: &CancellationToken,
 ) -> io::Result<Option<std::process::Output>> {
+    Ok(
+        capture_output(command, (0, stdout_limit), stderr_limit, true, cancellation)?
+            .map(|(output, _)| output),
+    )
+}
+
+/// Retains only a window of stdout while draining and checking the entire process.
+/// The boolean indicates whether stdout continued beyond the window. Bytes before
+/// `stdout_offset` are discarded; stderr retains only its bounded prefix.
+pub fn windowed_output(
+    command: std::process::Command,
+    stdout_offset: u64,
+    stdout_limit: usize,
+    stderr_limit: usize,
+    cancellation: &CancellationToken,
+) -> io::Result<(std::process::Output, bool)> {
+    capture_output(
+        command,
+        (stdout_offset, stdout_limit),
+        stderr_limit,
+        false,
+        cancellation,
+    )?
+    .ok_or_else(|| io::Error::other("missing windowed process output"))
+}
+
+fn capture_output(
+    command: std::process::Command,
+    stdout_window: (u64, usize),
+    stderr_limit: usize,
+    stop_on_overflow: bool,
+    cancellation: &CancellationToken,
+) -> io::Result<Option<(std::process::Output, bool)>> {
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
-        let _ = (command, stdout_limit, stderr_limit, cancellation);
+        let _ = (
+            command,
+            stdout_window,
+            stderr_limit,
+            stop_on_overflow,
+            cancellation,
+        );
         Err(io::ErrorKind::Unsupported.into())
     }
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -36,9 +75,9 @@ pub fn bounded_output(
                     command.into(),
                     stop,
                     None,
-                    stdout_limit,
+                    stdout_window,
                     stderr_limit,
-                    true,
+                    stop_on_overflow,
                     None,
                 ));
                 runtime.shutdown_background();
@@ -54,7 +93,7 @@ pub fn bounded_output(
             })?
             .join()
             .map_err(|_| io::Error::other("process supervisor panicked"))??;
-        if result.stdout.truncated {
+        if stop_on_overflow && result.stdout.truncated {
             return Ok(None);
         }
         if result.termination == ExecTermination::Cancelled {
@@ -66,13 +105,16 @@ pub fn bounded_output(
                 "process pipes remained open",
             ));
         }
-        Ok(Some(std::process::Output {
-            status: result
-                .status
-                .ok_or_else(|| io::Error::other("missing process status"))?,
-            stdout: result.stdout.bytes,
-            stderr: result.stderr.bytes,
-        }))
+        Ok(Some((
+            std::process::Output {
+                status: result
+                    .status
+                    .ok_or_else(|| io::Error::other("missing process status"))?,
+                stdout: result.stdout.bytes,
+                stderr: result.stderr.bytes,
+            },
+            result.stdout.truncated,
+        )))
     }
 }
 
@@ -189,7 +231,7 @@ pub async fn exec_with_output(
     mirrors: Option<(&mut OutputMirror<'_>, &mut OutputMirror<'_>)>,
 ) -> Result<ExecOutcome, LocalExecError> {
     let started = std::time::Instant::now();
-    tracing::info!(event = "process_started", program = %request.program.display(), current_dir = ?request.current_dir, arg_count = request.args.len(), timeout_ms = ?request.timeout.map(|timeout| timeout.as_millis() as u64), output_limit = request.output_limit);
+    agentor_diagnostics::info!(event = "process_started", program = %request.program.display(), current_dir = ?request.current_dir, arg_count = request.args.len(), timeout_ms = ?request.timeout.map(|timeout| timeout.as_millis() as u64), output_limit = request.output_limit);
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     let result = local::run(request, cancellation, mirrors).await;
 
@@ -201,9 +243,11 @@ pub async fn exec_with_output(
     let elapsed_ms = started.elapsed().as_millis() as u64;
     match &result {
         Ok(outcome) => {
-            tracing::info!(event = "process_finished", termination = ?outcome.termination, status = ?outcome.status, elapsed_ms, stdout_bytes = outcome.stdout.bytes.len(), stderr_bytes = outcome.stderr.bytes.len(), stdout_truncated = outcome.stdout.truncated, stderr_truncated = outcome.stderr.truncated, stdout_eof = outcome.stdout.reached_eof, stderr_eof = outcome.stderr.reached_eof)
+            agentor_diagnostics::info!(event = "process_finished", termination = ?outcome.termination, status = ?outcome.status, elapsed_ms, stdout_bytes = outcome.stdout.bytes.len(), stderr_bytes = outcome.stderr.bytes.len(), stdout_truncated = outcome.stdout.truncated, stderr_truncated = outcome.stderr.truncated, stdout_eof = outcome.stdout.reached_eof, stderr_eof = outcome.stderr.reached_eof)
         }
-        Err(error) => tracing::warn!(event = "process_failed", error = %error, elapsed_ms),
+        Err(error) => {
+            agentor_diagnostics::warn!(event = "process_failed", error = %error, elapsed_ms)
+        }
     }
     result
 }

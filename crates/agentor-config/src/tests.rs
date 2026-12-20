@@ -138,6 +138,39 @@ fn local_protocols_cannot_be_overridden_or_used_by_other_providers() {
 }
 
 #[test]
+fn continuation_modes_are_explicit_and_match_the_wire_protocol() {
+    let config = |kind, protocol, option| {
+        let text = format!(
+            r#"
+[defaults]
+model = "fixture/primary"
+[providers.fixture]
+type = "{kind}"
+protocol = "{protocol}"
+base_url = "https://fixture.invalid/v1"
+auth = "none"
+[providers.fixture.models.primary]
+id = "fixture-model"
+{option} = true
+"#
+        );
+        Config::validate_text(std::path::Path::new("fixture.toml"), &text)
+    };
+    let deepseek = config("openai-compatible", "chat-completions", "deepseek_thinking").unwrap();
+    assert!(deepseek.default_model().unwrap().deepseek_thinking);
+    let responses = config("openai-compatible", "responses", "require_responses_state").unwrap();
+    assert!(responses.default_model().unwrap().require_responses_state);
+    for (protocol, option) in [
+        ("responses", "deepseek_thinking"),
+        ("chat-completions", "require_responses_state"),
+    ] {
+        assert!(
+            matches!(config("openai-compatible", protocol, option), Err(ConfigError::InvalidField { field, .. }) if field.ends_with(option))
+        );
+    }
+}
+
+#[test]
 fn yandex_provider_uses_subscription_defaults_and_full_model_id() {
     let contents = r#"
 [defaults]

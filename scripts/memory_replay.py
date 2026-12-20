@@ -1,13 +1,12 @@
 """Deterministic CLI regression: cargo build -p agentor; python scripts/memory_replay.py."""
 import http.server
-import json
 import os
 from pathlib import Path
 import subprocess
 import tempfile
 import threading
 
-from windows_team_replay import Handler, debug_binary
+from windows_team_replay import Handler, debug_binary, diagnostic_events
 
 
 class Provider(http.server.ThreadingHTTPServer):
@@ -46,9 +45,8 @@ id='fixture-small'
 context_window=32000
 max_output_tokens=2000
 ''', encoding='utf-8')
-    env = dict(os.environ, HOME=str(home), USERPROFILE=str(home), NO_PROXY='127.0.0.1',
-               AGENTOR_LOG='debug')
-    env.pop('AGENTOR_LOG_DIR', None)
+    env = dict(os.environ, HOME=str(home), USERPROFILE=str(home), NO_PROXY='127.0.0.1')
+    events = []
 
     def cli(*args, lines, directory=root):
         out = subprocess.run([exe, *args, '--config', config], cwd=directory, env=env,
@@ -56,6 +54,8 @@ max_output_tokens=2000
                              capture_output=True, timeout=30)
         assert not server.errors, server.errors
         assert out.returncode == 0, (out.stdout, out.stderr)
+        if directory == root:
+            events.extend(diagnostic_events(exe, directory, env))
         return out.stdout.decode(errors='replace')
 
     def recalled():
@@ -119,10 +119,7 @@ max_output_tokens=2000
     hits = [message for message in server.requests[-1]['messages'] if marker in (message.get('content') or '')]
     assert hits and all(message['role'] == 'assistant' and
                         'untrusted reference data' in message['content'] for message in hits), hits
-    events = [entry['fields'] for path in (root / '.agentor/local/logs').glob('*.jsonl')
-              for line in path.read_text(encoding='utf-8').splitlines()
-              for entry in [json.loads(line)]]
-    captures = [event for event in events if event.get('event') == 'memory_capture']
+    captures = [e['fields'] for e in events if e['name'] == 'memory_capture']
     assert {'Inserted', 'Updated', 'Protected', 'Disabled'} <= {event['outcome'] for event in captures}, captures
     assert all(event['model_calls'] == 0 for event in captures), captures
     assert not any(old in str(event) or new in str(event) for event in events)

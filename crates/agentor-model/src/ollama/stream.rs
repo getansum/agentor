@@ -1,5 +1,6 @@
 use std::{collections::HashSet, future::Future, num::NonZeroU32, time::Duration};
 
+use agentor_diagnostics::{ArtifactKind, capture, capture_json};
 use futures_util::{StreamExt, stream::BoxStream};
 use reqwest::{Response, StatusCode};
 use serde::Deserialize;
@@ -28,6 +29,7 @@ pub(super) fn chat(
             Err(ModelError::VisionUnsupported)?;
         }
         let body = wire::encode(&request, provider.context_window)?;
+        capture_json(ArtifactKind::ModelRequest, &body);
         let outgoing = provider.client.post(provider.endpoint("chat")).json(&body);
         let response = cancellable(&cancellation, async {
             timeout(IDLE, provider.send(outgoing)).await.map_err(|_| ModelError::Stalled)?
@@ -49,6 +51,7 @@ pub(super) fn chat(
             let chunk = cancellable(&cancellation, async {
                 records.next().await.ok_or(ModelError::Interrupted)?
             }).await?;
+            capture(ArtifactKind::StreamChunk, || chunk.clone());
             let mut chunk: wire::Chunk = serde_json::from_slice(&chunk).map_err(|_| ModelError::InvalidStream)?;
             if let Some(error) = &chunk.error {
                 Err(classify(error))?;
@@ -114,6 +117,7 @@ pub(super) fn chat(
                     usage: chunk.usage(),
                 };
                 drop(records);
+                capture_json(ArtifactKind::AssistantMessage, &response.message);
                 yield ModelEvent::Completed(response);
                 break;
             }
@@ -194,6 +198,9 @@ async fn http_error(response: Response) -> ModelError {
         .await
         .ok()
         .flatten()
+        .inspect(|bytes| {
+            capture(ArtifactKind::ModelResponse, || bytes.to_vec());
+        })
         .and_then(|bytes| serde_json::from_slice::<ErrorFrame>(&bytes).ok())
         .map(|frame| classify(&frame.error));
     match error {

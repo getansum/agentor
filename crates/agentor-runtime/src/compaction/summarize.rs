@@ -170,7 +170,7 @@ async fn generate_once(
             TextGenerationError::EmptyResponse => SummarizeError::EmptySummary,
             TextGenerationError::Provider(error) => SummarizeError::Provider(error),
         });
-    tracing::debug!(
+    agentor_diagnostics::debug!(
         event = "compaction_generation",
         model_calls = 1,
         success = result.is_ok(),

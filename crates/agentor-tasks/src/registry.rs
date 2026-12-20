@@ -3,12 +3,12 @@ use std::future::Future;
 use std::num::NonZeroU16;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use agentor_diagnostics::Instrument;
 use futures_util::future::join_all;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
-use tracing::Instrument;
 
 use crate::task::{TaskHandle, TaskId, TaskInfo, TaskKind, TaskOutcome, TaskOwner};
 
@@ -101,16 +101,16 @@ impl<T: Send + Sync + 'static, E: Send + Sync + 'static> TaskRegistry<T, E> {
         let queued = std::time::Instant::now();
         static NEXT_TASK_TRACE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let task_trace_id = NEXT_TASK_TRACE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let span = tracing::info_span!("task", task_trace_id, task_id = handle.id().0, kind = ?handle.info().kind, workspace = %handle.info().workspace.display());
+        let span = agentor_diagnostics::info_span!("task", task_trace_id, task_id = handle.id().0, kind = ?handle.info().kind, workspace = %handle.info().workspace.display());
         let running = task;
-        span.in_scope(|| tracing::info!(event = "task_queued"));
+        span.in_scope(|| agentor_diagnostics::info!(event = "task_queued"));
         drop(runtime.spawn(async move {
             let task = running;
             let cancellation = task.handle().cancellation().clone();
             let _permit = match limit {
                 Some(limit) => tokio::select! {
                     () = cancellation.cancelled() => {
-                        tracing::info!(event = "task_cancelled_before_start", queued_ms = queued.elapsed().as_millis() as u64);
+                        agentor_diagnostics::info!(event = "task_cancelled_before_start", queued_ms = queued.elapsed().as_millis() as u64);
                         return;
                     }
                     permit = limit.acquire_owned() => match permit {
@@ -122,12 +122,12 @@ impl<T: Send + Sync + 'static, E: Send + Sync + 'static> TaskRegistry<T, E> {
             };
             if task.start() {
                 let started = std::time::Instant::now();
-                tracing::info!(event = "task_started", queued_ms = queued.elapsed().as_millis() as u64);
+                agentor_diagnostics::info!(event = "task_started", queued_ms = queued.elapsed().as_millis() as u64);
                 let outcome = operation(cancellation.child_token()).await;
-                tracing::info!(event = "task_finished", status = ?outcome.status(), elapsed_ms = started.elapsed().as_millis() as u64);
+                agentor_diagnostics::info!(event = "task_finished", status = ?outcome.status(), elapsed_ms = started.elapsed().as_millis() as u64);
                 task.finish(outcome);
             } else {
-                tracing::info!(event = "task_cancelled_before_start", queued_ms = queued.elapsed().as_millis() as u64);
+                agentor_diagnostics::info!(event = "task_cancelled_before_start", queued_ms = queued.elapsed().as_millis() as u64);
             }
         }.instrument(span)));
         handle
@@ -155,7 +155,7 @@ impl<T, E> TaskExecution<T, E> {
 impl<T, E> Drop for TaskExecution<T, E> {
     fn drop(&mut self) {
         if self.0.finish(TaskOutcome::Interrupted) {
-            tracing::warn!(event = "task_interrupted");
+            agentor_diagnostics::warn!(event = "task_interrupted");
         }
     }
 }

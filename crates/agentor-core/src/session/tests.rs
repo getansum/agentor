@@ -60,6 +60,17 @@ async fn mid_turn_displacement_preserves_questions_even_when_summary_fails() {
         assert_eq!(session.compaction_snapshot().is_some(), success);
         let requests = provider.requests.lock().unwrap();
         let sent = &requests[1].messages;
+        let report = session.last_context_report().unwrap();
+        assert_eq!(report.automatic_summary_failed, !success);
+        assert_eq!(report.unsummarized_history_turns(), usize::from(!success));
+        let sent = if success {
+            sent.as_slice()
+        } else {
+            assert!(
+                matches!(&sent[0], Message::System { content } if content.contains("omitted without a summary"))
+            );
+            &sent[1..]
+        };
         assert!(sent[0] == original[0] && sent[2] == original[3]);
         assert!(
             matches!(&sent[1], Message::Assistant(a) if a.tool_calls.len() == 1 && a.tool_calls[0].id == "q")
@@ -715,7 +726,19 @@ async fn context_report_accounts_for_the_request_received_by_the_provider() {
             assert!(matches!(&request.messages[0], Message::System { .. }));
             assert!(request.messages.ends_with(&current));
             let mut envelope = request.clone();
-            let reserved = 1 + usize::from(window.is_some());
+            let reserved = request.messages.len()
+                - current.len()
+                - if window.is_some() {
+                    recent_turn.len()
+                } else {
+                    old_turn.len() + recent_turn.len()
+                };
+            if window.is_some() {
+                assert_eq!(report.unsummarized_history_turns(), 1);
+                assert!(
+                    matches!(&request.messages[1], Message::System { content } if content.contains("omitted without a summary"))
+                );
+            }
             envelope.messages.truncate(reserved);
             let required_json_bytes = json_bytes(&envelope) + json_bytes(&current);
             let history = &request.messages[reserved..request.messages.len() - current.len()];

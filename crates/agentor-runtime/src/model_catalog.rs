@@ -270,7 +270,7 @@ async fn load(config: &Config, home: Option<&Path>, mode: Mode) -> Snapshot {
             && let Some(path) = path.as_ref()
             && save(path, &merged).is_err()
         {
-            tracing::warn!(event = "model_cache_write_failed");
+            agentor_diagnostics::warn!(event = "model_cache_write_failed");
         }
     }
     let uses_reference = |name: &str| {

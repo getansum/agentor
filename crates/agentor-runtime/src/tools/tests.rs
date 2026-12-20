@@ -263,6 +263,8 @@ async fn external_path_requires_one_explicit_approval_even_in_bypass() {
                 PermissionOperation::ExternalPaths {
                     tool: "read".into(),
                     paths: vec![PathBuf::from("/")],
+                    access: agentor_protocol::PathAccess::Read,
+                    scopes: vec![],
                 }
             );
             permissions.resolve(pending[0].id, decision).unwrap();
@@ -943,6 +945,84 @@ fn related_tools_require_an_actual_handle() {
     assert!(super::followup_tools("exec", &json!({"exit_code":0})).is_empty());
 }
 
+#[test]
+fn related_schemas_follow_process_and_worker_results() {
+    use super::followup_tools;
+
+    assert_eq!(
+        followup_tools("shell", &json!({"id":0,"pty":true})),
+        ["process_input", "process_output", "process_wait"]
+    );
+    assert_eq!(
+        followup_tools(
+            "process_wait",
+            &json!({"id":0,"exit_code":7,"diagnostics":{"attempt_id":42}})
+        ),
+        ["process_log"]
+    );
+    assert_eq!(
+        followup_tools("agent_start", &json!({"id":"worker","status":"started"})),
+        ["agent_status", "agent_wait"]
+    );
+    assert_eq!(
+        followup_tools(
+            "agent_wait",
+            &json!({"id":"worker","work":{"review":"submitted","partial":false,"ready":true},"reply_diagnostics":{"attempt_id":43}})
+        ),
+        ["agent_diff", "agent_publish", "agent_reply"]
+    );
+    let published = json!({"work":{"review":"submitted","partial":false,"published":true}});
+    assert_eq!(
+        followup_tools("agent_publish", &published),
+        ["agent_diff", "agent_accept"]
+    );
+    assert!(
+        followup_tools(
+            "agent_publish",
+            &json!({"status":"partial_publication","retry_safe":false})
+        )
+        .is_empty()
+    );
+    assert!(
+        followup_tools(
+            "agent_status",
+            &json!({"id":"worker","stale":true,"work":published["work"]})
+        )
+        .is_empty()
+    );
+    assert!(followup_tools("read", &json!({"diagnostics":{"attempt_id":42}})).is_empty());
+}
+
+#[test]
+fn catalog_excludes_unauthorized_coding_followups() {
+    let extensions = super::catalog::Extensions {
+        delegation: true,
+        ..Default::default()
+    };
+    for (mode, trust, allowed) in [
+        (PermissionMode::ReadOnly, WorkspaceTrust::Trusted, false),
+        (PermissionMode::Bypass, WorkspaceTrust::Undecided, false),
+        (PermissionMode::ReadWrite, WorkspaceTrust::Trusted, true),
+    ] {
+        let policy = PermissionPolicy::new(mode, DeletionPolicy::Deny, trust);
+        let tools =
+            super::catalog::session_definitions(policy, EditFormat::Exact, extensions).unwrap();
+        assert!(tools.iter().any(|tool| tool.name == "agent_status"));
+        for name in [
+            "agent_diff",
+            "agent_publish",
+            "agent_accept",
+            "agent_cleanup",
+        ] {
+            assert_eq!(
+                tools.iter().any(|tool| tool.name == name),
+                allowed,
+                "{name}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn tool_list_pages_do_not_select_schemas() {
     let directory = tempfile::tempdir().unwrap();
@@ -1126,7 +1206,8 @@ async fn read_only_hides_and_rejects_file_mutations() {
             "web_download",
             "question",
             "session_goal",
-            "diagnostic_output",
+            "process_log",
+            "agent_reply",
         ]
     );
     assert!(
@@ -1261,7 +1342,8 @@ async fn writable_modes_can_create_but_never_overwrite_with_write() {
             "process_input",
             "process_resize",
             "session_goal",
-            "diagnostic_output",
+            "process_log",
+            "agent_reply",
         ]);
         assert_eq!(names, expected);
         assert_eq!(

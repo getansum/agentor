@@ -29,6 +29,7 @@ mod goal;
 mod help;
 mod memory;
 mod mode;
+mod path_rules;
 mod pending_input;
 mod permission_prompt;
 mod question;
@@ -699,6 +700,15 @@ async fn run_loop(
                                 renderer.render(TerminalEvent::Result(&line))?;
                             }
                         }
+                    }
+                    continue;
+                }
+                if command == "/permissions" {
+                    if let Err(error) =
+                        path_rules::handle(argument, workspace.root(), &mut input, &mut output)
+                    {
+                        TerminalRenderer::new(&mut output)
+                            .render(TerminalEvent::Error(&error.to_string()))?;
                     }
                     continue;
                 }

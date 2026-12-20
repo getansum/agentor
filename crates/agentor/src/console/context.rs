@@ -114,6 +114,17 @@ pub(super) fn show(report: Option<&ContextReport>, output: &mut impl Write) -> i
             report.summarized_history_turns
         )))?;
     }
+    if report.automatic_summary_failed {
+        renderer.render(TerminalEvent::Result(
+            "Automatic summarization did not produce a usable summary.",
+        ))?;
+    }
+    if report.unsummarized_history_turns() > 0 {
+        renderer.render(TerminalEvent::Result(&format!(
+            "Earlier turns omitted without a summary: {}. Original history is unchanged.",
+            report.unsummarized_history_turns()
+        )))?;
+    }
     if let Some(estimate) = report.estimate {
         renderer.render(TerminalEvent::Result(&format!(
             "Estimated input (JSON bytes): {} required, {} selected history",
@@ -184,6 +195,7 @@ mod tests {
             included_history_turns: 0,
             omitted_history_turns: 0,
             summarized_history_turns: 0,
+            automatic_summary_failed: false,
             max_output_tokens: None,
             budget: None,
         };

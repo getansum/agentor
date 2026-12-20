@@ -188,7 +188,7 @@ impl LocalTeam {
             .team
             .set(Arc::new(team))
             .map_err(|_| LocalTeamError::AlreadyCreated)?;
-        tracing::info!(event = "local_team_created");
+        agentor_diagnostics::info!(event = "local_team_created");
         Ok(())
     }
 
@@ -210,7 +210,7 @@ impl LocalTeam {
         }
         let id = spec.id.clone();
         team.add_required_work_item(spec, requirement)?;
-        tracing::info!(event = "team_work_item_added", work_item_id = id.0);
+        agentor_diagnostics::info!(event = "team_work_item_added", work_item_id = id.0);
         Ok(())
     }
 
@@ -218,7 +218,7 @@ impl LocalTeam {
         let team = self.team()?;
         let coordinator = team.coordinator();
         team.claim_work_item(coordinator, id)?;
-        tracing::info!(
+        agentor_diagnostics::info!(
             event = "team_work_item_claimed",
             work_item_id = id.0,
             member = coordinator.0
@@ -229,7 +229,7 @@ impl LocalTeam {
     pub fn assign(&self, id: &WorkItemId, member: &AgentInstanceId) -> Result<(), LocalTeamError> {
         let team = self.team()?;
         team.assign_work_item(team.coordinator(), id, member)?;
-        tracing::info!(
+        agentor_diagnostics::info!(
             event = "team_work_item_assigned",
             work_item_id = id.0,
             member = member.0
@@ -240,7 +240,7 @@ impl LocalTeam {
     pub fn unassign(&self, id: &WorkItemId) -> Result<(), LocalTeamError> {
         let team = self.team()?;
         team.unassign_work_item(team.coordinator(), id)?;
-        tracing::info!(event = "team_work_item_unassigned", work_item_id = id.0);
+        agentor_diagnostics::info!(event = "team_work_item_unassigned", work_item_id = id.0);
         Ok(())
     }
 
@@ -248,7 +248,7 @@ impl LocalTeam {
     pub fn retry(&self, id: &WorkItemId) -> Result<(), LocalTeamError> {
         let team = self.team()?;
         team.retry_work_item(team.coordinator(), id)?;
-        tracing::info!(event = "team_work_item_reopened", work_item_id = id.0);
+        agentor_diagnostics::info!(event = "team_work_item_reopened", work_item_id = id.0);
         Ok(())
     }
 
@@ -278,7 +278,7 @@ impl LocalTeam {
             Vec::new(),
             Some(note.into()),
         )?;
-        tracing::info!(
+        agentor_diagnostics::info!(
             event = "team_work_item_finished",
             work_item_id = id.0,
             ?outcome

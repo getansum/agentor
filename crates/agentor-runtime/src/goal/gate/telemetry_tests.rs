@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 
+use agentor_diagnostics::{Event, Metadata, Subscriber, field, span};
 use serde_json::{Value, json};
-use tracing::{Event, Metadata, Subscriber, field, span};
 
 use super::tests::{fixture, observe};
 
@@ -44,7 +44,7 @@ impl Subscriber for Pauses {
 
 fn assert_pause(reason: &str, run: impl FnOnce(&Pauses)) {
     let pauses = Pauses::default();
-    tracing::subscriber::with_default(pauses.clone(), || run(&pauses));
+    agentor_diagnostics::subscriber::with_default(pauses.clone(), || run(&pauses));
     assert_eq!(
         *pauses.0.lock().unwrap(),
         [json!({"event":"completion_gate", "decision":"pause", "reason":reason})]
@@ -86,7 +86,10 @@ fn incomplete_stop_takes_priority_over_the_previous_observation() {
         for i in 1..=4 {
             gate.retry_stop(&mut session, "interim report");
             assert_eq!(gate.before_model(&mut session).is_err(), i == 4);
-            assert_eq!(gate.replanned, i >= 2);
+            assert!(
+                !gate.replanned,
+                "completion must not set the observation warning flag"
+            );
         }
     });
 }

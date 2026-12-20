@@ -22,23 +22,37 @@ pub struct Props {
     pub pending: bool,
 }
 
+impl Props {
+    pub fn awaiting_snapshot(&self) -> bool {
+        self.current.is_none() && self.entries.is_empty()
+    }
+
+    /// Keep the saved catalogue visible until the active host supplies a snapshot.
+    pub fn catalogue_entries<'a>(&'a self, group: &'a Group) -> &'a [Entry] {
+        if group.directory == self.directory && !self.awaiting_snapshot() {
+            &self.entries
+        } else {
+            &group.entries
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     Switch(i64),
-    Create(String),
+    NewSession(PathBuf),
+    OpenSaved(PathBuf, i64),
     Rename(PathBuf, i64, String),
     Delete(PathBuf, i64),
     Toggle,
     PickFolder,
     RemoveFolder(PathBuf),
-    Activate(PathBuf, Option<i64>),
     /// Local change to the editor or tab strip; no acknowledgement needed.
     Changed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Edit {
-    Create,
     Rename(PathBuf, i64),
 }
 
@@ -107,23 +121,19 @@ impl ViewModel {
     }
 
     fn rename_entry(&self, path: &std::path::Path, number: i64) -> Option<&Entry> {
-        if path == self.props.directory {
-            self.entry(number)
-        } else {
-            self.props
-                .groups
-                .iter()
-                .find(|g| g.directory == path)?
-                .entries
-                .iter()
-                .find(|e| e.number == number)
+        if path == self.props.directory && !self.props.awaiting_snapshot() {
+            return self.entry(number);
         }
+        let group = self.props.groups.iter().find(|g| g.directory == path)?;
+        self.props
+            .catalogue_entries(group)
+            .iter()
+            .find(|e| e.number == number)
     }
 
     fn allowed(&self, edit: &Edit) -> bool {
         match edit {
             Edit::Rename(path, number) => self.rename_entry(path, *number).is_some(),
-            Edit::Create => true,
         }
     }
 
@@ -133,7 +143,6 @@ impl ViewModel {
         }
         let title = match &edit {
             Edit::Rename(path, number) => self.rename_entry(path, *number)?.title.clone(),
-            Edit::Create => String::new(),
         };
         self.edit = Some(edit);
         Some(title)
@@ -147,7 +156,6 @@ impl ViewModel {
         Some(match self.edit.as_ref()? {
             _ if title.is_empty() => return None,
             Edit::Rename(path, number) => Event::Rename(path.clone(), *number, title.into()),
-            Edit::Create => Event::Create(title.into()),
         })
     }
 

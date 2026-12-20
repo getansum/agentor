@@ -166,7 +166,7 @@ pub(crate) fn candidates(content: &str, source: MemorySource, message: usize) ->
 }
 
 fn skip_candidate(source: MemorySource, message: usize, line: usize, reason: &'static str) {
-    tracing::info!(
+    agentor_diagnostics::info!(
         event = "memory_capture_skipped",
         reason,
         source = source.as_str(),

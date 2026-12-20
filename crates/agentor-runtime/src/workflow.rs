@@ -145,8 +145,8 @@ impl JournaledRun {
                 (step, "finish", self.run.finish(step, outcome.clone()))
             }
         };
-        result.inspect_err(|error| tracing::warn!(event = "workflow_transition_rejected", step = step.as_str(), action, error = %error))?;
-        tracing::info!(
+        result.inspect_err(|error| agentor_diagnostics::warn!(event = "workflow_transition_rejected", step = step.as_str(), action, error = %error))?;
+        agentor_diagnostics::info!(
             event = "workflow_transition_recorded",
             step = step.as_str(),
             action,

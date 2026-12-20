@@ -5,11 +5,13 @@ mod tests;
 use super::*;
 use crate::projects::{self, Registry};
 use agentor_desktop_model::sessions::Group;
+use agentor_runtime::interactive::LaunchSession;
 
 pub(super) enum Navigation {
     Add(PathBuf),
     RemoveFolder(PathBuf),
-    Activate(PathBuf, Option<i64>),
+    NewSession(PathBuf),
+    OpenSaved(PathBuf, i64),
     Delete(PathBuf, i64),
     Rename(PathBuf, i64, String),
     RenameDone(Option<String>),
@@ -126,7 +128,7 @@ impl Folders {
                         } else {
                             folders.saved.push(group);
                         }
-                        folders.activate(path, None, w, cx);
+                        folders.new_session(path, w, cx);
                     }
                     Err(error) => Self::error(folders.active_host(), error, w, cx),
                 }
@@ -226,15 +228,16 @@ impl Folders {
             |this, source, event: &Navigation, w, cx| match event {
                 Navigation::Add(path) => this.add(source, path.clone(), w, cx),
                 Navigation::RemoveFolder(path) => this.remove(source, path.clone(), w, cx),
-                Navigation::Activate(path, n) => this.activate(path.clone(), *n, w, cx),
+                Navigation::NewSession(path) => this.new_session(path.clone(), w, cx),
+                Navigation::OpenSaved(path, n) => this.open_saved(path.clone(), *n, w, cx),
                 Navigation::Delete(path, n) => {
-                    let (_, host) = this.host(path.clone(), w, cx);
+                    let (_, host, _) = this.host(path.clone(), LaunchSession::Default, w, cx);
                     host.update(cx, |host, cx| {
                         host.dispatch(Action::Delete(*n), Origin::Navigation, w, cx)
                     });
                 }
                 Navigation::Rename(path, n, title) => {
-                    let (_, target) = this.host(path.clone(), w, cx);
+                    let (_, target, _) = this.host(path.clone(), LaunchSession::Default, w, cx);
                     let error = {
                         let result = target.update(cx, |host, cx| {
                             if host.delivery.pending() {
@@ -287,44 +290,60 @@ impl Folders {
         .detach();
     }
 
+    fn new_session(&mut self, path: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
+        // Launch directly into the new session; don't create an implicit default first.
+        let (index, host, started) = self.host(path, LaunchSession::New(String::new()), w, cx);
+        host.update(cx, |host, cx| {
+            host.set_active_agent(None, cx);
+            if !started {
+                host.dispatch(Action::Create(String::new()), Origin::Navigation, w, cx);
+            }
+        });
+        self.show(index, cx);
+    }
+
     // A session number is only meaningful inside its own directory.
-    fn activate(
-        &mut self,
-        path: PathBuf,
-        number: Option<i64>,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let (index, host) = self.host(path, w, cx);
+    fn open_saved(&mut self, path: PathBuf, number: i64, w: &mut Window, cx: &mut Context<Self>) {
+        let (index, host, _) = self.host(path, LaunchSession::Default, w, cx);
+        host.update(cx, |host, cx| {
+            host.set_active_agent(None, cx);
+            host.dispatch(Action::Preview(number), Origin::Navigation, w, cx);
+        });
+        self.show(index, cx);
+    }
+
+    fn show(&mut self, index: usize, cx: &mut Context<Self>) {
+        let previous = self.active_host().read(cx).view.read(cx).sessions.clone();
         self.active = Some(index);
-        if let Some(n) = number {
-            // A newly connected host does not have its first runtime catalogue yet.
-            host.update(cx, |host, cx| {
-                host.dispatch(Action::Preview(n), Origin::Navigation, w, cx)
-            });
-        }
         self.refresh(cx);
+        let current = self.active_host().read(cx).view.read(cx).sessions.clone();
+        if current != previous {
+            current
+                .read(cx)
+                .scroll_catalogue_to(previous.read(cx).catalogue_offset());
+        }
         cx.notify();
     }
 
     fn host(
         &mut self,
         path: PathBuf,
+        selection: LaunchSession,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) -> (usize, Entity<Coordinator>) {
+    ) -> (usize, Entity<Coordinator>, bool) {
         if let Some((index, host)) = self
             .hosts
             .iter()
             .enumerate()
             .find(|(_, h)| h.read(cx).directory == path)
         {
-            return (index, host.clone());
+            return (index, host.clone(), false);
         }
-        let host = cx.new(|cx| connect(path, w, cx));
+        let host = cx.new(|cx| connect(path, selection, w, cx));
         Self::subscribe(&host, w, cx);
         self.hosts.push(host.clone());
-        (self.hosts.len() - 1, host)
+        (self.hosts.len() - 1, host, true)
     }
 
     fn refresh(&self, cx: &mut Context<Self>) {

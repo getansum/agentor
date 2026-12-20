@@ -31,6 +31,10 @@ pub(crate) fn image_read(call: &agentor_model::ToolCall) -> bool {
 /// Hydrate the final context projection, after compaction and before protocol encoding.
 pub(crate) struct WithImages<'a>(pub &'a dyn agentor_model::ModelProvider, pub MediaStore);
 impl agentor_model::ModelProvider for WithImages<'_> {
+    fn supports_late_system_messages(&self) -> bool {
+        self.0.supports_late_system_messages()
+    }
+
     fn stream(
         &self,
         mut request: agentor_model::ModelRequest,

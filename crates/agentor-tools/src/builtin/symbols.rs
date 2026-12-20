@@ -174,7 +174,7 @@ fn find_in_file(index: &WorkspaceSymbols, args: SymbolArgs) -> Result<Value, Box
     })?;
 
     let update = parsed.update();
-    tracing::debug!(event = "symbol_source_loaded", path = %args.path.display(), declarations = update.symbol_count);
+    agentor_diagnostics::debug!(event = "symbol_source_loaded", path = %args.path.display(), declarations = update.symbol_count);
     let mut matches = parsed
         .symbols()
         .iter()

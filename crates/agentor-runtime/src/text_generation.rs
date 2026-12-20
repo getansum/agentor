@@ -98,26 +98,26 @@ pub async fn generate_prepared(
     prepared: PreparedTextRequest,
     cancellation: &CancellationToken,
 ) -> Result<String, TextGenerationError> {
-    use tracing::Instrument;
+    use agentor_diagnostics::Instrument;
 
-    let span = tracing::info_span!(
+    let span = agentor_diagnostics::info_span!(
         "text_generation",
         model = prepared.request.model,
         max_response_bytes = prepared.max_response_bytes
     );
     async {
         let started = std::time::Instant::now();
-        tracing::info!(event = "text_generation_started");
+        agentor_diagnostics::info!(event = "text_generation_started");
         let result = collect_text(provider, prepared, cancellation).await;
         let elapsed_ms = started.elapsed().as_millis() as u64;
         match &result {
-            Ok(text) => tracing::info!(
+            Ok(text) => agentor_diagnostics::info!(
                 event = "text_generation_finished",
                 response_bytes = text.len(),
                 elapsed_ms
             ),
             Err(error) => {
-                tracing::warn!(event = "text_generation_failed", error = %error, elapsed_ms)
+                agentor_diagnostics::warn!(event = "text_generation_failed", error = %error, elapsed_ms)
             }
         }
         result

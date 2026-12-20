@@ -321,6 +321,10 @@ struct ModelInput {
     id: String,
     context_window: Option<NonZeroU32>,
     vision: Option<bool>,
+    #[serde(default)]
+    deepseek_thinking: bool,
+    #[serde(default)]
+    require_responses_state: bool,
     max_output_tokens: Option<NonZeroU32>,
     #[serde(default)]
     edit_format: EditFormat,
@@ -593,6 +597,28 @@ impl ProviderInput {
         };
         let yandex = yandex::validate(yandex, self.folder_id, self.yc_profile, provider_error)?;
         for (alias, model) in &self.models {
+            if model.deepseek_thinking
+                && (self.kind != ProviderKind::OpenAiCompatible
+                    || protocol != crate::Protocol::ChatCompletions)
+            {
+                return Err(field_error(
+                    path,
+                    format!("providers.{name}.models.{alias}.deepseek_thinking"),
+                    "requires openai-compatible Chat Completions",
+                ));
+            }
+            if model.require_responses_state
+                && (!matches!(
+                    self.kind,
+                    ProviderKind::OpenAiCompatible | ProviderKind::OpenAi
+                ) || protocol != crate::Protocol::Responses)
+            {
+                return Err(field_error(
+                    path,
+                    format!("providers.{name}.models.{alias}.require_responses_state"),
+                    "requires OpenAI-compatible Responses",
+                ));
+            }
             if !valid_alias(alias) {
                 return Err(provider_error(".models", "invalid model alias"));
             }
@@ -632,6 +658,8 @@ impl ValidatedProvider {
         Arc::new(ModelEntry {
             model: ModelConfig {
                 vision: model.and_then(|m| m.vision),
+                deepseek_thinking: model.is_some_and(|m| m.deepseek_thinking),
+                require_responses_state: model.is_some_and(|m| m.require_responses_state),
                 provider_name: name.to_owned(),
                 alias: alias.to_owned(),
                 id: model.map_or_else(|| alias.to_owned(), |m| m.id.clone()),

@@ -3,6 +3,7 @@
 use std::{collections::BTreeSet, error::Error, io, path::Path};
 
 use agentor_model::ToolCall;
+use agentor_protocol::PathAccess;
 use agentor_tools::{Workspace, builtin::Tool};
 use serde_json::Value;
 
@@ -29,7 +30,24 @@ impl Dispatcher {
         let Some(paths) = arguments(call, tool) else {
             return Ok(self.workspace.clone());
         };
-        let workspace = self.workspace.for_file_tools();
+        let access = match tool {
+            Some(
+                Tool::Write
+                | Tool::Edit
+                | Tool::Mkdir
+                | Tool::Delete
+                | Tool::Move
+                | Tool::WebDownload
+                | Tool::ApplyPatch,
+            ) => PathAccess::Write,
+            _ => PathAccess::Read,
+        };
+        let mut workspace = self.workspace.for_file_tools();
+        if access == PathAccess::Write
+            && let Some(private) = crate::permissions::ProjectRules::private_directory()
+        {
+            workspace = workspace.with_path_filter(move |path| !path.starts_with(&private));
+        }
         let external = paths
             .iter()
             .map(|path| workspace.file_tool_path(path))
@@ -47,10 +65,17 @@ impl Dispatcher {
             )
         })?;
         let workspace = workspace.with_approved_paths(external.clone());
-        permissions
-            .confirm_external_paths(call.name.clone(), external, &self.cancellation)
+        let store = crate::permissions::PermissionRequests::for_project(workspace.root())?;
+        let rules = permissions
+            .confirm_external_paths(
+                &store,
+                call.name.clone(),
+                access,
+                external,
+                &self.cancellation,
+            )
             .await?;
-        Ok(workspace)
+        Ok(workspace.with_path_filter(move |path| rules.permits_entry(path)))
     }
 }
 

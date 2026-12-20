@@ -4,6 +4,7 @@ members = [
     "crates/agentor-agents",
     "crates/agentor-auth",
     "crates/agentor-config",
+    "crates/agentor-diagnostics",
     "crates/agentor-context",
     "crates/agentor-core",
     "crates/agentor-desktop",
@@ -47,7 +48,7 @@ agentor-storage = { path = "crates/agentor-storage" }
 agentor-tools = { path = "crates/agentor-tools" }
 agentor-tui = { path = "crates/agentor-tui" }
 agentor-workspace = { path = "crates/agentor-workspace" }
-tracing = { version = "0.1", default-features = false, features = ["std"] }
+agentor-diagnostics = { path = "crates/agentor-diagnostics" }
 
 [workspace.lints.rust]
 warnings = "deny"

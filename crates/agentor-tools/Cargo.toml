@@ -20,7 +20,7 @@ agentor-mcp = { path = "../agentor-mcp", optional = true }
 agentor-model = { workspace = true, optional = true }
 agentor-protocol = { workspace = true, optional = true }
 agentor-storage = { workspace = true, optional = true }
-tracing.workspace = true
+agentor-diagnostics.workspace = true
 agentor-hooks = { path = "../agentor-hooks" }
 agentor-workspace.workspace = true
 blake3 = "1.8"

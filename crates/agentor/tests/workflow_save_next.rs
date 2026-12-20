@@ -11,6 +11,12 @@ mod support;
 mod workflow_actions;
 use support::{FixtureChild as Child, FixtureCommand, accept_request, wait_without_model_request};
 
+fn agentor() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_agentor"));
+    command.arg("--diagnostics=off");
+    command
+}
+
 const SOURCE: &str = "runs/source state.json";
 const NEXT: &str = "next state.json";
 const SNAPSHOT: &str = r#"{
@@ -57,7 +63,7 @@ fn runs_remaining_workflow_steps_and_saves_mixed_outcomes() -> io::Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     listener.set_nonblocking(true)?;
     write_config(&workspace, listener.local_addr()?)?;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_agentor"))
+    let mut child = agentor()
         .current_dir(workspace.path())
         .env("NO_PROXY", "127.0.0.1")
         .args([
@@ -118,7 +124,7 @@ fn resumes_from_a_completed_batch_after_process_is_killed() -> io::Result<()> {
     listener.set_nonblocking(true)?;
     write_config(&workspace, listener.local_addr()?)?;
     let start = |input: &str, output: &str| {
-        Command::new(env!("CARGO_BIN_EXE_agentor"))
+        agentor()
             .current_dir(workspace.path())
             .env("NO_PROXY", "127.0.0.1")
             .args([
@@ -163,7 +169,7 @@ fn resumes_from_a_completed_batch_after_process_is_killed() -> io::Result<()> {
     assert_eq!(prompt["prompt"], "Finalize");
     assert_eq!(prompt["dependency_results"].as_array().unwrap().len(), 2);
     assert_eq!(fs::read(workspace.path().join(CHECKPOINT))?, checkpoint);
-    let actions = Command::new(env!("CARGO_BIN_EXE_agentor"))
+    let actions = agentor()
         .current_dir(workspace.path())
         .args([
             "session",
@@ -212,7 +218,7 @@ fn graph_inspection_is_opt_in_and_checkpoints_only_final_text() -> io::Result<()
     listener.set_nonblocking(true)?;
     write_config(&workspace, listener.local_addr()?)?;
     let start = |extra: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_agentor"))
+        agentor()
             .current_dir(workspace.path())
             .env("NO_PROXY", "127.0.0.1")
             .args([
@@ -312,7 +318,7 @@ fn graph_inspection_rejects_unadvertised_calls() -> io::Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     listener.set_nonblocking(true)?;
     write_config(&workspace, listener.local_addr()?)?;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_agentor"))
+    let mut child = agentor()
         .current_dir(workspace.path())
         .env("NO_PROXY", "127.0.0.1")
         .args([
@@ -397,7 +403,7 @@ depends_on = ["prepare"]
     )
     .unwrap();
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_agentor"))
+        agentor()
             .current_dir(workspace.path())
             .arg("workflow")
             .args(args)
@@ -474,7 +480,7 @@ fn saves_the_next_snapshot_for_only_the_selected_ready_step() {
     let next: Value =
         serde_json::from_slice(&fs::read(workspace.path().join(NEXT)).unwrap()).unwrap();
     assert_eq!(next, expected);
-    let replay = Command::new(env!("CARGO_BIN_EXE_agentor"))
+    let replay = agentor()
         .current_dir(workspace.path())
         .args(["workflow", "snapshot-ready", NEXT])
         .output()
@@ -573,7 +579,7 @@ fn run_step(
     listener.set_nonblocking(true)?;
     let address = listener.local_addr()?;
     write_config(workspace, address)?;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_agentor"))
+    let mut child = agentor()
         .current_dir(workspace.path())
         .env("NO_PROXY", "127.0.0.1")
         .args([

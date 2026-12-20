@@ -96,7 +96,7 @@ impl SessionStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         let mut connection = open_database(path.as_ref(), APPLICATION_ID, SCHEMA)?;
         if let Err(error) = self::external_actions::prune_diagnostics(&mut connection) {
-            tracing::warn!(event = "diagnostic_prune_failed", %error);
+            agentor_diagnostics::warn!(event = "diagnostic_prune_failed", %error);
         }
         Ok(Self { connection })
     }

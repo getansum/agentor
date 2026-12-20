@@ -18,4 +18,4 @@
 
 - [Сценарии использования](vision.md), [дорожная карта LLM-ядра](roadmap.md) и [границы ядра](roadmap.md#границы-ядра-agentor).
 - [Архитектура](architecture.md) и [исполнение запросов](runtime.md).
-- [Проверки](testing.md) и [метрики](metrics.md).
+- [Диагностика](diagnostics.md), [проверки](testing.md) и [метрики](metrics.md).

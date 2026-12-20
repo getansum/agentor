@@ -154,7 +154,7 @@ impl HistoryRecording<'_> {
                 .collect::<Result<Vec<_>, _>>()?;
             self.history
                 .record(self.change_set, self.workspace, &entries)?;
-            tracing::info!(event = "file_history_recorded", change_set_id = self.change_set.as_str(), path = %path.display(), files = entries.len());
+            agentor_diagnostics::info!(event = "file_history_recorded", change_set_id = self.change_set.as_str(), path = %path.display(), files = entries.len());
             Ok(())
         })();
         result.map_err(|source| HistoryDispatchError::AfterPublication {

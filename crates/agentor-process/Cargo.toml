@@ -5,7 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-tracing.workspace = true
+agentor-diagnostics.workspace = true
 thiserror = "2"
 tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "time"] }
 tokio-util = { version = "0.7", default-features = false }

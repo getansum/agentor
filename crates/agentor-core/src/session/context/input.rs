@@ -5,7 +5,10 @@ use agentor_model::{Message, ModelRequest};
 use serde::Serialize;
 
 mod duplicates;
+mod freshness;
 mod reads;
+
+pub(super) mod presentation;
 
 pub(super) struct Counter(Option<&'static tiktoken_rs::CoreBPE>);
 
@@ -69,7 +72,7 @@ impl Counter {
         let started = std::time::Instant::now();
         let reads = reads::project(current, latest);
         if reads.examined_lines != 0 {
-            tracing::debug!(
+            agentor_diagnostics::debug!(
                 event = "read_projection",
                 examined_lines = reads.examined_lines,
                 omitted_lines = reads.omitted_lines,
@@ -82,25 +85,32 @@ impl Counter {
                 tool.content = replacement;
             }
         }
+        let mut projected = presentation::project(current, projected);
         // Only reference a later result if the entire active turn fits intact.
         // Otherwise let the pressure reducer work from the unreferenced originals.
         let replacements = duplicates::project(&current[active..], latest - active);
         if !replacements.is_empty() {
-            for (index, content) in &replacements {
+            let mut originals = Vec::with_capacity(replacements.len());
+            for (index, content) in replacements {
                 if let Message::Tool(tool) = &mut projected.to_mut()[active + index] {
-                    tool.content.clone_from(content);
+                    originals.push((
+                        active + index,
+                        std::mem::replace(&mut tool.content, content),
+                    ));
                 }
             }
             let cost = base.saturating_add(self.messages(&projected)?);
             if cost <= available {
-                tracing::debug!(
+                agentor_diagnostics::debug!(
                     event = "duplicate_outputs_collapsed",
-                    omitted = replacements.len()
+                    omitted = originals.len()
                 );
                 return Ok((projected, cost));
             }
-            for (index, _) in replacements {
-                projected.to_mut()[active + index].clone_from(&current[active + index]);
+            for (index, content) in originals {
+                if let Message::Tool(tool) = &mut projected.to_mut()[index] {
+                    tool.content = content;
+                }
             }
         }
         let mut cost = base.saturating_add(self.messages(projected.as_ref())?);
@@ -136,38 +146,16 @@ impl Counter {
             let Some(call) = calls.iter().find(|c| c.id == result.tool_call_id) else {
                 continue;
             };
-            let text = match call.name.as_str() {
-                "read" | "read_batch" | "agent_diff" | "glob" | "grep" | "symbols"
-                | "project_map" | "process_output" | "process_wait" | "shell" | "exec" => {
-                    &result.content
-                }
-                _ => continue,
+            let Message::Tool(shown) = &projected[index] else {
+                continue;
             };
-            let mut summary = serde_json::json!({"output_omitted":true,"original_bytes":text.len(),"note":"Earlier output shortened. Re-read files if needed; do not repeat side effects."});
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
-                for key in [
-                    "path",
-                    "snapshot_id",
-                    "next_line",
-                    "next_byte",
-                    "unchanged",
-                    "success",
-                    "exit_code",
-                    "id",
-                    "status",
-                    "error",
-                    "total",
-                    "truncated",
-                ] {
-                    if let Some(field) = value.get(key)
-                        && field.to_string().len() <= 128
-                    {
-                        summary[key] = field.clone();
-                    }
-                }
-            }
-            let replacement = summary.to_string();
-            let gain = self.count(text)?.saturating_sub(self.count(&replacement)?);
+            let Some(replacement) = presentation::shorten(call, &result.content, &shown.content)
+            else {
+                continue;
+            };
+            let gain = self
+                .count(&shown.content)?
+                .saturating_sub(self.count(&replacement)?);
             if gain == 0 {
                 continue;
             }
@@ -188,7 +176,7 @@ impl Counter {
             cost = base.saturating_add(self.messages(projected.as_ref())?);
         }
         if reduced > 0 {
-            tracing::info!(
+            agentor_diagnostics::info!(
                 event = "turn_context_reduced",
                 reduced,
                 input_tokens = cost,

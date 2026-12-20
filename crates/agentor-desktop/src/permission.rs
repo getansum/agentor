@@ -56,6 +56,15 @@ impl Permissions {
         } else {
             PermissionResponse::Approve
         };
+        self.answer(id, response, cx);
+    }
+
+    fn answer(
+        &mut self,
+        id: PermissionRequestId,
+        response: PermissionResponse,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(event) = self.queue.decide(id, response) {
             self.input = None;
             self.invalid = false;
@@ -123,6 +132,52 @@ impl Render for Permissions {
                     .font_family("Lilex")
                     .child(details(op)),
             );
+        if let PermissionOperation::ExternalPaths { scopes, access, .. } = op
+            && !scopes.is_empty()
+        {
+            let mut list = div()
+                .id(("scopes", id.0 as usize))
+                .max_h(px(160.))
+                .overflow_y_scroll();
+            for (index, scope) in scopes.iter().enumerate() {
+                let kind = if scope.recursive {
+                    "Folder + subfolders"
+                } else {
+                    "File"
+                };
+                let mut row = div().mt_1().child(
+                    div()
+                        .font_family("Lilex")
+                        .child(format!("{kind}: {:?}", scope.path)),
+                );
+                let mut actions = div().flex().gap_1();
+                for (allow, label) in [(false, "Always deny"), (true, "Always allow")] {
+                    let scope = scope.clone();
+                    actions =
+                        actions.child(Button::new((label, index)).xsmall().label(label).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.answer(
+                                    id,
+                                    PermissionResponse::Remember {
+                                        scope: scope.clone(),
+                                        allow,
+                                    },
+                                    cx,
+                                )
+                            }),
+                        ));
+                }
+                row = row.child(actions);
+                list = list.child(row);
+            }
+            card = card
+                .child(
+                    div()
+                        .mt_2()
+                        .child(format!("Remember {access} access for this project")),
+                )
+                .child(list);
+        }
         if form {
             let input = self.input.get_or_insert_with(|| {
                 cx.new(|cx| InputState::new(window, cx).placeholder("Response as a JSON object"))
@@ -144,7 +199,7 @@ impl Render for Permissions {
                 .child(
                     Button::new(("deny", id.0 as usize))
                         .xsmall()
-                        .label("Deny")
+                        .label("Deny once")
                         .on_click(cx.listener(move |this, _, _, cx| this.decide(id, false, cx))),
                 )
                 .child(

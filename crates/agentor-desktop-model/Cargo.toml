@@ -7,6 +7,7 @@ publish.workspace = true
 [dependencies]
 agentor-protocol.workspace = true
 serde_json = "1"
+similar = "2"
 
 [lints]
 workspace = true

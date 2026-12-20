@@ -44,7 +44,7 @@ impl WorkflowTasks {
             kind: TaskKind::Tool,
         };
         self.registry.spawn(info, |cancellation| async move {
-            let span = tracing::Span::current();
+            let span = agentor_diagnostics::Span::current();
             tokio::task::spawn_blocking(move || {
                 span.in_scope(|| {
                     if cancellation.is_cancelled() {

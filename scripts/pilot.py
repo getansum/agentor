@@ -10,7 +10,7 @@ import tempfile
 import threading
 import time
 
-from attempt_metrics import Metrics, prefix_sample, records, required_parts
+from attempt_metrics import Metrics, latest, prefix_sample, records, required_parts
 from windows_team_replay import Provider, debug_binary
 
 
@@ -136,19 +136,16 @@ class RepeatedRepair(Repair):
         self.omitted = omitted
 
 
-def measure(logs):
+def measure(events):
     metrics = Metrics()
     issues = Counter()
-    model = window = None
-    for spans, fields in records(sorted(logs.glob('*.jsonl')), issues):
-        metrics.observe(spans, fields)
-        if fields['event'] == 'context_prepared':
+    window = None
+    for context, name, fields in records(events, issues):
+        metrics.observe(context, name, fields)
+        if name == 'context_prepared':
             window = fields.get('window_tokens')
-        if fields['event'] == 'model_http_started':
-            model = fields.get('model')
-    # Use the same run/turn/request keys as the aggregate, not event arrival order.
     steps = []
-    for (_, turn, index), step in sorted(metrics.steps.items()):
+    for (turn, index), step in sorted(metrics.steps.items()):
         usage = step.get('context_usage', {})
         prepared = step.get('context_prepared', {})
         stream = step.get('model_stream_completed', {})
@@ -163,12 +160,13 @@ def measure(logs):
                           estimated_input_tokens=prepared.get('estimated_input_tokens'),
                           actual_input_tokens=stream.get('input_tokens', usage.get('actual_input_tokens')),
                           cached_input_tokens=usage.get('cached_input_tokens')))
-    return dict(model=model, window_tokens=window, steps=steps, issues=issues, **metrics.report())
+    # The anonymous report has neither model names nor paths for range comparisons.
+    return dict(model=None, repeated_ranges=None, window_tokens=window, steps=steps, issues=issues,
+                **metrics.report())
 
 
 def execute(binary, home, root, config=None):
-    logs = home / 'logs'
-    env = dict(os.environ, AGENTOR_LOG='debug', AGENTOR_LOG_DIR=str(logs))
+    env = os.environ.copy()
     cmd = [binary, '--mode', 'read-write', '--no-delegate']
     if config:
         cmd.extend(['--config', config])
@@ -181,8 +179,11 @@ def execute(binary, home, root, config=None):
     except subprocess.TimeoutExpired:
         status = 'timeout'
     elapsed = round(time.monotonic() - start, 3)
+    metrics = measure(latest(binary, root, env))
+    if config:
+        metrics['model'] = 'fixture'
     return dict(scenario='regional-config-v1', live=config is None, exit=status,
-                elapsed_seconds=elapsed, files_valid=valid(root), metrics=measure(logs))
+                elapsed_seconds=elapsed, files_valid=valid(root), metrics=metrics)
 
 
 def run(binary, live, repeats=False):

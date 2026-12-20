@@ -67,7 +67,7 @@ impl Choices {
             .as_deref()
             .is_some_and(|name| config.agent_profile(name).is_none())
         {
-            tracing::warn!(event = "saved_profile_unavailable");
+            agentor_diagnostics::warn!(event = "saved_profile_unavailable");
             choices.profile = None;
         }
         if choices
@@ -75,7 +75,7 @@ impl Choices {
             .as_deref()
             .is_some_and(|key| config.model(key).is_none())
         {
-            tracing::warn!(event = "saved_model_unavailable");
+            agentor_diagnostics::warn!(event = "saved_model_unavailable");
             choices.model = None;
         }
         Ok(choices)
@@ -284,7 +284,7 @@ impl InteractiveSessions {
             && let Some(memory) = &services.memory
             && crate::memory::LocalMemory::open(&memory.database, memory.scope.clone()).is_err()
         {
-            tracing::warn!(
+            agentor_diagnostics::warn!(
                 event = "project_memory_unavailable",
                 reason = "database_open_failed"
             );
@@ -424,7 +424,7 @@ impl InteractiveSessions {
                 .catalog
                 .remember(if picked { self.model() } else { None }, mode)
         {
-            tracing::warn!(event = "session_preferences_not_saved", %error);
+            agentor_diagnostics::warn!(event = "session_preferences_not_saved", %error);
         }
     }
 

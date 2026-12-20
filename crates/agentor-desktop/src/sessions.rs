@@ -55,11 +55,7 @@ impl Sessions {
         self.group_ends.clear();
         let mut count = 0;
         for group in &props.groups {
-            count += 1 + if group.directory == props.directory {
-                props.entries.len()
-            } else {
-                group.entries.len()
-            };
+            count += 1 + props.catalogue_entries(group).len();
             self.group_ends.push(count);
         }
         let previous = self.catalogue.item_count();
@@ -76,8 +72,10 @@ impl Sessions {
     pub fn sync(&mut self, props: Props, ack: Option<bool>, cx: &mut Context<Self>) {
         let mut props = props;
         props.groups = std::mem::take(&mut self.vm.props.groups);
-        let catalogue_changed = props.entries.len() != self.vm.props.entries.len()
-            || props.directory != self.vm.props.directory;
+        let previous = &self.vm.props;
+        let catalogue_changed = props.entries.len() != previous.entries.len()
+            || props.directory != previous.directory
+            || props.awaiting_snapshot() != previous.awaiting_snapshot();
         self.vm.sync(props, ack);
         if catalogue_changed {
             self.sync_catalogue();
@@ -95,6 +93,14 @@ impl Sessions {
             self.sync_catalogue();
             cx.notify();
         }
+    }
+
+    pub(super) fn catalogue_offset(&self) -> gpui::ListOffset {
+        self.catalogue.logical_scroll_top()
+    }
+
+    pub(super) fn scroll_catalogue_to(&self, offset: gpui::ListOffset) {
+        self.catalogue.scroll_to(offset);
     }
 
     pub fn open_tabs(&self) -> &[i64] {
@@ -203,6 +209,8 @@ impl Sessions {
         let active_group = group.directory == props.directory;
         let cell = if index == start {
             let path = group.directory.clone();
+            let heading_path = path.clone();
+            let plus_path = path.clone();
             let remove_path = path.clone();
 
             row(40.)
@@ -213,20 +221,42 @@ impl Sessions {
                 .child(
                     row(40.)
                         .id("open-folder")
+                        .debug_selector(|| "open-folder".into())
+                        .focusable()
+                        .tab_index(0)
+                        .rounded(px(3.))
+                        .border_1()
+                        .border_color(transparent_black())
+                        .focus(|s| s.border_color(rgb(ACCENT)))
                         .flex_1()
                         .min_w_0()
                         .cursor_pointer()
                         .child(icon(IconName::FolderOpen))
                         .child(div().min_w_0().truncate().child(group.label.clone()))
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.emit(Event::Activate(path.clone(), None))
-                        })),
+                        .on_key_down(cx.listener(move |_, key: &KeyDownEvent, _, cx| {
+                            if key.keystroke.key == "enter" {
+                                cx.emit(Event::NewSession(heading_path.clone()));
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .on_click(
+                            cx.listener(move |_, _, _, cx| {
+                                cx.emit(Event::NewSession(path.clone()))
+                            }),
+                        ),
                 )
                 .child(
                     div()
                         .id("folder-actions")
+                        .flex()
+                        .items_center()
                         .invisible()
                         .group_hover("folder-row", |s| s.visible())
+                        .child(div().debug_selector(|| "new-folder-session".into()).child(
+                            control("New session", IconName::Plus, false).on_click(cx.listener(
+                                move |_, _, _, cx| cx.emit(Event::NewSession(plus_path.clone())),
+                            )),
+                        ))
                         .child(div().debug_selector(|| "remove-folder".into()).child(
                             control("Remove folder", IconName::Delete, false).on_click(
                                 cx.listener(move |_, _, w, cx| {
@@ -237,12 +267,7 @@ impl Sessions {
                 )
                 .into_any_element()
         } else {
-            let entries = if active_group {
-                &props.entries
-            } else {
-                &group.entries
-            };
-            let entry = &entries[index - start - 1];
+            let entry = &props.catalogue_entries(group)[index - start - 1];
             let n = entry.number;
             let rename = Edit::Rename(group.directory.clone(), n);
             if self.vm.edit.as_ref() == Some(&rename) {
@@ -254,11 +279,12 @@ impl Sessions {
             }
             let active = active_group && props.current == Some(n);
             let path = group.directory.clone();
+            let live_group = active_group && !props.awaiting_snapshot();
             let select = move |this: &mut Self, cx: &mut Context<Self>| {
-                if active_group {
+                if live_group {
                     this.select(n, cx);
                 } else {
-                    cx.emit(Event::Activate(path.clone(), Some(n)));
+                    cx.emit(Event::OpenSaved(path.clone(), n));
                 }
             };
             let enter = select.clone();
@@ -365,35 +391,6 @@ impl Render for Sessions {
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(Event::Toggle))),
                     ),
             )
-            .when(!self.vm.props.directory.as_os_str().is_empty(), |s| {
-                s.child(
-                    row(SESSION)
-                        .id("new-session")
-                        .focusable()
-                        .tab_index(0)
-                        .border_1()
-                        .border_color(transparent_black())
-                        .focus(|s| s.border_color(rgb(ACCENT)))
-                        .active(|s| s.bg(rgb(FOCUS)))
-                        .on_key_down(cx.listener(|this, key: &KeyDownEvent, w, cx| {
-                            if key.keystroke.key == "enter" {
-                                this.begin(Edit::Create, w, cx);
-                                cx.stop_propagation();
-                            }
-                        }))
-                        .cursor_pointer()
-                        .rounded(px(4.))
-                        .bg(rgb(RAISED))
-                        .hover(|s| s.bg(rgb(SELECTED)))
-                        .px(px(8.))
-                        .child(icon(IconName::Plus))
-                        .child("New session")
-                        .on_click(cx.listener(|this, _, w, cx| this.begin(Edit::Create, w, cx))),
-                )
-            })
-            .when(self.vm.edit == Some(Edit::Create), |s| {
-                s.children(self.editor(&cx.entity()))
-            })
             .child(
                 row(40.)
                     .px(px(6.))

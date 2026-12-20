@@ -3,6 +3,7 @@ mod prefix_tests;
 mod responses;
 mod retry;
 mod stream;
+mod thinking;
 mod wire;
 
 use reqwest::{
@@ -25,6 +26,7 @@ pub struct OpenAiCompatible {
     base: Url,
     account: Option<agentor_auth::Account>,
     responses: Option<responses::State>,
+    thinking: Option<thinking::State>,
     authorization: Option<HeaderValue>,
     succeeded: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -95,6 +97,7 @@ impl OpenAiCompatible {
             base,
             account: None,
             responses: None,
+            thinking: None,
             client,
             endpoint,
             authorization,
@@ -127,7 +130,24 @@ impl OpenAiCompatible {
         Ok(self)
     }
 
+    /// Opt in only for endpoints implementing the DeepSeek Thinking wire contract.
+    pub fn deepseek_thinking(mut self) -> Self {
+        if self.responses.is_none() && !self.llama_cpp {
+            self.thinking = Some(thinking::State::default());
+        }
+        self
+    }
+
+    /// Require live Responses continuation state for unfinished tool chains.
+    pub fn require_responses_state(mut self) -> Self {
+        if let Some(state) = self.responses.as_mut() {
+            state.require_live = true;
+        }
+        self
+    }
+
     pub fn responses(mut self) -> Self {
+        self.thinking = None;
         self.endpoint = self.base.clone();
         if let Ok(mut path) = self.endpoint.path_segments_mut() {
             path.pop_if_empty().push("responses");
@@ -237,9 +257,8 @@ impl OpenAiCompatible {
         .ok()
     }
 
-    async fn send(&self, request: &ModelRequest) -> Result<reqwest::Response, ModelError> {
-        let started = std::time::Instant::now();
-        tracing::info!(
+    fn prepare(&self, request: &ModelRequest) -> Result<reqwest::RequestBuilder, ModelError> {
+        agentor_diagnostics::info!(
             event = "model_http_started",
             model = request.model,
             host = self.endpoint.host_str(),
@@ -260,9 +279,13 @@ impl OpenAiCompatible {
                     .is_some_and(agentor_auth::Account::subscription) =>
             {
                 // ChatGPT rejects large uncompressed prompts. Other gateways may not support zstd.
-                let json = serde_json::to_vec(&state.body(request))
+                let json = serde_json::to_vec(&state.body(request)?)
                     .map_err(|_| ModelError::InvalidRequest)?;
                 crate::prefix::capture(request, &json, true);
+                agentor_diagnostics::capture(
+                    agentor_diagnostics::ArtifactKind::ModelRequest,
+                    || json.clone(),
+                );
                 let payload =
                     zstd::bulk::compress(&json, 1).map_err(|_| ModelError::InvalidRequest)?;
                 http_request
@@ -272,18 +295,43 @@ impl OpenAiCompatible {
             }
             state => {
                 let json = match state {
-                    Some(state) => serde_json::to_vec(&state.body(request)),
-                    None => serde_json::to_vec(&wire::Request::chat(request, self.llama_cpp)),
+                    Some(state) => serde_json::to_vec(&state.body(request)?),
+                    None => {
+                        let reasoning = self
+                            .thinking
+                            .as_ref()
+                            .map(|s| s.resolve(request))
+                            .transpose()?;
+                        serde_json::to_vec(&wire::Request::chat(
+                            request,
+                            self.llama_cpp,
+                            reasoning.as_deref(),
+                        ))
+                    }
                 }
                 .map_err(|_| ModelError::InvalidRequest)?;
                 crate::prefix::capture(request, &json, state.is_some());
+                agentor_diagnostics::capture(
+                    agentor_diagnostics::ArtifactKind::ModelRequest,
+                    || json.clone(),
+                );
                 http_request
                     .header(reqwest::header::CONTENT_TYPE, "application/json")
                     .body(json)
             }
         };
-        let response = self.authorized(http_request).await?;
-        tracing::info!(
+        Ok(http_request)
+    }
+
+    async fn send(
+        &self,
+        request: &reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, ModelError> {
+        let started = std::time::Instant::now();
+        let response = self
+            .authorized(request.try_clone().ok_or(ModelError::InvalidRequest)?)
+            .await?;
+        agentor_diagnostics::info!(
             event = "model_http_response",
             status = response.status().as_u16(),
             elapsed_ms = started.elapsed().as_millis() as u64
@@ -303,6 +351,12 @@ fn bearer_header(api_key: &str) -> Result<HeaderValue, OpenAiConfigError> {
 }
 
 impl ModelProvider for OpenAiCompatible {
+    fn supports_late_system_messages(&self) -> bool {
+        // Responses supports ordered system items. Chat templates may require
+        // a single leading system message (including on local servers).
+        self.responses.is_some()
+    }
+
     fn stream(&self, request: ModelRequest, cancellation: CancellationToken) -> ModelStream {
         if self.vision == Some(false) && !request.images.is_empty() {
             return Box::pin(futures_util::stream::once(async {
@@ -327,12 +381,15 @@ async fn http_error(mut response: reqwest::Response, llama_cpp: bool) -> ModelEr
         }
         body.extend_from_slice(&chunk);
     }
+    agentor_diagnostics::capture(agentor_diagnostics::ArtifactKind::ModelResponse, || {
+        body.clone()
+    });
     let classified = serde_json::from_slice::<wire::Chunk>(&body)
         .ok()
         .and_then(|chunk| chunk.error)
         .map(|error| error.kind(llama_cpp))
         .unwrap_or(ModelError::Provider);
-    tracing::warn!(event="model_http_rejected", status=status.as_u16(), classification=?classified);
+    agentor_diagnostics::warn!(event="model_http_rejected", status=status.as_u16(), classification=?classified);
     match status {
         StatusCode::FORBIDDEN => ModelError::Authentication,
         _ if classified != ModelError::Provider => classified,

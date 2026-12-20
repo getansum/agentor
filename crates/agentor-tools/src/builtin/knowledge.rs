@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use super::Tool;
 
 const MAX_ARTIFACT_BYTES: usize = 32 * 1024;
+const ARTIFACT_PAGE_BYTES: usize = 8 * 1024;
 
 const PAGE_SIZE: usize = 16;
 const SEARCH_LIMIT: usize = 6;
@@ -38,22 +39,22 @@ pub(super) fn definitions() -> [Value; 7] {
             "Save a named text artifact for this session, without replacing an existing artifact.",
             &["id", "text"],
         ),
-        super::path_definition(
-            Tool::ArtifactRead.name(),
-            "Read a saved text artifact of this session.",
-            &["id"],
-        ),
-        super::path_definition(
-            Tool::ArtifactList.name(),
-            "List text artifacts saved in this session.",
-            &[],
-        ),
+        json!({"name":Tool::ArtifactRead.name(),"description":"Read a saved text artifact. Continue at next_offset (UTF-8 bytes) with the same id.","parameters":{
+            "type":"object","additionalProperties":false,"required":["id"],"properties":{
+                "id":{"type":"string"},"offset":{"type":"integer","minimum":0}
+            }
+        }}),
+        json!({"name":Tool::ArtifactList.name(),"description":"List saved text artifacts. Continue with next_after as after.","parameters":{
+            "type":"object","additionalProperties":false,"properties":{"after":{"type":"string"}}
+        }}),
     ]
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Empty {}
+struct After {
+    after: Option<String>,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,8 +65,10 @@ struct Find {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Id {
+struct ArtifactRead {
     id: String,
+    #[serde(default)]
+    offset: usize,
 }
 
 #[derive(Deserialize)]
@@ -200,15 +203,37 @@ impl Artifacts {
     pub(super) fn invoke(&mut self, name: &str, args: Value) -> Result<Value, Box<dyn Error>> {
         match name {
             "artifact_list" => {
-                let _: Empty = super::decode(args)?;
-                Ok(json!({"artifacts":self.0.keys().collect::<Vec<_>>()}))
+                let args: After = super::decode(args)?;
+                let mut keys = self
+                    .0
+                    .keys()
+                    .filter(|id| args.after.as_ref().is_none_or(|after| *id > after));
+                let page = keys.by_ref().take(PAGE_SIZE).collect::<Vec<_>>();
+                let mut output = json!({"artifacts":page});
+                if keys.next().is_some() {
+                    output["next_after"] = json!(page.last());
+                }
+                Ok(output)
             }
             "artifact_read" => {
-                let args: Id = super::decode(args)?;
+                let args: ArtifactRead = super::decode(args)?;
                 let text = self.0.get(&args.id).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::NotFound, "unknown session artifact")
                 })?;
-                Ok(json!({"id":args.id,"text":text}))
+                if !text.is_char_boundary(args.offset) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid artifact UTF-8 byte offset",
+                    )
+                    .into());
+                }
+                let end =
+                    text.floor_char_boundary((args.offset + ARTIFACT_PAGE_BYTES).min(text.len()));
+                let mut output = json!({"id":args.id,"text":&text[args.offset..end]});
+                if end < text.len() {
+                    output["next_offset"] = json!(end);
+                }
+                Ok(output)
             }
             _ => {
                 let args: Write = super::decode(args)?;
@@ -254,6 +279,58 @@ fn validate_id(id: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn artifact_pages_preserve_utf8_and_list_order() {
+        let mut artifacts = Artifacts::default();
+        let body = format!("x{}", "😀".repeat(5000));
+        artifacts
+            .invoke("artifact_write", json!({"id":"large","text":body}))
+            .unwrap();
+        for id in (0..20).rev() {
+            artifacts
+                .invoke(
+                    "artifact_write",
+                    json!({"id":format!("a{id:02}"),"text":"small"}),
+                )
+                .unwrap();
+        }
+        let first = artifacts.invoke("artifact_list", json!({})).unwrap();
+        let second = artifacts
+            .invoke("artifact_list", json!({"after":first["next_after"]}))
+            .unwrap();
+        let ids: Vec<_> = first["artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(second["artifacts"].as_array().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 21);
+        assert_eq!(ids[0], "a00");
+        assert_eq!(ids[20], "large");
+        assert!(second["next_after"].is_null());
+        assert!(
+            artifacts
+                .invoke("artifact_read", json!({"id":"large","offset":2}))
+                .is_err()
+        );
+        let mut offset = 0;
+        let mut restored = String::new();
+        loop {
+            let page = artifacts
+                .invoke("artifact_read", json!({"id":"large","offset":offset}))
+                .unwrap();
+            let text = page["text"].as_str().unwrap();
+            assert!(text.len() <= ARTIFACT_PAGE_BYTES);
+            restored.push_str(text);
+            let Some(next) = page["next_offset"].as_u64() else {
+                break;
+            };
+            assert_eq!(next, restored.len() as u64);
+            offset = next;
+        }
+        assert_eq!(restored, body);
+    }
 
     fn catalog() -> Vec<ToolDefinition> {
         ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta"]

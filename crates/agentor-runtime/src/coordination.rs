@@ -7,13 +7,13 @@ use std::{
 };
 
 use agentor_config::Config;
+use agentor_diagnostics::Instrument;
 use agentor_protocol::{AnswerQuestion, CommandId, SessionSnapshot};
 use agentor_protocol::{QuestionId, SessionPhase};
 use futures_util::{
     FutureExt,
     future::{BoxFuture, Shared},
 };
-use tracing::Instrument;
 
 use crate::{
     BootstrapOptions, PermissionMode, PermissionPolicy, Runtime, RuntimeError, SessionCommand,
@@ -75,7 +75,7 @@ impl WorkerNotice {
             .mailbox
             .send(self.coordinator.clone(), body.to_string())
         {
-            tracing::warn!(%error, attempt, "worker notice not delivered; outcome remains in the journal");
+            agentor_diagnostics::warn!(event = "worker_notice_failed", %error, attempt);
         }
     }
 }
@@ -114,7 +114,7 @@ impl TrackedTurn {
                 let snapshot_error = if let Some(freeze) = &freeze {
                     let id = attempt_id.ok_or_else(|| Arc::new(RuntimeError::Persistence("missing coding attempt".into())))?;
                     freeze.save(id, ready).err().map(|error| {
-                        tracing::warn!(event="worker_snapshot_failed", attempt_id=id, %error);
+                        agentor_diagnostics::warn!(event="worker_snapshot_failed", attempt_id=id, %error);
                         error.to_string()
                     })
                 } else {
@@ -141,7 +141,7 @@ impl TrackedTurn {
                             }),
                             _ => None,
                         };
-                        tracing::info!(
+                        agentor_diagnostics::info!(
                             event = "worker_outcome",
                             attempt_id = attempt.id(),
                             ?status,

@@ -457,7 +457,7 @@ fn tool_label(name: &str, arguments: &str) -> String {
             Some("revise") => "Update session goal",
             Some("progress") => "Update criterion",
             Some("verify") => "Verify session goal",
-            Some("complete") => "Complete session goal",
+            Some("complete") => "Request goal completion",
             Some("cancel") => "Cancel session goal",
             _ => "Read session goal",
         }

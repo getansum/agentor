@@ -51,7 +51,7 @@ fn recall(root: &Path, local: Option<&LocalMemory>, query: &str) -> Vec<String> 
     let (context, duplicates) = select(shared.into_iter().chain(local));
     // These counts describe offered candidates, not what Session finally fits.
     // Never log query terms, note contents, IDs, references or workspace paths.
-    tracing::debug!(
+    agentor_diagnostics::debug!(
         event = "automatic_memory_recall_ranked",
         scan_status,
         local_candidates,

@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 
+use agentor_diagnostics::{ArtifactKind, capture};
 use async_stream::try_stream;
 use eventsource_stream::{EventStreamError, Eventsource};
 use futures_util::StreamExt;
@@ -15,6 +16,7 @@ pub(super) fn read<'a>(
     response: impl Future<Output = Result<reqwest::Response, ModelError>> + Send + 'a,
     cancellation: CancellationToken,
     llama_cpp: bool,
+    thinking: Option<(&'a super::thinking::State, &'a str)>,
 ) -> futures_util::stream::BoxStream<'a, Result<Option<ModelEvent>, ModelError>> {
     let stream = try_stream! {
         let started = std::time::Instant::now();
@@ -25,6 +27,7 @@ pub(super) fn read<'a>(
         }?;
         let mut events = response.bytes_stream().eventsource();
         let mut completion = Completion::default();
+        let mut reasoning = String::new();
         let mut first_event = true;
         let mut first_text = true;
         let mut event_count = 0usize;
@@ -38,10 +41,11 @@ pub(super) fn read<'a>(
                 EventStreamError::Transport(_) => ModelError::Interrupted,
                 _ => ModelError::InvalidStream,
             })?;
+            capture(ArtifactKind::StreamChunk, || event.data.as_bytes().to_vec());
             event_count += 1;
             if first_event {
                 first_event = false;
-                tracing::info!(event = "model_stream_first_event", elapsed_ms = started.elapsed().as_millis() as u64);
+                agentor_diagnostics::info!(event = "model_stream_first_event", elapsed_ms = started.elapsed().as_millis() as u64);
             }
 
             if event.data.trim().is_empty() || matches!(event.event.as_str(), "ping" | "heartbeat") {
@@ -66,6 +70,12 @@ pub(super) fn read<'a>(
                     delta.reasoning_content.as_ref().is_some_and(|s| !s.is_empty()) ||
                     delta.reasoning.as_ref().and_then(serde_json::Value::as_str).is_some_and(|s| !s.is_empty())
                 });
+                if thinking.is_some() && let Some(fragment) = choice.delta.as_ref().and_then(|d| d.reasoning_content.as_deref()) {
+                    if reasoning.len().saturating_add(fragment.len()) > 1024 * 1024 {
+                        Err(ModelError::InvalidStream)?;
+                    }
+                    reasoning.push_str(fragment);
+                }
                 let changes = completion.apply(choice)?;
                 if progress && changes.is_empty() { yield None; }
                 for event in changes {
@@ -74,7 +84,7 @@ pub(super) fn read<'a>(
                     }
                     if first_text && matches!(event, ModelEvent::TextDelta(_)) {
                         first_text = false;
-                        tracing::info!(event = "model_stream_first_text", elapsed_ms = started.elapsed().as_millis() as u64);
+                        agentor_diagnostics::info!(event = "model_stream_first_text", elapsed_ms = started.elapsed().as_millis() as u64);
                     }
                     yield Some(event);
                 }
@@ -82,13 +92,19 @@ pub(super) fn read<'a>(
         };
         drop(events);
         let response = outcome?;
-        tracing::info!(event = "model_stream_completed", event_count, elapsed_ms = started.elapsed().as_millis() as u64, finish_reason = ?response.finish_reason, input_tokens = response.usage.and_then(|usage| usage.input_tokens), output_tokens = response.usage.and_then(|usage| usage.output_tokens), total_tokens = response.usage.and_then(|usage| usage.total_tokens), tool_count = response.message.tool_calls.len(), text_bytes = response.message.content.as_ref().map_or(0, String::len));
+        agentor_diagnostics::info!(event = "model_stream_completed", event_count, elapsed_ms = started.elapsed().as_millis() as u64, finish_reason = ?response.finish_reason, input_tokens = response.usage.and_then(|usage| usage.input_tokens), output_tokens = response.usage.and_then(|usage| usage.output_tokens), total_tokens = response.usage.and_then(|usage| usage.total_tokens), tool_count = response.message.tool_calls.len(), text_bytes = response.message.content.as_ref().map_or(0, String::len));
+        if let Some((state, model)) = thinking {
+            if reasoning.is_empty() && !response.message.tool_calls.is_empty() {
+                Err(ModelError::ContinuationUnavailable)?;
+            }
+            state.remember(model, &response.message, reasoning)?;
+        }
         yield Some(ModelEvent::Completed(response));
     };
     Box::pin(
         stream.inspect(|event: &Result<Option<ModelEvent>, ModelError>| {
             if let Err(error) = event {
-                tracing::warn!(event = "model_stream_failed", error = %error);
+                agentor_diagnostics::warn!(event = "model_stream_failed", error = %error);
             }
         }),
     )

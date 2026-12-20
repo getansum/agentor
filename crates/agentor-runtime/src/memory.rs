@@ -232,7 +232,7 @@ impl LocalMemory {
         if let Some(index) = start_index {
             let messages = &history[index..];
             if user_text(messages).any(|(_, text)| opted_out(&text)) {
-                tracing::info!(
+                agentor_diagnostics::info!(
                     event = "memory_capture_skipped",
                     reason = "user_opt_out",
                     turn
@@ -274,7 +274,7 @@ impl LocalMemory {
                 return None;
             }
             Err(_) => {
-                tracing::warn!(
+                agentor_diagnostics::warn!(
                     event = "memory_capture_failed",
                     stage = "read_authorization"
                 );
@@ -291,7 +291,7 @@ impl LocalMemory {
                 return None;
             }
             Err(_) => {
-                tracing::info!(event = "memory_capture_deferred", stage = "reserve");
+                agentor_diagnostics::info!(event = "memory_capture_deferred", stage = "reserve");
                 (
                     permit,
                     timestamp.max(watermark.checked_add(1)?),
@@ -321,7 +321,7 @@ impl LocalMemory {
 
     fn report_disabled_capture(&self, entries: &[MemoryEntry]) {
         for entry in entries {
-            tracing::info!(
+            agentor_diagnostics::info!(
                 event = "memory_capture",
                 outcome = "Disabled",
                 source = entry.provenance.source.as_str(),
@@ -333,7 +333,7 @@ impl LocalMemory {
 
     pub(crate) fn enqueue_intent(&self, intent: CaptureIntent) -> bool {
         if intent.scope != self.capture_scope() {
-            tracing::warn!(event = "memory_capture_failed", stage = "outbox_scope");
+            agentor_diagnostics::warn!(event = "memory_capture_failed", stage = "outbox_scope");
             return false;
         }
         let result = intent
@@ -377,11 +377,11 @@ impl LocalMemory {
             });
         match result {
             Ok(admission) => {
-                tracing::info!(event = "memory_capture_admission", ?admission);
+                agentor_diagnostics::info!(event = "memory_capture_admission", ?admission);
                 true
             }
             Err(_) => {
-                tracing::warn!(event = "memory_capture_failed", stage = "enqueue");
+                agentor_diagnostics::warn!(event = "memory_capture_failed", stage = "enqueue");
                 false
             }
         }
@@ -403,9 +403,9 @@ impl LocalMemory {
             }) {
                 Ok(Some(batch)) => {
                     for (source, outcome) in batch.outcomes {
-                        tracing::info!(
+                        agentor_diagnostics::info!(
                             event = "memory_capture",
-                            ?outcome,
+                            outcome = format!("{outcome:?}").as_str(),
                             source = source.as_str(),
                             cursor = batch.cursor,
                             scope = self.scope_kind(),
@@ -420,19 +420,22 @@ impl LocalMemory {
                             cancellation.is_cancelled()
                         })?)
                     }) {
-                        Ok(retired) => tracing::debug!(
+                        Ok(retired) => agentor_diagnostics::debug!(
                             event = "memory_consolidation",
                             retired,
                             scope = self.scope_kind()
                         ),
                         Err(_) => {
-                            tracing::warn!(event = "memory_capture_failed", stage = "consolidation")
+                            agentor_diagnostics::warn!(
+                                event = "memory_capture_failed",
+                                stage = "consolidation"
+                            )
                         }
                     }
                     break;
                 }
                 Err(_) => {
-                    tracing::warn!(event = "memory_capture_failed", stage = "resume");
+                    agentor_diagnostics::warn!(event = "memory_capture_failed", stage = "resume");
                     break;
                 }
             }
@@ -519,13 +522,13 @@ impl LocalMemory {
         self.connection()?
             .search(&self.scope, query, limit)
             .inspect(|entries| {
-                tracing::debug!(
+                agentor_diagnostics::debug!(
                     event = "memory_search_completed",
                     matches = entries.len(),
                     limit = limit.get()
                 )
             })
-            .inspect_err(|_| tracing::warn!(event = "memory_search_failed"))
+            .inspect_err(|_| agentor_diagnostics::warn!(event = "memory_search_failed"))
             .map_err(Into::into)
     }
 
@@ -555,7 +558,7 @@ impl LocalMemory {
                 })
                 .collect(),
             Err(_) => {
-                tracing::warn!(event = "automatic_memory_recall_failed");
+                agentor_diagnostics::warn!(event = "automatic_memory_recall_failed");
                 Vec::new()
             }
         }
@@ -599,8 +602,8 @@ impl LocalMemory {
                 text,
                 provenance,
             })
-            .inspect_err(|_| tracing::warn!(event = "memory_add_failed"))?;
-        tracing::info!(event = "memory_added");
+            .inspect_err(|_| agentor_diagnostics::warn!(event = "memory_add_failed"))?;
+        agentor_diagnostics::info!(event = "memory_added");
         Ok(())
     }
 
@@ -693,8 +696,8 @@ impl LocalMemory {
         let outcome = self
             .connection()?
             .update_with_evidence(expected.entry(), text, provenance, digest)
-            .inspect_err(|_| tracing::warn!(event = "memory_edit_failed"))?;
-        tracing::info!(event = "memory_edit_finished", ?outcome);
+            .inspect_err(|_| agentor_diagnostics::warn!(event = "memory_edit_failed"))?;
+        agentor_diagnostics::info!(event = "memory_edit_finished", ?outcome);
         Ok(outcome)
     }
 
@@ -707,8 +710,8 @@ impl LocalMemory {
         let outcome = self
             .connection()?
             .delete_if_unchanged(expected.entry())
-            .inspect_err(|_| tracing::warn!(event = "memory_delete_failed"))?;
-        tracing::info!(event = "memory_delete_finished", ?outcome);
+            .inspect_err(|_| agentor_diagnostics::warn!(event = "memory_delete_failed"))?;
+        agentor_diagnostics::info!(event = "memory_delete_finished", ?outcome);
         Ok(outcome)
     }
 

@@ -21,7 +21,7 @@ pub fn definitions() -> serde_json::Result<Vec<ToolDefinition>> {
         {"name":"mcp_subscribe","description":"Replace resource subscriptions on this server. Empty uris stops listening. Check mcp_servers for updates.","parameters":{"type":"object","required":["server","uris"],"additionalProperties":false,"properties":{"server":{"type":"string"},"uris":{"type":"array","items":{"type":"string"}}}}},
         super::path_definition("mcp_task", "Get an MCP task's status and result.", &["server","task_id"]),
         super::path_definition("mcp_cancel_task", "Cancel an MCP task.", &["server","task_id"]),
-        {"name":"mcp_result","description":"Read a retained MCP result by id. Continue at next_offset (UTF-8 bytes).","parameters":{"type":"object","required":["id"],"additionalProperties":false,"properties":{"id":{"type":"string"},"offset":{"type":"integer","minimum":0},"bytes":{"type":"integer","minimum":1}}}},
+        {"name":"mcp_result","description":"Read a retained MCP result by id (up to 16 KiB of text per page). Continue at next_offset (UTF-8 bytes).","parameters":{"type":"object","required":["id"],"additionalProperties":false,"properties":{"id":{"type":"string"},"offset":{"type":"integer","minimum":0},"bytes":{"type":"integer","minimum":1}}}},
         super::path_definition("mcp_read_resource", "Read a resource URI exposed by a configured MCP server.", &["server", "uri"]),
         {"name":"mcp_get_prompt","description":"Render a prompt exposed by a configured MCP server.","parameters":{
             "type":"object","required":["server","name","arguments"],"additionalProperties":false,"properties":{

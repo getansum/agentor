@@ -171,14 +171,14 @@ pub fn load_for_update(path: &Path) -> Result<SnapshotUpdate, SnapshotError> {
 }
 
 pub(super) fn load_and_replay(path: &Path) -> Result<JournaledRun, SnapshotError> {
-    tracing::info!(event = "workflow_snapshot_load_started", path = %path.display());
+    agentor_diagnostics::info!(event = "workflow_snapshot_load_started", path = %path.display());
     let (workflow, transitions) = load(path)
-        .inspect_err(|error| tracing::warn!(event = "workflow_snapshot_load_failed", stage = "read", error = %error))?;
+        .inspect_err(|error| agentor_diagnostics::warn!(event = "workflow_snapshot_load_failed", stage = "read", error = %error))?;
     let transition_count = transitions.len();
     JournaledRun::replay(workflow, transitions)
         .map_err(|error| SnapshotError::InvalidTransition { index: error.index })
-        .inspect_err(|error| tracing::warn!(event = "workflow_snapshot_load_failed", stage = "replay", error = %error))
-        .inspect(|_| tracing::info!(event = "workflow_snapshot_loaded", path = %path.display(), transition_count))
+        .inspect_err(|error| agentor_diagnostics::warn!(event = "workflow_snapshot_load_failed", stage = "replay", error = %error))
+        .inspect(|_| agentor_diagnostics::info!(event = "workflow_snapshot_loaded", path = %path.display(), transition_count))
 }
 
 #[derive(Deserialize)]
@@ -213,7 +213,7 @@ pub(super) fn save(
             MutationError::AlreadyExists => SnapshotError::AlreadyExists,
             error => SnapshotError::Publish(error),
         })
-        .inspect(|()| tracing::info!(event = "workflow_snapshot_saved", path = %path.display(), bytes = bytes.len(), transition_count = transitions.len()))
+        .inspect(|()| agentor_diagnostics::info!(event = "workflow_snapshot_saved", path = %path.display(), bytes = bytes.len(), transition_count = transitions.len()))
 }
 
 fn encode(

@@ -46,25 +46,52 @@ pub enum ToolOutput {
     Question(builtin::QuestionRequest),
 }
 
-fn followup_tools(name: &str, data: &Value) -> &'static [&'static str] {
-    match name {
+fn followup_tools(name: &str, data: &Value) -> Vec<&'static str> {
+    let process_log = data["diagnostics"]["attempt_id"].is_u64();
+    let agent = data["id"].as_str().is_some_and(|id| !id.is_empty());
+    let work = &data["work"];
+    let submitted =
+        work["review"] == "submitted" && work["partial"] == false && data["stale"] != true;
+    let related: &[&str] = match name {
         "exec" | "shell" if data["id"].is_u64() && data["pty"] == true => {
-            &["process_input", "process_output"]
+            &["process_input", "process_output", "process_wait"]
         }
         "exec" | "shell" if data["id"].is_u64() => &["process_output", "process_wait"],
         "process_output" if data["status"] == "running" => &["process_stop", "process_wait"],
-        "agent_status"
-            if data["operations"]
-                .as_array()
-                .is_some_and(|ops| !ops.is_empty()) =>
-        {
-            &["agent_diff", "agent_cancel", "agent_wait"]
+        "agent_start" if agent && data["status"] == "started" => &["agent_status", "agent_wait"],
+        "agent_status" | "agent_wait" if agent => {
+            match (
+                submitted && work["published"] == true,
+                submitted && work["ready"] == true,
+                data["operations"]
+                    .as_array()
+                    .is_some_and(|ops| !ops.is_empty()),
+            ) {
+                (true, _, _) => &["agent_diff", "agent_accept"],
+                (_, true, _) => &["agent_diff", "agent_publish"],
+                (_, _, true) => &["agent_diff", "agent_cancel", "agent_wait"],
+                _ => &[],
+            }
+        }
+        "agent_publish" if submitted && work["published"] == true => {
+            &["agent_diff", "agent_accept"]
         }
         "tool_search" | "mcp_call" | "mcp_read_resource" if data["mcp_result"].is_string() => {
             &["mcp_result"]
         }
         _ => &[],
+    };
+    let mut selected = related.to_vec();
+    if process_log && matches!(name, "exec" | "shell" | "process_output" | "process_wait") {
+        selected.push(crate::process::PROCESS_LOG);
     }
+    if agent
+        && matches!(name, "agent_status" | "agent_wait")
+        && data["reply_diagnostics"]["attempt_id"].is_u64()
+    {
+        selected.push(crate::process::AGENT_REPLY);
+    }
+    selected
 }
 
 enum Dispatched {
@@ -422,7 +449,7 @@ impl Dispatcher {
         }
         let updated = self.policy.with_mode(mode);
         install_catalog(session, updated, self.editing.format, self.extensions())?;
-        tracing::info!(event = "permission_mode_changed", previous = ?self.policy.mode(), current = ?mode);
+        agentor_diagnostics::info!(event = "permission_mode_changed", previous = ?self.policy.mode(), current = ?mode);
         let lowered = mode == PermissionMode::ReadOnly
             || self.policy.mode() == PermissionMode::Bypass && mode == PermissionMode::ReadWrite;
         self.policy = updated;
@@ -476,7 +503,7 @@ impl Dispatcher {
             crate::instructions::attach_scoped(session, &self.workspace, project, true);
         }
         self.policy = updated;
-        tracing::info!(event = "session_workspace_trusted");
+        agentor_diagnostics::info!(event = "session_workspace_trusted");
         Ok(())
     }
 
@@ -960,22 +987,35 @@ impl Dispatcher {
             let data = session_actions::read(scope, Value::Object(call.arguments.clone()))?;
             return Ok(Dispatched::Output(ToolOutput::Data(data)));
         }
-        if call.name == crate::process::DIAGNOSTIC_TOOL {
+        if matches!(
+            call.name.as_str(),
+            crate::process::PROCESS_LOG
+                | crate::process::AGENT_REPLY
+                | crate::process::LEGACY_OUTPUT
+        ) {
             if !allows(self.policy, PermissionAction::ReadProject) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "diagnostic output is unavailable in this permission mode",
+                    "retained output is unavailable in this permission mode",
                 )
                 .into());
             }
             let scope = self.external_actions.as_ref().ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
-                    "retained diagnostics require a session journal",
+                    "retained output requires a session journal",
                 )
             })?;
-            let data =
-                crate::process::read_diagnostic(scope, Value::Object(call.arguments.clone()))?;
+            let scope = scope.clone();
+            let args =
+                crate::process::output_args(&call.name, Value::Object(call.arguments.clone()))?;
+            let live = self.processes.diagnostic_reader();
+            let data = tokio::task::spawn_blocking(move || {
+                crate::process::read_diagnostic(&scope, args, live)
+                    .map_err(|error| error.to_string())
+            })
+            .await?
+            .map_err(io::Error::other)?;
             return Ok(Dispatched::Output(ToolOutput::Data(data)));
         }
         if builtin::commands::Process::handles(&call.name) {
@@ -1214,7 +1254,7 @@ impl Dispatcher {
                 .await?
             }
             _ => {
-                tracing::warn!(event = "unknown_tool");
+                agentor_diagnostics::warn!(event = "unknown_tool");
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown tool").into());
             }
         };
@@ -1387,7 +1427,7 @@ fn authorize(policy: PermissionPolicy, action: PermissionAction) -> io::Result<(
     match policy.evaluate(action) {
         PermissionDecision::Allow => Ok(()),
         decision => {
-            tracing::warn!(event = "permission_denied", ?action, ?decision, mode = ?policy.mode());
+            agentor_diagnostics::warn!(event = "permission_denied", ?action, ?decision, mode = ?policy.mode());
             Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!("permission denied for {action:?}: {decision:?}"),

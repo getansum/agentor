@@ -11,7 +11,9 @@ use agentor_core::{
     PermissionPolicy,
 };
 use agentor_process::{ExecRequest, OutputMirror};
+mod spool;
 pub(crate) mod watchdog;
+pub(crate) use spool::{DiagnosticPage, LiveCapture, LiveOutputs};
 use thiserror::Error;
 
 use crate::{
@@ -73,7 +75,8 @@ pub(crate) fn process_summary(
 #[path = "process/diagnostics.rs"]
 mod diagnostics;
 pub(crate) use diagnostics::{
-    DIAGNOSTIC_TOOL, WORKER_PREVIEW_CHARS, diagnostic_tool, read_diagnostic, retain_worker_reply,
+    AGENT_REPLY, LEGACY_OUTPUT, PROCESS_LOG, WORKER_PREVIEW_CHARS, output_args, output_tool,
+    read_diagnostic, retain_worker_reply,
 };
 
 /// The caller's confirmation for this command and its working directory.
@@ -198,7 +201,7 @@ impl LocalCommand {
         mirrors: Option<(&mut OutputMirror<'_>, &mut OutputMirror<'_>)>,
     ) -> Result<ExecOutcome, ProcessError> {
         let decision = Self::permission(policy);
-        tracing::info!(event = "local_command_permission", ?decision, mode = ?policy.mode(), confirmed = confirmation == Confirmation::Approved);
+        agentor_diagnostics::info!(event = "local_command_permission", ?decision, mode = ?policy.mode(), confirmed = confirmation == Confirmation::Approved);
         match decision {
             PermissionDecision::Deny(reason) => return Err(ProcessError::Denied(reason)),
             PermissionDecision::RequireConfirmation(reason)
@@ -246,21 +249,27 @@ pub(crate) async fn run_authorized(
     cancellation: CancellationToken,
     attempt: Option<ExternalActionAttempt>,
 ) -> Result<ExecOutcome, PermissionError> {
-    run_authorized_retained(command, cancellation, attempt)
+    run_authorized_retained(command, cancellation, attempt, None)
         .await
         .0
 }
 
 pub(crate) struct RetainedDiagnostics {
     pub(crate) attempt_id: i64,
-    pub(crate) stdout: Result<u64, String>,
-    pub(crate) stderr: Result<u64, String>,
+    pub(crate) stdout: Result<SavedStream, String>,
+    pub(crate) stderr: Result<SavedStream, String>,
+}
+
+pub(crate) struct SavedStream {
+    pub(crate) bytes: u64,
+    pub(crate) complete: bool,
 }
 
 pub(crate) async fn run_authorized_retained(
     command: AuthorizedLocalCommand,
     cancellation: CancellationToken,
     attempt: Option<ExternalActionAttempt>,
+    live: Option<LiveCapture<'_>>,
 ) -> (
     Result<ExecOutcome, PermissionError>,
     Option<RetainedDiagnostics>,
@@ -270,12 +279,20 @@ pub(crate) async fn run_authorized_retained(
     };
     let attempt_id = attempt.id();
     let monitor = command.output();
-    // Anonymous temporary files spool pipes without growing RAM, exposing a
-    // project path, or leaving named files behind after interrupted execution.
-    match (tempfile::tempfile(), tempfile::tempfile()) {
-        (Ok(stdout), Ok(stderr)) => {
-            let mut stdout = tokio::fs::File::from_std(stdout);
-            let mut stderr = tokio::fs::File::from_std(stderr);
+    let slot = if let Some(live) = &live {
+        live.outputs.slot().await.map(Some)
+    } else {
+        Ok(None)
+    };
+    match slot.and_then(|slot| spool::SpoolWriter::pair(spool::COMMAND_CAP, slot)) {
+        Ok((mut stdout, mut stderr)) => {
+            let registration = live.as_ref().map(|live| {
+                let entry = live.outputs.register(attempt_id, &stdout, &stderr);
+                if let Some(id) = live.attempt {
+                    let _ = id.set(attempt_id);
+                }
+                entry
+            });
             let mut out = OutputMirror {
                 writer: &mut stdout,
                 error: None,
@@ -290,16 +307,14 @@ pub(crate) async fn run_authorized_retained(
             let err_error = err.error;
             let out_complete = outcome.as_ref().is_ok_and(|o| o.stdout.reached_eof);
             let err_complete = outcome.as_ref().is_ok_and(|o| o.stderr.reached_eof);
-            use tokio::io::AsyncWriteExt;
-            let out_flush = stdout.flush().await.err();
-            let err_flush = stderr.flush().await.err();
-            let out_error = out_error.or(out_flush);
-            let err_error = err_error.or(err_flush);
-            let stdout = stdout.into_std().await;
-            let stderr = stderr.into_std().await;
+            let ((stdout, out_error), (stderr, err_error)) = tokio::join!(
+                stdout.seal(out_complete, out_error),
+                stderr.seal(err_complete, err_error),
+            );
             let saved = tokio::task::spawn_blocking(move || {
-                let stdout = retain_spool(&mut attempt, "stdout", stdout, out_complete, out_error);
-                let stderr = retain_spool(&mut attempt, "stderr", stderr, err_complete, err_error);
+                let stdout = retain_spool(&mut attempt, "stdout", stdout, out_error);
+                let stderr = retain_spool(&mut attempt, "stderr", stderr, err_error);
+                drop(registration);
                 (stdout, stderr)
             })
             .await;
@@ -316,7 +331,10 @@ pub(crate) async fn run_authorized_retained(
                 }),
             )
         }
-        (Err(error), _) | (_, Err(error)) => {
+        Err(error) => {
+            if let Some(id) = live.and_then(|live| live.attempt) {
+                let _ = id.set(attempt_id);
+            }
             let reason = format!("cannot spool diagnostic output: {error}");
             let outcome = command.run(cancellation, None).await;
             let recorded = record_command_result(&mut attempt, &outcome, monitor.reason()).await;
@@ -358,19 +376,17 @@ async fn record_command_result(
 fn retain_spool(
     attempt: &mut ExternalActionAttempt,
     stream: &str,
-    mut spool: std::fs::File,
-    complete: bool,
+    spool: spool::SealedSpool,
     capture_error: Option<std::io::Error>,
-) -> Result<u64, String> {
-    use std::io::{Seek, SeekFrom};
-    spool.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+) -> Result<SavedStream, String> {
+    let complete = spool.complete;
     let bytes = attempt
-        .retain_diagnostic(stream, complete && capture_error.is_none(), spool)
+        .retain_diagnostic(stream, complete, spool)
         .map_err(|e| e.to_string())?;
     if let Some(error) = capture_error {
-        tracing::warn!(event = "diagnostic_spool_incomplete", attempt_id = attempt.id(), stream, %error);
+        agentor_diagnostics::warn!(event = "diagnostic_spool_incomplete", attempt_id = attempt.id(), stream, %error);
     }
-    Ok(bytes)
+    Ok(SavedStream { bytes, complete })
 }
 
 fn shell_flags(name: &OsStr, _interactive: bool) -> Option<&'static [&'static str]> {

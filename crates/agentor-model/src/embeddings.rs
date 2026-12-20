@@ -68,14 +68,15 @@ struct Row {
 
 impl EmbeddingProvider for HttpEmbeddings {
     async fn embed(&self, inputs: Vec<String>) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+        use agentor_diagnostics::{ArtifactKind, capture, capture_json};
+
         let expected = inputs.len();
-        let response = self
-            .client
-            .post(self.endpoint.clone())
-            .json(&serde_json::json!({"model":self.model,"input":inputs}))
-            .send()
-            .await
-            .map_err(|_| EmbeddingError::Request)?;
+        let request = {
+            let body = serde_json::json!({"model":self.model,"input":inputs});
+            capture_json(ArtifactKind::ModelRequest, &body);
+            self.client.post(self.endpoint.clone()).json(&body)
+        };
+        let response = request.send().await.map_err(|_| EmbeddingError::Request)?;
         if !response.status().is_success() {
             return Err(EmbeddingError::Request);
         }
@@ -88,6 +89,7 @@ impl EmbeddingProvider for HttpEmbeddings {
             }
             payload.extend_from_slice(&chunk);
         }
+        capture(ArtifactKind::ModelResponse, || payload.clone());
         let mut rows = serde_json::from_slice::<Response>(&payload)
             .map_err(|_| EmbeddingError::Response)?
             .data;

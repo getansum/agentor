@@ -21,6 +21,9 @@ const MERGE_BYTES: usize = 128 * 1024;
 const SNAPSHOT_CACHE_SIZE: usize = 8;
 const VIEW_BYTES: usize = 16 * 1024;
 const VIEW_LINES: usize = 200;
+const BATCH_PAGE_BYTES: usize = 60 * 1024;
+const BATCH_FILE_BYTES: usize = 4 * 1024;
+const BATCH_PATH_BYTES: usize = 4 * 1024;
 
 pub(super) fn read_definition(can_edit: bool, format: EditFormat) -> Value {
     let mut definition = json!({
@@ -48,12 +51,13 @@ pub(super) fn read_definition(can_edit: bool, format: EditFormat) -> Value {
 pub(super) fn read_batch_definition() -> Value {
     json!({
         "name":Tool::ReadBatch.name(),
-        "description":"Read UTF-8 files in order, same 1-based inclusive range. Resume via next_line. Use individual read calls for edits or different ranges.",
+        "description":"Read UTF-8 files in order, same 1-based inclusive range. Continue the batch at next_offset using the same paths and range. For a file's next_line, edits, or a truncated long line use individual read calls.",
         "parameters":{
             "type":"object", "required":["paths"], "additionalProperties":false,
             "properties":{
                 "paths":{"type":"array", "minItems":1, "maxItems": Workspace::MAX_READ_BATCH_SIZE,
-                    "items":{"type":"string"}},
+                    "items":{"type":"string","maxLength":BATCH_PATH_BYTES}},
+                "offset":{"type":"integer","minimum":0},
                 "start_line":{"type":"integer", "minimum":1},
                 "end_line":{"type":"integer", "minimum":1}
             }
@@ -114,6 +118,8 @@ struct ReadArgs {
 #[serde(deny_unknown_fields)]
 struct ReadBatchArgs {
     paths: Vec<String>,
+    #[serde(default)]
+    offset: usize,
     start_line: Option<usize>,
     end_line: Option<usize>,
 }
@@ -299,7 +305,10 @@ impl Snapshots {
                     .get("snapshot_id")
                     .is_some_and(|value| !value.is_null()))
         {
-            tracing::warn!(event = "read_rejected", reason = "edit_permission_required");
+            agentor_diagnostics::warn!(
+                event = "read_rejected",
+                reason = "edit_permission_required"
+            );
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "read for edit is unavailable without project write permission",
@@ -307,7 +316,7 @@ impl Snapshots {
             .into());
         }
         let mut args: ReadArgs = decode(args)?;
-        tracing::info!(
+        agentor_diagnostics::info!(
             event = "read_requested",
             path = args.path,
             for_edit = args.for_edit,
@@ -406,6 +415,7 @@ impl Snapshots {
         if page.shown.is_empty() || page.next_byte.is_some() {
             return Ok(None);
         }
+        capture_read(page.lines.iter().map(|line| line.text.as_str()));
         let lines = match format {
             EditFormat::Hashline => hashline::lines(page.lines),
             EditFormat::Exact => page.lines.into_iter().map(|line| {
@@ -453,7 +463,7 @@ impl Snapshots {
         let start = start_line.unwrap_or(1);
         let end = end_line.unwrap_or(usize::MAX);
         if start == 0 || end < start {
-            tracing::warn!(
+            agentor_diagnostics::warn!(
                 event = "read_rejected",
                 reason = "invalid_line_range",
                 start,
@@ -491,7 +501,7 @@ impl Snapshots {
                     .ok_or_else(|| io::Error::other("missing edit snapshot"))?;
                 let id = snapshot.id.clone();
                 self.0.push_back(snapshot);
-                tracing::debug!(event = "edit_snapshot_reused");
+                agentor_diagnostics::debug!(event = "edit_snapshot_reused");
                 (id, page)
             } else {
                 // The model gets the ID from the result, not from guessing within a tool batch.
@@ -501,7 +511,7 @@ impl Snapshots {
                 if self.0.len() == SNAPSHOT_CACHE_SIZE
                     && let Some(evicted) = self.0.pop_front()
                 {
-                    tracing::debug!(
+                    agentor_diagnostics::debug!(
                         event = "edit_snapshot_evicted",
                         path = evicted.path,
                         snapshot_ref = &evicted.id[..12]
@@ -524,7 +534,7 @@ impl Snapshots {
                 (id, page)
             }
         };
-        tracing::debug!(
+        agentor_diagnostics::debug!(
             event = "edit_snapshot_page",
             start,
             end_line,
@@ -533,7 +543,7 @@ impl Snapshots {
             truncated = page.lines.iter().any(|line| line.truncated)
         );
 
-        tracing::debug!(event = "edit_snapshot_issued", snapshot_ref = &id[..12]);
+        agentor_diagnostics::debug!(event = "edit_snapshot_issued", snapshot_ref = &id[..12]);
         let mut output = json!({"path":path, "snapshot_id":id});
         if let Some(next_line) = page.next_line {
             output["next_line"] = json!(next_line);
@@ -547,6 +557,7 @@ impl Snapshots {
             output["unchanged"] = json!(true);
             return Ok(output);
         }
+        capture_read(page.lines.iter().map(|line| line.text.as_str()));
         match format {
             EditFormat::Exact => {
                 if page.lines.iter().any(|line| line.truncated) {
@@ -567,9 +578,9 @@ impl Snapshots {
         editing: Editing,
     ) -> Result<FileMutation, Box<dyn Error>> {
         let args: EditArgs = decode(args)?;
-        tracing::info!(event = "edit_requested", path = args.path, replacements = args.changes.len(), format = ?editing.format, conflicts = ?editing.conflicts);
+        agentor_diagnostics::info!(event = "edit_requested", path = args.path, replacements = args.changes.len(), format = ?editing.format, conflicts = ?editing.conflicts);
         if args.changes.is_empty() {
-            tracing::warn!(event = "edit_rejected", reason = "empty_changes");
+            agentor_diagnostics::warn!(event = "edit_rejected", reason = "empty_changes");
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "edit requires at least one change",
@@ -611,7 +622,7 @@ impl Snapshots {
                     let result = workspace.edit_file_exact_in(path, base, &replacements, shown);
                     stale = matches!(result, Err(MutationError::StaleRead));
                     if stale && merge {
-                        tracing::info!(event = "edit_auto_merge_started");
+                        agentor_diagnostics::info!(event = "edit_auto_merge_started");
                         let base = base.load_for_merge(MERGE_BYTES)?;
                         let result = workspace.edit_auto_merge_confirmed(
                             path,
@@ -633,7 +644,7 @@ impl Snapshots {
                     );
                     stale = matches!(result, Err(MutationError::StaleRead));
                     if stale && merge {
-                        tracing::info!(event = "edit_auto_merge_started");
+                        agentor_diagnostics::info!(event = "edit_auto_merge_started");
                         let base = base.load_for_merge(MERGE_BYTES)?;
                         let replacements = hashline::resolve_changes(base.text(), &changes)?;
                         let result = workspace.edit_hashline_confirmed(
@@ -719,7 +730,7 @@ fn read_lines(workspace: &Workspace, args: &ReadArgs) -> io::Result<Value> {
             ..ReadOptions::default()
         },
     )?;
-    tracing::debug!(
+    agentor_diagnostics::debug!(
         event = "read_completed",
         lines = result.lines.len(),
         next_line = result.next_line
@@ -754,8 +765,16 @@ pub(super) async fn read_batch(workspace: &Workspace, args: Value) -> io::Result
             ),
         ));
     }
+    if args.offset >= args.paths.len()
+        || args.paths.iter().any(|path| path.len() > BATCH_PATH_BYTES)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "read_batch offset must index paths and each path must be at most 4096 UTF-8 bytes",
+        ));
+    }
     let adjusted = normalize_line_range(&mut args.start_line, &mut args.end_line);
-    tracing::info!(
+    agentor_diagnostics::info!(
         event = "read_batch_requested",
         file_count = args.paths.len(),
         start_line = args.start_line,
@@ -763,34 +782,55 @@ pub(super) async fn read_batch(workspace: &Workspace, args: Value) -> io::Result
     );
     // Coalesce identical spellings only within this call. Later reads must see edits.
     let mut seen = HashSet::new();
-    let paths: Vec<_> = args
-        .paths
+    let pending = &args.paths[args.offset..];
+    let paths: Vec<_> = pending
         .iter()
         .filter(|path| seen.insert(path.as_str()))
         .collect();
-    let results = workspace
-        .read_batch(
-            &paths,
-            ReadOptions {
-                start_line: args.start_line,
-                end_line: args.end_line,
-                ..ReadOptions::default()
-            },
-        )
-        .await?;
-    let rows = paths
-        .into_iter()
-        .zip(results)
-        .map(|(path, result)| (path, match result {
-            Ok(result) => json!({"path":path, "result":read_output(result)}),
-            Err(error) => {
-                tracing::warn!(event = "read_batch_item_failed", path, kind = ?error.kind(), os_code = error.raw_os_error());
-                json!({"path":path, "error":error.to_string()})
+    let options = ReadOptions {
+        start_line: args.start_line,
+        end_line: args.end_line,
+        ..ReadOptions::default()
+    };
+    let results = workspace.read_batch(&paths, options).await?;
+    let mut rows: HashMap<_, _> = paths.into_iter().zip(results).collect();
+    let mut values = HashMap::<_, (Value, usize)>::new();
+    let mut page = Vec::new();
+    let mut remaining = BATCH_PAGE_BYTES;
+    for path in pending {
+        let (row, size) = if let Some(entry) = values.get(path) {
+            entry
+        } else {
+            let result = rows
+                .remove(path)
+                .ok_or_else(|| io::Error::other("missing read_batch result"))?;
+            let mut row = batch_row(path, result);
+            let mut size = row.to_string().len() + 1;
+            if size > BATCH_PAGE_BYTES {
+                // The normal per-file limits may exceed the aggregate budget,
+                // especially after JSON escaping. Retry just this file with a
+                // smaller limit so even a one-row page can advance.
+                let mut options = options;
+                options.limits.max_bytes = BATCH_FILE_BYTES;
+                row = batch_row(path, workspace.read(path, options));
+                size = row.to_string().len() + 1;
             }
-        }))
-        .collect::<std::collections::HashMap<_,_>>();
-    let results: Vec<_> = args.paths.iter().map(|path| &rows[path]).collect();
-    let mut output = json!({"results":results});
+            if size > BATCH_PAGE_BYTES {
+                return Err(io::Error::other("read_batch row exceeds its page budget"));
+            }
+            values.entry(path).or_insert((row, size))
+        };
+        if *size > remaining {
+            break;
+        }
+        remaining -= *size;
+        page.push(row.clone());
+    }
+    let next = args.offset + page.len();
+    let mut output = json!({"results":page});
+    if next < args.paths.len() {
+        output["next_offset"] = json!(next);
+    }
     if adjusted {
         output["argument_adjustments"] = json!([
             "Swapped reversed line bounds. If end_line was intended as a count, request the intended range explicitly."
@@ -799,7 +839,33 @@ pub(super) async fn read_batch(workspace: &Workspace, args: Value) -> io::Result
     Ok(output)
 }
 
+fn batch_row(path: &str, result: io::Result<ReadResult>) -> Value {
+    match result {
+        Ok(result) => json!({"path":path,"result":read_output(result)}),
+        Err(error) => {
+            agentor_diagnostics::warn!(event = "read_batch_item_failed", path, kind = ?error.kind(), os_code = error.raw_os_error());
+            json!({"path":path,"error":error.to_string()})
+        }
+    }
+}
+
+fn capture_read<'a>(lines: impl Iterator<Item = &'a str>) {
+    agentor_diagnostics::capture(agentor_diagnostics::ArtifactKind::FileRead, || {
+        lines.collect::<String>().into_bytes()
+    });
+}
+
 fn read_output(result: ReadResult) -> Value {
+    // Ordinary reads strip terminators, unlike edit pages.
+    agentor_diagnostics::capture(agentor_diagnostics::ArtifactKind::FileRead, || {
+        result
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+            .into_bytes()
+    });
     let lines = result
         .lines
         .into_iter()
@@ -1150,7 +1216,7 @@ impl Snapshots {
         args: Value,
     ) -> Result<FileMutation, Box<dyn Error>> {
         let args: WriteArgs = decode(args)?;
-        tracing::info!(
+        agentor_diagnostics::info!(
             event = "write_requested",
             path = args.path,
             bytes = args.text.len()
@@ -1185,6 +1251,48 @@ impl Snapshots {
 #[cfg(test)]
 mod read_checks {
     use super::*;
+
+    #[tokio::test]
+    async fn batch_pages_original_request_order_and_keeps_each_file_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = format!("{}\n{}\n", "é".repeat(10_000), "\t".repeat(60_000));
+        for name in ["first", "second"] {
+            std::fs::write(dir.path().join(name), &body).unwrap();
+        }
+        let workspace = Workspace::new(dir.path()).unwrap();
+        let regular = format!("{}\n", "é".repeat(14_000)).repeat(2);
+        std::fs::write(dir.path().join("large"), regular).unwrap();
+        let paths = ["first", "missing", "first", "large", "second"];
+        let mut offset = 0;
+        let mut results = Vec::new();
+        loop {
+            let page = read_batch(&workspace, json!({"paths":paths,"offset":offset}))
+                .await
+                .unwrap();
+            assert!(page.to_string().len() < 64 * 1024);
+            let rows = page["results"].as_array().unwrap();
+            assert!(!rows.is_empty());
+            results.extend(rows.iter().cloned());
+            let Some(next) = page["next_offset"].as_u64() else {
+                break;
+            };
+            assert_eq!(next, offset + rows.len() as u64);
+            offset = next;
+        }
+        assert!(offset > 0);
+        assert_eq!(results.len(), paths.len());
+        assert_eq!(results[0], results[2]);
+        for (row, path) in results.iter().zip(paths) {
+            assert_eq!(row["path"], path);
+            if path == "missing" {
+                assert!(row["error"].is_string());
+            } else if path != "large" {
+                assert_eq!(row["result"]["next_line"], 2);
+                assert_eq!(row["result"]["lines"][0]["number"], 1);
+                assert_eq!(row["result"]["lines"][0]["truncated"], true);
+            }
+        }
+    }
 
     #[test]
     fn issued_zero_snapshot_is_not_treated_as_a_placeholder() {

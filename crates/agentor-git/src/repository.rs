@@ -152,7 +152,43 @@ impl Repository {
         max_bytes: usize,
         cancellation: &CancellationToken,
     ) -> Result<Vec<u8>, GitError> {
+        let (mut command, operation) = self.text_command(query, &[], false);
+        let output = run_bounded(&mut command, operation, &self.root, max_bytes, cancellation)?;
+        checked_stdout(output, operation, &self.root)
+    }
+
+    /// Reruns a Git text query and retains only the requested stdout window.
+    /// The boolean indicates whether more stdout followed; the command must succeed.
+    /// Paths apply to diff/show, and summary selects the stat view for diff.
+    pub fn read_text_window(
+        &self,
+        query: GitRead,
+        paths: &[crate::RepositoryPath],
+        summary: bool,
+        offset: u64,
+        max_bytes: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<(Vec<u8>, bool), GitError> {
+        let (command, operation) = self.text_command(query, paths, summary);
+        let started = std::time::Instant::now();
+        agentor_diagnostics::info!(event = "git_started", ?operation, directory = %self.root.display(), limit_bytes = max_bytes, offset);
+        let (output, more) = agentor_process::windowed_output(command, offset, max_bytes, 8192, cancellation)
+            .inspect_err(|error| agentor_diagnostics::warn!(event = "git_failed", ?operation, kind = ?error.kind()))
+            .map_err(|source| GitError::Run { operation, directory: self.root.clone(), source })?;
+        agentor_diagnostics::info!(event = "git_finished", ?operation, status = ?output.status, elapsed_ms = started.elapsed().as_millis() as u64, stdout_bytes = output.stdout.len(), stderr_bytes = output.stderr.len(), more);
+        Ok((checked_stdout(output, operation, &self.root)?, more))
+    }
+
+    fn text_command(
+        &self,
+        query: GitRead,
+        paths: &[crate::RepositoryPath],
+        summary: bool,
+    ) -> (Command, GitOperation) {
         let mut command = self.command();
+        if !paths.is_empty() {
+            command.arg("--literal-pathspecs");
+        }
         let operation = match query {
             GitRead::Status => {
                 command.args([
@@ -177,7 +213,12 @@ impl Repository {
                 if staged {
                     command.arg("--cached");
                 }
-                command.arg("--");
+                if summary {
+                    command.arg("--stat");
+                }
+                command
+                    .arg("--")
+                    .args(paths.iter().map(|path| path.as_os_str()));
                 GitOperation::Diff
             }
             GitRead::Log { count } => {
@@ -204,6 +245,7 @@ impl Repository {
                     commit.as_str(),
                     "--",
                 ]);
+                command.args(paths.iter().map(|path| path.as_os_str()));
                 GitOperation::Show
             }
             GitRead::Worktrees => {
@@ -211,9 +253,9 @@ impl Repository {
                 GitOperation::ListWorktrees
             }
         };
-        let output = run_bounded(&mut command, operation, &self.root, max_bytes, cancellation)?;
-        checked_stdout(output, operation, &self.root)
+        (command, operation)
     }
+
     /// Ищет рабочее дерево из существующего каталога, в том числе из его
     /// подкаталога или связанного worktree. Возвращает `Ok(None)` только вне
     /// репозитория; bare-репозиторий и каталог метаданных дают `NoWorkTree`.
@@ -642,18 +684,18 @@ fn run_bounded(
     cancellation: &CancellationToken,
 ) -> Result<Output, GitError> {
     let started = std::time::Instant::now();
-    tracing::info!(event = "git_started", ?operation, directory = %directory.display(), limit_bytes = limit);
+    agentor_diagnostics::info!(event = "git_started", ?operation, directory = %directory.display(), limit_bytes = limit);
     // Command's builder methods return &mut Self; hand the single-use builder to the supervisor.
     let command = std::mem::replace(command, Command::new("git"));
     let output = agentor_process::bounded_output(command, limit, 8192, cancellation)
-        .inspect_err(|error| tracing::warn!(event = "git_failed", ?operation, kind = ?error.kind()))
+        .inspect_err(|error| agentor_diagnostics::warn!(event = "git_failed", ?operation, kind = ?error.kind()))
         .map_err(|source| GitError::Run {
             operation,
             directory: directory.into(),
             source,
         })?
         .ok_or_else(|| {
-            tracing::warn!(
+            agentor_diagnostics::warn!(
                 event = "git_failed",
                 ?operation,
                 reason = "stdout_limit",
@@ -665,7 +707,7 @@ fn run_bounded(
                 reason: "stdout exceeded its byte limit",
             }
         })?;
-    tracing::info!(event = "git_finished", ?operation, status = ?output.status, elapsed_ms = started.elapsed().as_millis() as u64, stdout_bytes = output.stdout.len(), stderr_bytes = output.stderr.len());
+    agentor_diagnostics::info!(event = "git_finished", ?operation, status = ?output.status, elapsed_ms = started.elapsed().as_millis() as u64, stdout_bytes = output.stdout.len(), stderr_bytes = output.stderr.len());
     Ok(output)
 }
 

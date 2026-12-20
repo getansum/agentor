@@ -347,21 +347,34 @@ impl Team {
         Ok(self.state()?.board.list())
     }
 
-    /// Present a single consistent snapshot to the coordinator for review.
+    /// Present selected items from a single consistent snapshot to the coordinator.
+    /// The callback returns its output and only the IDs whose full findings it presented.
     /// Background reads and internal goal checks do not count as review.
-    pub fn review_board(&self, coordinator: &AgentInstanceId) -> Result<Vec<WorkItem>, TeamError> {
+    pub fn present_board_page<T>(
+        &self,
+        coordinator: &AgentInstanceId,
+        present: impl FnOnce(Vec<WorkItem>) -> (T, BTreeSet<WorkItemId>),
+    ) -> Result<T, TeamError> {
         self.require_coordinator(coordinator)?;
         let mut state = self.state()?;
-        let items = state.board.list();
-        state.presented = items
-            .iter()
-            .filter(|work| {
+        let (output, ids) = present(state.board.list());
+        for id in ids {
+            if state.board.item(&id).is_ok_and(|work| {
                 work.requirement == WorkRequirement::Research
                     && matches!(work.status, crate::WorkStatus::Submitted(_))
-            })
-            .map(|work| work.spec.id.clone())
-            .collect();
-        Ok(items)
+            }) {
+                state.presented.insert(id);
+            }
+        }
+        Ok(output)
+    }
+
+    /// Present the complete board to the coordinator for review.
+    pub fn review_board(&self, coordinator: &AgentInstanceId) -> Result<Vec<WorkItem>, TeamError> {
+        self.present_board_page(coordinator, |items| {
+            let ids = items.iter().map(|work| work.spec.id.clone()).collect();
+            (items, ids)
+        })
     }
 
     /// Возвращает снимок открытых пунктов, у которых все зависимости успешно завершены,

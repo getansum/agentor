@@ -108,7 +108,7 @@ fn messages(request: &Value) -> &[Value] {
     messages
 }
 
-fn result(request: &Value, id: &str) -> Value {
+fn result_content<'a>(request: &'a Value, id: &str) -> &'a str {
     let Some(content) = messages(request)
         .iter()
         .find(|m| m["tool_call_id"] == id)
@@ -116,6 +116,11 @@ fn result(request: &Value, id: &str) -> Value {
     else {
         panic!("missing result for {id}: {:?}", messages(request));
     };
+    content
+}
+
+fn result(request: &Value, id: &str) -> Value {
+    let content = result_content(request, id);
     let value: Value = serde_json::from_str(content)
         .unwrap_or_else(|error| panic!("invalid JSON tool result for {id}: {error}"));
     assert!(value.get("error").is_none(), "{id}: {value}");
@@ -148,6 +153,7 @@ async fn console<T>(root: &Path, drive: impl AsyncFnOnce(&Terminal) -> Result<T>
     let terminal = Terminal::spawn(
         Path::new(env!("CARGO_BIN_EXE_agentor")),
         &[
+            "--diagnostics=off".into(),
             "--config".into(),
             "config.toml".into(),
             "--trust-db".into(),
@@ -302,7 +308,6 @@ async fn portable_combined_cli_replay() -> Result<()> {
             .env("HOME", home.path())
             .env("USERPROFILE", home.path())
             .env("NO_PROXY", "127.0.0.1")
-            .env_remove("AGENTOR_LOG_DIR")
             .status()?;
         assert!(status.success(), "isolated replay subprocess: {status}");
         return Ok(());
@@ -356,7 +361,11 @@ async fn portable_combined_cli_replay() -> Result<()> {
                 json!({"question":QUESTION}),
             )
             .await?;
-        assert_eq!(result(&req, "spec")["lines"][0]["text"], MARKER);
+        assert!(
+            result_content(&req, "spec")
+                .lines()
+                .any(|line| line.ends_with(&format!(" | {MARKER}")))
+        );
         visible(terminal, "Answer ›").await;
         terminal.write("\u{1b}").await?;
         visible(terminal, "Question pending").await;
@@ -393,8 +402,8 @@ async fn portable_combined_cli_replay() -> Result<()> {
         let req = Request::next(&listener).await?.tool(&mut coordinator, "shell", "check", check.clone()).await?;
         assert_eq!(result(&req, "edit")["status"], "edited");
         Request::next(&listener).await?.reply(|request| {
-            let checked = result(request, "check");
-            assert_eq!(checked["exit_code"], 0);
+            let checked = result_content(request, "check");
+            assert!(checked.lines().any(|line| line == "exit_code: 0"), "{checked}");
             fixture_tool_call("session_goal", "checks", json!({"action":"checks"}))
         }, &mut coordinator).await?;
         let goal = saved(root)?.0["goal"].clone();

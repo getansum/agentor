@@ -192,6 +192,12 @@ pub(crate) struct ExternalActions {
 }
 
 impl ExternalActions {
+    pub(crate) fn same_diagnostic_owner(&self, other: &Self) -> bool {
+        self.database == other.database
+            && self.workspace == other.workspace
+            && self.session_id == other.session_id
+    }
+
     pub(crate) fn turn_reference(&self) -> Option<String> {
         let attempt = self.parent_id?;
         let mut hash = blake3::Hasher::new();
@@ -644,7 +650,7 @@ impl ExternalActionAttempt {
     /// it cannot undo a completed turn or its independently saved history.
     pub(crate) fn finish_turn(self, outcome: ExternalActionStatus) {
         if let Err(error) = self.finish(outcome) {
-            tracing::warn!(event = "turn_outcome_not_recorded", error = %error);
+            agentor_diagnostics::warn!(event = "turn_outcome_not_recorded", error = %error);
         }
     }
     pub(crate) fn finish(self, status: ExternalActionStatus) -> Result<(), ExternalActionError> {

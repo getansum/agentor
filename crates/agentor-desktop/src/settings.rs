@@ -2,8 +2,9 @@
 use crate::{theme::*, ui::control};
 use agentor_desktop_model::{
     composer::Picker,
-    settings::{Event, Props},
+    settings::{Event, Props, RuleAction},
 };
+use agentor_protocol::{PathAccess, PathRule, PathScope};
 use gpui::{prelude::*, *};
 use gpui_component::{Disableable, IconName, Selectable, button::Button};
 
@@ -20,13 +21,21 @@ pub fn init(cx: &mut App) {
 
 pub struct Settings {
     props: Props,
+    rules: Option<Result<Vec<PathRule>, String>>,
+    pub diagnostics: Entity<crate::diagnostic_choice::Choice>,
     focus: FocusHandle,
 }
 impl EventEmitter<Event> for Settings {}
 impl Settings {
-    pub fn new(props: Props, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        props: Props,
+        choice: crate::diagnostic_choice::Choice,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             props,
+            rules: None,
+            diagnostics: cx.new(|_| choice),
             focus: cx.focus_handle(),
         }
     }
@@ -39,9 +48,37 @@ impl Settings {
             cx.notify();
         }
     }
+    pub fn sync_rules(
+        &mut self,
+        rules: Option<Result<Vec<PathRule>, String>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.rules = rules;
+        cx.notify();
+    }
     pub fn example(cx: &mut Context<Self>) -> Self {
-        Self::new(
-            Props {
+        Self {
+            rules: Some(Ok(vec![
+                PathRule {
+                    access: PathAccess::Read,
+                    scope: PathScope {
+                        path: "/shared/docs".into(),
+                        recursive: true,
+                    },
+                    allow: true,
+                },
+                PathRule {
+                    access: PathAccess::Read,
+                    scope: PathScope {
+                        path: "/shared/docs/private.txt".into(),
+                        recursive: false,
+                    },
+                    allow: false,
+                },
+            ])),
+            diagnostics: cx.new(|_| crate::diagnostic_choice::Choice::example()),
+            focus: cx.focus_handle(),
+            props: Props {
                 project: "Example".into(),
                 sidebar: true,
                 notifications: true,
@@ -52,8 +89,7 @@ impl Settings {
                 profiles: vec!["Reviewer".into()],
                 ..Default::default()
             },
-            cx,
-        )
+        }
     }
     fn toggle(&self, label: &'static str, enabled: bool, event: Event, cx: &Context<Self>) -> Div {
         row(40.).child(label).child(div().flex_1()).child(
@@ -63,6 +99,66 @@ impl Settings {
                 .disabled(self.props.current.is_none())
                 .on_click(cx.listener(move |_, _, _, cx| cx.emit(event.clone()))),
         )
+    }
+    fn path_rules(&self, cx: &Context<Self>) -> Div {
+        let section = div().mt_3().child(
+            row(40.)
+                .child("Saved external path rules")
+                .child(div().flex_1())
+                .child(
+                    Button::new("refresh-rules")
+                        .label("Refresh")
+                        .disabled(self.rules.is_none())
+                        .on_click(
+                            cx.listener(|_, _, _, cx| cx.emit(Event::Rules(RuleAction::Refresh))),
+                        ),
+                ),
+        );
+        let rules = match &self.rules {
+            None => return section.child("Loading…"),
+            Some(Err(error)) => {
+                return section.child(div().text_color(rgb(AMBER)).child(error.clone()));
+            }
+            Some(Ok(rules)) if rules.is_empty() => return section.child("No saved rules"),
+            Some(Ok(rules)) => rules,
+        };
+        section.children(rules.iter().enumerate().map(|(i, rule)| {
+            let scope = if rule.scope.recursive {
+                "Folder tree"
+            } else {
+                "File"
+            };
+            div().mt_2().child(format!("{:?}", rule.scope.path)).child(
+                row(40.)
+                    .child(format!("{scope} · {}", rule.access))
+                    .child(div().flex_1())
+                    .children(
+                        [
+                            ("Allow", Some(true)),
+                            ("Deny", Some(false)),
+                            ("Remove", None),
+                        ]
+                        .into_iter()
+                        .map(|(label, allow)| {
+                            let selected = allow == Some(rule.allow);
+                            let action = match allow {
+                                Some(allow) => RuleAction::Set(PathRule {
+                                    allow,
+                                    ..rule.clone()
+                                }),
+                                None => RuleAction::Remove(rule.clone()),
+                            };
+                            Button::new((label, i))
+                                .label(label)
+                                .selected(selected)
+                                .disabled(selected)
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.emit(Event::Rules(action.clone()))
+                                }))
+                        }),
+                    ),
+            )
+        }))
     }
     fn choices(&self, name: &'static str, picker: Picker, cx: &Context<Self>) -> Div {
         let (active, choices) = self.props.choices(picker);
@@ -166,6 +262,18 @@ impl Render for Settings {
                 Event::Notifications(!p.notifications),
                 cx,
             ))
+            .child(
+                row(40.)
+                    .child("Local diagnostics · all projects")
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("inspect-runs")
+                            .label("Inspect runs")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(Event::InspectRuns))),
+                    ),
+            )
+            .child(self.diagnostics.clone())
+            .child(self.path_rules(cx))
             .when_some(p.current, |s, id| {
                 s.child(
                     div()

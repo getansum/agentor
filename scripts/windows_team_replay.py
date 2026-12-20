@@ -262,6 +262,13 @@ def debug_binary():
         'agentor.exe' if os.name == 'nt' else 'agentor')
 
 
+def diagnostic_events(exe, root, env):
+    """Read the latest run before another CLI session starts in this HOME."""
+    report = subprocess.run([exe, 'diagnostics', 'show'], cwd=root, env=env,
+                            check=True, capture_output=True, timeout=15)
+    return json.loads(report.stdout)['events']
+
+
 def run(home):
     exe = debug_binary()
     root = home / 'workspace'
@@ -274,9 +281,7 @@ def run(home):
         'Both factors are defined by spec.txt.\n', encoding='utf-8')
     for name in FACTORS:
         (root / f'{name}.ps1').write_bytes(source(name, 0).encode())
-    env = dict(os.environ, HOME=str(home), USERPROFILE=str(home), NO_PROXY='127.0.0.1',
-               AGENTOR_LOG='info')
-    env.pop('AGENTOR_LOG_DIR', None)
+    env = dict(os.environ, HOME=str(home), USERPROFILE=str(home), NO_PROXY='127.0.0.1')
     trust = ['--trust-db', home / 'trust.sqlite3']
     subprocess.run([exe, 'workspace', 'trust-set', *trust, '--confirm', 'trusted'],
                    cwd=root, env=env, check=True, timeout=15)
@@ -308,6 +313,7 @@ max_output_tokens=2000
             tmp = launch([TASK, '/compact 1 Both validated operations have been accepted.'])
             assert DONE.encode() in tmp and b'Summary applied' in tmp, (server.errors, tmp[-1500:])
             assert not server.sessions, server.sessions.keys()
+            events = diagnostic_events(exe, root, env)
             # The fixture does not emit usage; report unknown rather than zero.
             print(json.dumps({'scenario': 'team-acceptance', 'coordinator': server.metrics['lead'],
                               'worker_attempts': {role: dict(stats, result=(
@@ -374,11 +380,9 @@ max_output_tokens=2000
     for role in ('lead', 'draft', 'research', 'review'):
         saved, = [goal for goal in goals if goal and goal['spec']['outcome'] == PROMPTS[role]]
         assert saved['status'] == 'completed' and saved['verification']['passed'], saved
-    events = [json.loads(line)['fields'] for path in (root / '.agentor/local/logs').glob('*.jsonl')
-              for line in path.read_text(encoding='utf-8').splitlines()]
-    assert sum(e.get('event') == 'worker_outcome' for e in events) == 5
-    assert sum(e.get('received', 0) for e in events if e.get('event') == 'team_operation') == 10
-    assert any(e.get('event') == 'tool_catalog' and e.get('automatic') for e in events)
+    assert sum(e['name'] == 'worker_outcome' for e in events) == 5
+    assert sum(e['fields'].get('received', 0) for e in events if e['name'] == 'team_operation') == 10
+    assert any(e['name'] == 'tool_catalog' and e['fields'].get('automatic') for e in events)
     print('PASS:', DONE)
 
 

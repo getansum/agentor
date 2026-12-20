@@ -5,7 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-tracing.workspace = true
+agentor-diagnostics.workspace = true
 agentor-context.workspace = true
 agentor-model.workspace = true
 agentor-protocol.workspace = true

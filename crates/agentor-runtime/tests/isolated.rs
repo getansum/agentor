@@ -969,7 +969,7 @@ async fn verify_interactive_delegation(in_git: bool) -> Result<(), Box<dyn Error
         for (id, script) in [("editor-1", body), ("editor-2", footer)] {
             tool(stream, "shell", json!({"script":script})).await?;
             let (next, reply) = accept(&fixture.listener).await?;
-            assert_eq!(tool_result(&reply)?["exit_code"], 0, "{reply}");
+            assert_successful_command(&reply)?;
             stream = next;
             tool(stream, "agent_accept", json!({"id":id})).await?;
             let (next, reply) = accept(&fixture.listener).await?;
@@ -1543,7 +1543,7 @@ async fn resumes_saved_worker_question_with_original_baseline() -> Result<(), Bo
             let (stream, _) = accept(&fixture.listener).await?;
             tool(stream,"shell",json!({"script":script})).await?;
             let (stream, reply) = accept(&fixture.listener).await?;
-            assert_eq!(tool_result(&reply)?["exit_code"], 0, "{reply}");
+            assert_successful_command(&reply)?;
             tool(stream,"session_goal",json!({"action":"revise","id":goal.id,"revision":goal.revision,"outcome":"Verify the published body again","constraints":[]})).await?;
             let (stream, reply) = accept(&fixture.listener).await?;
             let revised = tool_result(&reply)?;
@@ -2549,12 +2549,24 @@ async fn accept(listener: &TcpListener) -> io::Result<(TcpStream, Value)> {
 }
 
 fn tool_result(request: &Value) -> io::Result<Value> {
-    let content = request["messages"]
+    Ok(serde_json::from_str(tool_content(request)?)?)
+}
+
+fn tool_content(request: &Value) -> io::Result<&str> {
+    request["messages"]
         .as_array()
         .and_then(|messages| messages.last())
         .and_then(|message| message["content"].as_str())
-        .ok_or_else(|| io::Error::other("missing tool result"))?;
-    Ok(serde_json::from_str(content)?)
+        .ok_or_else(|| io::Error::other("missing tool result"))
+}
+
+fn assert_successful_command(request: &Value) -> io::Result<()> {
+    let content = tool_content(request)?;
+    assert!(
+        content.lines().any(|line| line == "exit_code: 0"),
+        "{content}"
+    );
+    Ok(())
 }
 
 async fn tool(stream: TcpStream, name: &str, args: Value) -> io::Result<()> {

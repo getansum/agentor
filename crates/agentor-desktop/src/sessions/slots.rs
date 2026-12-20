@@ -1,21 +1,9 @@
 //! Elements placed outside the navigator by the host.
-use super::{Edit, Event, Sessions, activity};
+use super::{Event, Sessions, activity};
 use crate::{theme::*, ui::control};
 use gpui::{prelude::*, *};
 use gpui_component::IconName;
 use gpui_component::{button::Button, input::Input};
-
-trait Label {
-    fn label(&self) -> &'static str;
-}
-impl Label for Edit {
-    fn label(&self) -> &'static str {
-        match self {
-            Self::Create => "New session",
-            Self::Rename(..) => "Rename",
-        }
-    }
-}
 
 fn click(
     view: &Entity<Sessions>,
@@ -27,8 +15,7 @@ fn click(
 
 impl Sessions {
     pub(super) fn editor(&self, view: &Entity<Self>) -> Option<Div> {
-        let this = self;
-        let edit = this.vm.edit.as_ref()?;
+        self.vm.edit.as_ref()?;
         let editor = view.clone();
         let content = div()
             .flex_1()
@@ -37,14 +24,14 @@ impl Sessions {
                 cx.stop_propagation();
                 editor.update(cx, |this, cx| this.confirm(cx));
             })
-            .child(Input::new(&this.name));
+            .child(Input::new(&self.name));
         Some(
             row(44.)
                 .px(px(8.))
                 .child(content)
                 .child(
                     Button::new("confirm")
-                        .label(edit.label())
+                        .label("Rename")
                         .on_click(click(view, |this, _, cx| this.confirm(cx))),
                 )
                 .child(control("Cancel", IconName::Close, false).on_click(click(

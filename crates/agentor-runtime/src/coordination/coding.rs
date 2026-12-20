@@ -729,7 +729,7 @@ impl Coordination {
             }
         }
         if revised.is_none() && !review.is_empty() && reviewed_revision != Some(current.as_str()) {
-            tracing::info!(event = "integration_review_required", files = review.len());
+            agentor_diagnostics::info!(event = "integration_review_required", files = review.len());
             return Err(format!("Published lines changed during integration in {review:?}. Inspect the merged files and confirm the worker result is preserved with reviewed_revision={current}. Never reapply the old snapshot.").into());
         }
         if integration::revision(&root, &work)? != current {
@@ -837,7 +837,7 @@ impl FreezeResult {
         let mut snapshot = changes::freeze(&self.root, &owned, &self.baseline)?;
         snapshot.save_versions(&mut crate::project_data::open_versions(&self.root)?)?;
         let additional = saved.additional(&snapshot);
-        tracing::info!(
+        agentor_diagnostics::info!(
             event = "worker_change_scope",
             changed = snapshot.paths().count(),
             additional = additional.len()
@@ -877,7 +877,7 @@ impl SavedWork {
         let mut expected = self.additional.clone();
         expected.sort();
         if additional != expected {
-            tracing::info!(event = "publication_scope_review", count = expected.len());
+            agentor_diagnostics::info!(event = "publication_scope_review", count = expected.len());
             return Err(format!(
                 "Review worker scope. Retry with additional_paths={} or use team_rework",
                 serde_json::to_string(&expected)?
@@ -998,7 +998,7 @@ impl Drop for CheckoutLease {
         // On Unix a subprocess can briefly inherit the open file description
         // between fork and exec. Release the lock explicitly on close.
         if let Err(error) = self.0.unlock() {
-            tracing::warn!(%error, "failed to unlock worker checkout");
+            agentor_diagnostics::warn!(event = "worker_unlock_failed", %error);
         }
     }
 }

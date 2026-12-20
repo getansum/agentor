@@ -4,7 +4,9 @@ use agentor_protocol::{
     AnswerQuestion, QuestionAnswer, SessionCommand, SessionPhase, SessionSnapshot,
 };
 use agentor_runtime::{
-    BootstrapOptions, SessionHandle, application::SessionServices, interactive::InteractiveSessions,
+    BootstrapOptions, SessionHandle,
+    application::SessionServices,
+    interactive::{InteractiveSessions, LaunchSession},
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -71,13 +73,16 @@ pub struct State {
     pub requests: Vec<agentor_protocol::PermissionRequest>,
 }
 
-pub fn connect(directory: PathBuf) -> (mpsc::Sender<Action>, watch::Receiver<State>) {
+pub fn connect(
+    directory: PathBuf,
+    selection: LaunchSession,
+) -> (mpsc::Sender<Action>, watch::Receiver<State>) {
     let (tx, rx) = mpsc::channel(1);
     let (updates, state) = watch::channel(State::default());
     std::thread::spawn(move || {
         let run = || -> Result<()> {
             tokio::runtime::Runtime::new()?.block_on(async {
-                let project = Project::open(&directory, env::home_dir().as_deref())?;
+                let project = Project::launch(&directory, env::home_dir().as_deref(), selection)?;
                 project.serve(rx, &updates).await
             })
         };
@@ -160,10 +165,15 @@ struct Project {
 }
 
 impl Project {
+    #[cfg(test)]
     fn open(directory: &Path, home: Option<&Path>) -> Result<Self> {
+        Self::launch(directory, home, LaunchSession::Default)
+    }
+
+    fn launch(directory: &Path, home: Option<&Path>, selection: LaunchSession) -> Result<Self> {
         let (policy, _) =
             agentor_runtime::application::interactive_policy(directory, home, false, None, false)?;
-        let (sessions, view) = InteractiveSessions::open_with_delegation(
+        let (sessions, view) = InteractiveSessions::launch(
             BootstrapOptions {
                 directory,
                 home,
@@ -174,6 +184,7 @@ impl Project {
             SessionServices::default(),
             None,
             policy.workspace_trust() != agentor_runtime::WorkspaceTrust::Untrusted,
+            selection,
         )?;
         let mut project = Self {
             sessions,
@@ -884,6 +895,46 @@ impl Project {
 mod tests {
     use super::*;
     use agentor_protocol::{Question, QuestionId};
+
+    #[tokio::test]
+    async fn opening_a_folder_starts_one_untitled_session() -> Result<()> {
+        let project = tempfile::tempdir()?;
+        let home = tempfile::tempdir()?;
+        let config = home.path().join(".config/agentor");
+        std::fs::create_dir_all(&config)?;
+        std::fs::write(
+            config.join("config.toml"),
+            "[defaults]\nmodel='fixture/default'\n[providers.fixture]\ntype='openai-compatible'\nbase_url='http://127.0.0.1:1/v1'\ndiscovery=false\napi_key='fixture'\n[providers.fixture.models.default]\nid='local'",
+        )?;
+        let mut desktop = Project::launch(
+            project.path(),
+            Some(home.path()),
+            LaunchSession::New(String::new()),
+        )?;
+        let first = desktop.sessions.current().number;
+        let (updates, state) = watch::channel(State::default());
+        desktop.publish(&updates);
+        assert_eq!(state.borrow().current, Some(first));
+        assert_eq!(desktop.state.entries.len(), 1);
+        assert_eq!(desktop.state.entries[0].title, "Untitled");
+        assert!(desktop.current.snapshot().messages.is_empty());
+        let (tx, _rx) = mpsc::channel(1);
+        desktop.handle(Action::Create(String::new()), &tx).await?;
+        desktop.publish(&updates);
+        let next = desktop.sessions.current().number;
+        assert_ne!(next, first);
+        assert_eq!(state.borrow().current, Some(next));
+        assert_eq!(desktop.state.entries.len(), 2);
+        assert!(
+            desktop
+                .state
+                .entries
+                .iter()
+                .all(|entry| entry.title == "Untitled")
+        );
+        assert!(desktop.current.snapshot().messages.is_empty());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn shared_catalog_keeps_cli_mode_and_restores_focus() -> Result<()> {

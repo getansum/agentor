@@ -5,7 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-tracing.workspace = true
+agentor-diagnostics.workspace = true
 agentor-workspace.workspace = true
 blake3 = "1.8"
 rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }

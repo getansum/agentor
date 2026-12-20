@@ -22,7 +22,10 @@ pub struct Workspace {
 struct FileToolPaths {
     temp: Vec<PathBuf>,
     approved: Vec<(PathBuf, bool)>,
+    filter: Option<Arc<PathFilter>>,
 }
+
+type PathFilter = dyn Fn(&Path) -> bool + Send + Sync;
 
 impl fmt::Debug for Workspace {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -66,6 +69,7 @@ impl Workspace {
         workspace.file_tools = Some(FileToolPaths {
             temp,
             approved: Vec::new(),
+            filter: None,
         });
         workspace
     }
@@ -84,6 +88,27 @@ impl Workspace {
                 .collect();
         }
         self
+    }
+
+    /// Further restrict this invocation, including entries encountered during traversal.
+    pub fn with_path_filter(
+        mut self,
+        filter: impl Fn(&Path) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        if let Some(scope) = &mut self.file_tools {
+            let previous = scope.filter.take();
+            scope.filter = Some(Arc::new(move |path| {
+                previous.as_ref().is_none_or(|permit| permit(path)) && filter(path)
+            }));
+        }
+        self
+    }
+
+    pub(crate) fn filtered(&self, path: &Path) -> bool {
+        self.file_tools
+            .as_ref()
+            .and_then(|scope| scope.filter.as_ref())
+            .is_some_and(|permit| !permit(path))
     }
 
     /// Identifies a requested target for approval, including paths not created yet.
@@ -162,7 +187,7 @@ impl Workspace {
         match registry.evaluate(&event, &origin).decision {
             RestrictionDecision::NoObjection => Ok(()),
             RestrictionDecision::Denied(restrictions) => {
-                tracing::warn!(event = "write_hook_denied", path = %relative.display(), restrictions = restrictions.len());
+                agentor_diagnostics::warn!(event = "write_hook_denied", path = %relative.display(), restrictions = restrictions.len());
                 Err(MutationError::BeforeWriteDenied {
                     path: relative.to_path_buf(),
                 })
@@ -267,6 +292,9 @@ impl Workspace {
     }
 
     pub(crate) fn relative<'a>(&self, path: &'a Path) -> io::Result<&'a Path> {
+        if self.filtered(path) {
+            return Err(outside_workspace());
+        }
         let relative = match path.strip_prefix(&self.root) {
             Ok(relative) => relative,
             Err(_)

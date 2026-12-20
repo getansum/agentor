@@ -5,7 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-tracing.workspace = true
+agentor-diagnostics.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["macros", "rt", "sync"] }
 tokio-util = { version = "0.7", default-features = false }

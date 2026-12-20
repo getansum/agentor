@@ -235,7 +235,9 @@ async fn execute(
         &mut session,
         workspace.root().to_owned(),
         recall
-            .inspect_err(|_| tracing::debug!(event = "headless_project_memory_unavailable"))
+            .inspect_err(|_| {
+                agentor_diagnostics::debug!(event = "headless_project_memory_unavailable")
+            })
             .ok(),
     );
     let mut dispatcher = tools::Dispatcher::new(workspace, tools::read_only_policy());

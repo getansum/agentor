@@ -40,7 +40,9 @@ pub fn open(cx: &mut App, rows: Option<usize>) {
     }
 }
 struct Gallery {
+    execution: Entity<crate::execution::Execution>,
     settings: Entity<crate::settings::Settings>,
+    first_launch: Entity<crate::diagnostic_choice::Choice>,
     sessions: Entity<Sessions>,
     conversation: Entity<Conversation>,
     saved_preview: Entity<crate::saved_history::SavedHistory>,
@@ -176,7 +178,9 @@ impl Gallery {
             editor: editor(false),
             running: editor(true),
             saved_preview: cx.new(|_| crate::saved_history::SavedHistory::example()),
+            execution: cx.new(crate::execution::Execution::example),
             settings: cx.new(crate::settings::Settings::example),
+            first_launch: cx.new(|_| crate::diagnostic_choice::Choice::new(None, Ok(None))),
             inspector: cx.new(|cx| Inspector::example(w, cx)),
             feedback: "Offline · no project connected".into(),
         }
@@ -205,7 +209,10 @@ impl Render for Gallery {
             )
             .child(heading().child("Saved session · read-only preview"))
             .child(div().h(px(280.)).child(self.saved_preview.clone()))
+            .child(heading().child("First launch · local diagnostics"))
+            .child(div().h(px(240.)).child(self.first_launch.clone()))
             .child(div().h(px(480.)).child(self.settings.clone()))
+            .child(div().h(px(540.)).child(self.execution.clone()))
             .children({
                 use agentor_desktop_model::notifications::{Banner, Outcome::*};
                 [Finished, Question, Failed]

@@ -89,7 +89,8 @@ impl<'a> SearchWalk<'a> {
                 continue;
             };
             let path = entry.path();
-            if entry.file_name().eq_ignore_ascii_case(".git")
+            if self.workspace.filtered(&path)
+                || entry.file_name().eq_ignore_ascii_case(".git")
                 || (self.workspace.hides_private_state()
                     && crate::workspace::is_private_state(&path))
                 || !(path.starts_with(&self.scope) || self.scope.starts_with(&path))
@@ -134,7 +135,7 @@ impl Directory {
         let mut rules = GitignoreBuilder::new(&path);
         let ignore_path = path.join(".gitignore");
         match fs::symlink_metadata(&ignore_path) {
-            Ok(metadata) if metadata.is_file() => {
+            Ok(metadata) if metadata.is_file() && !workspace.filtered(&ignore_path) => {
                 if let Some(error) = rules.add(workspace.resolve(&ignore_path)?) {
                     return Err(io::Error::other(error));
                 }

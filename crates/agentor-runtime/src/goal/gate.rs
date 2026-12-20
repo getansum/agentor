@@ -180,7 +180,7 @@ impl Gate {
     }
 
     #[cfg(test)]
-    fn before_model(&mut self, session: &mut Session) -> Result<(), &'static str> {
+    fn before_model(&mut self, session: &mut Session) -> Result<(), agentor_core::SessionError> {
         self.before_model_with_input(session, false)
     }
 
@@ -188,14 +188,41 @@ impl Gate {
         &mut self,
         session: &mut Session,
         new_input: bool,
-    ) -> Result<(), &'static str> {
-        if !self.engaged
-            || !session
+    ) -> Result<(), agentor_core::SessionError> {
+        use agentor_core::SessionError;
+        let assignment = self.engaged
+            && session
                 .goal()
-                .is_some_and(|g| g.status() == GoalStatus::Active)
-        {
+                .is_some_and(|g| g.status() == GoalStatus::Active);
+        let team_update = std::mem::take(&mut self.team_update);
+        let defer = new_input || team_update;
+        self.update_observation_streak();
+        if defer {
             return Ok(());
         }
+        if self.seen.unavailable() || self.coverage.unavailable() {
+            return self
+                .check_observations(session)
+                .map_err(SessionError::NoProgress);
+        }
+        if assignment && self.stops >= 4 {
+            agentor_diagnostics::warn!(
+                event = "completion_gate",
+                decision = "pause",
+                reason = "incomplete_stop"
+            );
+            return Err(SessionError::IncompleteAssignment(
+                "repeated incomplete reports; resume with the first unmet criterion and obtain fresh verification",
+            ));
+        }
+        if assignment && self.stops == 2 {
+            session.set_control_notice(Some("Act on the first unmet criterion instead of sending another interim report. Verify the full assignment before requesting complete.".into()));
+        }
+        self.check_observations(session)
+            .map_err(SessionError::NoProgress)
+    }
+
+    fn update_observation_streak(&mut self) {
         match self.coverage.step(std::mem::take(&mut self.novelty)) {
             coverage::Step::Progress => {
                 self.repeats = 0;
@@ -203,22 +230,22 @@ impl Gate {
                 self.replanned = false;
             }
             coverage::Step::Incidental => (),
-            coverage::Step::Stalled => self.repeats += 1,
+            coverage::Step::Stalled if self.last_observation.is_some() || self.repeats > 0 => {
+                self.repeats += 1
+            }
+            coverage::Step::Stalled => (),
         }
-        let team_update = std::mem::take(&mut self.team_update);
-        if new_input || team_update {
-            return Ok(());
-        }
+    }
+
+    fn check_observations(&mut self, session: &mut Session) -> Result<(), &'static str> {
         if self.seen.unavailable() || self.coverage.unavailable() {
             return pause(
                 "index_unavailable",
-                "the temporary observation index is unavailable; free local storage and explicitly continue the assignment",
+                "the temporary observation index is unavailable; free local storage and explicitly continue the turn",
             );
         }
-        if self.repeats >= 8 || self.stops >= 4 {
-            let reason = if self.stops >= 4 {
-                "incomplete_stop"
-            } else if self.coverage.repeating() {
+        if self.repeats >= 8 {
+            let reason = if self.coverage.repeating() {
                 "repeated_source_coverage"
             } else {
                 match self.last_observation {
@@ -228,9 +255,6 @@ impl Gate {
                 }
             };
             let message = match self.last_observation {
-                _ if self.stops >= 4 => {
-                    "repeated incomplete reports; resume with the first unmet criterion and obtain fresh verification"
-                }
                 Some("source inspection") => {
                     "source inspection yielded no new findings; resume with a concrete change, check or missing decision"
                 }
@@ -247,27 +271,21 @@ impl Gate {
         if !self.replanned && self.repeats >= 4 && self.coverage.repeating() {
             self.replanned = true;
             session.set_control_notice(Some("You repeatedly inspected the same unchanged lines. Stop varying ranges or using shell to reread them. Use your latest snapshot to make a concrete change, resolve pending work via team_board, run a targeted check, or identify the precise blocker. The task will pause if repeated reads continue.".into()));
-            tracing::info!(
+            agentor_diagnostics::info!(
                 event = "completion_gate",
                 decision = "replan",
                 reason = "repeated_source_coverage"
             );
-        } else if !self.replanned && (self.repeats >= 4 || self.stops >= 2) {
+        } else if !self.replanned && self.repeats >= 4 {
             self.replanned = true;
             let (reason, hint) = self.replan_hint();
             session.set_control_notice(Some(hint.into()));
-            tracing::info!(event = "completion_gate", decision = "replan", reason);
+            agentor_diagnostics::info!(event = "completion_gate", decision = "replan", reason);
         }
         Ok(())
     }
 
     fn replan_hint(&self) -> (&'static str, &'static str) {
-        if self.stops >= 2 {
-            return (
-                "incomplete_stop",
-                "Act on the first unmet criterion instead of sending another interim report. Verify the full assignment before requesting complete.",
-            );
-        }
         match self.last_observation {
             Some("command diagnostics") => (
                 "unchanged_diagnostics",
@@ -289,7 +307,7 @@ impl Gate {
             ),
             _ => (
                 "stalled",
-                "Choose an independent check of the first unmet criterion. Report a precise blocker only if no authorized action remains.",
+                "Try a different approach or an independent check. Report a precise blocker only if no authorized action remains.",
             ),
         }
     }
@@ -297,12 +315,12 @@ impl Gate {
     pub fn retry_stop(&mut self, session: &mut Session, reason: &str) {
         self.stops += 1;
         session.set_control_notice(Some(format!("The previous response is an interim report. Completion gate: {reason}. Continue the same assignment now; take the next authorized action, wait for dependent work with the appropriate tool, or ask a concrete question if input is necessary. Verify the complete original assignment before requesting complete.")));
-        tracing::info!(event = "completion_gate", decision = "continue", reason);
+        agentor_diagnostics::info!(event = "completion_gate", decision = "continue", reason);
     }
 }
 
 fn pause(reason: &'static str, message: &'static str) -> Result<(), &'static str> {
-    tracing::warn!(event = "completion_gate", decision = "pause", reason);
+    agentor_diagnostics::warn!(event = "completion_gate", decision = "pause", reason);
     Err(message)
 }
 
@@ -521,6 +539,49 @@ mod tests {
                 json!({"stream":"stderr","text":format!("failure detail {index}")}),
             );
             assert_eq!(gate.before_model(&mut session).is_err(), index == 7);
+        }
+    }
+
+    #[test]
+    fn unchanged_reads_pause_with_or_without_goal_and_new_lines_restore_progress() {
+        for attached in [false, true] {
+            let (mut gate, mut session) = if attached {
+                fixture()
+            } else {
+                (
+                    Gate::default(),
+                    Session::new("fixture".into(), String::new(), vec![]),
+                )
+            };
+            let read = |gate: &mut Gate, text: &str| {
+                observe(
+                    gate,
+                    "read",
+                    json!({"path":"notes.txt"}),
+                    json!({"lines":[{"number":1,"text":text}]}),
+                );
+            };
+            for i in 0..=8 {
+                read(&mut gate, "unchanged");
+                let result = gate.before_model(&mut session);
+                if i == 8 {
+                    assert!(matches!(
+                        result,
+                        Err(agentor_core::SessionError::NoProgress(_))
+                    ));
+                } else {
+                    result.unwrap();
+                    assert_eq!(gate.replanned, i >= 4);
+                }
+            }
+            read(&mut gate, "changed");
+            gate.before_model(&mut session).unwrap();
+            assert!(!gate.replanned);
+            assert_eq!(gate.repeats, 0);
+            assert_eq!(
+                session.goal().map(|g| g.status()),
+                attached.then_some(GoalStatus::Active)
+            );
         }
     }
 

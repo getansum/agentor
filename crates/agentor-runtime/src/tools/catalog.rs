@@ -103,7 +103,8 @@ fn catalog_for(
     let mut definitions: Vec<_> = serde_json::from_value(Value::Array(definitions))?;
     definitions.push(crate::goal::tool::definition(source_reports));
     if allows(policy, PermissionAction::ReadProject) {
-        definitions.push(crate::process::diagnostic_tool()?);
+        definitions.push(crate::process::output_tool(false)?);
+        definitions.push(crate::process::output_tool(true)?);
     }
     Ok(definitions)
 }
@@ -138,6 +139,18 @@ pub(super) fn session_definitions(
     }
     if extensions.delegation {
         let mut tools = delegation::definitions()?;
+        // Review/publish/accept require the same workspace access as their handlers.
+        // The current result can select schemas, but cannot add to this catalog.
+        if policy.workspace_trust() != agentor_core::WorkspaceTrust::Trusted
+            || policy.mode() == agentor_core::PermissionMode::ReadOnly
+        {
+            tools.retain(|tool| {
+                !matches!(
+                    tool.name.as_str(),
+                    "agent_diff" | "agent_publish" | "agent_accept" | "agent_cleanup"
+                )
+            });
+        }
         for tool in &mut tools {
             if tool.name == "agent_start" {
                 if extensions.automatic_delegation
@@ -231,7 +244,7 @@ pub(super) fn install_catalog(
                 )
     });
     crate::instructions::guide_tool_discovery(&mut core, &deferred);
-    tracing::info!(event="tool_catalog", mode=?policy.mode(), trust=?policy.workspace_trust(), worker=extensions.local_only, automatic=extensions.automatic_delegation, project_journal=extensions.project_journal,
+    agentor_diagnostics::info!(event="tool_catalog", mode=?policy.mode(), trust=?policy.workspace_trust(), worker=extensions.local_only, automatic=extensions.automatic_delegation, project_journal=extensions.project_journal,
         eager=?core.iter().map(|tool| &tool.name).collect::<Vec<_>>(),
         deferred=?deferred.iter().map(|tool| &tool.name).collect::<Vec<_>>());
     session.replace_tool_catalog(core, deferred)?;

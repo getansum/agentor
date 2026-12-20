@@ -51,6 +51,7 @@ impl Layout {
         self,
         request: &ModelRequest,
         goal: Option<&Goal>,
+        late_team: Option<&str>,
         estimate: ContextInputEstimate,
     ) -> Option<Parts> {
         let instructions = request.instructions.as_deref().unwrap_or_default();
@@ -71,8 +72,18 @@ impl Layout {
             }
             parts.schemas += bytes(&tool.parameters)?;
         }
+        if let Some(team) = late_team.filter(|team| !team.is_empty()) {
+            parts.team = bytes(&Message::System {
+                content: team.to_owned(),
+            })?;
+        }
         if goal.is_some_and(|goal| goal.status() == GoalStatus::Active) {
-            parts.goal = bytes(request.messages.first()?)?;
+            let message = if late_team.is_some() {
+                request.messages.iter().rev().find(|message| matches!(message, Message::System { content } if content.starts_with("Current user goal:\n")))?
+            } else {
+                request.messages.first()?
+            };
+            parts.goal = bytes(message)?;
         }
         // In a live session the final user message starts the current turn. Previous
         // tool results are already included in selected history or retained context.
@@ -139,7 +150,7 @@ mod tests {
             team_start: 6,
             control_start: 7,
         };
-        let p = layout.measure(&assembled, None, estimate).unwrap();
+        let p = layout.measure(&assembled, None, None, estimate).unwrap();
         assert_eq!((p.system, p.project, p.control, p.team), (4, 2, 2, 1));
         assert_eq!((p.descriptions, p.schemas, p.goal), (2, 2, 0));
         assert_eq!(p.results, serde_json::to_vec(&result).unwrap().len() as u64);

@@ -22,6 +22,7 @@ use std::{
     process::ExitCode,
 };
 
+use agentor_diagnostics::Instrument;
 use agentor_runtime::git_summary;
 use agentor_runtime::{BootstrapOptions, saved_sessions::SavedSessions};
 use agentor_runtime::{
@@ -32,45 +33,59 @@ use agentor_runtime::{
 #[cfg(test)]
 use agentor_runtime::{test_support as journal, test_support as tools};
 use agentor_tui::{TerminalEvent, TerminalInput, TerminalRenderer};
-use tracing::Instrument;
 
 use cli::{Command, GitTrust, SnapshotAction};
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let args = env::args_os().skip(1).collect::<Vec<_>>();
-    let command = cli::parse(args.iter().cloned());
-    let session = matches!(
-        &command,
-        Ok(Command::Interactive { .. }
-            | Command::Headless { .. }
-            | Command::SessionResume { .. }
-            | Command::GitIsolatedRun(_)
-            | Command::WorkflowRunSnapshot { .. }
-            | Command::WorkflowRunStep { .. })
-    );
-    if let Err(error) = diagnostics::init(session) {
-        eprintln!("could not initialize diagnostic log: {error}");
+    let argv = env::args_os().skip(1).collect::<Vec<_>>();
+    let (mode, args) = match diagnostics::options(&argv) {
+        Ok(options) => options,
+        Err(error) => {
+            eprintln!("--diagnostics: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let [group, rest @ ..] = args
+        && group == "diagnostics"
+    {
+        return match diagnostics::command(rest) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
     }
-    let span = diagnostics::run_span();
+    let command = cli::parse(args.iter().cloned());
+    let _guard = match &command {
+        Ok(Command::Help | Command::RenderedHelp(_)) => None,
+        _ => match diagnostics::choose(mode, matches!(command, Ok(Command::Interactive { .. }))) {
+            Ok(mode) => diagnostics::start(mode),
+            Err(error) => {
+                eprintln!("Diagnostics disabled: {error}");
+                None
+            }
+        },
+    };
     async {
         let started = std::time::Instant::now();
-        tracing::info!(event = "run_started");
-        let code = run(command, &args).await;
+        agentor_diagnostics::info!(event = "run_started");
+        let code = run(command, args).await;
         let elapsed_ms = started.elapsed().as_millis() as u64;
         match code {
             Ok(code) => {
-                tracing::info!(event = "run_finished", exit_status = ?code, elapsed_ms);
+                agentor_diagnostics::info!(event = "run_finished", exit_status = ?code, elapsed_ms);
                 code
             }
             Err(error) => {
-                tracing::error!(event = "run_failed", elapsed_ms);
+                agentor_diagnostics::error!(event = "run_failed", elapsed_ms);
                 eprintln!("{error}");
                 ExitCode::FAILURE
             }
         }
     }
-    .instrument(span)
+    .instrument(agentor_diagnostics::info_span!("run"))
     .await
 }
 
@@ -79,7 +94,7 @@ async fn run(
     args: &[std::ffi::OsString],
 ) -> Result<ExitCode, Box<dyn Error>> {
     let command = command
-        .inspect_err(|_| tracing::warn!(event = "command_parse_failed"))
+        .inspect_err(|_| agentor_diagnostics::warn!(event = "command_parse_failed"))
         .map_err(|error| cli::parse_diagnostic(args, error))?;
     let global_providers = match &command {
         Command::Providers(_)
@@ -233,7 +248,7 @@ async fn run(
         }
         Command::WorkflowRunStep { source, config, id } => {
             let cancellation = CancellationToken::new();
-            let span = tracing::info_span!("workflow_step", step = id);
+            let span = agentor_diagnostics::info_span!("workflow_step");
             let text = tokio::select! {
                 biased;
                 signal = tokio::signal::ctrl_c() => {
@@ -241,7 +256,7 @@ async fn run(
                     return Err(workflow_step_run::WorkflowStepRunError::Cancelled.into());
                 }
                 result = workflow_step_run::run(source, &config, &id, &cancellation).instrument(span) => {
-                    result.inspect_err(|error| tracing::warn!(event = "workflow_step_failed", step = id, error = %error))?
+                    result.inspect_err(|_| agentor_diagnostics::warn!(event = "workflow_step_failed"))?
                 },
             };
             let mut renderer = TerminalRenderer::new(io::stdout().lock());
@@ -435,7 +450,7 @@ async fn run(
             memory,
             write_hooks,
         } => {
-            tracing::info!(event = "mode_selected", mode = "interactive");
+            agentor_diagnostics::info!(event = "mode_selected", mode = "interactive");
             let directory = env::current_dir()?;
             let selection = if pick_session
                 || (*selection == agentor_runtime::interactive::LaunchSession::Default
@@ -532,8 +547,7 @@ async fn run(
                 Some(options) => SessionId::new(&options.id)?,
                 None => headless::new_session_id()?,
             };
-            tracing::Span::current().record("session_id", session_id.as_str());
-            tracing::info!(event = "mode_selected", mode = "headless");
+            agentor_diagnostics::info!(event = "mode_selected", mode = "headless");
             let mut output = headless::Output::new(format, session_id, io::stdout());
             let cancellation = CancellationToken::new();
             let command = headless::Command::SendImages {
@@ -561,8 +575,7 @@ async fn run(
             journal,
         } => {
             let id = SessionId::new(&journal.id)?;
-            tracing::Span::current().record("session_id", id.as_str());
-            tracing::info!(event = "mode_selected", mode = "resume");
+            agentor_diagnostics::info!(event = "mode_selected", mode = "resume");
             let mut output = headless::Output::new(format, id, io::stdout());
             let cancellation = CancellationToken::new();
             let command = headless::Command::Resume {
@@ -599,7 +612,7 @@ async fn await_headless_interrupt(
     tokio::select! {
         biased;
         signal = tokio::signal::ctrl_c() => {
-            tracing::info!(event = "interrupt_requested");
+            agentor_diagnostics::info!(event = "interrupt_requested");
             cancellation.cancel();
             signal?;
             operation.await
@@ -614,13 +627,13 @@ fn finish_headless(
 ) -> io::Result<ExitCode> {
     match outcome {
         headless::Outcome::Completed { finish_reason, .. } => {
-            tracing::info!(event = "headless_finished", status = "completed", reason = ?finish_reason)
+            agentor_diagnostics::info!(event = "headless_finished", status = "completed", reason = ?finish_reason)
         }
         headless::Outcome::NeedsInput { .. } => {
-            tracing::info!(event = "headless_finished", status = "needs_input")
+            agentor_diagnostics::info!(event = "headless_finished", status = "needs_input")
         }
         headless::Outcome::Failed { error, .. } => {
-            tracing::error!(event = "headless_finished", status = "failed", reason = ?error)
+            agentor_diagnostics::error!(event = "headless_finished", status = "failed", reason = ?error)
         }
     }
     if let Some(diagnostic) = outcome.diagnostic() {

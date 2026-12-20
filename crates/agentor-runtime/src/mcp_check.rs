@@ -118,21 +118,21 @@ impl McpSummary {
 }
 
 pub fn check(path: &Path) -> Result<McpSummary, McpCheckError> {
-    tracing::info!(event = "mcp_check_started", path = %path.display());
+    agentor_diagnostics::info!(event = "mcp_check_started", path = %path.display());
     let input = read_source(path)
         .map_err(|source| McpCheckError::Read {
             path: path.to_owned(),
             source,
         })
         .inspect_err(
-            |_| tracing::warn!(event = "mcp_check_failed", stage = "read", path = %path.display()),
+            |_| agentor_diagnostics::warn!(event = "mcp_check_failed", stage = "read", path = %path.display()),
         )?;
     parse(path, &input)
 }
 
 fn parse(path: &Path, input: &str) -> Result<McpSummary, McpCheckError> {
     McpConfig::from_toml(input)
-        .inspect(|config| tracing::info!(event = "mcp_check_finished", server_count = config.server_ids().len()))
+        .inspect(|config| agentor_diagnostics::info!(event = "mcp_check_finished", server_count = config.server_ids().len()))
         .map(McpSummary)
         .map_err(|source| {
             let location = match source {
@@ -146,5 +146,5 @@ fn parse(path: &Path, input: &str) -> Result<McpSummary, McpCheckError> {
                 location,
                 source,
             }
-        }).inspect_err(|_| tracing::warn!(event = "mcp_check_failed", stage = "validate", path = %path.display()))
+        }).inspect_err(|_| agentor_diagnostics::warn!(event = "mcp_check_failed", stage = "validate", path = %path.display()))
 }

@@ -86,6 +86,7 @@ use tokio::{
 };
 
 pub use agentor_core::{DeletionPolicy, PermissionMode, PermissionPolicy, WorkspaceTrust};
+use agentor_diagnostics::Instrument;
 pub use agentor_model::CancellationToken;
 use agentor_protocol::{
     ActiveTool, AnswerQuestion, DialogueMessage, Progress, SessionEvent, SessionEventKind,
@@ -93,7 +94,6 @@ use agentor_protocol::{
 };
 pub use agentor_storage::SessionId;
 use agentor_tools::Workspace;
-use tracing::Instrument;
 
 mod model_switch;
 mod queue;
@@ -448,7 +448,7 @@ struct RegisteredSession {
     tasks: Arc<Mutex<Option<TaskService>>>,
     task_journal: Option<ExternalActions>,
     reconfigure: Arc<Mutex<Option<PreparedModel>>>,
-    span: tracing::Span,
+    span: agentor_diagnostics::Span,
 }
 
 /// An explicit process bound to the session's current permission policy.
@@ -666,7 +666,7 @@ impl SessionHandle {
                 .reconcile_workers(scope, dispatcher.policy());
         }
         let task_journal = scope.map(ExternalActions::without_goal);
-        let span = tracing::info_span!("runtime_session", workspace = %workspace.root().display(), session_id = tracing::field::Empty);
+        let span = agentor_diagnostics::info_span!("runtime_session", workspace = %workspace.root().display(), session_id = agentor_diagnostics::field::Empty);
         let local_only = dispatcher.is_local_only();
         dispatcher.attach_permissions(runtime.permissions.clone());
         let provider: Arc<dyn ModelProvider> = Arc::new(usage::Metered {
@@ -1493,6 +1493,7 @@ impl SessionHandle {
                         | SessionError::ScopedInstructions(_)
                         | SessionError::InvalidResponse
                         | SessionError::IncompleteAssignment(_)
+                        | SessionError::NoProgress(_)
                 )
         ) && matches!(self.phase(), SessionPhase::Idle)
     }
@@ -1727,14 +1728,16 @@ impl LiveSession {
                 let abort_on_cancel = matches!(cancelled, CancelRecovery::Abort)
                     && token.is_cancelled()
                     && matches!(error, RuntimeError::Cancelled);
-                let assignment_paused = matches!(
+                let policy_paused = matches!(
                     error,
-                    RuntimeError::Session(SessionError::IncompleteAssignment(_))
+                    RuntimeError::Session(
+                        SessionError::IncompleteAssignment(_) | SessionError::NoProgress(_)
+                    )
                 );
                 if self.pending.is_some()
                     && self.checkpoints.is_persistent()
                     && !abort_on_cancel
-                    && !assignment_paused
+                    && !policy_paused
                 {
                     self.failed = true;
                 } else {
@@ -1768,7 +1771,7 @@ impl LiveSession {
         if !self.failed && self.dispatcher.settle_mail(&self.session).is_err() {
             // The transcript is already durable. Retry reconciliation at the next
             // admission rather than failing or replaying a committed command.
-            tracing::warn!(event = "mail_settlement_deferred");
+            agentor_diagnostics::warn!(event = "mail_settlement_deferred");
         }
         if let Some(attempt) = attempt {
             let status = match &result {
@@ -1998,7 +2001,10 @@ impl LiveSession {
                         }
                     }
                     view.update_goal(goal);
-                    tracing::info!(event = "completion_gate", decision = "verified_complete");
+                    agentor_diagnostics::info!(
+                        event = "completion_gate",
+                        decision = "verified_complete"
+                    );
                 }
                 if let Some(prepared) = self
                     .execution

@@ -12,10 +12,13 @@ use crate::{SessionId, SessionStore, StorageError};
 // to capture completion, never extended by reads.
 const RETENTION_SECONDS: i64 = 14 * 24 * 60 * 60;
 const CHUNK_BYTES: usize = 64 * 1024;
+const ARCHIVE_BYTES: i64 = 512 * 1024 * 1024;
+const MAX_STREAM_BYTES: i64 = 128 * 1024 * 1024;
 
 impl PendingExternalAction {
     /// Atomically publishes a diagnostic stream without changing its attempt's outcome.
-    /// `complete` means capture reached EOF without a write or read error.
+    /// `complete` means capture reached EOF without losing any bytes. The
+    /// archive can retain a prefix and mark it incomplete at the stream limit.
     pub fn retain_diagnostic(
         &mut self,
         stream: &str,
@@ -83,6 +86,13 @@ impl PendingExternalAction {
                         Err(error) => return Err(StorageError::DiagnosticRead(error)),
                     }
                 }
+                if offset == MAX_STREAM_BYTES && read != 0 {
+                    tx.execute(
+                        "UPDATE action_diagnostics SET complete=0 WHERE attempt=?1 AND stream=?2",
+                        params![self.id, stream],
+                    )?;
+                    break;
+                }
                 if read == 0 {
                     break;
                 }
@@ -99,6 +109,7 @@ impl PendingExternalAction {
             "UPDATE action_diagnostics SET bytes=?3 WHERE attempt=?1 AND stream=?2",
             params![self.id, stream, offset],
         )?;
+        enforce_archive_quota(&tx, Some(self.id), ARCHIVE_BYTES)?;
         tx.commit()?;
         Ok(offset as u64)
     }
@@ -170,8 +181,56 @@ pub(crate) fn prune_diagnostics(connection: &mut rusqlite::Connection) -> Result
             "DELETE FROM action_diagnostics WHERE expires <= unixepoch()",
             [],
         )?;
+        enforce_archive_quota(&tx, None, ARCHIVE_BYTES)?;
     }
     tx.commit()?;
+    Ok(())
+}
+
+// Evict whole attempts, not bytes, so remaining cursors stay valid. The
+// attempt being published is protected across its stdout/stderr writes.
+fn enforce_archive_quota(
+    tx: &rusqlite::Transaction<'_>,
+    protect: Option<i64>,
+    capacity: i64,
+) -> rusqlite::Result<()> {
+    let total: i64 = tx.query_row(
+        "SELECT coalesce(sum(bytes), 0) FROM action_diagnostics",
+        [],
+        |row| row.get(0),
+    )?;
+    if total <= capacity {
+        return Ok(());
+    }
+    tx.execute(
+        "DELETE FROM action_diagnostics WHERE attempt IN (
+            SELECT attempt FROM (
+                SELECT attempt, sum(sum(bytes)) OVER (ORDER BY min(expires), attempt)
+                    - sum(bytes) AS freed_before
+                FROM action_diagnostics WHERE attempt IS NOT ?1 GROUP BY attempt
+            ) WHERE freed_before < ?2
+         )",
+        params![protect, total - capacity],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn archive_quota_evicts_whole_attempts_but_preserves_new_output() -> rusqlite::Result<()> {
+    let mut connection = rusqlite::Connection::open_in_memory()?;
+    let tx = connection.transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE action_diagnostics (attempt, stream, expires, bytes);
+         INSERT INTO action_diagnostics VALUES
+             (1, 'stdout', 1, 3), (1, 'stderr', 1, 2),
+             (2, 'stdout', 2, 4), (3, 'stdout', 1, 6);",
+    )?;
+    enforce_archive_quota(&tx, Some(3), 10)?;
+    let remaining: Vec<i64> = tx
+        .prepare("SELECT attempt FROM action_diagnostics ORDER BY attempt")?
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    assert_eq!(remaining, [2, 3]);
     Ok(())
 }
 

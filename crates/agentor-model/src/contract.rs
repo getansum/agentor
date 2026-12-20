@@ -89,6 +89,11 @@ pub struct ModelRequest {
 pub type ModelStream = BoxStream<'static, Result<ModelEvent, ModelError>>;
 
 pub trait ModelProvider: Send + Sync {
+    /// Whether system messages retain their role and position after completed turns.
+    fn supports_late_system_messages(&self) -> bool {
+        false
+    }
+
     /// Один ответ модели. Успешный поток заканчивается одним `Completed`.
     /// После ошибки поток завершается. Использовать для исполнения можно только
     /// `tool_calls` из `Completed`, предварительно проверив схемы инструментов.
@@ -182,6 +187,10 @@ pub enum ModelError {
     ContextWindow(std::num::NonZeroU32),
     #[error("invalid model request")]
     InvalidRequest,
+    #[error(
+        "provider continuation state is unavailable; use a fresh session or explicitly choose a model that can continue from portable history. Do not repeat completed tool actions."
+    )]
+    ContinuationUnavailable,
     #[error("model authentication failed")]
     Authentication,
     #[error("model server returned HTTP {0}")]
@@ -192,6 +201,10 @@ pub enum ModelError {
     Interrupted,
     #[error("model stream stalled")]
     Stalled,
+    #[error(
+        "model recovery budget exhausted; try again when the provider is available (completed tools are not automatically replayed)"
+    )]
+    RetryExhausted,
     #[error("model response changed after reconnect; partial answer discarded, resume the turn")]
     Diverged,
     #[error("invalid model stream")]

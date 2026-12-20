@@ -284,7 +284,7 @@ impl Journal {
         if !short.trim().is_empty()
             && let Err(error) = self.store.suggest_title(&self.id, short.trim())
         {
-            tracing::warn!(event = "session_title_failed", %error);
+            agentor_diagnostics::warn!(event = "session_title_failed", %error);
         }
     }
 
@@ -323,7 +323,7 @@ impl Journal {
     /// Opens or creates the database and binds a session ID to this workspace.
     pub fn open(path: PathBuf, id: &str, root: WorkspaceRoot) -> Result<Self, Box<dyn Error>> {
         let id = SessionId::new(id)?;
-        tracing::info!(event = "session_journal_opening", session_id = id.as_str(), database = %path.display());
+        agentor_diagnostics::info!(event = "session_journal_opening", session_id = id.as_str(), database = %path.display());
         let store = SessionStore::open(&path)?;
         Ok(Self {
             store,
@@ -549,7 +549,7 @@ impl Journal {
         session: &mut Session,
     ) -> Result<(Option<QuestionCheckpoint>, Option<SessionPayload>), Box<dyn Error>> {
         let Some(payload) = self.store.load(&self.id)? else {
-            tracing::info!(
+            agentor_diagnostics::info!(
                 event = "session_restored",
                 session_id = self.id.as_str(),
                 found = false
@@ -558,14 +558,14 @@ impl Journal {
         };
         let checkpoint = Self::restore_payload(&payload, binding(&self.path, &self.root), session)
             .inspect_err(|_| {
-                tracing::warn!(
+                agentor_diagnostics::warn!(
                     event = "session_restore_failed",
                     session_id = self.id.as_str(),
                     version = payload.version,
                     bytes = payload.bytes.len()
                 )
             })?;
-        tracing::info!(
+        agentor_diagnostics::info!(
             event = "session_restored",
             session_id = self.id.as_str(),
             found = true,
@@ -700,7 +700,7 @@ impl Journal {
         let saved = self
             .store
             .compare_and_swap_with_capture(&self.id, expected, &replacement, capture.zip(key.as_ref()).map(|((_, turn, payload), key)| (key.as_slice(), turn, payload)))
-            .inspect_err(|error| tracing::warn!(event = "session_save_failed", session_id = self.id.as_str(), error = %error))?;
+            .inspect_err(|error| agentor_diagnostics::warn!(event = "session_save_failed", session_id = self.id.as_str(), error = %error))?;
         log_save(&self.id, saved, &replacement, checkpoint);
         Ok(saved.then_some(replacement))
     }
@@ -767,7 +767,7 @@ impl ExistingJournal {
         session: &mut Session,
     ) -> Result<Option<(QuestionCheckpoint, SessionPayload)>, Box<dyn Error>> {
         let Some(payload) = SessionStore::load_existing(&self.path, &self.id)? else {
-            tracing::info!(
+            agentor_diagnostics::info!(
                 event = "session_restored",
                 session_id = self.id.as_str(),
                 found = false
@@ -777,14 +777,14 @@ impl ExistingJournal {
         let checkpoint =
             Journal::restore_payload(&payload, binding(&self.path, &self.root), session)
                 .inspect_err(|_| {
-                    tracing::warn!(
+                    agentor_diagnostics::warn!(
                         event = "session_restore_failed",
                         session_id = self.id.as_str(),
                         version = payload.version,
                         bytes = payload.bytes.len()
                     )
                 })?;
-        tracing::info!(
+        agentor_diagnostics::info!(
             event = "session_restored",
             session_id = self.id.as_str(),
             found = true,
@@ -847,7 +847,7 @@ impl ExistingJournal {
             &self.path, &self.id, expected, &replacement,
             capture.zip(key.as_ref()).map(|((_, turn, payload), key)| (key.as_slice(), turn, payload)),
         )
-                .inspect_err(|error| tracing::warn!(event = "session_save_failed", session_id = self.id.as_str(), error = %error))?;
+                .inspect_err(|error| agentor_diagnostics::warn!(event = "session_save_failed", session_id = self.id.as_str(), error = %error))?;
         log_save(&self.id, saved, &replacement, checkpoint);
         Ok(saved.then_some(replacement))
     }
@@ -883,14 +883,17 @@ impl CaptureOutbox<'_> {
                 Ok(Some(record)) => record,
                 Ok(None) => break,
                 Err(_) => {
-                    tracing::warn!(event = "memory_capture_failed", stage = "outbox_read");
+                    agentor_diagnostics::warn!(
+                        event = "memory_capture_failed",
+                        stage = "outbox_read"
+                    );
                     break;
                 }
             };
             after = seq;
             let Ok(intent) = serde_json::from_slice(&payload) else {
                 // Keep the original for reconciliation, but allow later jobs to run.
-                tracing::warn!(
+                agentor_diagnostics::warn!(
                     event = "memory_capture_failed",
                     stage = "outbox_decode",
                     seq
@@ -903,7 +906,7 @@ impl CaptureOutbox<'_> {
             if SessionStore::acknowledge_memory_capture(self.path, self.id, &workspace, seq)
                 .is_err()
             {
-                tracing::warn!(event = "memory_capture_failed", stage = "outbox_ack");
+                agentor_diagnostics::warn!(event = "memory_capture_failed", stage = "outbox_ack");
                 break;
             }
         }
@@ -949,7 +952,7 @@ fn log_save(
     checkpoint: Option<&QuestionCheckpoint>,
 ) {
     if saved {
-        tracing::info!(
+        agentor_diagnostics::info!(
             event = "session_saved",
             session_id = id.as_str(),
             bytes = payload.bytes.len(),
@@ -957,7 +960,7 @@ fn log_save(
             answer_recorded = checkpoint.is_some_and(|c| c.answer.is_some())
         );
     } else {
-        tracing::warn!(event = "session_save_conflict", session_id = id.as_str());
+        agentor_diagnostics::warn!(event = "session_save_conflict", session_id = id.as_str());
     }
 }
 

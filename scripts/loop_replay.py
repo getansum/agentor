@@ -9,7 +9,7 @@ import tempfile
 import threading
 
 sys.dont_write_bytecode = True
-from windows_team_replay import Provider, debug_binary
+from windows_team_replay import Provider, debug_binary, diagnostic_events
 
 
 class RepeatingProvider(Provider):
@@ -18,7 +18,8 @@ class RepeatingProvider(Provider):
         step = len(self.calls)
         assert step < 40, 'loop guard failed to pause'
         if step:
-            last = json.loads(messages[-1]['content'])
+            content = messages[-1]['content']
+            last = content if content.startswith(('read coding.rs\n', 'grep\n')) else json.loads(content)
             assert 'error' not in last, (step, self.calls[step-1], last)
         if step == 0:
             name, args = 'session_goal', dict(action='start', outcome='Investigate acceptance')
@@ -42,8 +43,7 @@ def run(home):
     root.mkdir()
     (root / 'coding.rs').write_text(''.join(f'// line {i}\n' for i in range(1, 640)))
     exe = debug_binary()
-    env = dict(os.environ, HOME=str(home), USERPROFILE=str(home), NO_PROXY='127.0.0.1', AGENTOR_LOG='debug')
-    env.pop('AGENTOR_LOG_DIR', None)
+    env = dict(os.environ, HOME=str(home), USERPROFILE=str(home), NO_PROXY='127.0.0.1')
     with RepeatingProvider(root) as server:
         config = home / 'config.toml'
         config.write_text(f'''[defaults]
@@ -65,15 +65,15 @@ context_window=128000
             server.shutdown()
         assert not server.errors, server.errors
         local = root / '.agentor/local'
-        events = [json.loads(line)['fields'] for path in (local / 'logs').glob('*.jsonl')
-                  for line in path.read_text(encoding='utf-8').splitlines()]
-        decisions = [event['decision'] for event in events if event.get('reason') == 'repeated_source_coverage']
+        events = diagnostic_events(exe, root, env)
+        decisions = [e['fields']['decision'] for e in events
+                     if e['fields'].get('reason') == 'repeated_source_coverage']
         # Extending the range to 612 and 614 is real progress. Each extension
         # can start another replan cycle, but no pause until new lines run out.
         assert decisions[-2:] == ['replan', 'pause'], (decisions, result.stdout[-500:], result.stderr)
         assert len(server.calls) > 20 and decisions.count('pause') == 1
         # These reads request editable snapshots; context projection must retain them.
-        assert any(e.get('event') == 'source_coverage' for e in events)
+        assert any(e['name'] == 'source_coverage' for e in events)
         db = sqlite3.connect(local / 'sessions.sqlite3')
         try:
             saved = json.loads(db.execute('SELECT payload FROM sessions').fetchone()[0])

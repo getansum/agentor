@@ -95,6 +95,8 @@ pub enum EditFormat {
 #[derive(Clone, Debug)]
 pub struct ModelConfig {
     pub vision: Option<bool>,
+    pub deepseek_thinking: bool,
+    pub require_responses_state: bool,
     /// Имя подключения в `[providers]`.
     pub provider_name: String,
     /// Локальное имя: псевдоним или полный ID сервера.
@@ -290,6 +292,8 @@ impl Config {
                     Arc::new(ModelEntry {
                         model: ModelConfig {
                             vision: None,
+                            deepseek_thinking: false,
+                            require_responses_state: false,
                             provider_name: name,
                             alias,
                             id,

@@ -216,6 +216,15 @@ impl Output {
     }
 
     pub(crate) fn annotate(&self, mut result: Value) -> Value {
+        if result["stdout"]["truncated"] == true || result["stderr"]["truncated"] == true {
+            let state = self.lock();
+            for (name, pipe) in ["stdout", "stderr"].into_iter().zip(&state.streams) {
+                if result[name]["truncated"] == true {
+                    let bytes = pipe.tail.iter().copied().collect::<Vec<_>>();
+                    result[name]["tail"] = json!(String::from_utf8_lossy(&bytes));
+                }
+            }
+        }
         if result["status"] == "timed_out"
             && let Some(reason) = self.reason()
         {
@@ -256,7 +265,7 @@ impl Output {
                 continue;
             };
             state.reason = Some(reason);
-            tracing::warn!(
+            agentor_diagnostics::warn!(
                 event = "command_deadline",
                 reason,
                 process_id = state.id,

@@ -1,5 +1,8 @@
-//! Pending user decisions shared by clients of a runtime. Approvals are
-//! single-use and authorize only the operation captured by the request.
+//! Pending user decisions shared by clients of a runtime. Only external
+//! file operations may offer project-specific, persistent scopes.
+
+mod rules;
+pub use rules::ProjectRules;
 
 use std::{
     collections::BTreeMap,
@@ -72,6 +75,12 @@ pub enum PermissionError {
     Cancelled,
     #[error("permission declined")]
     Declined,
+    #[error("invalid project permission scope")]
+    InvalidScope,
+    #[error("permission storage: {0}")]
+    Storage(#[from] rusqlite::Error),
+    #[error("permission path: {0}")]
+    Path(#[from] std::io::Error),
     #[error(transparent)]
     Process(#[from] ProcessError),
 }
@@ -134,17 +143,6 @@ impl PermissionRequests {
             command,
             approval,
         })
-    }
-
-    pub(crate) async fn confirm_external_paths(
-        &self,
-        tool: String,
-        paths: Vec<PathBuf>,
-        cancellation: &CancellationToken,
-    ) -> Result<(), PermissionError> {
-        self.issue(PermissionOperation::ExternalPaths { tool, paths })?
-            .wait(cancellation)
-            .await
     }
 
     pub(crate) async fn confirm_file_deletion(

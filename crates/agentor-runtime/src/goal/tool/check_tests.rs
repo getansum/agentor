@@ -140,6 +140,16 @@ fn older_checks_are_discoverable_but_not_implicitly_included() -> Result<(), Box
     assert!(manual["goal"]["verification"].get("check_ids").is_none());
     let completed = run(json!({"action":"complete", "id":1,"revision":1}));
     assert!(completed["error"].is_null(), "{completed}");
+    assert_eq!(completed["completion"]["status"], "requested");
+    assert_eq!(completed["goal"]["status"], "active");
+    let conflict = run(json!({"action":"start", "outcome":"Next step", "title":"P1"}));
+    assert_eq!(conflict["goal"], completed["goal"]);
+    let retry = &conflict["recovery"]["next_call"]["arguments"];
+    assert_eq!(retry["title"], "P1");
+    let revised = run(retry.clone());
+    assert_eq!(revised["goal"]["id"], 1);
+    assert_eq!(revised["goal"]["revision"], 2);
+    assert_eq!(revised["goal"]["spec"]["outcome"], "Next step");
     Ok(())
 }
 

@@ -1,58 +1,47 @@
-"""Report observed Agentor requests by coordinator and journal attempt (see docs/metrics.md)."""
+"""Report observed requests by turn in the latest Agentor diagnostics (see docs/metrics.md)."""
 
 import argparse
 import json
-import sqlite3
+import subprocess
 from collections import Counter, defaultdict
-from contextlib import closing
 from pathlib import Path
 
 
-def journal(db, number):
-    row = db.execute("SELECT id FROM session_catalog WHERE number=?", (number,)).fetchone()
-    if not row:
-        raise ValueError("session number not found")
-    owner = row[0]
-    workers = dict(db.execute("SELECT agent,id FROM session_workers WHERE owner=?", (owner,)))
-    calls = defaultdict(list)
-    turns, queued, attempts = [], [], {}
-    for action, intent, outcome in db.execute(
-        "SELECT id,intent,outcome FROM external_actions WHERE session_id=? ORDER BY id", (owner,)
-    ):
-        data = json.loads(intent)
-        kind = data.get("kind")
-        if kind not in ("turn", "continue_turn", "queued_turn", "agent_turn"):
-            continue
-        status = json.loads(outcome).get("status") if outcome is not None else None
-        entry = {"action": action, "outcome": status}
-        if kind == "queued_turn":
-            queued.append(entry)
-            continue
-        if kind in ("turn", "continue_turn"):
-            turns.append(dict(entry, kind=kind, parent=data.get("parent_id")))
-            continue
-        agent = data.get("executor")
-        attempts[action] = dict(entry, agent=agent, parent=data.get("parent_id"))
-        call = data.get("tool_call_id")
-        if agent in workers and call:
-            calls[workers[agent], call].append(action)
-    return owner, turns, queued, attempts, calls
+def latest(binary, root, env=None):
+    data = subprocess.check_output([binary, 'diagnostics', 'show'], cwd=root, env=env, timeout=30)
+    report = json.loads(data)
+    if not isinstance(report, dict) or not isinstance(report.get('events'), list):
+        raise ValueError('Expected a diagnostics report')
+    return report['events']
 
 
-def records(files, issues):
-    for path in files:
-        with path.open("rb") as stream:
-            for line in stream:
-                try:
-                    record = json.loads(line)
-                    spans, fields = record.get("spans", []), record["fields"]
-                    if (not isinstance(spans, list) or not all(isinstance(s, dict) for s in spans)
-                            or not isinstance(fields.get("event"), str)):
-                        raise ValueError
-                except (ValueError, KeyError, TypeError, AttributeError):
-                    issues["invalid_records"] += 1
-                    continue
-                yield spans, fields
+def records(events, issues):
+    # Operations can interleave. Inherit only the nearest turn, request and tool.
+    contexts = {0: {}}
+    for event in events:
+        if (not isinstance(event, dict) or not isinstance(event.get('fields'), dict)
+                or not isinstance(event.get('name'), str) or not count(event.get('operation'))
+                or not count(event.get('parent'))):
+            issues['invalid_records'] += 1
+            continue
+        op, name, fields = event['operation'], event['name'], event['fields']
+        if name == 'operation_started':
+            if op in contexts:
+                issues['invalid_records'] += 1
+                continue
+            context = contexts.get(event['parent'], {}).copy()
+            kind = fields.get('kind')
+            if kind == 'runtime_session':
+                context = {}
+            elif kind == 'turn':
+                context = {'turn': op}
+            elif kind == 'model_step':
+                context['request'] = fields.get('request_index')
+            elif kind == 'tool':
+                context['tool'] = fields.get('tool')
+            contexts[op] = context
+        elif name != 'operation_closed':
+            yield contexts.get(op, {}), name, fields
 
 
 def count(value):
@@ -98,19 +87,15 @@ class Metrics:
         self.pause_reasons = Counter()
         self.coverage = Counter()
         self.reads = Counter()
-        self.ranges = set()
         self.duplicates = 0
 
-    def observe(self, spans, fields):
-        event = fields["event"]
+    def observe(self, context, event, fields):
         self.events[event] += 1
         if event in ("model_stream_completed", "context_usage", "context_prepared", "request_prefix",
                      "step_tool", "model_step_finished"):
-            context = {s.get("name"): s for s in spans if isinstance(s.get("name"), str)}
-            key = (context.get("run", {}).get("run_id"), context.get("turn", {}).get("turn_id"),
-                   fields.get('request_index') if event == 'step_tool' else
-                   context.get("model_step", {}).get("request_index"))
-            if not (isinstance(key[0], str) and key[0] and count(key[1]) and count(key[2])):
+            key = (context.get('turn'), fields.get('request_index') if event == 'step_tool'
+                   else context.get('request'))
+            if not all(map(count, key)):
                 self.events["unkeyed_steps"] += 1
                 return
             step = self.steps[key]
@@ -143,16 +128,10 @@ class Metrics:
             if decision == "pause":
                 reason = fields.get("reason")
                 self.pause_reasons[reason if reason in PAUSE_REASONS else "unknown"] += 1
-        elif event == "tool_started" and spans:
-            tool = spans[-1].get("tool")
+        elif event == "tool_started":
+            tool = context.get('tool')
             if tool in ("read", "read_batch"):
                 self.reads[tool] += 1
-        elif event == "read_requested":
-            path = fields.get("path")
-            start, end = fields.get("start_line", 1), fields.get("end_line")
-            if isinstance(path, str) and path and count(start) and (end is None or count(end)):
-                self.ranges.add((path, start, end))
-                self.reads["ranges"] += 1
         elif event == "source_coverage":
             lines, new = fields.get("lines"), fields.get("new_lines")
             if count(lines) and count(new) and lines >= new:
@@ -212,8 +191,6 @@ class Metrics:
             "context_reductions": e.get("turn_context_reduced"),
             "read_calls": self.reads.get("read"),
             "read_batch_calls": self.reads.get("read_batch"),
-            "read_ranges": self.reads.get("ranges"),
-            "repeated_ranges": self.reads["ranges"] - len(self.ranges) if self.ranges else None,
             "collapsed_reads": e.get("omitted"),
             "source_coverage": self.coverage or None,
             "gate_decisions": self.gates or None,
@@ -223,44 +200,23 @@ class Metrics:
         }
 
 
-def analyze(root, number):
-    uri = (root / "sessions.sqlite3").resolve().as_uri() + "?mode=ro"
-    with closing(sqlite3.connect(uri, uri=True)) as db:
-        db.execute("BEGIN")
-        owner, turns, queued, attempts, calls = journal(db, number)
-    files = sorted(root.glob("agentor.*.jsonl")) or sorted((root / "logs").glob("agentor.*.jsonl"))
-    coordinator = Metrics()
-    workers = {action: Metrics() for action in attempts}
+def analyze(events):
+    turns = defaultdict(Metrics)
     issues = Counter()
-    for spans, fields in records(files, issues):
-        # The outer tool is the dispatch; an inner tool belongs to the worker.
-        sessions = [(i, s.get("session_id")) for i, s in enumerate(spans)
-                    if s.get("name") == "runtime_session"]
-        if not sessions or sessions[0][1] != owner:
-            continue
-        if len(sessions) == 1:
-            coordinator.observe(spans, fields)
-            continue
-        i, worker = sessions[-1]
-        call = next((s.get("tool_call_id") for s in reversed(spans[:i]) if s.get("name") == "tool"), None)
-        matches = calls.get((worker, call), []) if isinstance(call, str) and isinstance(worker, str) else []
-        if len(matches) != 1:
-            issues["unmatched_worker_events"] += 1
-            continue
-        workers[matches[0]].observe(spans, fields)
-    return {
-        "session": number, "log_files": len(files), "issues": issues,
-        "coordinator": {"turns": turns, "queued_turns": queued, **coordinator.report()},
-        "attempts": [{**entry, **workers[action].report()} for action, entry in attempts.items()],
-    }
+    for context, name, fields in records(events, issues):
+        if 'turn' in context:
+            turns[context['turn']].observe(context, name, fields)
+    return {'issues': issues, 'turns': [dict(operation=op, **metrics.report())
+                                       for op, metrics in sorted(turns.items())]}
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("root", type=Path, help=".agentor/local directory or extracted snapshot")
-    parser.add_argument("--session", required=True, type=int, help="catalog number")
+    parser.add_argument('root', type=Path, help='project directory')
+    parser.add_argument('--binary', type=Path, help='Agentor CLI (default: agentor on PATH)')
     args = parser.parse_args()
     try:
-        print(json.dumps(analyze(args.root, args.session), indent=2))
-    except (OSError, sqlite3.Error, ValueError, TypeError, AttributeError) as exc:
-        parser.error(f"cannot read requested session or journal ({type(exc).__name__})")
+        binary = args.binary.resolve() if args.binary else 'agentor'
+        print(json.dumps(analyze(latest(binary, args.root)), indent=2))
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        parser.error(f"cannot read diagnostics ({type(exc).__name__})")

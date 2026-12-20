@@ -1,8 +1,6 @@
 use super::{Edit, Entry, Event, Props, Sessions, ViewModel};
-use gpui::{
-    AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, TestAppContext,
-    Window, div,
-};
+use agentor_desktop_model::sessions::Group;
+use gpui::{AppContext, TestAppContext};
 use gpui_component::Root;
 use std::{cell::RefCell, rc::Rc};
 
@@ -86,11 +84,13 @@ fn edits_validate_and_survive_failed_ack() {
         None,
     );
     assert_eq!(vm.confirm("duplicate"), None);
-    assert_eq!(vm.begin(Edit::Create), None);
+    assert_eq!(vm.begin(target.clone()), None);
     vm.sync(fixture(), Some(false));
     assert_eq!(vm.edit, Some(target));
-    assert_eq!(vm.begin(Edit::Create).as_deref(), Some(""));
-    assert_eq!(vm.confirm("new"), Some(Event::Create("new".into())));
+    assert_eq!(
+        vm.confirm("new"),
+        Some(Event::Rename("example".into(), 2, "new".into()))
+    );
     vm.sync(fixture(), Some(true));
     assert_eq!(vm.edit, None);
     let mut props = fixture();
@@ -99,19 +99,6 @@ fn edits_validate_and_survive_failed_ack() {
     vm.sync(props, Some(true));
     assert!(!vm.props.tabs.contains(&1));
     assert!(vm.props.tabs.contains(&2));
-}
-
-struct Preview(Entity<Sessions>);
-impl Render for Preview {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(Sessions::tabs(&self.0, cx))
-            .child(self.0.clone())
-            .child(self.0.clone())
-    }
 }
 
 #[gpui::test]
@@ -204,6 +191,76 @@ fn remove_folder_button_appears_on_hover_and_confirms_without_opening_the_folder
 }
 
 #[gpui::test]
+fn folder_heading_and_hover_plus_open_new_sessions_without_editing(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, MouseButton, px, size};
+
+    cx.update(gpui_component::init);
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let mut sessions = None;
+    let (_, window) = cx.add_window_view(|w, cx| {
+        let mut props = fixture();
+        props.groups.push(Group {
+            directory: props.directory.clone(),
+            label: "Example".into(),
+            entries: vec![],
+        });
+        let view = cx.new(|cx| Sessions::new(props, w, cx));
+        let log = events.clone();
+        cx.subscribe(&view, move |_, _, event: &Event, _| {
+            log.borrow_mut().push(event.clone())
+        })
+        .detach();
+        sessions = Some(view.clone());
+        Root::new(view, w, cx)
+    });
+    let view = sessions.unwrap();
+    window.simulate_resize(size(px(300.), px(440.)));
+    window.run_until_parked();
+    assert!(window.debug_bounds("new-folder-session").is_none());
+
+    let heading = window.debug_bounds("open-folder").unwrap().center();
+    let mods = Modifiers::default();
+    window.simulate_mouse_move(heading, None, mods);
+    window.run_until_parked();
+    let plus = window.debug_bounds("new-folder-session").unwrap().center();
+    assert!(window.debug_bounds("remove-folder").is_some());
+    let expected = Event::NewSession("example".into());
+    for (index, target) in [plus, heading].into_iter().enumerate() {
+        window.simulate_mouse_move(target, None, mods);
+        window.simulate_mouse_down(target, MouseButton::Left, mods);
+        window.simulate_mouse_up(target, MouseButton::Left, mods);
+        window.run_until_parked();
+        window.update(|_, cx| assert!(!view.read(cx).editing()));
+        assert_eq!(*events.borrow(), vec![expected.clone(); index + 1]);
+    }
+    window.simulate_keystrokes("enter");
+    window.run_until_parked();
+    window.update(|_, cx| assert!(!view.read(cx).editing()));
+    assert_eq!(*events.borrow(), vec![expected; 3]);
+}
+
+#[test]
+fn catalogue_keeps_saved_sessions_until_live_snapshot_arrives() {
+    let live = fixture();
+    let group = Group {
+        directory: live.directory.clone(),
+        label: "Example".into(),
+        entries: vec![live.entries[1].clone()],
+    };
+    let loading = Props {
+        directory: group.directory.clone(),
+        ..Default::default()
+    };
+    let inactive = Props::default();
+    assert_eq!(
+        inactive.catalogue_entries(&group),
+        loading.catalogue_entries(&group)
+    );
+    assert_eq!(loading.catalogue_entries(&group), group.entries);
+    assert_eq!(live.catalogue_entries(&group), live.entries);
+}
+
+#[gpui::test]
 fn running_indicator_moves_left_when_row_actions_appear(cx: &mut TestAppContext) {
     use gpui::{Modifiers, point, px, size};
 
@@ -240,37 +297,51 @@ fn running_indicator_moves_left_when_row_actions_appear(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
-fn inline_editor_emits_typed_create_on_enter(cx: &mut TestAppContext) {
+fn inline_editor_emits_typed_rename_on_enter(cx: &mut TestAppContext) {
     cx.update(gpui_component::init);
     let events = Rc::new(RefCell::new(Vec::new()));
     let mut editor = None;
     let (_, cx) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| Sessions::new(fixture(), window, cx));
+        let mut props = fixture();
+        props.groups.push(Group {
+            directory: props.directory.clone(),
+            label: "Example".into(),
+            entries: vec![],
+        });
+        let view = cx.new(|cx| Sessions::new(props, window, cx));
         let log = events.clone();
         cx.subscribe(&view, move |_, _, event: &Event, _| {
             log.borrow_mut().push(event.clone())
         })
         .detach();
-        view.update(cx, |this, cx| this.begin(Edit::Create, window, cx));
+        view.update(cx, |this, cx| {
+            this.begin(Edit::Rename("example".into(), 2), window, cx);
+        });
         editor = Some(view.read(cx).name.clone());
-        let preview = cx.new(|_| Preview(view));
-        Root::new(preview, window, cx)
+        Root::new(view, window, cx)
     });
     let input = editor.expect("window created");
-    cx.update(|window, cx| input.update(cx, |input, cx| input.focus(window, cx)));
+    cx.update(|window, cx| {
+        input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.focus(window, cx);
+        });
+    });
     cx.run_until_parked();
     cx.simulate_keystrokes("enter");
     assert_eq!(*events.borrow(), [Event::Changed]);
     cx.simulate_keystrokes("a b enter");
     assert_eq!(
         *events.borrow(),
-        [Event::Changed, Event::Create("ab".into())]
+        [
+            Event::Changed,
+            Event::Rename("example".into(), 2, "ab".into())
+        ]
     );
 }
 
 #[gpui::test]
 fn catalogue_builds_only_visible_rows_including_the_last_folder(cx: &mut TestAppContext) {
-    use agentor_desktop_model::sessions::Group;
     use gpui::{ListOffset, MouseButton, point, px, size};
 
     const COUNT: usize = 10_000;
@@ -314,7 +385,7 @@ fn catalogue_builds_only_visible_rows_including_the_last_folder(cx: &mut TestApp
         assert_eq!(v.catalogue.item_count(), COUNT + 5);
         assert!((1..100).contains(&v.rendered_rows), "{}", v.rendered_rows);
         v.rendered_rows = 0;
-        v.catalogue.scroll_to(ListOffset {
+        v.scroll_catalogue_to(ListOffset {
             item_ix: COUNT,
             offset_in_item: px(0.),
         });
@@ -334,7 +405,7 @@ fn catalogue_builds_only_visible_rows_including_the_last_folder(cx: &mut TestApp
     window.simulate_mouse_up(click, MouseButton::Left, gpui::Modifiers::default());
     assert_eq!(
         *events.borrow(),
-        [Event::Activate("second".into(), Some(COUNT as i64))]
+        [Event::OpenSaved("second".into(), COUNT as i64)]
     );
 }
 

@@ -91,6 +91,9 @@ impl Activity {
             let mut covered = context_updates
                 .borrow()
                 .map_or(0, |r| r.summarized_history_turns);
+            let mut last_loss = context_updates
+                .borrow()
+                .map(|r| (r.unsummarized_history_turns(), r.automatic_summary_failed));
             if update_goal(&status, &mut goal_updates).is_err() {
                 return;
             }
@@ -126,6 +129,12 @@ impl Activity {
                                 messages.push(format!("Summarized {} earlier turn(s) · user requests retained", report.summarized_history_turns - covered));
                             }
                             covered = report.summarized_history_turns;
+                            let loss = (report.unsummarized_history_turns(), report.automatic_summary_failed);
+                            if loss.0 > 0 && Some(loss) != last_loss {
+                                let reason = if loss.1 { "Automatic summarization failed. " } else { "" };
+                                messages.push(format!("{reason}{} earlier turn(s) omitted without a summary · original history unchanged", loss.0));
+                            }
+                            last_loss = Some(loss);
                         }
                         if messages.is_empty() { continue; }
                     }

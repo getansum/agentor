@@ -136,13 +136,15 @@ pub fn check(path: &Path) -> Result<WorkflowSummary, WorkflowCheckError> {
 }
 
 pub fn load_workflow(path: &Path) -> Result<Workflow, WorkflowCheckError> {
-    tracing::info!(event = "workflow_load_started", path = %path.display());
+    agentor_diagnostics::info!(event = "workflow_load_started", path = %path.display());
     let source = read_source(path)
         .map_err(|source| WorkflowCheckError::Read {
             path: path.to_owned(),
             source,
         })
-        .inspect_err(|error| tracing::warn!(event = "workflow_load_failed", error = %error))?;
+        .inspect_err(
+            |error| agentor_diagnostics::warn!(event = "workflow_load_failed", error = %error),
+        )?;
     Workflow::from_toml(&source).map_err(|error| {
         // Parser diagnostics may contain source excerpts; graph errors may contain IDs.
         let reason = match error {
@@ -163,8 +165,8 @@ pub fn load_workflow(path: &Path) -> Result<Workflow, WorkflowCheckError> {
             path: path.to_owned(),
             reason,
         }
-    }).inspect(|workflow| tracing::info!(event = "workflow_loaded", path = %path.display(), steps = workflow.spec().steps.len()))
-      .inspect_err(|error| tracing::warn!(event = "workflow_load_failed", error = %error))
+    }).inspect(|workflow| agentor_diagnostics::info!(event = "workflow_loaded", path = %path.display(), steps = workflow.spec().steps.len()))
+      .inspect_err(|error| agentor_diagnostics::warn!(event = "workflow_load_failed", error = %error))
 }
 
 #[cfg(test)]

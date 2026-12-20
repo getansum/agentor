@@ -193,7 +193,7 @@ impl Coordination {
                 continue;
             };
             if let Err(error) = work.ensure_submitted(&team, &id) {
-                tracing::warn!(%error, attempt=work.attempt, "worker submission recovery deferred");
+                agentor_diagnostics::warn!(event = "submission_recovery_deferred", %error, attempt=work.attempt);
             }
         }
     }

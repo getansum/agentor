@@ -10,13 +10,14 @@ use std::{
 pub(crate) const REPORTED_BLOCKER: &str = "agent reported a blocker; see the turn history";
 
 use agentor_core::{Session, SessionError, ToolOutcome, Turn, TurnEvent, TurnHost, TurnOutcome};
+use agentor_diagnostics::Instrument;
+use agentor_diagnostics::{ArtifactKind, capture, capture_json};
 use agentor_model::{CancellationToken, Message, ModelError, ModelProvider, ToolCall, ToolResult};
 use agentor_protocol::{
     AnswerQuestion, CommandId, CommandResult, FinishReason, Progress, QuestionId, ToolSummary,
 };
 use agentor_storage::SessionPayload;
 use serde_json::{Value, json};
-use tracing::Instrument;
 
 use crate::{
     file_history::{self, FileHistory},
@@ -230,8 +231,7 @@ where
                 .acknowledge(&guidance.iter().map(|item| item.id).collect::<Vec<_>>())?;
         }
         self.gate
-            .before_model_with_input(session, !guidance.is_empty())
-            .map_err(SessionError::IncompleteAssignment)?;
+            .before_model_with_input(session, !guidance.is_empty())?;
         for item in guidance {
             (self.progress)(Progress::Steering(&item.text))?;
         }
@@ -305,7 +305,7 @@ where
     }
 
     async fn invoke_batch(&mut self, calls: &[ToolCall]) -> io::Result<Vec<ToolOutcome>> {
-        let span = tracing::Span::current();
+        let span = agentor_diagnostics::Span::current();
         let tasks = calls.iter().map(|call| {
             let operation = self.dispatcher.supervisor.tool(call);
             let mut dispatcher = self.dispatcher.read_only_fork();
@@ -313,16 +313,17 @@ where
             let span = span.clone();
             tokio::task::spawn_blocking(move || {
                 let _operation = operation;
-                let span = tracing::info_span!(parent: &span, "tool", tool_call_id = call.id, tool = call.name);
+                let span = agentor_diagnostics::info_span!(parent: &span, "tool", tool_call_id = call.id, tool = call.name);
                 span.in_scope(|| {
                     let started = std::time::Instant::now();
-                    tracing::info!(event = "tool_started");
+                    agentor_diagnostics::info!(event = "tool_started");
+                    capture_json(ArtifactKind::ToolArguments, &call.arguments);
                     let result = match dispatcher.invoke_inspection(&call) {
                         Ok(data) => data,
                         Err(error) => json!({"error": error.to_string()}),
                     };
-                    let content = result.to_string();
-                    tracing::info!(event = "tool_finished", ok = result.get("error").is_none(),
+                    let content = tool_content(&result);
+                    agentor_diagnostics::info!(event = "tool_finished", ok = result.get("error").is_none(),
                         result_bytes = content.len(), elapsed_ms = started.elapsed().as_millis() as u64);
                     (result, content)
                 })
@@ -352,7 +353,8 @@ where
             }
             _ => None,
         };
-        let span = tracing::info_span!("tool", tool_call_id = call.id, tool = call.name, path);
+        let span =
+            agentor_diagnostics::info_span!("tool", tool_call_id = call.id, tool = call.name, path);
         self.invoke_logged(call, started).instrument(span).await
     }
 
@@ -414,6 +416,7 @@ where
             return self.invoke(call).await;
         }
         let started = Instant::now();
+        capture_json(ArtifactKind::ToolArguments, &call.arguments);
         let action = call.arguments.get("action").and_then(Value::as_str);
         let dependency_error = (action == Some("complete")
             || (action == Some("verify")
@@ -498,7 +501,7 @@ where
         ))?;
         Ok(ToolOutcome::Result {
             ok: data.get("error").is_none(),
-            content: data.to_string(),
+            content: tool_content(&data),
         })
     }
 }
@@ -541,7 +544,8 @@ where
         call: &ToolCall,
         started: Instant,
     ) -> io::Result<ToolOutcome> {
-        tracing::info!(event = "tool_started");
+        agentor_diagnostics::info!(event = "tool_started");
+        capture_json(ArtifactKind::ToolArguments, &call.arguments);
         let mut changes = None;
         let mut diff = String::new();
         let mut published = false;
@@ -602,7 +606,7 @@ where
                         }
                     }
                     QuestionRequest::Ask(question) | QuestionRequest::Defer(question) => {
-                        tracing::info!(
+                        agentor_diagnostics::info!(
                             event = "tool_finished",
                             status = "needs_input",
                             elapsed_ms = started.elapsed().as_millis() as u64
@@ -618,7 +622,7 @@ where
                         .source()
                         .and_then(|cause| cause.downcast_ref::<io::Error>())
                 });
-                tracing::warn!(event = "tool_failed", stage = "before_publication", io_kind = ?io_error.map(io::Error::kind), os_code = io_error.and_then(io::Error::raw_os_error));
+                agentor_diagnostics::warn!(event = "tool_failed", stage = "before_publication", io_kind = ?io_error.map(io::Error::kind), os_code = io_error.and_then(io::Error::raw_os_error));
                 agentor_tools::builtin::file_error(
                     &call.name,
                     call.arguments.get("path").and_then(Value::as_str),
@@ -633,7 +637,7 @@ where
                     ref source,
                 },
             ) => {
-                tracing::warn!(event = "tool_failed", stage = "after_publication", path = %path.display(), change_set_id = change_set.as_str(), retry_safe = false);
+                agentor_diagnostics::warn!(event = "tool_failed", stage = "after_publication", path = %path.display(), change_set_id = change_set.as_str(), retry_safe = false);
                 (self.progress)(Progress::HistoryFailure(&error.to_string()))?;
                 json!({
                     "status": "published",
@@ -653,17 +657,17 @@ where
             let received = data["messages"]
                 .as_array()
                 .map_or_else(|| usize::from(!data["message"].is_null()), Vec::len);
-            tracing::info!(event="team_operation", tool=%call.name, ok, received,
+            agentor_diagnostics::info!(event="team_operation", tool=%call.name, ok, received,
                 unread=self.dispatcher.unread().ok(), attempt_id=data["attempt"]["id"].as_i64(),
                 has_report=data["reply"].is_string(), stale=data["stale"].as_bool(), phase=data["phase"].as_str(), status=data["status"].as_str());
         }
-        let content = data.to_string();
+        let content = tool_content(&data);
         (self.progress)(Progress::ToolDetail {
             id: &call.id,
             result: &content,
             diff: (!diff.is_empty()).then_some(&diff),
         })?;
-        tracing::info!(
+        agentor_diagnostics::info!(
             event = "tool_finished",
             ok,
             result_bytes = content.len(),
@@ -690,6 +694,12 @@ where
     }
 }
 
+fn tool_content(data: &Value) -> String {
+    let content = data.to_string();
+    capture(ArtifactKind::ToolResult, || content.as_bytes().to_vec());
+    content
+}
+
 fn change_summary(
     files: &mut [agentor_tools::builtin::FileMutation],
     preview: &mut String,
@@ -703,6 +713,16 @@ fn change_summary(
             continue;
         }
         changed += 1;
+        match &file.versions {
+            Versions::Created(text) => {
+                capture(ArtifactKind::FileAfter, || text.as_bytes().to_vec());
+            }
+            Versions::Edited { before, after } => {
+                capture(ArtifactKind::FileBefore, || before.as_bytes().to_vec());
+                capture(ArtifactKind::FileAfter, || after.as_bytes().to_vec());
+            }
+            _ => (),
+        }
         append_diff(preview, file, deadline);
         total = total.and_then(|(added, removed)| {
             let (inserted, deleted) = match &mut file.versions {
@@ -770,11 +790,18 @@ fn append_diff(
         Versions::Created(text) => append("", text),
         Versions::Edited { before, after } => append(before, after),
         Versions::Deleted(file) => match version_text(file) {
-            Some(text) => append(&text, ""),
+            Some(text) => {
+                capture(ArtifactKind::FileBefore, || text.as_bytes().to_vec());
+                append(&text, "");
+            }
             None => preview.push_str("Text diff unavailable\n"),
         },
         Versions::Streamed(before, after) => match (version_text(before), version_text(after)) {
-            (Some(before), Some(after)) => append(&before, &after),
+            (Some(before), Some(after)) => {
+                capture(ArtifactKind::FileBefore, || before.as_bytes().to_vec());
+                capture(ArtifactKind::FileAfter, || after.as_bytes().to_vec());
+                append(&before, &after);
+            }
             _ => preview.push_str("Text diff unavailable\n"),
         },
         Versions::Moved { destination, .. } => {
@@ -927,7 +954,7 @@ async fn steering_at_stall_boundary_reaches_provider_once() {
     host.gate.observe(&read, &result);
     assert!(matches!(
         host.before_model(&mut session),
-        Err(SessionError::IncompleteAssignment(_))
+        Err(SessionError::NoProgress(_))
     ));
 }
 
@@ -1177,10 +1204,11 @@ impl Execution {
             gate: &mut self.gate,
             reconfigure: self.reconfigure.as_mut(),
         };
-        let span = tracing::info_span!("turn", turn_id = self.id, model = session.model());
+        let span =
+            agentor_diagnostics::info_span!("turn", turn_id = self.id, model = session.model());
         async {
             let started = Instant::now();
-            tracing::info!(event = "turn_advance_started");
+            agentor_diagnostics::info!(event = "turn_advance_started");
             let outcome = async {
                 loop {
                     let outcome = self
@@ -1194,7 +1222,7 @@ impl Execution {
                         .goal()
                         .filter(|g| host.gate.engaged && g.status() == goal::GoalStatus::Active)
                     else {
-                        tracing::info!(
+                        agentor_diagnostics::info!(
                             event = "completion_gate",
                             decision = "no_active_assignment"
                         );
@@ -1220,7 +1248,7 @@ impl Execution {
                                 next.complete(revision.1).map_err(io::Error::other)?;
                                 self.verified_goal = Some(next);
                                 session.abort_turn()?; // Retains the complete boundary, including final text.
-                                tracing::info!(
+                                agentor_diagnostics::info!(
                                     event = "completion_gate",
                                     decision = "ready_to_commit",
                                     goal_id = revision.0.0,
@@ -1240,17 +1268,19 @@ impl Execution {
             let elapsed_ms = started.elapsed().as_millis() as u64;
             match &outcome {
                 Ok(TurnOutcome::Finished(reason)) => {
-                    tracing::info!(event = "turn_finished", ?reason, elapsed_ms)
+                    agentor_diagnostics::info!(event = "turn_finished", ?reason, elapsed_ms)
                 }
-                Ok(TurnOutcome::NeedsInput { call_id, .. }) => tracing::info!(
+                Ok(TurnOutcome::NeedsInput { call_id, .. }) => agentor_diagnostics::info!(
                     event = "turn_waiting_for_input",
                     tool_call_id = call_id,
                     elapsed_ms
                 ),
                 Err(SessionError::Model(ModelError::Cancelled)) => {
-                    tracing::info!(event = "turn_cancelled", elapsed_ms)
+                    agentor_diagnostics::info!(event = "turn_cancelled", elapsed_ms)
                 }
-                Err(error) => tracing::warn!(event = "turn_failed", error = %error, elapsed_ms),
+                Err(error) => {
+                    agentor_diagnostics::warn!(event = "turn_failed", error = %error, elapsed_ms)
+                }
             }
             outcome
         }
@@ -1510,7 +1540,10 @@ impl<'a> Checkpoints<'a> {
             .and_then(|intent| {
                 serde_json::to_vec(intent)
                     .inspect_err(|_| {
-                        tracing::warn!(event = "memory_capture_failed", stage = "outbox_encode")
+                        agentor_diagnostics::warn!(
+                            event = "memory_capture_failed",
+                            stage = "outbox_encode"
+                        )
                     })
                     .ok()
                     .map(|bytes| (&intent.scope, intent.turn.as_str(), bytes))
@@ -1632,7 +1665,7 @@ pub fn checkpoint_question(
         skill_activation,
     };
     let saved = checkpoints.save(session, Some(&checkpoint))?;
-    tracing::info!(
+    agentor_diagnostics::info!(
         event = "question_checkpointed",
         question_id = id.0,
         tool_call_id = checkpoint.tool_call_id,
@@ -1668,7 +1701,7 @@ pub fn record_answer(
         skill_activation: checkpoint.skill_activation.clone(),
     };
     let saved = checkpoints.save(session, Some(&answered))?;
-    tracing::info!(
+    agentor_diagnostics::info!(
         event = "question_answer_recorded",
         question_id = answered.question.id.0,
         tool_call_id = answered.tool_call_id,
@@ -1713,7 +1746,7 @@ pub(crate) fn recover_question(
         .filter(|_| restored || interrupted.is_some())
     {
         check_cancellation(cancellation)?;
-        tracing::info!(
+        agentor_diagnostics::info!(
             event = "saved_tool_call_skipped",
             tool_call_id = call.id,
             tool = call.name
@@ -1724,7 +1757,7 @@ pub(crate) fn recover_question(
             content: json!({"error": "interrupted"}).to_string(),
         })?;
     }
-    tracing::info!(
+    agentor_diagnostics::info!(
         event = "question_continued",
         question_id = checkpoint.question.id.0,
         tool_call_id = checkpoint.tool_call_id,
@@ -1932,7 +1965,9 @@ pub async fn run_once(
     .await;
     if matches!(
         result,
-        Err(OneShotError::Session(SessionError::IncompleteAssignment(_)))
+        Err(OneShotError::Session(
+            SessionError::IncompleteAssignment(_) | SessionError::NoProgress(_)
+        ))
     ) && let Err(error) = abort_and_save(&mut session, &mut checkpoints)
     {
         result = Err(OneShotError::Save(SaveError::Storage(error)));
@@ -1942,9 +1977,9 @@ pub async fn run_once(
         let status = match &result {
             Ok(CommandResult::Completed { .. }) => Some(Status::Completed),
             Ok(CommandResult::WaitingForAnswer(_)) => Some(Status::NeedsInput),
-            Err(OneShotError::Session(SessionError::IncompleteAssignment(_))) => {
-                Some(Status::Failed)
-            }
+            Err(OneShotError::Session(
+                SessionError::IncompleteAssignment(_) | SessionError::NoProgress(_),
+            )) => Some(Status::Failed),
             Err(_) if continuing && invoked_tool => Some(Status::EffectsUnconfirmed),
             Err(OneShotError::Session(SessionError::Model(ModelError::Cancelled))) => {
                 Some(Status::Cancelled)

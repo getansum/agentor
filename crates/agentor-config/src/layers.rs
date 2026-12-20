@@ -20,10 +20,10 @@ pub(crate) fn load(home: Option<&Path>, directory: &Path) -> Result<Config, Conf
     let mut loaded = false;
     for path in paths.into_iter().flatten() {
         let Some(contents) = read_optional(path)? else {
-            tracing::debug!(event = "config_layer_missing", path = %path.display());
+            agentor_diagnostics::debug!(event = "config_layer_missing", path = %path.display());
             continue;
         };
-        tracing::info!(event = "config_layer_loaded", path = %path.display());
+        agentor_diagnostics::info!(event = "config_layer_loaded", path = %path.display());
         let table = Table::deserialize(input::toml_deserializer(path, &contents)?)
             .map_err(|error| input::invalid_toml(path, &error))?;
         if Some(path) != user.as_deref() && table.contains_key("providers") {

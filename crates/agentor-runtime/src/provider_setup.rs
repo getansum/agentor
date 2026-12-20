@@ -86,7 +86,16 @@ impl Connection {
     fn inference(self, model: &ModelConfig) -> Arc<dyn ModelProvider> {
         let vision = model.vision;
         match self {
-            Self::OpenAi(client) => Arc::new(client.with_vision(vision)),
+            Self::OpenAi(client) => {
+                let mut client = client.with_vision(vision);
+                if model.deepseek_thinking {
+                    client = client.deepseek_thinking();
+                }
+                if model.require_responses_state {
+                    client = client.require_responses_state();
+                }
+                Arc::new(client)
+            }
             Self::Yandex(client) => Arc::new(client.with_vision(vision)),
             Self::Ollama(client) => Arc::new(
                 client

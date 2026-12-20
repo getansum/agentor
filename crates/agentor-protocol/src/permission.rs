@@ -2,6 +2,35 @@ use std::{ffi::OsString, path::PathBuf};
 
 use crate::{CommandId, SessionInstanceId};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathAccess {
+    Read,
+    Write,
+}
+
+impl std::fmt::Display for PathAccess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Read => "read",
+            Self::Write => "write",
+        })
+    }
+}
+
+/// A canonical target, optionally including its descendants.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PathScope {
+    pub path: PathBuf,
+    pub recursive: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PathRule {
+    pub access: PathAccess,
+    pub scope: PathScope,
+    pub allow: bool,
+}
+
 /// Opaque identity of one pending request, unique during this process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PermissionRequestId(pub u64);
@@ -25,6 +54,9 @@ pub enum PermissionOperation {
     ExternalPaths {
         tool: String,
         paths: Vec<PathBuf>,
+        access: PathAccess,
+        /// Only these scopes may be remembered, narrowest first.
+        scopes: Vec<PathScope>,
     },
     DeleteFile {
         directory: PathBuf,
@@ -59,4 +91,5 @@ pub enum PermissionResponse {
     Input(String),
     Approve,
     Deny,
+    Remember { scope: PathScope, allow: bool },
 }

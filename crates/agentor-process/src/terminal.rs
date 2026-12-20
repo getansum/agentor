@@ -126,6 +126,10 @@ impl Terminal {
                 .drain_output(DRAIN_DEADLINE, |chunk| self.append(chunk)),
         )
         .await;
+        // A PTY combines stdout and stderr; retain only the existing bounded tail.
+        agentor_diagnostics::capture(agentor_diagnostics::ArtifactKind::Stdout, || {
+            self.output().map(|tail| tail.bytes).unwrap_or_default()
+        });
         Ok((reason, exit))
     }
 

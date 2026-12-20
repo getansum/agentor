@@ -33,8 +33,9 @@ impl Workspace {
         let relative = self.relative(&path)?;
         for entry in fs::read_dir(&path)? {
             let entry = entry?;
-            if self.hides_private_state()
-                && crate::is_private_state(&relative.join(entry.file_name()))
+            if self.filtered(&entry.path())
+                || self.hides_private_state()
+                    && crate::is_private_state(&relative.join(entry.file_name()))
             {
                 continue;
             }

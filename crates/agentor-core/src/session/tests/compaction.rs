@@ -453,8 +453,8 @@ async fn an_oversized_saved_summary_restores_and_can_be_replaced_before_retrying
     assert!(session.history().unwrap().starts_with(&original));
     assert!(matches!(
         &provider.requests.lock().unwrap()[0].messages[..],
-        [Message::User { .. }, Message::Assistant(summary), Message::User { .. }, recent, current]
-            if summary.content.as_deref() == Some("Summary of earlier conversation:\nshort summary")
+        [Message::System { content }, Message::User { .. }, Message::Assistant(summary), Message::User { .. }, recent, current]
+            if content.contains("omitted without a summary") && summary.content.as_deref() == Some("Summary of earlier conversation:\nshort summary")
                 && recent == &user("recent") && current == &user("current")
     ));
     let report = session.last_context_report().unwrap();

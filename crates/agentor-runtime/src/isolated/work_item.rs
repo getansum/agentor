@@ -426,7 +426,7 @@ impl Drop for PublicationLock {
         // A concurrently forked child can still hold a copy of this descriptor
         // until exec. Release the lock explicitly rather than relying on close.
         if self.0.unlock().is_err() {
-            tracing::warn!(event = "publication_unlock_failed");
+            agentor_diagnostics::warn!(event = "publication_unlock_failed");
         }
     }
 }

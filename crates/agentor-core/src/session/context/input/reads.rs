@@ -38,6 +38,9 @@ pub(super) fn project(messages: &[Message], latest: usize) -> Projection {
             let Some(call) = calls.get(result.tool_call_id.as_str()) else {
                 continue;
             };
+            for path in super::freshness::changed_paths(call, &result.content) {
+                seen.remove(&path);
+            }
             let index = start + 1 + offset;
             let keep = index >= latest;
             let mut value: Value = match call.name.as_str() {
@@ -97,7 +100,9 @@ fn page(
     let Some(lines) = value.get_mut("lines").and_then(Value::as_array_mut) else {
         return;
     };
-    let observations = seen.entry(path.to_owned()).or_default();
+    let observations = seen
+        .entry(super::freshness::path_key(path).to_owned())
+        .or_default();
     let before = lines.len();
     lines.retain(|line| {
         projection.examined_lines += 1;

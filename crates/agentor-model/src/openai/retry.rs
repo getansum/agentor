@@ -5,6 +5,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use agentor_diagnostics::{ArtifactKind, capture_json};
 use backon::{BackoffBuilder, ExponentialBuilder};
 use futures_util::StreamExt;
 use reqwest::{StatusCode, header::RETRY_AFTER};
@@ -15,6 +16,8 @@ use crate::{CancellationToken, ModelError, ModelEvent, ModelRequest, ModelStream
 
 const NOTICE: Duration = Duration::from_secs(30);
 const STALL: Duration = Duration::from_secs(120);
+const MAX_RETRIES: usize = 3;
+const RECOVERY_WINDOW: Duration = Duration::from_secs(180);
 
 #[derive(Default)]
 struct Rejection {
@@ -26,7 +29,7 @@ impl Rejection {
     async fn send(
         &mut self,
         adapter: &OpenAiCompatible,
-        request: &ModelRequest,
+        request: &reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, ModelError> {
         let response = adapter.send(request).await?;
         if response.status().is_success() {
@@ -87,31 +90,39 @@ pub(super) fn stream(
     token: CancellationToken,
 ) -> ModelStream {
     Box::pin(async_stream::try_stream! {
+        if token.is_cancelled() { Err(ModelError::Cancelled)?; }
+        let prepared = adapter.prepare(&request)?;
         let delays = ExponentialBuilder::default().with_min_delay(Duration::from_secs(1))
             .with_max_delay(Duration::from_secs(30)).with_jitter().without_max_times().build();
         let mut published = String::new();
+        // Start the recovery clock on the first failure, not during a healthy generation.
+        let mut recovery_deadline = None;
         for (attempt, backoff) in delays.enumerate() {
             let mut rejection = Rejection::default();
-            let response=rejection.send(&adapter,&request);
+            let response=rejection.send(&adapter,&prepared);
             let mut events = match &adapter.responses {
-                Some(state)=>super::responses::read(response,state,token.clone()),
-                None=>super::stream::read(response, token.clone(), adapter.llama_cpp),
+                Some(state)=>super::responses::read(response,state,&request.model,token.clone()),
+                None=>super::stream::read(response, token.clone(), adapter.llama_cpp, adapter.thinking.as_ref().map(|s| (s, request.model.as_str()))),
             };
             let mut offset = 0;
             let mut output = false;
             let mut since = Instant::now();
             let mut notice = NOTICE;
+            let mut recovering = recovery_deadline.is_some();
             let error = loop {
                 let next = tokio::select! {
                     biased;
                     () = token.cancelled() => break ModelError::Cancelled,
+                    () = sleep_until(recovery_deadline.unwrap_or(since)), if recovering => {
+                        break ModelError::RetryExhausted;
+                    }
                     () = sleep_until(since + notice) => {
                         let idle = since.elapsed();
                         if idle >= STALL {
-                            tracing::warn!(event="model_stream_stalled", idle_ms=idle.as_millis() as u64, attempt=attempt+1, output);
+                            agentor_diagnostics::warn!(event="model_stream_stalled", idle_ms=idle.as_millis() as u64, attempt=attempt+1, output);
                             break ModelError::Stalled;
                         }
-                        tracing::info!(event="model_waiting", idle_seconds=idle.as_secs());
+                        agentor_diagnostics::info!(event="model_waiting", idle_seconds=idle.as_secs());
                         notice = (idle + NOTICE).min(STALL);
                         yield ModelEvent::Waiting { idle };
                         continue;
@@ -123,8 +134,9 @@ pub(super) fn stream(
                     Some(Err(error)) => break error,
                     None => break ModelError::Interrupted,
                 };
+                recovering = false;
                 if notice != NOTICE {
-                    tracing::info!(event="model_stream_resumed", idle_seconds=since.elapsed().as_secs());
+                    agentor_diagnostics::info!(event="model_stream_resumed", idle_seconds=since.elapsed().as_secs());
                     yield ModelEvent::Waiting { idle: Duration::ZERO };
                 }
                 since = Instant::now();
@@ -138,16 +150,19 @@ pub(super) fn stream(
                 } else if offset != published.len() {
                     Err(ModelError::Diverged)?;
                 }
-                let done = matches!(event, ModelEvent::Completed(_));
+                if let ModelEvent::Completed(response) = &event {
+                    capture_json(ArtifactKind::AssistantMessage, &response.message);
+                    yield event;
+                    return;
+                }
                 yield event;
-                if done { return; }
             };
             drop(events);
             let error = if error == ModelError::Stalled { rejection.stalled() } else { error };
             let delay = if adapter.llama_cpp {
                 // Local servers can be loading or waking up. Bound retries, and never
                 // regenerate after emitting text or even provisional tool deltas.
-                if output || attempt >= 3 || !matches!(error,
+                if output || attempt >= MAX_RETRIES || !matches!(error,
                     ModelError::Network | ModelError::Interrupted | ModelError::Stalled
                     | ModelError::HttpStatus(502..=504)
                 ) {
@@ -166,11 +181,24 @@ pub(super) fn stream(
                     other => Err(other)?,
                 }.max(rejection.minimum.unwrap_or_default())
             };
-            tracing::warn!(event="model_retry", attempt=attempt+1, reason=%error, delay_ms=delay.as_millis() as u64);
+            if !adapter.llama_cpp && attempt >= MAX_RETRIES {
+                agentor_diagnostics::warn!(event="model_retry_exhausted", reason=%error, attempts=attempt+1);
+                Err(ModelError::RetryExhausted)?;
+            }
+            if !adapter.llama_cpp && recovery_deadline.is_none() {
+                recovery_deadline = Some(Instant::now() + RECOVERY_WINDOW);
+            }
+            // Do not retry earlier than a remote Retry-After, or sleep past the budget.
+            if recovery_deadline.is_some_and(|deadline| delay >= deadline.saturating_duration_since(Instant::now())) {
+                agentor_diagnostics::warn!(event="model_retry_exhausted", reason=%error, attempts=attempt+1);
+                Err(ModelError::RetryExhausted)?;
+            }
+            agentor_diagnostics::warn!(event="model_retry", attempt=attempt+1, reason=%error, delay_ms=delay.as_millis() as u64);
             yield ModelEvent::Retrying { error, delay };
             tokio::select! {
                 biased;
                 () = token.cancelled() => Err(ModelError::Cancelled),
+                () = sleep_until(recovery_deadline.unwrap_or_else(Instant::now)), if recovery_deadline.is_some() => Err(ModelError::RetryExhausted),
                 () = tokio::time::sleep(delay) => Ok(()),
             }?;
             yield ModelEvent::Waiting { idle: Duration::ZERO };

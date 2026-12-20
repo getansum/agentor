@@ -512,8 +512,10 @@ async fn retained_diagnostics_reopen_without_relaunch() -> Result<(), Box<dyn Er
     let mut reconstructed = String::new();
     let mut cursor = 0;
     loop {
-        let ToolOutput::Data(page) = observer.invoke(&query(worker_id, "reply", cursor)).await?
-        else {
+        let mut call = query(worker_id, "reply", cursor);
+        call.name = "agent_reply".into();
+        call.arguments.remove("stream");
+        let ToolOutput::Data(page) = observer.invoke(&call).await? else {
             panic!("expected worker page")
         };
         reconstructed.push_str(page["text"].as_str().unwrap());
@@ -546,5 +548,101 @@ async fn retained_diagnostics_reopen_without_relaunch() -> Result<(), Box<dyn Er
             .count(),
         1
     );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn search_live_command_log_and_read_through_completion() -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let path = root.join("sessions.db");
+    let journal = Journal::open(path.clone(), "owner", WorkspaceRoot::new(root)?)?;
+    let workspace = Workspace::new(root)?;
+    let mut dispatcher = Dispatcher::new(&workspace, policy());
+    dispatcher.attach_permissions(PermissionRequests::default());
+    dispatcher.set_external_actions(Some(journal.operation_scope()));
+    let call = |name: &str, arguments: serde_json::Value| ToolCall {
+        id: name.into(),
+        name: name.into(),
+        arguments: serde_json::from_value(arguments).unwrap(),
+    };
+    let ToolOutput::Data(start) = dispatcher.invoke(&call("shell", json!({
+        "background": true,
+        "script": "printf 'once\\n' >>effect.txt; printf '%070000d\\n' 1; printf 'MIDDLE ERROR\\n'; printf '%070000d\\n' 2; while [ ! -f release ]; do sleep 0.02; done; printf 'finished\\n'; exit 7"
+    }))).await? else { panic!("expected background process") };
+    let id = start["id"].as_u64().unwrap();
+    let (attempt, cursor) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let ToolOutput::Data(live) = dispatcher
+                .invoke(&call("process_output", json!({"id": id})))
+                .await?
+            else {
+                panic!("expected live status")
+            };
+            if let Some(attempt) = live["diagnostics"]["attempt_id"].as_u64() {
+                let ToolOutput::Data(page) = dispatcher
+                    .invoke(&call(
+                        "process_log",
+                        json!({"attempt_id":attempt,"stream":"stdout","mode":"tail","lines":1}),
+                    ))
+                    .await?
+                else {
+                    panic!("expected tail")
+                };
+                if page["total_bytes"] == 140015 {
+                    assert_eq!(page["live"], true);
+                    return Ok::<_, Box<dyn Error>>((
+                        attempt,
+                        page["total_bytes"].as_u64().unwrap(),
+                    ));
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    let search = call(
+        "process_log",
+        json!({"attempt_id":attempt,"stream":"stdout","mode":"search","query":"MIDDLE ERROR"}),
+    );
+    let ToolOutput::Data(found) = dispatcher.invoke(&search).await? else {
+        panic!("expected matches")
+    };
+    assert!(
+        found["matches"].to_string().contains("MIDDLE ERROR"),
+        "{found}"
+    );
+    fs::write(root.join("release"), b"")?;
+    let ToolOutput::Data(finished) = dispatcher
+        .invoke(&call("process_wait", json!({"id":id})))
+        .await?
+    else {
+        panic!("expected finished process")
+    };
+    assert_eq!(finished["exit_code"], 7);
+    assert_eq!(finished["diagnostics"]["attempt_id"], attempt);
+    let read = call(
+        "process_log",
+        json!({"attempt_id":attempt,"stream":"stdout","cursor":cursor}),
+    );
+    let ToolOutput::Data(page) = dispatcher.invoke(&read).await? else {
+        panic!("expected continuation")
+    };
+    assert_eq!(page["text"], "finished\n");
+    assert_eq!(page["complete"], true);
+    drop(dispatcher);
+    drop(journal);
+    let reopened = Journal::open(path, "owner", WorkspaceRoot::new(root)?)?;
+    let mut observer = Dispatcher::new(&workspace, crate::tools::read_only_policy());
+    observer.set_external_actions(Some(reopened.operation_scope()));
+    let ToolOutput::Data(found) = observer.invoke(&search).await? else {
+        panic!("expected archived matches")
+    };
+    assert!(
+        found["matches"].to_string().contains("MIDDLE ERROR"),
+        "{found}"
+    );
+    assert_eq!(fs::read_to_string(root.join("effect.txt"))?, "once\n");
     Ok(())
 }

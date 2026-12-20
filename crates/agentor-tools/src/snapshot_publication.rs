@@ -165,9 +165,9 @@ impl Workspace {
         max_bytes: usize,
         mut proceed: impl FnMut() -> bool,
     ) -> Result<Vec<ConfirmedEdit>, SnapshotPlanPublicationError> {
-        tracing::info!(event = "snapshot_publication_started", root = %self.root().display(), files = plan.len(), limit_bytes = max_bytes);
+        agentor_diagnostics::info!(event = "snapshot_publication_started", root = %self.root().display(), files = plan.len(), limit_bytes = max_bytes);
         preflight_snapshot_publication(plan, max_bytes).inspect_err(
-            |error| tracing::warn!(event = "snapshot_preflight_failed", error = %error),
+            |error| agentor_diagnostics::warn!(event = "snapshot_preflight_failed", error = %error),
         )?;
 
         self.check_snapshot_target_aliases(plan)?;
@@ -182,7 +182,7 @@ impl Workspace {
             match result {
                 Ok(edit) => confirmed.push(edit),
                 Err(reason) => {
-                    tracing::warn!(event = "snapshot_publication_failed", path = %difference.path.as_path().display(), published = confirmed.len(), error = %reason);
+                    agentor_diagnostics::warn!(event = "snapshot_publication_failed", path = %difference.path.as_path().display(), published = confirmed.len(), error = %reason);
                     return Err(SnapshotPlanPublicationError::Publication {
                         confirmed,
                         path: difference.path.clone(),
@@ -191,7 +191,7 @@ impl Workspace {
                 }
             }
         }
-        tracing::info!(
+        agentor_diagnostics::info!(
             event = "snapshot_publication_finished",
             published = confirmed.len()
         );

@@ -244,7 +244,7 @@ pub(super) fn require_reports(
             && attempt.agent_reply.is_some()
             && !seen.contains(&attempt.id)
         {
-            tracing::info!(event = "uncollected_report", attempt_id = attempt.id);
+            agentor_diagnostics::info!(event = "uncollected_report", attempt_id = attempt.id);
             return Err(format!(
                 "review worker report via agent_status for {id:?} before verifying"
             ));

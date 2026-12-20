@@ -104,9 +104,9 @@ impl FileHistory {
         path: &SnapshotPath,
     ) -> Result<HistoryMutation, ReversalError> {
         let name = reversal.name();
-        tracing::info!(event = "history_reversal_started", operation = name, path = %path.as_path().display(), source_change_set = source.as_str());
+        agentor_diagnostics::info!(event = "history_reversal_started", operation = name, path = %path.as_path().display(), source_change_set = source.as_str());
         if policy.evaluate(PermissionAction::WriteProject) != PermissionDecision::Allow {
-            tracing::warn!(
+            agentor_diagnostics::warn!(
                 event = "history_reversal_failed",
                 operation = name,
                 stage = "permission"
@@ -119,14 +119,14 @@ impl FileHistory {
         let plan = self
             .prepare_reversal(reversal, &source, path, workspace)
             .inspect_err(|_| {
-                tracing::warn!(
+                agentor_diagnostics::warn!(
                     event = "history_reversal_failed",
                     operation = name,
                     stage = "prepare"
                 )
             })?;
         if plan.text == plan.snapshot.text() {
-            tracing::info!(
+            agentor_diagnostics::info!(
                 event = "history_reversal_finished",
                 operation = name,
                 changed = false
@@ -159,7 +159,7 @@ impl FileHistory {
             &[change],
             &reversal.origin(source),
         ) {
-            tracing::warn!(
+            agentor_diagnostics::warn!(
                 event = "history_reversal_failed",
                 operation = name,
                 stage = "after_publication",
@@ -172,7 +172,7 @@ impl FileHistory {
                 source,
             });
         }
-        tracing::info!(
+        agentor_diagnostics::info!(
             event = "history_reversal_finished",
             operation = name,
             changed = true,

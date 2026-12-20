@@ -70,7 +70,7 @@ pub fn bootstrap(options: BootstrapOptions<'_>) -> Result<Setup, SetupError> {
 
 type StartupConfig = (Config, Arc<instructions::WorkspaceInstructions>);
 fn startup(options: &BootstrapOptions<'_>) -> Result<StartupConfig, SetupError> {
-    tracing::info!(event = "setup_started", workspace = %options.directory.display(), config = ?options.config_path, profile = options.profile, mode = ?options.policy.mode());
+    agentor_diagnostics::info!(event = "setup_started", workspace = %options.directory.display(), config = ?options.config_path, profile = options.profile, mode = ?options.policy.mode());
     let config = load_config(options.directory, options.home, options.config_path)?;
     let project = load_project(&config, options)?;
     select_profile(&config, options.profile)?;
@@ -140,7 +140,7 @@ fn load_config(
         None => Config::discover(home, directory),
     };
     config.inspect_err(
-        |error| tracing::warn!(event = "setup_failed", stage = "configuration", error = %error),
+        |error| agentor_diagnostics::warn!(event = "setup_failed", stage = "configuration", error = %error),
     )
 }
 
@@ -171,7 +171,7 @@ fn select_profile<'a>(
 ) -> Result<Option<&'a AgentProfile>, SetupError> {
     name.map(|name| {
         config.agent_profile(name).ok_or_else(|| {
-            tracing::warn!(event = "setup_failed", stage = "profile", profile = name);
+            agentor_diagnostics::warn!(event = "setup_failed", stage = "profile", profile = name);
             SetupError::UnknownProfile(name.to_owned())
         })
     })
@@ -237,13 +237,13 @@ fn prepare(
         conflicts: config.edit_conflict_strategy(),
     };
     let provider = provider_setup::connect(config, model).inspect_err(
-        |error| tracing::warn!(event = "setup_failed", stage = "provider", error = %error),
+        |error| agentor_diagnostics::warn!(event = "setup_failed", stage = "provider", error = %error),
     )?;
     let root = WorkspaceRoot::new(directory).inspect_err(
-        |error| tracing::warn!(event = "setup_failed", stage = "workspace_root", error = %error),
+        |error| agentor_diagnostics::warn!(event = "setup_failed", stage = "workspace_root", error = %error),
     )?;
     let workspace = Workspace::new(&root).inspect_err(
-        |error| tracing::warn!(event = "setup_failed", stage = "workspace", kind = ?error.kind()),
+        |error| agentor_diagnostics::warn!(event = "setup_failed", stage = "workspace", kind = ?error.kind()),
     )?;
     let (system, project_start) = instructions::build(
         config,
@@ -256,7 +256,7 @@ fn prepare(
         .with_project_instruction_start(project_start)
         .with_model_limits(model.context_window, model.max_output_tokens);
     tools::configure_catalog(&mut session, policy, editing.format)?;
-    tracing::info!(event = "setup_finished", workspace = %root.as_path().display(), model = model.id, context_window = ?model.context_window, max_output_tokens = ?model.max_output_tokens, edit_format = ?editing.format, edit_conflicts = ?editing.conflicts);
+    agentor_diagnostics::info!(event = "setup_finished", workspace = %root.as_path().display(), model = model.id, context_window = ?model.context_window, max_output_tokens = ?model.max_output_tokens, edit_format = ?editing.format, edit_conflicts = ?editing.conflicts);
     Ok(Setup {
         session,
         provider,

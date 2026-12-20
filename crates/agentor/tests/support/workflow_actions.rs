@@ -62,7 +62,7 @@ fn guarded_graph_delegates_and_resumes_without_replaying_mcp() -> io::Result<()>
     steps[2]["depends_on"] = json!(["review"]);
     fs::write(root.join(SOURCE), graph.to_string())?;
     let command = || {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_agentor"));
+        let mut command = agentor();
         command
             .current_dir(root)
             .env("NO_PROXY", "127.0.0.1")

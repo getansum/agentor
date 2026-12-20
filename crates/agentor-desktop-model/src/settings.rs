@@ -1,5 +1,13 @@
 //! Project preferences are local. Agent choices always reflect the last runtime snapshot.
 use crate::composer::Picker;
+use agentor_protocol::PathRule;
+
+#[derive(Clone)]
+pub enum RuleAction {
+    Refresh,
+    Set(PathRule),
+    Remove(PathRule),
+}
 
 #[derive(Clone, Default, PartialEq)]
 pub struct Props {
@@ -21,6 +29,8 @@ pub struct Props {
 #[derive(Clone)]
 pub enum Event {
     Close,
+    InspectRuns,
+    Rules(RuleAction),
     Sidebar(bool),
     Activity(Option<bool>),
     Notifications(bool),

@@ -87,7 +87,7 @@ impl Command {
                     .is_some_and(|path| path.as_os_str().is_empty())
                 {
                     shell.shell = None;
-                    tracing::info!(
+                    agentor_diagnostics::info!(
                         event = "tool_arguments_adjusted",
                         tool = "shell",
                         field = "shell",

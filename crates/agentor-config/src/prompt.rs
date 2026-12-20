@@ -213,7 +213,7 @@ pub fn read_project_instructions(
             }));
         }
         if !text.trim().is_empty() {
-            tracing::info!(event = "project_instructions_loaded", path = %file.display(), bytes = text.len());
+            agentor_diagnostics::info!(event = "project_instructions_loaded", path = %file.display(), bytes = text.len());
             result.push((name, text));
         }
     }

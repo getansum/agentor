@@ -177,6 +177,16 @@ pub(super) static COMMANDS: &[Spec] = &[
         ]),
     ),
     spec(
+        "/permissions",
+        "[list | set <allow|deny> <read|write> <file|tree> <absolute path> | remove <number>]",
+        "Manage saved external path rules for this project",
+        Choices(&[
+            action("list", "List saved rules"),
+            action("set", "Add or replace a rule or a more specific exception"),
+            action("remove", "Remove a rule by number"),
+        ]),
+    ),
+    spec(
         "/trust",
         "[status|session|workspace]",
         "Show or confirm workspace trust",

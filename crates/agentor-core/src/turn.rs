@@ -1,10 +1,10 @@
 use std::{future::Future, io};
 
+use agentor_diagnostics::Instrument;
 use agentor_model::{
     CancellationToken, FinishReason, ModelError, ModelProvider, ToolCall, ToolResult,
 };
 use agentor_protocol::Question;
-use tracing::Instrument;
 
 use crate::{Session, SessionError, SessionProgress};
 
@@ -165,12 +165,13 @@ impl Turn {
                     continue;
                 }
                 host.event(TurnEvent::ToolStarted(&call))?;
-                let batch = tracing::info_span!("tool_batch", request_index = self.requests);
+                let batch =
+                    agentor_diagnostics::info_span!("tool_batch", request_index = self.requests);
                 let waits_for_cleanup = host.waits_for_cleanup(&call);
                 let outcome = tokio::select! {
                     biased;
                     () = cancellation.cancelled(), if !waits_for_cleanup => {
-                        batch.in_scope(|| tracing::info!(event = "tool_interrupted", tool_call_id = call.id, tool = call.name));
+                        batch.in_scope(|| agentor_diagnostics::info!(event = "tool_interrupted", tool_call_id = call.id, tool = call.name));
                         return Err(ModelError::Cancelled.into());
                     }
                     outcome = host.invoke_with_session(session, &call).instrument(batch.clone()) => outcome?,
@@ -207,12 +208,12 @@ impl Turn {
             let replacement = host.before_model_provider(session, provider)?;
             let provider = replacement.as_deref().unwrap_or(provider);
             self.requests = self.requests.saturating_add(1);
-            let span = tracing::info_span!("model_step", request_index = self.requests);
+            let span = agentor_diagnostics::info_span!("model_step", request_index = self.requests);
             let started = std::time::Instant::now();
             let progress = tokio::select! {
                 biased;
                 () = cancellation.cancelled() => {
-                    span.in_scope(|| tracing::info!(event = "model_step_interrupted"));
+                    span.in_scope(|| agentor_diagnostics::info!(event = "model_step_interrupted"));
                     return Err(ModelError::Cancelled.into());
                 }
                 progress = session.step_observed(provider, cancellation.clone(), &mut self.prefix, |event| {
@@ -224,7 +225,7 @@ impl Turn {
                 }).instrument(span.clone()) => progress,
             };
             span.in_scope(|| {
-                tracing::info!(
+                agentor_diagnostics::info!(
                     event = "model_step_finished",
                     ok = progress.is_ok(),
                     elapsed_ms = started.elapsed().as_millis() as u64
@@ -271,7 +272,7 @@ fn record_step_tool(request_index: usize, call: &ToolCall, ok: bool, result_byte
             })
             .unwrap_or("other")
     });
-    tracing::debug!(
+    agentor_diagnostics::debug!(
         event = "step_tool",
         request_index,
         kind,

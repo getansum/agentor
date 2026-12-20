@@ -143,7 +143,7 @@ impl Runtime {
         let root = setup.root.as_path().to_owned();
         let journal = Journal::open(journal_options.database, &journal_options.id, setup.root)?;
         let id = journal.id().clone();
-        tracing::Span::current().record("session_id", id.as_str());
+        agentor_diagnostics::Span::current().record("session_id", id.as_str());
         let history = services.history.map(HistoryOptions::open).transpose()?;
         let memory = services
             .memory
@@ -299,7 +299,7 @@ pub fn workspace_trust(directory: &Path, database: &Path) -> Result<WorkspaceTru
         Some(WorkspaceTrustDecision::Untrusted) => WorkspaceTrust::Untrusted,
         None => WorkspaceTrust::Undecided,
     };
-    tracing::info!(event = "workspace_trust_checked", workspace = %root.as_path().display(), ?trust);
+    agentor_diagnostics::info!(event = "workspace_trust_checked", workspace = %root.as_path().display(), ?trust);
     Ok(trust)
 }
 
@@ -310,7 +310,7 @@ pub fn set_workspace_trust(
 ) -> Result<(), TrustError> {
     let root = WorkspaceRoot::new(directory)?;
     WorkspaceTrustStore::record(database, &root, decision)?;
-    tracing::info!(event = "workspace_trust_changed", workspace = %root.as_path().display(), ?decision);
+    agentor_diagnostics::info!(event = "workspace_trust_changed", workspace = %root.as_path().display(), ?decision);
     Ok(())
 }
 

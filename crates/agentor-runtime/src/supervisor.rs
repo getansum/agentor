@@ -192,7 +192,7 @@ impl Supervisor {
                     Some((&id, e)) if e.next_review <= Instant::now() => {
                         e.interval = (e.interval * 2).min(Duration::from_secs(600));
                         e.next_review = Instant::now() + e.interval;
-                        tracing::info!(
+                        agentor_diagnostics::info!(
                             event = "operation_review",
                             operation_id = id,
                             operation = e.name,

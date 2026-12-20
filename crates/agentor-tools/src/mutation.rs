@@ -267,7 +267,7 @@ impl Workspace {
             file.take((limit as u64).saturating_add(1))
                 .read_to_end(&mut bytes)?;
             if bytes.len() > limit {
-                tracing::warn!(event = "edit_snapshot_rejected", reason = "file_exceeds_limit", path = %path.display(), limit_bytes = limit, file_bytes_at_open = metadata.len(), bytes_read = bytes.len());
+                agentor_diagnostics::warn!(event = "edit_snapshot_rejected", reason = "file_exceeds_limit", path = %path.display(), limit_bytes = limit, file_bytes_at_open = metadata.len(), bytes_read = bytes.len());
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("file exceeds the edit snapshot limit of {limit} bytes"),
@@ -537,7 +537,7 @@ impl Workspace {
         let path = path.as_ref();
         let proposed = Hashline::new(base.text())
             .apply(changes)
-            .inspect_err(|error| tracing::warn!(event = "hashline_edit_rejected", path = %path.display(), error = ?error))
+            .inspect_err(|error| agentor_diagnostics::warn!(event = "hashline_edit_rejected", path = %path.display(), error = ?error))
             .map_err(HashlineEditError::Hashline)?;
         match mode {
             HashlineEditMode::Strict => {
@@ -578,7 +578,7 @@ impl Workspace {
             current: current.text(),
             proposed,
         })
-        .inspect_err(|_| tracing::warn!(event = "edit_merge_conflict", path = %path.display(), base_bytes = base.text().len(), current_bytes = current.text().len(), proposed_bytes = proposed.len()))
+        .inspect_err(|_| agentor_diagnostics::warn!(event = "edit_merge_conflict", path = %path.display(), base_bytes = base.text().len(), current_bytes = current.text().len(), proposed_bytes = proposed.len()))
         .map_err(AutoMergeError::Conflict)?;
         let write =
             self.write_confirmed(path, merged.into_owned(), WriteMode::Replace(&current))?;
@@ -689,11 +689,11 @@ impl Workspace {
             }
             WriteMode::Replace(snapshot) => {
                 self.verify_snapshot_path(path, snapshot)?;
-                Some(verify_contents(snapshot).inspect_err(|_| tracing::warn!(event = "file_verification_failed", path = %relative.display()))?)
+                Some(verify_contents(snapshot).inspect_err(|_| agentor_diagnostics::warn!(event = "file_verification_failed", path = %relative.display()))?)
             }
         };
         let Some(staged) = staged else {
-            tracing::info!(event = "file_unchanged", path = %relative.display());
+            agentor_diagnostics::info!(event = "file_unchanged", path = %relative.display());
             return Ok(relative);
         };
 
@@ -708,7 +708,7 @@ impl Workspace {
                 error.error.into()
             });
         }
-        tracing::info!(event = "file_published", path = %relative.display(), bytes = text.len(), replaced = matches!(mode, WriteMode::Replace(_)));
+        agentor_diagnostics::info!(event = "file_published", path = %relative.display(), bytes = text.len(), replaced = matches!(mode, WriteMode::Replace(_)));
         Ok(relative)
     }
 
@@ -723,7 +723,7 @@ impl Workspace {
         if self.root() != snapshot.root
             || self.mutation_path(path).map_err(stale_target)? != snapshot.path
         {
-            tracing::warn!(event = "file_verification_failed", reason = "snapshot_path_mismatch", path = %path.display());
+            agentor_diagnostics::warn!(event = "file_verification_failed", reason = "snapshot_path_mismatch", path = %path.display());
             return Err(MutationError::StaleRead);
         }
         Ok(())

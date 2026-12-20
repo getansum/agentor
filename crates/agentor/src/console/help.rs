@@ -24,6 +24,7 @@ Agent
   {}
   {}    Show trust or grant it for a session or project
   {}
+  {}
   /context    {}    /goal-complete    /goal-cancel
 
 Activity
@@ -43,6 +44,7 @@ Enter a task in plain language. Use /exit to leave.
         usage("/profile"),
         usage("/mode"),
         usage("/trust"),
+        usage("/permissions"),
         usage("/mcp"),
         usage("/goal"),
         usage("/wait"),

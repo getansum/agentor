@@ -57,7 +57,12 @@ fn repeated_outputs_keep_originals_and_last_diagnostics() {
     let (out, cost) = counter.fit(&envelope, &messages, 128000).unwrap();
     eprintln!("repeat fixture: {before} → {cost} normalized JSON bytes");
     assert!(cost < before / 2);
-    assert!(out[13..] == messages[13..]);
+    assert!(out[13..18] == messages[13..18]);
+    let Message::Tool(latest) = &out[18] else {
+        panic!("missing latest command result")
+    };
+    assert!(latest.content.contains(&"test failed\n".repeat(128)));
+    assert!(latest.content.contains("\"attempt_id\":3"));
     assert_eq!(messages.len(), out.len());
     for index in [6, 12] {
         let Message::Tool(t) = &out[index] else {

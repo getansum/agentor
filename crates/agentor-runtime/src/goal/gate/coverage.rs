@@ -75,12 +75,19 @@ impl Coverage {
                     }
                 }
             }
-            "diagnostic_output" => {
-                if let (Some(stream), Some(text)) =
-                    (value["stream"].as_str(), value["text"].as_str())
-                {
-                    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
-                        add(stream, 0, line);
+            crate::process::PROCESS_LOG
+            | crate::process::AGENT_REPLY
+            | crate::process::LEGACY_OUTPUT => {
+                if let Some(stream) = value["stream"].as_str() {
+                    let snippets = value["matches"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|hit| hit["snippet"].as_str());
+                    for text in value["text"].as_str().into_iter().chain(snippets) {
+                        for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+                            add(stream, 0, line);
+                        }
                     }
                 }
             }
@@ -105,10 +112,15 @@ impl Coverage {
         if total == 0 {
             return matches!(
                 call.name.as_str(),
-                "read" | "read_batch" | "grep" | "diagnostic_output"
+                "read"
+                    | "read_batch"
+                    | "grep"
+                    | crate::process::PROCESS_LOG
+                    | crate::process::AGENT_REPLY
+                    | crate::process::LEGACY_OUTPUT
             );
         }
-        tracing::debug!(event = "source_coverage", lines = total, new_lines = new);
+        agentor_diagnostics::debug!(event = "source_coverage", lines = total, new_lines = new);
         self.observed_source = true;
         if matches!(call.name.as_str(), "read" | "read_batch") {
             // Even one newly discovered line can be the point of a sliding

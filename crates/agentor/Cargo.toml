@@ -7,9 +7,7 @@ publish.workspace = true
 [dependencies]
 clap = { version = "4.6", default-features = false, features = ["derive", "std", "help", "usage", "error-context"] }
 jiff = { version = "1.1", default-features = false, features = ["std"] }
-tracing.workspace = true
-tracing-appender = "0.2"
-tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json", "std"] }
+agentor-diagnostics.workspace = true
 agentor-protocol.workspace = true
 agentor-runtime.workspace = true
 agentor-tui.workspace = true

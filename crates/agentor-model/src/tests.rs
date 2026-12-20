@@ -311,6 +311,45 @@ async fn recovers_before_output_and_cancels_gateway_backoff() {
     assert_eq!(attempts.load(Ordering::Relaxed), 4);
 }
 
+#[tokio::test(start_paused = true)]
+async fn gateway_recovery_limits_attempts_and_retry_after() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for (retry_after, expected_attempts) in [("1", 4), ("3600", 1)] {
+        let attempts = std::sync::Arc::new(AtomicUsize::new(0));
+        let count = attempts.clone();
+        let url = serve(Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                count.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        [(header::RETRY_AFTER, retry_after)],
+                    )
+                }
+            }),
+        ))
+        .await;
+        let provider = OpenAiCompatible::new(&url, None).unwrap();
+        let events: Vec<_> = provider
+            .stream(request(), CancellationToken::new())
+            .collect()
+            .await;
+        assert!(matches!(
+            events.last(),
+            Some(Err(ModelError::RetryExhausted))
+        ));
+        assert_eq!(attempts.load(Ordering::Relaxed), expected_attempts);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, Ok(ModelEvent::Retrying { .. })))
+                .count(),
+            expected_attempts - 1
+        );
+    }
+}
+
 async fn serve(app: Router) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -417,11 +456,16 @@ async fn responses_stream_round_trips_tool_and_encrypted_reasoning() {
             fixture_response(concat!(
                 "data: {\"type\":\"response.completed\",\"response\":{\"output\":[",
                 "{\"type\":\"reasoning\",\"encrypted_content\":\"opaque\"},",
-                "{\"type\":\"function_call\",\"name\":\"lookup\",\"call_id\":\"c\",\"arguments\":\"{}\"}]}}\n\n"))
+                "{\"type\":\"function_call\",\"name\":\"lookup\",\"call_id\":\"c\",\"arguments\":\"{}\"},",
+                "{\"type\":\"reasoning\",\"encrypted_content\":\"opaque-second\"},",
+                "{\"type\":\"function_call\",\"name\":\"lookup\",\"call_id\":\"d\",\"arguments\":\"{}\"}]}}\n\n"))
         }else{
             assert_eq!(input[1]["encrypted_content"],"opaque");
             assert_eq!(input[2]["call_id"],"c");
-            assert_eq!(input[3],json!({"type":"function_call_output","call_id":"c","output":"ok"}));
+            assert_eq!(input[3]["encrypted_content"], "opaque-second");
+            assert_eq!(input[4]["call_id"], "d");
+            assert_eq!(input[5],json!({"type":"function_call_output","call_id":"c","output":"ok"}));
+            assert_eq!(input[6],json!({"type":"function_call_output","call_id":"d","output":"other"}));
             fixture_response(concat!("data: {\"type\":\"response.output_text.delta\",\"delta\":\"O\"}\n\n",
               "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"content\":[{\"text\":\"OK\"}]}],\"usage\":{\"input_tokens\":25}}}\n\n"))
         }
@@ -436,10 +480,80 @@ async fn responses_stream_round_trips_tool_and_encrypted_reasoning() {
         tool_call_id: "c".into(),
         content: "ok".into(),
     }));
-    let mut events = collect(&provider, req).await;
+    req.messages.push(Message::Tool(ToolResult {
+        images: vec![],
+        tool_call_id: "d".into(),
+        content: "other".into(),
+    }));
+    assert!(!serde_json::to_string(&req).unwrap().contains("opaque"));
+    let restored = serde_json::from_value(serde_json::to_value(&req).unwrap()).unwrap();
+    let fresh = OpenAiCompatible::new("http://127.0.0.1:1/v1", None)
+        .unwrap()
+        .responses()
+        .require_responses_state();
+    assert!(matches!(
+        collect(&fresh, restored).await.as_slice(),
+        [Err(ModelError::ContinuationUnavailable)]
+    ));
+    let mut events = collect(&provider.require_responses_state(), req).await;
     let last = completed(events.pop());
     assert_eq!(last.message.content.as_deref(), Some("OK"));
     assert_eq!(last.usage.unwrap().input_tokens, Some(25));
+}
+
+#[tokio::test]
+async fn deepseek_thinking_replays_private_fragments_and_rejects_restored_tool_history() {
+    let url = serve(Router::new().route("/v1/chat/completions", post(|Json(body): Json<Value>| async move {
+        assert_eq!(body["thinking"], json!({"type":"enabled"}));
+        assert_eq!(body["max_tokens"], 64);
+        let messages = body["messages"].as_array().unwrap();
+        if messages.len() == 2 {
+            fixture_response(concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"private-\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"fixture\",\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{}\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+            ))
+        } else {
+            assert_eq!(messages[2]["reasoning_content"], "private-fixture");
+            assert_eq!(messages[2]["tool_calls"][0]["id"], "c");
+            assert_eq!(messages[3]["tool_call_id"], "c");
+            fixture_response("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+        }
+    }))).await;
+    let provider = OpenAiCompatible::new(&url, None)
+        .unwrap()
+        .deepseek_thinking();
+    let mut req = request();
+    let mut events = collect(&provider, req.clone()).await;
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Ok(ModelEvent::TextDelta(_))))
+    );
+    req.messages
+        .push(Message::Assistant(completed(events.pop()).message));
+    req.messages.push(Message::Tool(ToolResult {
+        tool_call_id: "c".into(),
+        content: "ok".into(),
+        images: vec![],
+    }));
+    let portable = serde_json::to_string(&req).unwrap();
+    assert!(!portable.contains("private-fixture"));
+    let restored = serde_json::from_str(&portable).unwrap();
+    let fresh = OpenAiCompatible::new("http://127.0.0.1:1/v1", None)
+        .unwrap()
+        .deepseek_thinking();
+    assert!(matches!(
+        collect(&fresh, restored).await.as_slice(),
+        [Err(ModelError::ContinuationUnavailable)]
+    ));
+    assert_eq!(
+        completed(collect(&provider, req).await.pop())
+            .message
+            .content
+            .as_deref(),
+        Some("OK")
+    );
 }
 
 #[tokio::test]

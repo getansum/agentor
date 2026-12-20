@@ -7,8 +7,8 @@ mod session;
 mod task;
 
 pub use permission::{
-    CommandExecution, PermissionOperation, PermissionRequest, PermissionRequestId,
-    PermissionResponse,
+    CommandExecution, PathAccess, PathRule, PathScope, PermissionOperation, PermissionRequest,
+    PermissionRequestId, PermissionResponse,
 };
 pub use progress::{Progress, ToolSummary};
 pub use question::{

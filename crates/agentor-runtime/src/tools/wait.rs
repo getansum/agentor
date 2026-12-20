@@ -96,7 +96,7 @@ impl WaitEvents {
             event = team_event(self.mailbox, self.unread, self.board) => event,
             Some(event) = monitors.next() => event,
         };
-        tracing::info!(event = "wait_yielded", reason = event["event"].as_str());
+        agentor_diagnostics::info!(event = "wait_yielded", reason = event["event"].as_str());
         json!({"status":"wait_yielded", "notice":event, "cancelled":false,
             "next":"Review the event. The wait ended without cancelling its dependencies. Resume waiting if still blocked."})
     }

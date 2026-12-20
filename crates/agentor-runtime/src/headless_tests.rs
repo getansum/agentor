@@ -180,8 +180,12 @@ async fn skills_are_discovered_before_activation_and_nested_skills_follow_file_a
 }
 
 async fn inspect(provider: &FakeModel) -> (Vec<Value>, Outcome) {
+    inspect_lines(provider, "notes").await
+}
+
+async fn inspect_lines(provider: &FakeModel, notes: &str) -> (Vec<Value>, Outcome) {
     let directory = tempfile::tempdir().unwrap();
-    std::fs::write(directory.path().join("notes.txt"), "notes").unwrap();
+    std::fs::write(directory.path().join("notes.txt"), notes).unwrap();
     let workspace = Workspace::new(directory.path()).unwrap();
     let mut records = Vec::new();
     let outcome = execute(
@@ -259,7 +263,14 @@ async fn tool_discovery_guidance_tracks_the_installed_catalog() {
             .iter()
             .find(|tool| tool.name == "git_status")
             .unwrap();
-        assert_eq!(status.parameters["properties"], json!({}));
+        assert_eq!(status.parameters["properties"]["offset"]["minimum"], 0);
+        assert_eq!(status.parameters["properties"]["bytes"]["maximum"], 65536);
+        assert!(
+            status
+                .parameters
+                .get("required")
+                .is_none_or(|required| required == &json!([]))
+        );
         assert_eq!(status.parameters["additionalProperties"], json!(false));
         assert!(!guidance.contains("load semantic_search"));
         assert!(!guidance.contains("load agent_start"));
@@ -523,15 +534,19 @@ async fn reports_progress_and_reuses_the_read_only_dispatcher() {
     };
     assert_eq!(content, "Inspect");
     assert_eq!(read.tool_call_id, "r");
-    let read: Value = serde_json::from_str(&read.content).unwrap();
-    assert_eq!(read["lines"][0]["text"], "notes");
+    assert_eq!(read.content, "read \"notes.txt\"\n1 | notes\n");
     assert_eq!(batch.tool_call_id, "b");
     let batch: Value = serde_json::from_str(&batch.content).unwrap();
     let rows = batch["results"].as_array().unwrap();
     let [first, missing, last] = rows.as_slice() else {
         panic!("expected three results in input order");
     };
-    assert_eq!(*first, json!({"path":"notes.txt", "result":read}));
+    assert_eq!(
+        *first,
+        json!({"path":"notes.txt", "result":{
+            "lines":[{"number":1,"text":"notes","truncated":false}],"next_line":null
+        }})
+    );
     assert_eq!(missing["path"], "missing.txt");
     assert!(missing["error"].is_string());
     assert_eq!(first, last);
@@ -594,19 +609,45 @@ async fn completes_after_more_than_32_model_requests() {
                 vec![call(
                     &format!("read-{index}"),
                     "read",
-                    json!({"path":"notes.txt"}),
+                    json!({"path":"notes.txt", "start_line":index+1, "end_line":index+1}),
                 )],
             ))]
         })
         .collect();
     steps.push(vec![Ok(response("Done", FinishReason::Stop, vec![]))]);
     let provider = FakeModel::new(steps);
-    let (_, outcome) = inspect(&provider).await;
+    let notes = (0..32).map(|i| format!("line {i}\n")).collect::<String>();
+    let (_, outcome) = inspect_lines(&provider, &notes).await;
     assert_eq!(
         serde_json::to_value(outcome).unwrap(),
         json!({"status":"completed", "result":"Done", "finish_reason":"stop"})
     );
     assert_eq!(provider.requests.lock().unwrap().len(), 33);
+}
+
+#[tokio::test]
+async fn repeated_reads_pause_headless_without_an_assignment() {
+    let steps = (0..9)
+        .map(|index| {
+            vec![Ok(response(
+                "",
+                FinishReason::ToolCalls,
+                vec![call(
+                    &format!("read-{index}"),
+                    "read",
+                    json!({"path":"notes.txt"}),
+                )],
+            ))]
+        })
+        .collect();
+    let provider = FakeModel::new(steps);
+    let (_, outcome) = inspect(&provider).await;
+    assert!(
+        outcome
+            .diagnostic()
+            .is_some_and(|text| text.contains("source inspection yielded no new findings"))
+    );
+    assert_eq!(provider.requests.lock().unwrap().len(), 9);
 }
 
 #[tokio::test]

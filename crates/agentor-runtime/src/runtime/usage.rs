@@ -11,6 +11,10 @@ pub(super) struct Metered {
 }
 
 impl ModelProvider for Metered {
+    fn supports_late_system_messages(&self) -> bool {
+        self.inner.supports_late_system_messages()
+    }
+
     fn stream(&self, request: ModelRequest, cancellation: CancellationToken) -> ModelStream {
         let totals = self.totals.clone();
         let operation = self.supervisor.start("model", None, None);

@@ -285,12 +285,16 @@ async fn failed_refresh_preserves_previous_summary_and_recent_context() {
             .unwrap();
         assert!(session.history().unwrap().starts_with(&history));
         let requests = conversation.requests.lock().unwrap();
+        let messages = &requests[0].messages;
+        assert!(
+            matches!(&messages[0], Message::System { content } if content.contains("omitted without a summary"))
+        );
         assert!(matches!(
-            &requests[0].messages[1],
+            &messages[2],
             Message::Assistant(reply) if reply.content == Some(format!("Summary of earlier conversation:\n{}", previous.summary))
         ));
-        assert!(requests[0].messages[2] == history[2]);
-        assert!(requests[0].messages[3..].starts_with(&history[4..]));
+        assert!(messages[3] == history[2]);
+        assert!(messages[4..].starts_with(&history[4..]));
     }
 }
 

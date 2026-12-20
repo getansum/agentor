@@ -4,7 +4,7 @@ use std::{
     ffi::OsString,
     io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use agentor_core::{PermissionDecision, PermissionPolicy};
@@ -18,7 +18,10 @@ use serde_json::{Value, json};
 use crate::{
     journal::{ExternalActionAttempt, ExternalActionStatus, ExternalActions},
     permissions::PermissionRequests,
-    process::{ExecOutcome, ExecTermination, LocalCommand, run_authorized_retained},
+    process::{
+        DiagnosticPage, ExecOutcome, ExecTermination, LiveCapture, LiveOutputs, LocalCommand,
+        run_authorized_retained,
+    },
     tasks::{ProcessRegistry, ProcessTask},
 };
 
@@ -37,6 +40,8 @@ pub(super) struct Processes {
     pub(super) tasks: ProcessRegistry,
     pub(super) registered: Option<Box<dyn Fn(ProcessTask, String) + Send + Sync>>,
     terminals: BTreeMap<usize, Arc<Terminal>>,
+    live_outputs: LiveOutputs,
+    live_attempts: BTreeMap<usize, Arc<OnceLock<i64>>>,
     external_actions: Option<ExternalActions>,
 }
 
@@ -51,6 +56,8 @@ impl Default for Processes {
                 const { std::num::NonZeroU16::new(4).unwrap() },
             )])),
             terminals: BTreeMap::new(),
+            live_outputs: LiveOutputs::default(),
+            live_attempts: BTreeMap::new(),
             external_actions: None,
         }
     }
@@ -58,7 +65,39 @@ impl Default for Processes {
 
 impl Processes {
     pub(super) fn set_external_actions(&mut self, scope: Option<ExternalActions>) {
+        if !self
+            .external_actions
+            .as_ref()
+            .zip(scope.as_ref())
+            .is_some_and(|(old, new)| old.same_diagnostic_owner(new))
+        {
+            self.live_outputs = LiveOutputs::default();
+            self.live_attempts.clear();
+        }
         self.external_actions = scope;
+    }
+
+    #[allow(
+        dead_code,
+        reason = "the dispatcher uses the owned reader to move I/O off the async runtime"
+    )]
+    pub(super) fn diagnostic_page(
+        &self,
+        attempt_id: i64,
+        stream: &str,
+        offset: u64,
+        limit: usize,
+    ) -> io::Result<Option<DiagnosticPage>> {
+        self.live_outputs.page(attempt_id, stream, offset, limit)
+    }
+
+    #[allow(dead_code, reason = "callback for the dispatcher diagnostic route")]
+    pub(super) fn diagnostic_reader(
+        &self,
+    ) -> impl FnMut(i64, &str, u64, usize) -> io::Result<Option<DiagnosticPage>> + Send + 'static
+    {
+        let outputs = self.live_outputs.clone();
+        move |attempt_id, stream, offset, limit| outputs.page(attempt_id, stream, offset, limit)
     }
 
     pub(super) fn stop_all(&self) {
@@ -115,6 +154,16 @@ impl Processes {
         let snapshot = task.snapshot();
         let mut output = crate::process::process_summary(id, &snapshot);
         if snapshot.outcome.is_none() {
+            if let Some(attempt_id) = self
+                .live_attempts
+                .get(&id)
+                .and_then(|attempt| attempt.get())
+            {
+                output["attempt_id"] = json!(attempt_id);
+                if !status_only {
+                    output["diagnostics"] = json!({"attempt_id": attempt_id});
+                }
+            }
             output["next"] = json!(BACKGROUND_HINT);
             if let Some(live) = self.output.get(&id) {
                 output["progress"] = live.summary(!status_only);
@@ -235,6 +284,8 @@ impl Processes {
                     .get(TaskId(*id))
                     .is_some_and(|t| t.snapshot().outcome.is_none())
             });
+            self.live_attempts
+                .retain(|id, _| self.output.contains_key(id));
             let monitor = output.clone();
             let display_id = call.id.clone();
             let supervisor = self.supervisor.clone();
@@ -313,6 +364,11 @@ impl Processes {
                     json!({"status":"running","id":task.id().0,"pty":true,"next":BACKGROUND_HINT}),
                 );
             }
+            // A queued task has not journaled an attempt: only the running
+            // body can publish its ID, without launching on queued cancellation.
+            let live_outputs = self.live_outputs.clone();
+            let live_attempt = Arc::new(OnceLock::new());
+            let attempt_slot = live_attempt.clone();
             let task = self.tasks.spawn(info, move |token| async move {
                 let attempt = match begin() {
                     Ok(attempt) => attempt,
@@ -324,7 +380,12 @@ impl Processes {
                     attempt.as_ref().map(ExternalActionAttempt::id),
                 );
                 op.attach(display_id, monitor.clone());
-                let (outcome, diagnostics) = run_authorized_retained(command, token, attempt).await;
+                let live = LiveCapture {
+                    outputs: &live_outputs,
+                    attempt: Some(&attempt_slot),
+                };
+                let (outcome, diagnostics) =
+                    run_authorized_retained(command, token, attempt, Some(live)).await;
                 match outcome {
                     Ok(outcome) => finished(
                         monitor.annotate(with_diagnostics(outcome_data(&outcome), diagnostics)),
@@ -340,6 +401,7 @@ impl Processes {
             }
             output.bind(task.id().0);
             self.output.insert(task.id().0, output);
+            self.live_attempts.insert(task.id().0, live_attempt);
             return Ok(json!({"status":"queued","id":task.id().0,"next":BACKGROUND_HINT}));
         }
         let attempt = begin()?;
@@ -349,7 +411,12 @@ impl Processes {
             attempt.as_ref().map(ExternalActionAttempt::id),
         );
         op.attach(call.id.clone(), output.clone());
-        let (outcome, diagnostics) = run_authorized_retained(command, cancellation, attempt).await;
+        let live = LiveCapture {
+            outputs: &self.live_outputs,
+            attempt: None,
+        };
+        let (outcome, diagnostics) =
+            run_authorized_retained(command, cancellation, attempt, Some(live)).await;
         Ok(output.annotate(with_diagnostics(outcome_data(&outcome?), diagnostics)))
     }
 }
@@ -360,7 +427,9 @@ pub(super) fn with_diagnostics(
 ) -> Value {
     if let Some(diagnostics) = diagnostics {
         let stream = |result| match result {
-            Ok(bytes) => json!({"bytes": bytes}),
+            Ok(crate::process::SavedStream { bytes, complete }) => {
+                json!({"bytes": bytes, "complete": complete})
+            }
             Err(error) => json!({"error": error}),
         };
         output["diagnostics"] = json!({"attempt_id": diagnostics.attempt_id, "stdout": stream(diagnostics.stdout), "stderr": stream(diagnostics.stderr)});
@@ -516,4 +585,112 @@ async fn process_background_status_output_and_wait_agree() {
     assert_eq!(waited["id"], id);
     assert_eq!(waited["stderr"], "details");
     assert_eq!(waited, processes.query(Process::Output(id)).await.unwrap());
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn process_background_diagnostic_cursor_survives_failure_and_cancellation()
+-> Result<(), Box<dyn Error>> {
+    use agentor_core::{DeletionPolicy, PermissionMode, WorkspaceTrust};
+    use agentor_workspace::WorkspaceRoot;
+    use std::time::Duration;
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let database = root.join("sessions.db");
+    let journal =
+        crate::journal::Journal::open(database.clone(), "owner", WorkspaceRoot::new(&root)?)?;
+    let foreign = crate::journal::Journal::open(database, "other", WorkspaceRoot::new(&root)?)?;
+    let scope = journal.operation_scope();
+    let mut processes = Processes::default();
+    processes.set_external_actions(Some(scope.clone()));
+    let policy = PermissionPolicy::new(
+        PermissionMode::Bypass,
+        DeletionPolicy::Deny,
+        WorkspaceTrust::Undecided,
+    );
+    let permissions = PermissionRequests::default();
+
+    for cancel in [false, true] {
+        let gate = if cancel { "cancel-gate" } else { "fail-gate" };
+        let script = format!(
+            "printf before; while [ ! -f {gate} ]; do sleep 0.02; done; printf after; printf err >&2; exit 7"
+        );
+        let launch = processes
+            .invoke(
+                &ToolCall {
+                    id: gate.into(),
+                    name: "shell".into(),
+                    arguments: serde_json::from_value(
+                        json!({"script": script, "background": true}),
+                    )?,
+                },
+                &root,
+                policy,
+                &permissions,
+                CancellationToken::new(),
+            )
+            .await?;
+        assert_eq!(launch["status"], "queued");
+        assert!(launch.get("diagnostics").is_none());
+        let id = launch["id"].as_u64().unwrap() as usize;
+        let (attempt, offset) = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let live = processes.query(Process::Output(id)).await?;
+                if let Some(attempt) = live["diagnostics"]["attempt_id"].as_i64()
+                    && let Some((bytes, total, false)) =
+                        processes.diagnostic_page(attempt, "stdout", 0, 64)?
+                    && bytes == b"before"
+                {
+                    break Ok::<_, Box<dyn Error>>((attempt, total));
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await??;
+        let mut observer = Processes::default();
+        observer.set_external_actions(Some(foreign.operation_scope()));
+        let mut observer_read = observer.diagnostic_reader();
+        assert!(observer_read(attempt, "stdout", 0, 64)?.is_none());
+        assert!(scope.diagnostic_page(attempt, "stdout", 0, 64)?.is_none());
+        // A turn/goal scope refresh does not reset the owner's live registry.
+        processes.set_external_actions(Some(scope.clone().without_goal()));
+        assert_eq!(
+            processes.diagnostic_page(attempt, "stdout", offset, 64)?,
+            Some((vec![], offset, false))
+        );
+        if cancel {
+            assert_eq!(processes.query(Process::Stop(id)).await?["requested"], true);
+        } else {
+            std::fs::write(root.join(gate), "go")?;
+        }
+        let finished = tokio::time::timeout(
+            Duration::from_secs(5),
+            processes.query(Process::Wait(id, vec![])),
+        )
+        .await??;
+        assert_eq!(finished["diagnostics"]["attempt_id"], attempt);
+        assert!(
+            processes
+                .diagnostic_page(attempt, "stdout", offset, 64)?
+                .is_none()
+        );
+        let (page, total, _) = scope
+            .diagnostic_page(attempt, "stdout", offset, 64)?
+            .unwrap();
+        if cancel {
+            assert_eq!(finished["status"], "cancelled");
+            assert!(page.is_empty());
+            assert_eq!(total, offset);
+        } else {
+            assert_eq!(finished["exit_code"], 7);
+            assert_eq!(page, b"after");
+            assert_eq!(total, offset + 5);
+            assert_eq!(
+                scope.diagnostic_page(attempt, "stderr", 0, 64)?,
+                Some((b"err".to_vec(), 3, true))
+            );
+        }
+    }
+    Ok(())
 }
