@@ -40,43 +40,51 @@ impl Props {
 
 pub fn title(id: TaskIdentity) -> String {
     let kind = match id.task_type {
-        TaskType::Process => "Process",
+        TaskType::Process => "Background command",
+        TaskType::Wakeup => "Wakeup",
         TaskType::Prompt => "Prompt",
         TaskType::WorkflowCheck => "Workflow check",
         TaskType::Compaction => "Compaction",
         TaskType::Turn => "Turn",
         TaskType::Agent => "Agent",
     };
-    format!("{kind} #{} · service {}", id.local_number, id.service)
+    kind.into()
 }
 
 pub fn example() -> Props {
-    Props {
-        tasks: [
-            (TaskType::WorkflowCheck, TaskState::Failed),
-            (TaskType::Agent, TaskState::Completed),
-            (TaskType::Process, TaskState::Running),
-        ]
-        .into_iter()
-        .map(|(task_type, status)| TaskProjection {
-            id: TaskIdentity {
-                service: 1,
-                task_type,
-                local_number: 1,
-            },
-            status,
-        })
-        .collect(),
-        labels: [(
-            TaskIdentity {
-                service: 1,
-                task_type: TaskType::Process,
-                local_number: 1,
-            },
-            "cargo test -p agentor-desktop".into(),
-        )]
-        .into(),
-    }
+    let mut props = Props::default();
+    let mut add = |task_type, local_number, status, label: Option<&str>| {
+        let id = TaskIdentity {
+            service: 1,
+            task_type,
+            local_number,
+        };
+        props.tasks.push(TaskProjection { id, status });
+        if let Some(label) = label {
+            props.labels.insert(id, label.into());
+        }
+    };
+    add(TaskType::WorkflowCheck, 1, TaskState::Failed, None);
+    add(TaskType::Agent, 1, TaskState::Completed, None);
+    add(
+        TaskType::Wakeup,
+        2,
+        TaskState::Running,
+        Some("Monitor #1 · test result:"),
+    );
+    add(
+        TaskType::Wakeup,
+        1,
+        TaskState::Running,
+        Some("Timer 60s · Check CI"),
+    );
+    add(
+        TaskType::Process,
+        1,
+        TaskState::Running,
+        Some("cargo test -p agentor-desktop"),
+    );
+    props
 }
 
 #[cfg(test)]
@@ -86,11 +94,12 @@ mod tests {
 
     #[test]
     fn newest_first_across_types_and_services() {
+        let fixture = example();
         let mut snapshot = SessionSnapshot {
             instance_id: SessionInstanceId(1),
             session_id: None,
             agent_id: None,
-            tasks: example().tasks,
+            tasks: fixture.tasks,
             active_command: None,
             queued_commands: vec![],
             revision: 1,
@@ -102,25 +111,30 @@ mod tests {
         let mut other = snapshot.tasks[0];
         other.id.service = 2;
         snapshot.tasks.push(other);
+        let expected: Vec<_> = snapshot.tasks.iter().rev().copied().collect();
         let mut turn = other;
         turn.id.task_type = TaskType::Turn;
         snapshot.tasks.push(turn);
-        let process = snapshot.tasks[2].id;
+        let monitor = snapshot.tasks[2].id;
+        let timer = snapshot.tasks[3].id;
+        let process = snapshot.tasks[4].id;
         let props = Props::from_snapshot(&snapshot, |id| {
             if id == process {
                 Some(" cargo\n test ".into())
+            } else if id.task_type == TaskType::Wakeup {
+                fixture.labels.get(&id).cloned()
             } else {
                 Some("  ".into())
             }
         });
-        assert_eq!(props.tasks.len(), 4);
-        assert_eq!(props.tasks[0], other);
-        assert_eq!(props.tasks[1], snapshot.tasks[2]);
-        assert_eq!(props.tasks[2], snapshot.tasks[1]);
-        assert_eq!(props.tasks[3], snapshot.tasks[0]);
+        assert_eq!(props.tasks, expected);
+        assert_eq!(title(timer), "Wakeup");
+        assert_eq!(props.title(timer), "Timer 60s · Check CI");
+        assert_eq!(props.title(monitor), "Monitor #1 · test result:");
         assert_eq!(props.title(process), "cargo test");
         assert_eq!(props.title(other.id), title(other.id));
-        assert_ne!(props.title(props.tasks[3].id), props.title(other.id));
+        assert_eq!(props.title(other.id), "Workflow check");
+        assert_ne!(props.tasks.last().unwrap().id, other.id);
         snapshot.tasks = vec![turn];
         assert_eq!(
             Props::from_snapshot(&snapshot, |_| panic!("turn is not shown")),

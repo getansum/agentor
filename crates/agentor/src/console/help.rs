@@ -21,6 +21,7 @@ Sessions
 
 Agent
   {}    {}
+  {}    Show or change reasoning effort; default resets the override
   {}
   {}    Show trust or grant it for a session or project
   {}
@@ -42,6 +43,7 @@ Enter a task in plain language. Use /exit to leave.
         usage("/fork"),
         usage("/model"),
         usage("/profile"),
+        usage("/effort"),
         usage("/mode"),
         usage("/trust"),
         usage("/permissions"),

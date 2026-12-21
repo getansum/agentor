@@ -28,6 +28,11 @@ impl LlamaCpp {
         self.0.with_account(account).map(Self)
     }
 
+    /// Supported by the llama-server wire format. Template levels may vary.
+    pub fn accepts_reasoning_effort(_effort: crate::ReasoningEffort) -> bool {
+        true
+    }
+
     /// Discover advertised models without waking router children or managing weights.
     pub async fn list_models(&self) -> Option<ModelList> {
         let rows = self.0.get_json(&["v1", "models"]).await?;
@@ -42,6 +47,10 @@ impl LlamaCpp {
 }
 
 impl ModelProvider for LlamaCpp {
+    fn supports_reasoning_effort(&self, model: &str, effort: crate::ReasoningEffort) -> bool {
+        self.0.supports_reasoning_effort(model, effort)
+    }
+
     fn stream(&self, request: ModelRequest, cancellation: CancellationToken) -> ModelStream {
         self.0.stream(request, cancellation)
     }

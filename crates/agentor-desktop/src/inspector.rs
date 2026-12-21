@@ -1,4 +1,6 @@
 //! Single activity overview and independent decision cards for the chat column.
+mod goal;
+
 use crate::{
     agents::{Agents, render_heading as agents_heading},
     context,
@@ -21,6 +23,7 @@ pub enum Event {
     Resolve(permissions::Event),
     Answer(AnswerQuestion),
     Agent(agents::Event),
+    CancelTask(agentor_protocol::TaskIdentity),
 }
 #[derive(Default)]
 pub struct Props {
@@ -163,7 +166,7 @@ impl Inspector {
         self.built_rows.push(index);
         let goal_rows = usize::from(self.props.goal.is_some());
         if let Some(goal) = self.props.goal.as_ref().filter(|_| index == 0) {
-            return render_goal(goal).into_any_element();
+            return goal::render(goal).into_any_element();
         }
         match index - goal_rows {
             0 => agents_heading().into_any_element(),
@@ -173,7 +176,10 @@ impl Inspector {
             i if i == self.agent_rows + 1 => tasks::render_heading().into_any_element(),
             i => {
                 let task = i - self.agent_rows - 2;
-                tasks::render_row(&self.props.tasks, task).into_any_element()
+                tasks::render_row(&self.props.tasks, task, self.pending, |id| {
+                    cx.listener(move |_, _, _, cx| cx.emit(Event::CancelTask(id)))
+                })
+                .into_any_element()
             }
         }
     }
@@ -188,64 +194,10 @@ impl Inspector {
                 .my_1()
                 .max_h(px(210.))
                 .overflow_y_scroll()
-                .bg(rgb(PANEL))
                 .when(permission, |s| s.child(self.permissions.clone()))
                 .when(question, |s| s.child(self.questions.clone()))
         })
     }
-}
-fn render_goal(goal: &Goal) -> Div {
-    let (label, color) = match goal.status {
-        GoalStatus::Active => ("Active", ACCENT),
-        GoalStatus::Completed => ("Completed", TEXT),
-        GoalStatus::Cancelled => ("Cancelled", DIM),
-    };
-    div()
-        .p_2()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .border_b_1()
-        .border_color(rgb(EDGE))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(heading().child("Goal"))
-                .child(div().text_color(rgb(color)).child(label)),
-        )
-        .child(div().child(goal.outcome.clone()))
-        .children(
-            goal.criteria
-                .iter()
-                .enumerate()
-                .map(|(index, (text, status))| {
-                    let (color, marker) = match status {
-                        CriterionStatus::Pending => (MUTED, Some("○")),
-                        CriterionStatus::InProgress => (ACCENT, None),
-                        CriterionStatus::Verified => (TEXT, Some("✓")),
-                        CriterionStatus::Failed => (AMBER, Some("×")),
-                        CriterionStatus::Blocked => (AMBER, Some("!")),
-                    };
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(
-                            div()
-                                .id(("goal-criterion", index))
-                                .flex()
-                                .items_center()
-                                .flex_shrink_0()
-                                .text_color(rgb(color))
-                                .when_some(marker, |s, marker| s.child(marker))
-                                .when(marker.is_none() && goal.status == GoalStatus::Active, |s| {
-                                    s.child(crate::spinner::running(color))
-                                }),
-                        )
-                        .child(div().flex_1().min_w_0().child(text.clone()))
-                }),
-        )
 }
 
 impl Render for Inspector {
@@ -302,6 +254,67 @@ mod tests {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             div().size_full().flex().flex_col().child(self.0.clone())
         }
+    }
+
+    #[gpui::test]
+    fn example_progress_counts_only_verified_criteria(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let (_, window) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Inspector::example(window, cx));
+            let panel = cx.new(|_| ActivityPanel(view));
+            gpui_component::Root::new(panel, window, cx)
+        });
+        window.simulate_resize(size(px(392.), px(800.)));
+        window.run_until_parked();
+        let track = window.debug_bounds("goal-progress").unwrap().size.width;
+        let fill = window.debug_bounds("goal-fill").unwrap().size.width;
+        assert!(track > px(0.));
+        assert!((fill * 3. - track).abs() <= px(2.));
+    }
+
+    #[gpui::test]
+    fn cancel_targets_the_selected_active_task(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut tasks = jobs::example();
+        tasks.tasks[3].status = agentor_protocol::TaskState::Cancelling;
+        tasks.tasks[4].status = agentor_protocol::TaskState::Queued;
+        let monitor = tasks.tasks[2].id;
+        let process = tasks.tasks[4].id;
+        let (_, window) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                let mut view = Inspector::new(window, cx);
+                view.sync(
+                    Props {
+                        tasks,
+                        ..Props::default()
+                    },
+                    cx,
+                );
+                view
+            });
+            let log = events.clone();
+            cx.subscribe(&view, move |_, _, e: &Event, _| {
+                if let Event::CancelTask(id) = e {
+                    log.borrow_mut().push(*id);
+                }
+            })
+            .detach();
+            let panel = cx.new(|_| ActivityPanel(view));
+            gpui_component::Root::new(panel, window, cx)
+        });
+        window.simulate_resize(size(px(392.), px(680.)));
+        window.run_until_parked();
+        for label in ["cancel-task-0", "cancel-task-1", "cancel-task-3"] {
+            assert!(window.debug_bounds(label).is_none());
+        }
+        for label in ["cancel-task-2", "cancel-task-4"] {
+            let point = window.debug_bounds(label).expect(label).center();
+            window.simulate_mouse_down(point, MouseButton::Left, Modifiers::default());
+            window.simulate_mouse_up(point, MouseButton::Left, Modifiers::default());
+            window.run_until_parked();
+        }
+        assert_eq!(*events.borrow(), [monitor, process]);
     }
 
     #[gpui::test]

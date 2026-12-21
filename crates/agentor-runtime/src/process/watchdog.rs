@@ -140,7 +140,38 @@ impl Pipe {
     }
 }
 
+/// A single session subscription. Dropping its receiver disarms the matcher.
+struct Monitor {
+    needle: String,
+    matched: tokio::sync::watch::Sender<Option<&'static str>>,
+}
+
+impl Monitor {
+    fn observe(&self, stream: usize, pipe: &mut Pipe, data: &[u8]) -> bool {
+        if self.matched.is_closed() {
+            return true;
+        }
+        // Search before tail eviction, including matches split across reads.
+        let needle = self.needle.as_bytes();
+        let tail = pipe.tail.make_contiguous();
+        let overlap = needle.len() - 1;
+        let boundary = [
+            &tail[tail.len().saturating_sub(overlap)..],
+            &data[..data.len().min(overlap)],
+        ]
+        .concat();
+        let finder = memchr::memmem::Finder::new(needle);
+        if finder.find(data).is_some() || finder.find(&boundary).is_some() {
+            self.matched
+                .send_replace(Some(["stdout", "stderr"][stream]));
+            return true;
+        }
+        false
+    }
+}
+
 struct State {
+    monitor: Option<Monitor>,
     started: Option<Instant>,
     activity: Instant,
     change: Instant,
@@ -161,6 +192,7 @@ impl Output {
         Self {
             policy: Policy::new(test),
             state: Arc::new(Mutex::new(State {
+                monitor: None,
                 started: None,
                 activity: now,
                 change: now,
@@ -184,8 +216,31 @@ impl Output {
         self.lock().activity.elapsed()
     }
 
+    /// Inspect both retained tails and subscribe under the same lock as writes.
+    pub(crate) fn monitor(
+        &self,
+        needle: String,
+    ) -> tokio::sync::watch::Receiver<Option<&'static str>> {
+        debug_assert!((1..=TAIL).contains(&needle.len()));
+        let mut state = self.lock();
+        let (matched, receiver) = tokio::sync::watch::channel(None);
+        for (stream, pipe) in state.streams.iter_mut().enumerate() {
+            if memchr::memmem::find(pipe.tail.make_contiguous(), needle.as_bytes()).is_some() {
+                matched.send_replace(Some(["stdout", "stderr"][stream]));
+                return receiver;
+            }
+        }
+        state.monitor = Some(Monitor { needle, matched });
+        receiver
+    }
+
     pub(crate) fn observe(&self, stream: usize, data: &[u8]) {
         let mut state = self.lock();
+        if let Some(monitor) = state.monitor.take()
+            && !monitor.observe(stream, &mut state.streams[stream], data)
+        {
+            state.monitor = Some(monitor);
+        }
         state.activity = Instant::now();
         if state.streams[stream].observe(data) {
             state.change = state.activity;

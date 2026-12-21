@@ -249,7 +249,7 @@ pub async fn login(host: &str) -> Result<Credential> {
                     return (StatusCode::BAD_REQUEST, "Invalid sign-in callback");
                 }
                 let _ = tx.try_send(result);
-                (StatusCode::OK, "Return to Agentor. Sign-in is complete only when the terminal confirms it was saved.")
+                (StatusCode::OK, "Return to Agentor to finish signing in.")
             }
         }),
     );

@@ -26,6 +26,9 @@ use crate::{
 };
 
 mod coding;
+mod desktop_queue;
+pub use coding::WorkerCheckoutStatus;
+use coding::WorkerSelection;
 pub(crate) use coding::worker_diff;
 
 #[derive(Default)]
@@ -39,14 +42,15 @@ struct ManagedAgent {
     handle: AgentHandle,
     turn: Option<TrackedTurn>,
     coding: Option<coding::CodingWork>,
+    queue: desktop_queue::AgentQueue,
 }
 
 // Waiting must not consume the cancellation capability, even when a host
 // abandons the wait future or several hosts await the same command.
 #[derive(Clone)]
-struct TrackedTurn {
-    id: CommandId,
-    done: Shared<BoxFuture<'static, Result<bool, Arc<RuntimeError>>>>,
+pub(crate) struct TrackedTurn {
+    pub(crate) id: CommandId,
+    pub(crate) done: Shared<BoxFuture<'static, Result<bool, Arc<RuntimeError>>>>,
 }
 
 struct WorkerNotice {
@@ -199,8 +203,8 @@ pub enum CoordinationError {
     InvalidPrompt,
     #[error("cannot prepare isolated worker {worker:?}: {reason}")]
     PrepareWorker { worker: String, reason: String },
-    #[error("automatic delegation uses the foreground profile and model; omit profile")]
-    ProfileOverride,
+    #[error("unknown worker profile {0:?}; use a configured profile or omit profile to inherit")]
+    UnknownWorkerProfile(String),
     #[error("automatic delegation is disabled for a workspace explicitly marked untrusted")]
     UntrustedWorkspace,
     #[error(transparent)]
@@ -223,6 +227,16 @@ pub enum CoordinationError {
     NoTurn(AgentInstanceId),
     #[error("Agent {:?} has no running turn to cancel.", .0.0)]
     AlreadyFinished(AgentInstanceId),
+    #[error("the worker session has changed")]
+    StaleAgentSession,
+    #[error("expected a worker message, not a continuation or skill command")]
+    InvalidWorkerMessage,
+    #[error("the worker message must contain text or images")]
+    EmptyWorkerMessage,
+    #[error("worker queue entry {0} is no longer pending")]
+    UnknownWorkerMessage(u64),
+    #[error("worker queue sequence exhausted")]
+    WorkerQueueExhausted,
 }
 
 pub struct AgentSummary {
@@ -233,6 +247,17 @@ pub struct AgentSummary {
 pub struct AgentStatus {
     pub member: Member,
     pub snapshot: SessionSnapshot,
+}
+
+pub struct AgentView {
+    pub context_window: Option<u64>,
+    pub context: Option<crate::ContextReport>,
+    pub task_labels: std::collections::HashMap<agentor_protocol::TaskIdentity, String>,
+    pub snapshot: SessionSnapshot,
+    pub activity: crate::runtime::WorkerActivity,
+    pub pending: Vec<crate::PendingMessage>,
+    pub coding: bool,
+    pub live_tools: Vec<(String, [String; 2])>,
 }
 
 /// Views share the runtime registry and receipts. Dropping one view leaves work
@@ -488,6 +513,7 @@ impl Coordination {
                 handle,
                 turn,
                 coding,
+                queue: Default::default(),
             },
         );
         Ok(AgentSummary { member, phase })
@@ -515,6 +541,30 @@ impl Coordination {
             .collect())
     }
 
+    /// Worker identities and phases for routing requests even with closed tabs.
+    pub fn worker_phases(
+        &self,
+    ) -> Result<
+        Vec<(
+            AgentInstanceId,
+            agentor_protocol::SessionInstanceId,
+            SessionPhase,
+        )>,
+        CoordinationError,
+    > {
+        Ok(self
+            .agents()?
+            .iter()
+            .map(|(id, agent)| {
+                (
+                    id.clone(),
+                    agent.handle.session().instance_id(),
+                    agent.handle.phase(),
+                )
+            })
+            .collect())
+    }
+
     /// Read the live transcript without consuming the worker's completion receipt.
     pub fn agent_snapshot(
         &self,
@@ -524,17 +574,74 @@ impl Coordination {
         Ok(lookup(&mut agents, id)?.handle.snapshot())
     }
 
+    /// Observe worker changes without consuming its command receipt.
+    pub fn watch_agent(
+        &self,
+        id: &AgentInstanceId,
+    ) -> Result<tokio::sync::watch::Receiver<SessionSnapshot>, CoordinationError> {
+        Ok(lookup(&mut *self.agents()?, id)?
+            .handle
+            .session()
+            .watch_worker())
+    }
+
+    pub fn agent_view(&self, id: &AgentInstanceId) -> Result<AgentView, CoordinationError> {
+        let mut agents = self.agents()?;
+        let agent = lookup(&mut agents, id)?;
+        let session = agent.handle.session();
+        let ((snapshot, activity), (_, pending)) = session.worker_snapshot();
+        let (context_window, last_context) = session.context_status().unwrap_or_default();
+        let context = (*session.subscribe_context().borrow()).or(last_context);
+        let task_labels = snapshot
+            .tasks
+            .iter()
+            .filter_map(|task| session.process_label(task.id).map(|label| (task.id, label)))
+            .collect();
+        Ok(AgentView {
+            context_window,
+            context,
+            task_labels,
+            snapshot,
+            activity,
+            pending,
+            coding: agent.coding.is_some(),
+            live_tools: session.live_tool_output(),
+        })
+    }
+
+    /// Apply a typed answer or resume only to the worker instance shown by the client.
+    pub fn continue_agent(
+        &self,
+        id: &AgentInstanceId,
+        instance: crate::SessionInstanceId,
+        command: SessionCommand,
+    ) -> Result<(), CoordinationError> {
+        let mut agents = self.agents()?;
+        let agent = lookup(&mut agents, id)?;
+        if agent.handle.snapshot().instance_id != instance {
+            return Err(RuntimeError::Closed.into());
+        }
+        if !matches!(command, SessionCommand::Answer(_) | SessionCommand::Resume) {
+            return Err(CoordinationError::NotWaiting(id.clone()));
+        }
+        self.start_managed(agent, id, command)
+    }
+
     /// Reports a completed worker's error once, without waiting on live work.
     pub async fn status(&self, id: &AgentInstanceId) -> Result<AgentStatus, CoordinationError> {
         let (handle, finished) = {
             let mut agents = self.agents()?;
             let agent = lookup(&mut agents, id)?;
-            (
-                agent.handle.clone(),
-                agent
-                    .turn
-                    .take_if(|turn| turn.done.clone().now_or_never().is_some()),
-            )
+            let queue_pending = Self::worker_has_queued_input(agent);
+            let finished = agent
+                .turn
+                .take_if(|turn| match turn.done.clone().now_or_never() {
+                    // Leave the successful receipt for the queue handoff.
+                    Some(Ok(true)) if queue_pending => false,
+                    Some(_) => true,
+                    None => false,
+                });
+            (agent.handle.clone(), finished)
         };
         if let Some(turn) = finished {
             let ready = turn.done.await?;
@@ -555,8 +662,15 @@ impl Coordination {
     ) -> Result<(), CoordinationError> {
         let mut agents = self.agents()?;
         let agent = lookup(&mut agents, id)?;
-        self.start_managed(agent, id, input)?;
-        Ok(())
+        if Self::worker_has_queued_input(agent)
+            && matches!(
+                input,
+                SessionCommand::Send(_) | SessionCommand::SendImages { .. }
+            )
+        {
+            return Err(RuntimeError::Busy.into());
+        }
+        self.start_managed(agent, id, input)
     }
 
     fn restore_question_worker(
@@ -587,21 +701,26 @@ impl Coordination {
                     .automatic
                     .as_ref()
                     .ok_or(CoordinationError::UntrustedWorkspace)?;
-                let (coding, session, database, question) =
+                let (coding, session, database, question, selection) =
                     coding::CodingWork::restore(workspace, policy, scope, id, &team)
                         .map_err(|error| RuntimeError::Persistence(error.to_string()))?;
                 if number != question.id {
                     return Err(CoordinationError::WrongQuestion(id.clone(), question.id));
                 }
                 parse_answer(&question, text)?;
-                let profile =
-                    (member.profile_id.0 != "default").then_some(member.profile_id.0.as_str());
+                let (profile, model) = match &selection {
+                    Some(saved) => (saved.profile.as_deref(), saved.model.as_str()),
+                    None => (
+                        (member.profile_id.0 != "default").then_some(member.profile_id.0.as_str()),
+                        settings.model.as_str(),
+                    ),
+                };
                 let setup = bootstrap_configured(
                     coding.checkout(),
                     &settings.config,
                     profile,
                     policy,
-                    Some(&settings.model),
+                    Some(model),
                     &settings.instructions,
                 )
                 .map_err(RuntimeError::from)?;
@@ -623,6 +742,7 @@ impl Coordination {
                     handle,
                     turn: None,
                     coding: Some(coding),
+                    queue: Default::default(),
                 })
             },
         )??;
@@ -662,34 +782,46 @@ impl Coordination {
         id: &AgentInstanceId,
         input: SessionCommand,
     ) -> Result<(), CoordinationError> {
-        if agent.coding.is_some()
-            && matches!(
-                input,
-                SessionCommand::Send(_) | SessionCommand::SendImages { .. }
-            )
-        {
+        Self::start_tracked(&self.team(), self.1.as_ref(), agent, id, Some(input))?;
+        self.watch_agent_queue(id, agent);
+        Ok(())
+    }
+
+    fn check_follow_up(agent: &ManagedAgent) -> Result<(), CoordinationError> {
+        if agent.coding.is_some() {
             return Err(RuntimeError::Persistence(
                 "start a new work item for coding follow-up".into(),
             )
             .into());
         }
+        Ok(())
+    }
+
+    fn start_tracked(
+        team: &LocalTeam,
+        scope: Option<&ExternalActions>,
+        agent: &mut ManagedAgent,
+        id: &AgentInstanceId,
+        input: Option<SessionCommand>,
+    ) -> Result<(), CoordinationError> {
         let question = match &input {
-            SessionCommand::Answer(answer) => Some(answer.question_id),
-            SessionCommand::Resume => match agent.handle.phase() {
+            Some(SessionCommand::Answer(answer)) => Some(answer.question_id),
+            Some(SessionCommand::Resume) => match agent.handle.phase() {
                 SessionPhase::AnswerRecorded(question) => Some(question.id),
                 _ => return Err(CoordinationError::NotWaiting(id.clone())),
             },
-            SessionCommand::Send(_) | SessionCommand::SendImages { .. } => None,
-            SessionCommand::UseSkill { .. } => {
+            None | Some(SessionCommand::Send(_) | SessionCommand::SendImages { .. }) => {
+                Self::check_follow_up(agent)?;
+                None
+            }
+            Some(SessionCommand::UseSkill { .. }) => {
                 return Err(RuntimeError::Skill(
                     "manual skill commands belong to the foreground conversation".into(),
                 )
                 .into());
             }
         };
-        let attempt = self
-            .1
-            .as_ref()
+        let attempt = scope
             .map(|scope| -> Result<_, CoordinationError> {
                 if let Some(question) = question {
                     // The actor saves its question before publishing its phase. Drive
@@ -710,8 +842,7 @@ impl Coordination {
                     scope.begin_agent_continuation(&parent, question)
                 } else {
                     let mut scope = scope.clone().without_goal();
-                    if let Some(goal) = self
-                        .team()
+                    if let Some(goal) = team
                         .shared_team()?
                         .current_goal()
                         .map_err(LocalTeamError::from)?
@@ -726,7 +857,20 @@ impl Coordination {
                 .map_err(|error| RuntimeError::Persistence(error.to_string()).into())
             })
             .transpose()?;
-        let turn = match agent.handle.start(input) {
+        let started = match input {
+            Some(input) => agent.handle.start(input),
+            None => agent
+                .handle
+                .session()
+                .pending_input()
+                .take_next()
+                .map_err(|err| RuntimeError::Persistence(err.to_string()))
+                .and_then(|item| {
+                    let item = item.ok_or(RuntimeError::Busy)?;
+                    agent.handle.start_pending(item.id)
+                }),
+        };
+        let turn = match started {
             Ok(turn) => turn,
             Err(error) => {
                 if let Some(attempt) = attempt {
@@ -737,7 +881,7 @@ impl Coordination {
         };
         let journaled = attempt.is_some();
         let notice = if attempt.is_some() {
-            self.team().shared_team().ok().and_then(|team| {
+            team.shared_team().ok().and_then(|team| {
                 team.current_goal()
                     .ok()
                     .flatten()
@@ -758,9 +902,20 @@ impl Coordination {
     /// Requests cancellation of this exact command and observes its outcome.
     /// A later command on the same agent cannot be cancelled by this request.
     pub async fn cancel(&self, id: &AgentInstanceId) -> Result<(), CoordinationError> {
+        self.cancel_agent(id, None).await
+    }
+
+    pub async fn cancel_agent(
+        &self,
+        id: &AgentInstanceId,
+        instance: Option<crate::SessionInstanceId>,
+    ) -> Result<(), CoordinationError> {
         let turn = {
             let mut agents = self.agents()?;
             let agent = lookup(&mut agents, id)?;
+            if instance.is_some_and(|expected| agent.handle.snapshot().instance_id != expected) {
+                return Err(RuntimeError::Closed.into());
+            }
             if agent
                 .turn
                 .as_ref()
@@ -802,6 +957,15 @@ impl Coordination {
                 Err(CoordinationError::AlreadyFinished(id.clone()))
             }
         }
+    }
+
+    /// Bind a wakeup to this command, never a later turn on the same worker.
+    pub(crate) fn tracked_turn(
+        &self,
+        id: &AgentInstanceId,
+    ) -> Result<Option<TrackedTurn>, CoordinationError> {
+        let mut agents = self.agents()?;
+        Ok(lookup(&mut agents, id)?.turn.clone())
     }
 
     /// Wait for the command admitted at call time, even before its first event.
@@ -851,8 +1015,27 @@ impl Coordination {
     /// Refuses busy sessions. Membership, assignments and mail survive closure.
     pub fn close(&self, id: &AgentInstanceId) -> Result<(), CoordinationError> {
         let mut agents = self.agents()?;
-        lookup(&mut agents, id)?.handle.close()?;
-        agents.remove(id);
+        let agent = lookup(&mut agents, id)?;
+        let collect = !matches!(
+            agent.handle.phase(),
+            SessionPhase::Running
+                | SessionPhase::WaitingForAnswer(_)
+                | SessionPhase::AnswerRecorded(_)
+        ) && agent
+            .turn
+            .as_ref()
+            .is_none_or(|turn| turn.done.clone().now_or_never().is_some())
+            && agent
+                .handle
+                .session()
+                .permission_policy()
+                .is_ok_and(coding::may_collect);
+        agent.handle.close()?;
+        let work = agents.remove(id).and_then(|mut agent| agent.coding.take());
+        drop(agents);
+        if let Some(work) = work.filter(|_| collect) {
+            work.collect_after_close(id);
+        }
         Ok(())
     }
 }
@@ -886,8 +1069,8 @@ fn worker_journal(
     }
 }
 
-/// Uses the already loaded configuration and pins every worker to the model
-/// selected by the user for this conversation. Children never receive a delegate.
+/// Workers inherit the active model and profile unless a profile is selected
+/// from the already loaded configuration. Children never receive a delegate.
 pub(crate) struct AutomaticDelegation {
     pub(crate) project_journal: bool,
     pub(crate) config: Arc<Config>,
@@ -918,6 +1101,12 @@ impl ModelDelegation {
 
     pub(crate) fn is_automatic(&self) -> bool {
         self.automatic.is_some()
+    }
+
+    pub(crate) fn profiles(&self) -> Option<impl Iterator<Item = &str>> {
+        self.automatic
+            .as_ref()
+            .map(|settings| settings.config.agent_profiles().map(|(name, _)| name))
     }
 
     pub(crate) fn coordination(&self) -> Result<Coordination, RuntimeError> {
@@ -992,11 +1181,33 @@ impl ModelDelegation {
             prompt
         };
         if let Some(settings) = &self.automatic {
-            if profile.is_some_and(|profile| {
-                !profile.is_empty() && Some(profile) != settings.profile.as_deref()
-            }) {
-                return Err(CoordinationError::ProfileOverride);
+            let selection = match profile.filter(|name| !name.is_empty()) {
+                Some(name) => {
+                    let profile = settings
+                        .config
+                        .agent_profile(name)
+                        .ok_or_else(|| CoordinationError::UnknownWorkerProfile(name.into()))?;
+                    let model = profile.model().map_or_else(
+                        || settings.model.clone(),
+                        |model| format!("{}/{}", model.provider_name, model.alias),
+                    );
+                    WorkerSelection {
+                        profile: Some(name.into()),
+                        model,
+                    }
+                }
+                None => WorkerSelection {
+                    profile: settings.profile.clone(),
+                    model: settings.model.clone(),
+                },
+            };
+            if settings.config.model(&selection.model).is_none() {
+                return Err(
+                    RuntimeError::from(crate::bootstrap::SetupError::UnknownModel(selection.model))
+                        .into(),
+                );
             }
+            let profile = selection.profile.as_deref();
             let prompt = if item.is_some() && paths.is_empty() {
                 format!(
                     "Choose the files needed for this assignment. Changes will be reviewed by the coordinator. Do not commit changes.\n\n{prompt}"
@@ -1021,7 +1232,11 @@ impl ModelDelegation {
                         crate::team::WorkItemId(item),
                         paths,
                         scope,
-                        &id,
+                        coding::WorkerLaunch {
+                            id: &id,
+                            selection: &selection,
+                            home: settings.instructions.home(),
+                        },
                     )
                     .map_err(|error| CoordinationError::PrepareWorker {
                         worker: id.0.clone(),
@@ -1046,16 +1261,16 @@ impl ModelDelegation {
             };
             coordination.open_managed(
                 id,
-                settings.profile.as_deref(),
+                profile,
                 None,
                 Some(kickoff),
                 |runtime, team, member, id| {
                     let setup = bootstrap_configured(
                         &directory,
                         &settings.config,
-                        settings.profile.as_deref(),
+                        profile,
                         policy,
-                        Some(&settings.model),
+                        Some(&selection.model),
                         &settings.instructions,
                     )
                     .map_err(RuntimeError::from)?;

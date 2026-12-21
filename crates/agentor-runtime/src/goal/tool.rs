@@ -24,6 +24,26 @@ const COVERAGE_CHARS: usize = 512;
 
 mod diagnostics;
 
+/// Overlay a host dependency failure without treating a read as a failed mutation.
+pub(crate) fn dependency_blocked(
+    data: &mut Value,
+    goal: &GoalSnapshot,
+    journal: Option<&ExternalActions>,
+    workspace: Option<&Workspace>,
+    error: &str,
+) {
+    if data.get("verification_readiness").is_none() {
+        diagnostics::describe(data, Some(goal), journal, workspace);
+    }
+    if let Some(actions) = data["allowed_actions"].as_array_mut() {
+        actions.retain(|action| action != "complete");
+    }
+    let readiness = &mut data["verification_readiness"];
+    readiness["ready_to_complete"] = json!(false);
+    readiness["dependency_error"] = json!(error);
+    data["next_step"] = json!(error);
+}
+
 pub(crate) fn definition(source_reports: bool) -> ToolDefinition {
     let evidence = if source_reports {
         "Passing reports require sources instead of check_ids."
@@ -33,7 +53,7 @@ pub(crate) fn definition(source_reports: bool) -> ToolDefinition {
     let mut tool = ToolDefinition {
         name: NAME.into(),
         description: Some(format!(
-            "get: read the current goal. checks: list its journal checks, optionally with check_ids or before_check_id. Omit id and revision for get and checks; neither targets another goal or revision. Check the current goal before start. No active goal: start with outcome + title. Active goal: revise outcome for the next phase, not start. complete requests a final check at turn end; send the final answer next. revise/progress/verify/complete/continue/blocked require id + revision. revise: outcome and/or constraints (plan only); omitted fields are preserved. progress: criterion_id + status, scope acceptance or plan, evidence for verified/failed/blocked, optional title; blocked: evidence; verify before complete: passed + evidence + coverage on success. Plan progress never changes original acceptance. {evidence} Only the operator cancels."
+            "get: read the current goal, allowed_actions, verification_readiness and next_step. checks: list its journal checks, optionally with check_ids or before_check_id. Omit id and revision for get and checks; neither targets another goal or revision. Check the current goal before start. No active goal: start with outcome + title. Active goal: revise outcome for the next phase, not start. complete requests a final check at turn end; send the final answer next. revise/progress/verify/complete/continue/blocked require id + revision. revise: outcome and/or constraints (plan only); omitted fields are preserved. progress: criterion_id + status, scope acceptance or plan, evidence for verified/failed/blocked, optional title; blocked: evidence; verify before complete: passed + evidence + coverage on success. Plan progress never changes original acceptance. {evidence} Only the operator cancels."
         )),
         parameters: Map::from_iter([
             ("type".into(), json!("object")),
@@ -176,6 +196,7 @@ pub(crate) fn invoke(
     let failure = |code: &str, error: String, hint: &str| {
         let mut data = json!({"goal":before,"error":error,"code":code,"recovery":{"hint":hint}});
         if code != "goal_persist" {
+            diagnostics::describe(&mut data, before.as_ref(), journal, report_workspace);
             match call.arguments.get("action").and_then(Value::as_str) {
                 Some("verify") => diagnostics::verify(
                     &mut data,
@@ -242,6 +263,7 @@ pub(crate) fn invoke(
             let (page, next) = check_page(&actions, *before_check_id, check_ids);
             let mut data = json!({"goal":before, "checks":page, "next_before_check_id":next});
             diagnostics::eligibility(&mut data, before.as_ref(), &page)?;
+            diagnostics::describe(&mut data, before.as_ref(), journal, report_workspace);
             Ok(data)
         });
         return match result {
@@ -253,6 +275,7 @@ pub(crate) fn invoke(
             ),
         };
     }
+    let get = matches!(request, Request::Get {});
     let start = matches!(request, Request::Start { .. });
     let completing = matches!(request, Request::Complete { .. });
     let partial_revision = matches!(
@@ -280,7 +303,17 @@ pub(crate) fn invoke(
         Ok(Some(goal)) => goal,
         Ok(None) => {
             let mut result = json!({"goal":before});
+            diagnostics::describe(&mut result, before.as_ref(), journal, report_workspace);
+            if get
+                && journal.is_some()
+                && before
+                    .as_ref()
+                    .is_some_and(|g| g.status == GoalStatus::Active)
+            {
+                diagnostics::recent_checks(&mut result, before.as_ref(), journal);
+            }
             if completing {
+                result["next_step"] = json!("Send the final answer now for the turn-end check.");
                 result["completion"] = json!({
                     "status":"requested",
                     "hint":"Send your final answer now. The goal stays active until the final check. If more work remains, revise this goal instead of starting another."
@@ -327,6 +360,7 @@ pub(crate) fn invoke(
     }
     session.set_goal(goal);
     let mut result = json!({"goal":snapshot});
+    diagnostics::describe(&mut result, Some(&snapshot), journal, report_workspace);
     if partial_revision {
         result["argument_adjustments"] =
             json!(["Preserved the omitted field of the current working goal."]);
@@ -859,6 +893,8 @@ mod tests {
         );
         goal.bind_assignment("Original request".into());
         let mut session = Session::new(String::new(), String::new(), vec![]);
+        let empty = run(&mut session, json!({"action":"get"}));
+        assert_eq!(empty["allowed_actions"], json!(["get", "start"]));
         session.set_goal(goal);
 
         let result = run(
@@ -893,6 +929,14 @@ mod tests {
         );
         assert_eq!(result["goal"]["spec"]["outcome"], "Updated");
         assert_eq!(result["goal"]["spec"]["constraints"], json!([]));
+        assert_eq!(
+            result["verification_readiness"]["expected_coverage_entries"],
+            2
+        );
+        assert_eq!(
+            result["verification_readiness"]["passing_verify_requires"],
+            json!(["id", "revision", "passed", "evidence", "coverage"])
+        );
         assert_eq!(
             session.goal().unwrap().snapshot().acceptance().constraints,
             ["Original criterion"]
@@ -1182,9 +1226,35 @@ mod tests {
         assert!(complete().is_ok());
         assert!(stop(Some(&workspace)).is_ok());
         assert!(stop(None).is_err());
+        let describe = || {
+            let mut data = json!({});
+            diagnostics::describe(&mut data, Some(&saved), Some(&scope), Some(&workspace));
+            data
+        };
+        let mut state = describe();
+        assert_eq!(state["verification_readiness"]["ready_to_complete"], true);
+        assert_eq!(
+            state["verification_readiness"]["passing_verify_requires"],
+            json!([
+                "id", "revision", "passed", "evidence", "coverage", "sources"
+            ])
+        );
+        dependency_blocked(
+            &mut state,
+            &saved,
+            Some(&scope),
+            Some(&workspace),
+            "review findings",
+        );
+        assert_eq!(state["verification_readiness"]["ready_to_complete"], false);
+        assert_eq!(state["next_step"], "review findings");
         std::fs::write(file, "# Guide\nRun cargo check").unwrap();
         assert!(complete().is_err());
         assert!(stop(Some(&workspace)).is_err());
+        assert_eq!(
+            describe()["verification_readiness"]["ready_to_complete"],
+            false
+        );
     }
 
     #[test]

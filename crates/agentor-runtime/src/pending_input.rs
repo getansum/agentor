@@ -1,13 +1,18 @@
 //! Editable input owned by a conversation. The worker claims guidance at a
 //! model boundary; the driver claims follow-ups only after successful completion.
-use agentor_protocol::{AnswerQuestion, Question, QuestionId};
-use agentor_storage::{SessionId, SessionStore};
+use agentor_protocol::{AnswerQuestion, ImageRef, Question, QuestionId};
+use agentor_storage::SessionId;
+#[cfg(test)]
+use agentor_storage::SessionStore;
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use std::path::Path;
 use std::{
     io,
-    path::Path,
     sync::{Arc, Mutex},
 };
+
+use crate::journal::SharedSessionStore;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InputKind {
@@ -20,6 +25,8 @@ pub struct PendingMessage {
     pub id: u64,
     pub kind: InputKind,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageRef>,
 }
 
 const ANSWER_PREFIX: &str = "Answer to deferred question #";
@@ -53,7 +60,7 @@ struct Entries {
 }
 
 struct Journal {
-    store: SessionStore,
+    store: SharedSessionStore,
     id: SessionId,
     prior: Option<Vec<u8>>,
 }
@@ -95,9 +102,18 @@ impl PendingInput {
             .unwrap_or_default())
     }
 
+    #[cfg(test)]
     pub(crate) fn restore(&self, path: &Path, id: SessionId) -> io::Result<()> {
         let store = SessionStore::open(path).map_err(io::Error::other)?;
-        let prior = store.pending_input(&id).map_err(io::Error::other)?;
+        self.restore_with_store(SharedSessionStore::new(store), id)
+    }
+
+    pub(crate) fn restore_with_store(
+        &self,
+        store: SharedSessionStore,
+        id: SessionId,
+    ) -> io::Result<()> {
+        let prior = store.lock()?.pending_input(&id).map_err(io::Error::other)?;
         let entries = Self::decode(prior.as_deref())?;
         *self.lock() = State {
             interactive: false,
@@ -173,6 +189,7 @@ impl PendingInput {
                 id.0,
                 serde_json::to_string(&answer)?
             ),
+            images: Vec::new(),
         });
         state.save(entries)
     }
@@ -182,8 +199,15 @@ impl PendingInput {
     }
 
     pub fn snapshot(&self) -> (bool, Vec<PendingMessage>) {
+        self.snapshot_with(|| ()).1
+    }
+
+    pub(crate) fn snapshot_with<T>(
+        &self,
+        read: impl FnOnce() -> T,
+    ) -> (T, (bool, Vec<PendingMessage>)) {
         let state = self.lock();
-        (state.paused, state.entries.messages.clone())
+        (read(), (state.paused, state.entries.messages.clone()))
     }
 
     /// Delivery not confirmed; inspect history before deciding whether to resubmit.
@@ -200,12 +224,12 @@ impl PendingInput {
         Ok(true)
     }
 
-    pub(crate) fn begin_submission(&self, id: u64) -> io::Result<String> {
+    pub(crate) fn begin_submission(&self, id: u64) -> io::Result<PendingMessage> {
         let mut state = self.lock();
         if state.claimable.remove(&id)
             && let Some(item) = state.entries.handoffs.iter().find(|item| item.id == id)
         {
-            return Ok(item.text.clone());
+            return Ok(item.clone());
         }
         Err(io::Error::other(
             "Input handoff is no longer available. Inspect /queue.",
@@ -290,11 +314,26 @@ impl PendingInput {
     }
 
     pub fn push(&self, kind: InputKind, text: String) -> io::Result<u64> {
+        self.push_with_images(kind, text, Vec::new())
+    }
+
+    /// Attach project image references to guidance or a follow-up. Text may be empty.
+    pub fn push_with_images(
+        &self,
+        kind: InputKind,
+        text: String,
+        images: Vec<ImageRef>,
+    ) -> io::Result<u64> {
         let mut state = self.lock();
         let mut entries = state.entries.clone();
         entries.next += 1;
         let id = entries.next;
-        entries.messages.push(PendingMessage { id, kind, text });
+        entries.messages.push(PendingMessage {
+            id,
+            kind,
+            text,
+            images,
+        });
         state.save(entries)?;
         Ok(id)
     }
@@ -334,6 +373,7 @@ impl PendingInput {
             id: entries.next,
             kind: InputKind::Steer,
             text,
+            images: Vec::new(),
         };
         let mut batch: Vec<_> = if state.paused {
             Vec::new()
@@ -378,10 +418,33 @@ impl PendingInput {
         Ok(Some(item))
     }
 
+    #[cfg(test)]
     pub(crate) fn guidance(&self) -> io::Result<Vec<PendingMessage>> {
+        self.lock().guidance()
+    }
+
+    /// Keep queue readers out until the admitted transcript is published.
+    /// A failed checkpoint still leaves a durable, unconfirmed handoff.
+    pub(crate) fn admit_guidance<T, E: From<io::Error>>(
+        &self,
+        prepare: impl FnOnce(&[PendingMessage]) -> Result<T, E>,
+        publish: impl FnOnce(T),
+    ) -> Result<Vec<PendingMessage>, E> {
         let mut state = self.lock();
-        if state.paused
-            || !state
+        let guidance = state.guidance()?;
+        if !guidance.is_empty() {
+            let transcript = prepare(&guidance)?;
+            state.acknowledge(&guidance.iter().map(|item| item.id).collect::<Vec<_>>())?;
+            publish(transcript);
+        }
+        Ok(guidance)
+    }
+}
+
+impl State {
+    fn guidance(&mut self) -> io::Result<Vec<PendingMessage>> {
+        if self.paused
+            || !self
                 .entries
                 .messages
                 .iter()
@@ -389,18 +452,16 @@ impl PendingInput {
         {
             return Ok(vec![]);
         }
-        let mut entries = state.entries.clone();
+        let mut entries = self.entries.clone();
         let guidance: Vec<_> = entries
             .messages
             .extract_if(.., |item| item.kind == InputKind::Steer)
             .collect();
         entries.handoffs.extend(guidance.iter().cloned());
-        state.save(entries)?;
+        self.save(entries)?;
         Ok(guidance)
     }
-}
 
-impl State {
     fn acknowledge(&mut self, ids: &[u64]) -> io::Result<()> {
         let mut entries = self.entries.clone();
         entries.handoffs.retain(|item| !ids.contains(&item.id));
@@ -431,6 +492,7 @@ impl State {
             let bytes = serde_json::to_vec(&entries)?;
             if !journal
                 .store
+                .lock()?
                 .replace_pending_input(&journal.id, journal.prior.as_deref(), &bytes)
                 .map_err(io::Error::other)?
             {
@@ -524,6 +586,43 @@ mod tests {
     }
 
     #[test]
+    fn admit_guidance_publishes_after_acknowledgement_and_skips_empty_batches()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("sessions.db");
+        let key = SessionStore::open(&path)?
+            .register_session("project", None)?
+            .id;
+        let queue = PendingInput::default();
+        queue.restore(&path, key.clone())?;
+        let id = queue.push(InputKind::Steer, "change".into())?;
+        let mut published = None;
+
+        let admitted = queue.admit_guidance(
+            |batch| Ok::<_, io::Error>(batch[0].text.clone()),
+            |text| {
+                // Inspect the persisted state without reentering the locked queue.
+                let reopened = PendingInput::default();
+                reopened.restore(&path, key).unwrap();
+                assert!(reopened.unconfirmed().is_empty());
+                published = Some(text);
+            },
+        )?;
+        assert_eq!(admitted.len(), 1);
+        assert_eq!(admitted[0].id, id);
+        assert_eq!(published.as_deref(), Some("change"));
+
+        let changes = queue.subscribe();
+        let empty = queue.admit_guidance::<(), io::Error>(
+            |_| panic!("empty guidance must not be prepared"),
+            |_| panic!("empty guidance must not be published"),
+        )?;
+        assert!(empty.is_empty());
+        assert!(!changes.has_changed()?);
+        Ok(())
+    }
+
+    #[test]
     fn urgent_redirect_preserves_order_and_respects_pause() -> io::Result<()> {
         let queue = PendingInput::default();
         queue.push(InputKind::Next, "later".into())?;
@@ -535,7 +634,7 @@ mod tests {
             queue.guidance()?.is_empty(),
             "the old turn cannot claim the replacement batch"
         );
-        assert_eq!(queue.begin_submission(first.id)?, "first");
+        assert_eq!(queue.begin_submission(first.id)?.text, "first");
         assert_eq!(
             queue
                 .replacement_guidance(first.id)
@@ -584,7 +683,7 @@ mod tests {
         reopened.pause(false);
         let item = reopened.take_next()?.unwrap();
         assert_eq!(item.text, "later");
-        assert_eq!(reopened.begin_submission(item.id)?, "later");
+        assert_eq!(reopened.begin_submission(item.id)?.text, "later");
         assert!(reopened.begin_submission(item.id).is_err());
         reopened.release(item.id)?;
         assert!(reopened.snapshot().0);

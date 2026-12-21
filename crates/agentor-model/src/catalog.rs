@@ -1,4 +1,5 @@
 //! Normalize optional model metadata. Only the connected provider grants availability.
+use crate::ReasoningEffort;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, num::NonZeroU32, time::Duration};
@@ -19,7 +20,9 @@ pub struct ModelMetadata {
     pub stream: Option<bool>,
     pub vision: Option<bool>,
     pub reasoning: Option<bool>,
-    pub efforts: Vec<String>,
+    /// Explicitly advertised effort settings; `None` means the provider did not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_efforts: Option<Vec<ReasoningEffort>>,
 }
 
 impl ModelMetadata {
@@ -36,8 +39,8 @@ impl ModelMetadata {
         self.tools = self.tools.or(other.tools);
         self.vision = self.vision.or(other.vision);
         self.reasoning = self.reasoning.or(other.reasoning);
-        if self.efforts.is_empty() {
-            self.efforts.clone_from(&other.efforts);
+        if self.reasoning_efforts.is_none() {
+            self.reasoning_efforts.clone_from(&other.reasoning_efforts);
         }
     }
 
@@ -57,26 +60,28 @@ impl ModelMetadata {
                 .as_array()
                 .map(|list| list.iter().any(|item| item == key))
         };
-        let efforts: Vec<_> = [
+        let reasoning_efforts = [
             "/reasoning_efforts",
             "/capabilities/reasoning_effort",
             "/supported_reasoning_levels",
         ]
         .iter()
         .find_map(|p| v.pointer(p)?.as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(|e| {
-            e.as_str()
-                .or_else(|| e["value"].as_str())
-                .or_else(|| e["effort"].as_str())
-        })
-        .filter(|e| {
-            e.chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        })
-        .map(str::to_owned)
-        .collect();
+        .map(|levels| {
+            let mut efforts = Vec::new();
+            for item in levels {
+                let value = item
+                    .as_str()
+                    .or_else(|| item["value"].as_str())
+                    .or_else(|| item["effort"].as_str());
+                if let Some(effort) = value.and_then(|s| s.parse().ok())
+                    && !efforts.contains(&effort)
+                {
+                    efforts.push(effort);
+                }
+            }
+            efforts
+        });
         Self {
             alias: None,
             max_window: limit(&["/max_context_window"]),
@@ -112,8 +117,13 @@ impl ModelMetadata {
             reasoning: flag("supports_reasoning")
                 .or_else(|| flag("supports_reasoning_effort"))
                 .or_else(|| v["reasoning"].as_bool())
-                .or((!efforts.is_empty()).then_some(true)),
-            efforts,
+                .or_else(|| {
+                    reasoning_efforts
+                        .as_ref()
+                        .filter(|levels| !levels.is_empty())
+                        .map(|_| true)
+                }),
+            reasoning_efforts,
         }
     }
 }
@@ -187,6 +197,12 @@ pub(crate) fn apply_opencodex_windows(
                 None
             }
         });
+        if let Some(codex) = codex {
+            model.reasoning = model.reasoning.or(codex.reasoning);
+            if model.reasoning_efforts.is_none() {
+                model.reasoning_efforts.clone_from(&codex.reasoning_efforts);
+            }
+        }
         // opencodex mirrors the default tier here for Cursor Max Mode. Never
         // interpret generic providers' price thresholds as token limits.
         let tier = || {

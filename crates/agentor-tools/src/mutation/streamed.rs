@@ -138,34 +138,52 @@ impl Workspace {
         changes: &[Replacement<'_>],
         shown: Range<u64>,
     ) -> Result<PlannedEdit, MutationError> {
-        let mut edits = Vec::with_capacity(changes.len());
-        for (index, change) in changes.iter().enumerate() {
-            let range = find_unique(&mut base.bytes, change.old, index).inspect_err(|error| {
-                let reason = match error {
-                    MutationError::MatchNotFound { .. } => "match_not_found",
-                    MutationError::EmptyMatch { .. } => "empty_match",
-                    MutationError::AmbiguousMatch { .. } => "ambiguous_match",
-                    _ => "snapshot_search_failed",
-                };
-                let lines = match error {
-                    MutationError::AmbiguousMatch { lines, .. } => Some(*lines),
-                    _ => None,
-                };
-                agentor_diagnostics::warn!(
-                    event = "edit_replacement_rejected",
-                    backend = "streamed",
-                    reason,
-                    replacement_index = index,
-                    old_bytes = change.old.len(),
-                    new_bytes = change.new.len(),
-                    old_crlf = change.old.matches("\r\n").count(),
-                    old_lf = change.old.matches('\n').count(),
-                    snapshot_bytes = base.bytes.metadata().ok().map(|metadata| metadata.len()),
-                    first_line = lines.map(|lines| lines[0]),
-                    second_line = lines.map(|lines| lines[1]),
-                );
-            })?;
-            verify_shown(&shown, &range, index)?;
+        self.plan_located_edit(
+            path,
+            base,
+            changes.iter().map(|change| (*change, None)),
+            &[shown],
+        )
+    }
+
+    /// A line anchor restricts the start of a literal match, never its contents.
+    /// Every replacement must fit wholly inside one observed interval.
+    pub(crate) fn plan_located_edit<'a>(
+        &self,
+        path: &Path,
+        base: &mut EditFile,
+        changes: impl Iterator<Item = (Replacement<'a>, Option<usize>)>,
+        shown: &[Range<u64>],
+    ) -> Result<PlannedEdit, MutationError> {
+        let mut edits = Vec::new();
+        for (index, (change, at_line)) in changes.enumerate() {
+            let range =
+                find_unique(&mut base.bytes, change.old, index, at_line).inspect_err(|error| {
+                    let reason = match error {
+                        MutationError::MatchNotFound { .. } => "match_not_found",
+                        MutationError::EmptyMatch { .. } => "empty_match",
+                        MutationError::AmbiguousMatch { .. } => "ambiguous_match",
+                        _ => "snapshot_search_failed",
+                    };
+                    let lines = match error {
+                        MutationError::AmbiguousMatch { lines, .. } => Some(*lines),
+                        _ => None,
+                    };
+                    agentor_diagnostics::warn!(
+                        event = "edit_replacement_rejected",
+                        backend = "streamed",
+                        reason,
+                        replacement_index = index,
+                        old_bytes = change.old.len(),
+                        new_bytes = change.new.len(),
+                        old_crlf = change.old.matches("\r\n").count(),
+                        old_lf = change.old.matches('\n').count(),
+                        snapshot_bytes = base.bytes.metadata().ok().map(|metadata| metadata.len()),
+                        first_line = lines.map(|lines| lines[0]),
+                        second_line = lines.map(|lines| lines[1]),
+                    );
+                })?;
+            verify_shown(shown, &range, index)?;
             edits.push((range, change.new, index));
         }
         self.stage_stream_edit(path, base, edits)
@@ -188,6 +206,16 @@ impl Workspace {
         base: &mut EditFile,
         changes: &[LineEdit<'_>],
         shown: Range<u64>,
+    ) -> Result<StreamEdit, MutationError> {
+        self.edit_file_lines_in_ranges(path, base, changes, &[shown])
+    }
+
+    pub(crate) fn edit_file_lines_in_ranges(
+        &self,
+        path: &Path,
+        base: &mut EditFile,
+        changes: &[LineEdit<'_>],
+        shown: &[Range<u64>],
     ) -> Result<StreamEdit, MutationError> {
         let mut edits = Vec::with_capacity(changes.len());
         for (index, change) in changes.iter().enumerate() {
@@ -213,7 +241,7 @@ impl Workspace {
                     format!("invalid line range in edit {index}"),
                 )
             })?;
-            verify_shown(&shown, &range, index)?;
+            verify_shown(shown, &range, index)?;
             edits.push((range, change.new, index));
         }
         self.publish_stream_edit(path, base, edits)
@@ -592,17 +620,22 @@ impl EditFileVersion {
     }
 }
 
-fn verify_shown(shown: &Range<u64>, range: &Range<u64>, index: usize) -> io::Result<()> {
-    if range.start < shown.start || range.end > shown.end {
+fn verify_shown(shown: &[Range<u64>], range: &Range<u64>, index: usize) -> io::Result<()> {
+    if !shown
+        .iter()
+        .any(|view| view.start <= range.start && range.end <= view.end)
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!(
-                "replacement {index} is outside the displayed snapshot range; read that range first"
-            ),
+            OutsideSnapshot(index),
         ));
     }
     Ok(())
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("replacement {0} is outside the displayed snapshot range; read that range first")]
+pub(crate) struct OutsideSnapshot(pub usize);
 
 fn skip_line_prefix(reader: &mut impl BufRead, mut bytes: u64) -> io::Result<()> {
     if bytes == 0 {
@@ -668,7 +701,12 @@ fn capture_utf8(source: &mut impl Read, target: &mut File) -> io::Result<blake3:
     Ok(hash.finalize())
 }
 
-fn find_unique(file: &mut File, old: &str, index: usize) -> Result<Range<u64>, MutationError> {
+fn find_unique(
+    file: &mut File,
+    old: &str,
+    index: usize,
+    at_line: Option<usize>,
+) -> Result<Range<u64>, MutationError> {
     if old.is_empty() {
         return Err(MutationError::EmptyMatch { index });
     }
@@ -677,7 +715,14 @@ fn find_unique(file: &mut File, old: &str, index: usize) -> Result<Range<u64>, M
     let mut reader = BufReader::with_capacity(BUFFER, file);
     let mut chunk = Vec::with_capacity(BUFFER + old.len() - 1);
     let mut offset = 0u64;
-    let mut line = 1;
+    let mut line = at_line.unwrap_or(1);
+    for _ in 1..line {
+        let skipped = reader.skip_until(b'\n')?;
+        if skipped == 0 {
+            return Err(MutationError::MatchNotFound { index });
+        }
+        offset += skipped as u64;
+    }
     let mut found = None;
     loop {
         let read = reader.fill_buf()?;
@@ -687,9 +732,14 @@ fn find_unique(file: &mut File, old: &str, index: usize) -> Result<Range<u64>, M
         let len = read.len();
         chunk.extend_from_slice(read);
         reader.consume(len);
+        // Starts on the requested line only; old may include multiple lines.
+        let last_start = at_line.and_then(|_| memchr(b'\n', &chunk));
         let mut start = 0;
         while let Some(relative) = finder.find(&chunk[start..]) {
             let position = start + relative;
+            if last_start.is_some_and(|end| position > end) {
+                break;
+            }
             let match_line = line + memchr_iter(b'\n', &chunk[..position]).count();
             if let Some((_, first_line)) = found {
                 return Err(MutationError::AmbiguousMatch {
@@ -702,6 +752,9 @@ fn find_unique(file: &mut File, old: &str, index: usize) -> Result<Range<u64>, M
         }
         // Retain only starts which could not yet have formed a complete match.
         let consume = chunk.len().saturating_sub(old.len() - 1);
+        if last_start.is_some_and(|end| consume > end) {
+            break;
+        }
         line += memchr_iter(b'\n', &chunk[..consume]).count();
         offset += consume as u64;
         chunk.drain(..consume);

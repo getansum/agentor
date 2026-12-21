@@ -14,9 +14,7 @@ const MAX_RECENT: usize = 12;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Layout {
-    pub tabs: Vec<i64>,
     pub sidebar: bool,
-    pub notifications: bool,
     pub activity: Option<bool>,
     pub left: f32,
     pub right: f32,
@@ -58,9 +56,7 @@ fn narrow_panels_leave_room_for_chat() {
 impl Default for Layout {
     fn default() -> Self {
         Self {
-            tabs: Vec::new(),
             sidebar: true,
-            notifications: true,
             activity: None,
             left: SIDE,
             right: ACTIVITY,
@@ -147,9 +143,7 @@ mod tests {
         let dir = temp.path().join("config");
         let first = temp.path().join("проект");
         let layout = Layout {
-            tabs: vec![9, 8],
             sidebar: false,
-            notifications: false,
             activity: Some(true),
             left: 256.,
             right: 420.,

@@ -57,6 +57,8 @@ pub struct Session {
     pending: VecDeque<ToolCall>,
     /// While a turn is active, the message count to retain if it is aborted.
     abort_boundary: Option<usize>,
+    /// Original turn boundary when a live turn contains multimodal guidance.
+    media_guidance_turn_start: Option<usize>,
     context_budget: Option<agentor_context::ContextBudget>,
     last_context_report: Option<ContextReport>,
     compaction: compaction::CompactionState,
@@ -110,6 +112,8 @@ pub enum SessionError {
     ScopedInstructions(#[source] io::Error),
     #[error(transparent)]
     Model(#[from] ModelError),
+    #[error("could not save completed tool batch: {0}")]
+    ToolBatchCheckpoint(String),
     #[error("could not deliver output: {0}")]
     Output(#[from] std::io::Error),
 }
@@ -137,6 +141,7 @@ impl Session {
             selected_tools: VecDeque::new(),
             pending: VecDeque::new(),
             abort_boundary: None,
+            media_guidance_turn_start: None,
             summarizer: None,
             attempted_prefix: 0,
             context_budget: None,
@@ -185,6 +190,11 @@ impl Session {
     /// Returns the configured model identifier used by this session.
     pub fn model(&self) -> &str {
         &self.request.model
+    }
+
+    /// Sets the explicit effort for every inference request in this session.
+    pub fn set_reasoning_effort(&mut self, effort: Option<agentor_protocol::ReasoningEffort>) {
+        self.request.generation.reasoning_effort = effort;
     }
 
     /// Returns the configured context window, when known.
@@ -296,10 +306,15 @@ impl Session {
     /// The current turn, including host-produced tool results.
     pub fn active_turn_messages(&self) -> &[Message] {
         if self.abort_boundary.is_some() {
-            &self.request.messages[last_turn_start(&self.request.messages)..]
+            &self.request.messages[self.active_turn_start()..]
         } else {
             &[]
         }
+    }
+
+    fn active_turn_start(&self) -> usize {
+        self.media_guidance_turn_start
+            .unwrap_or_else(|| last_turn_start(&self.request.messages))
     }
 
     /// Attach request-only skill discovery metadata, not conversation history.
@@ -312,13 +327,16 @@ impl Session {
         self.summarizer = Some(summarizer);
     }
 
-    /// A newly admitted prompt is safe to journal before any provider I/O.
+    /// A newly admitted prompt or a fully submitted tool batch is safe to
+    /// journal without ending the active turn.
     pub fn history_for_save(&self) -> Result<&[Message], SessionError> {
         if self.abort_boundary.is_some()
-            && matches!(
+            && (matches!(
                 self.request.messages.last(),
                 Some(Message::User { .. } | Message::UserMedia { .. } | Message::Steering { .. })
-            )
+            ) || (self.pending.is_empty()
+                && self.abort_boundary == Some(self.request.messages.len())
+                && matches!(self.request.messages.last(), Some(Message::Tool(_)))))
         {
             return Ok(&self.request.messages);
         }
@@ -334,13 +352,7 @@ impl Session {
         content: String,
         images: Vec<agentor_model::ImageRef>,
     ) -> Result<(), SessionError> {
-        if self.abort_boundary.is_some() {
-            return Err(SessionError::TurnActive);
-        }
-        self.abort_boundary = Some(self.request.messages.len());
-        self.attempted_prefix = 0;
-        self.control_notice = None;
-        self.selected_tools.clear();
+        self.begin_turn(None)?;
         self.request.messages.push(if images.is_empty() {
             Message::User { content }
         } else {
@@ -349,16 +361,49 @@ impl Session {
         Ok(())
     }
 
+    /// Start a fresh turn from an idle session without attributing the wakeup
+    /// to the user. The harness notice is request-only, not part of history.
+    pub fn start_wakeup(&mut self, notice: String) -> Result<(), SessionError> {
+        self.begin_turn(Some(notice))
+    }
+
+    fn begin_turn(&mut self, notice: Option<String>) -> Result<(), SessionError> {
+        if self.abort_boundary.is_some() {
+            return Err(SessionError::TurnActive);
+        }
+        self.abort_boundary = Some(self.request.messages.len());
+        self.media_guidance_turn_start = None;
+        self.attempted_prefix = 0;
+        self.control_notice = notice;
+        self.selected_tools.clear();
+        Ok(())
+    }
+
     /// Append user guidance only between complete tool batches. Like a completed
     /// batch, admitted guidance survives interruption of the next model step.
     pub fn steer(&mut self, content: String) -> Result<(), SessionError> {
+        self.steer_with_images(content, Vec::new())
+    }
+
+    /// Like [`Self::steer`], with durable project image references.
+    pub fn steer_with_images(
+        &mut self,
+        content: String,
+        images: Vec<agentor_model::ImageRef>,
+    ) -> Result<(), SessionError> {
         if self.abort_boundary.is_none() {
             return Err(SessionError::NoTurn);
         }
         if !self.pending.is_empty() {
             return Err(SessionError::PendingTools);
         }
-        self.request.messages.push(Message::Steering { content });
+        let message = if images.is_empty() {
+            Message::Steering { content }
+        } else {
+            self.media_guidance_turn_start = Some(self.active_turn_start());
+            Message::UserMedia { content, images }
+        };
+        self.request.messages.push(message);
         self.abort_boundary = Some(self.request.messages.len());
         Ok(())
     }
@@ -458,6 +503,26 @@ impl Session {
         Ok(())
     }
 
+    /// Reopen a saved model-request boundary without requeuing tools or input.
+    pub fn resume_model_request(&mut self) -> Result<(), SessionError> {
+        if self.abort_boundary.is_some() {
+            return Err(SessionError::TurnActive);
+        }
+        if !matches!(
+            self.request.messages.last(),
+            Some(
+                Message::User { .. }
+                    | Message::UserMedia { .. }
+                    | Message::Steering { .. }
+                    | Message::Tool(_)
+            )
+        ) {
+            return Err(SessionError::NoTurn);
+        }
+        self.abort_boundary = Some(self.request.messages.len());
+        Ok(())
+    }
+
     /// Abort a journalled turn without retracting the admitted user prompt.
     pub fn interrupt_turn(&mut self) -> Result<(), SessionError> {
         if let Some(boundary) = &mut self.abort_boundary {
@@ -543,16 +608,18 @@ impl Session {
         let mut retried = false;
         let (mut stream, first) = loop {
             let mut full = Cow::Borrowed(&self.request);
-            if self.request.messages[last_turn_start(&self.request.messages)..]
-                .iter()
-                .any(|m| matches!(m, Message::Steering { .. }))
+            let current = self.active_turn_messages();
+            let current_len = current.len();
+            if self.media_guidance_turn_start.is_some()
+                || current
+                    .iter()
+                    .any(|m| matches!(m, Message::Steering { .. }))
             {
                 full.to_mut().instructions.get_or_insert_with(String::new).push_str("\n\nThe user sent guidance during this task. Apply the latest guidance, preserve compatible requirements and completed work, and briefly explain significant changes of direction. Answer questions and continue unless asked to stop.");
             }
             let instruction_len = |r: &ModelRequest| r.instructions.as_ref().map_or(0, String::len);
             let scoped_start = instruction_len(&full);
             if let Some(source) = &self.scoped_instructions {
-                let current = &self.request.messages[last_turn_start(&self.request.messages)..];
                 let scoped = source(current).map_err(SessionError::ScopedInstructions)?;
                 if !scoped.is_empty() {
                     let instructions = full.to_mut().instructions.get_or_insert_with(String::new);
@@ -604,6 +671,7 @@ impl Session {
                     self.compaction.summary.as_ref(),
                     self.turn_context.as_deref(),
                     late_team,
+                    self.media_guidance_turn_start,
                 )
             };
             let (request, mut report) = if self.selected_tools.is_empty() {
@@ -664,7 +732,7 @@ impl Session {
                     team_start,
                     control_start,
                 };
-                layout.measure(&request, self.goal(), late_team, estimate)
+                layout.measure(&request, self.goal(), late_team, estimate, current_len)
             });
             report.breakdown = parts;
             agentor_diagnostics::debug!(
@@ -824,14 +892,25 @@ impl Session {
                     if has_tools {
                         return Ok(SessionProgress::ToolsRequested);
                     }
-                    self.abort_boundary = None;
-                    self.selected_tools.clear();
+                    self.finish_turn();
                     return Ok(SessionProgress::Finished(response.finish_reason));
                 }
             }
             next = stream.next().await;
         }
         Err(ModelError::Interrupted.into())
+    }
+
+    pub(crate) fn finish_turn(&mut self) {
+        debug_assert!(self.pending.is_empty());
+        self.abort_boundary = None;
+        self.selected_tools.clear();
+    }
+
+    // The pending queue alone cannot distinguish a standalone call from the
+    // last call of a partially submitted batch (including after a question).
+    pub(crate) fn standalone_call(&self) -> bool {
+        matches!(self.request.messages.last(), Some(Message::Assistant(message)) if message.tool_calls.len() == 1)
     }
 
     pub fn next_tool(&self) -> Option<&ToolCall> {

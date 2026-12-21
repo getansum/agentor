@@ -2,6 +2,7 @@ use std::{
     error::Error,
     io,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 use agentor_core::{CompactionSnapshot, Goal, GoalSnapshot, Session};
@@ -30,9 +31,34 @@ const SESSION_LIST_LIMIT: u32 = 1_000;
 /// Persists completed turns and interactive question checkpoints with the current goal.
 pub struct Journal {
     path: PathBuf,
-    store: SessionStore,
+    store: SharedSessionStore,
     id: SessionId,
     root: WorkspaceRoot,
+}
+
+/// The live snapshot journal and its editable input queue share one connection.
+#[derive(Clone)]
+pub(crate) struct SharedSessionStore(Arc<Mutex<SessionStore>>);
+
+impl SharedSessionStore {
+    pub(crate) fn new(store: SessionStore) -> Self {
+        Self(Arc::new(Mutex::new(store)))
+    }
+
+    pub(crate) fn lock(&self) -> io::Result<MutexGuard<'_, SessionStore>> {
+        self.0
+            .lock()
+            .map_err(|_| io::Error::other("session store unavailable"))
+    }
+
+    fn load(&self, id: &SessionId) -> Result<Option<SessionPayload>, Box<dyn Error>> {
+        Ok(self.lock()?.load(id)?)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn save(&mut self, id: &SessionId, payload: &SessionPayload) -> Result<(), Box<dyn Error>> {
+        Ok(self.lock()?.save(id, payload)?)
+    }
 }
 
 /// Loads and conditionally replaces a snapshot without creating a database or session.
@@ -258,6 +284,44 @@ fn binding<'a>(path: &Path, root: &'a WorkspaceRoot) -> &'a Path {
 }
 
 impl Journal {
+    pub(crate) fn recovery_lease(&self) -> io::Result<std::fs::File> {
+        // Keep the inode stable so simultaneous opens cannot acquire different locks.
+        let key = blake3::hash(self.id.as_str().as_bytes());
+        let mut path = self.path.canonicalize()?.into_os_string();
+        path.push(format!(".{key}.desktop-recovery.lock"));
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        file.try_lock().map_err(io::Error::from)?;
+        Ok(file)
+    }
+
+    pub(crate) fn replace_recovery_marker(
+        &self,
+        expected: &SessionPayload,
+        marker: Option<&crate::runtime::RecoveryMarker>,
+    ) -> Result<Option<SessionPayload>, Box<dyn Error>> {
+        let mut fields: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(&expected.bytes)?;
+        if let Some(marker) = marker {
+            fields.insert("desktop_recovery".into(), serde_json::to_value(marker)?);
+        } else {
+            fields.remove("desktop_recovery");
+        }
+        let replacement = SessionPayload {
+            version: expected.version,
+            bytes: serde_json::to_vec(&fields)?,
+        };
+        Ok(self
+            .store
+            .lock()?
+            .compare_and_swap(&self.id, Some(expected), &replacement)?
+            .then_some(replacement))
+    }
+
     pub(crate) fn update_goal(
         &self,
         expected: &SessionPayload,
@@ -266,6 +330,7 @@ impl Journal {
         let replacement = with_goal(expected, goal)?;
         Ok(self
             .store
+            .lock()?
             .compare_and_swap(&self.id, Some(expected), &replacement)?
             .then_some(replacement))
     }
@@ -281,9 +346,15 @@ impl Journal {
             short.pop();
             short.push('…');
         }
-        if !short.trim().is_empty()
-            && let Err(error) = self.store.suggest_title(&self.id, short.trim())
-        {
+        if short.trim().is_empty() {
+            return;
+        }
+        let result = self.store.lock().and_then(|store| {
+            store
+                .suggest_title(&self.id, short.trim())
+                .map_err(io::Error::other)
+        });
+        if let Err(error) = result {
             agentor_diagnostics::warn!(event = "session_title_failed", %error);
         }
     }
@@ -324,13 +395,17 @@ impl Journal {
     pub fn open(path: PathBuf, id: &str, root: WorkspaceRoot) -> Result<Self, Box<dyn Error>> {
         let id = SessionId::new(id)?;
         agentor_diagnostics::info!(event = "session_journal_opening", session_id = id.as_str(), database = %path.display());
-        let store = SessionStore::open(&path)?;
+        let store = SharedSessionStore::new(SessionStore::open(&path)?);
         Ok(Self {
             store,
             id,
             root,
             path,
         })
+    }
+
+    pub(crate) fn pending_input_store(&self) -> SharedSessionStore {
+        self.store.clone()
     }
 
     /// Binds an existing-only journal. The database is opened on the first restore.
@@ -360,7 +435,8 @@ impl Journal {
             None => session.history_for_save(),
         }
         .map_err(|_| SessionReadError::InvalidSnapshot)?;
-        Ok(Some(quality::summarize(history)))
+        let actions = Self::external_actions(path, id, root)?;
+        Ok(Some(quality::summarize(history, &actions)))
     }
 
     /// Reads the saved state of a session without creating the database or a row.
@@ -699,6 +775,7 @@ impl Journal {
         let key = capture.map(|(scope, _, _)| self.capture_outbox().key(scope));
         let saved = self
             .store
+            .lock()?
             .compare_and_swap_with_capture(&self.id, expected, &replacement, capture.zip(key.as_ref()).map(|((_, turn, payload), key)| (key.as_slice(), turn, payload)))
             .inspect_err(|error| agentor_diagnostics::warn!(event = "session_save_failed", session_id = self.id.as_str(), error = %error))?;
         log_save(&self.id, saved, &replacement, checkpoint);
@@ -979,6 +1056,37 @@ mod tests {
             Journal::open(directory.path().join("sessions.sqlite3"), "test", root).unwrap();
         let session = Session::new("fixture".into(), String::new(), Vec::new());
         (directory, journal, session)
+    }
+
+    #[test]
+    fn live_queue_reuses_snapshot_connection_without_sharing_session_rows()
+    -> Result<(), Box<dyn Error>> {
+        use crate::pending_input::{InputKind, PendingInput};
+
+        let (_directory, journal, session) = fixture();
+        let queue = PendingInput::default();
+        let other_id = SessionId::new("other")?;
+        {
+            let mut store = journal.store.lock()?;
+            store.register_session("workspace", Some(&journal.id))?;
+            store.register_session("workspace", Some(&other_id))?;
+        }
+
+        queue.restore_with_store(journal.pending_input_store(), journal.id.clone())?;
+        assert_eq!(Arc::strong_count(&journal.store.0), 2);
+        // An independent reader must observe both committed writes, but the other
+        // conversation has neither a queue entry nor a snapshot.
+        queue.push(InputKind::Next, "follow up".into())?;
+        assert!(journal.save_run_if_unchanged(&session, None, None)?);
+        let reader = SessionStore::open(&journal.path)?;
+        assert!(reader.pending_input(&journal.id)?.is_some());
+        assert!(reader.load(&journal.id)?.is_some());
+        assert!(reader.pending_input(&other_id)?.is_none());
+        assert!(reader.load(&other_id)?.is_none());
+
+        drop(queue);
+        assert_eq!(Arc::strong_count(&journal.store.0), 1);
+        Ok(())
     }
 
     #[test]

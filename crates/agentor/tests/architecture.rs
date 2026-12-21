@@ -69,6 +69,9 @@ fn allowed(from: &str, dependency: &Dependency, packages: &[Package]) -> bool {
         {
             (&[], &["embed-resource"])
         }
+        "agentor-desktop" if dependency.target.as_deref() == Some("cfg(target_os = \"macos\")") => {
+            (&[], &["objc2", "objc2-app-kit", "raw-window-handle"])
+        }
         "agentor-desktop" => (
             &[
                 "agentor-runtime",

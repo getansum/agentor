@@ -75,7 +75,25 @@ fn older_checks_are_discoverable_but_not_implicitly_included() -> Result<(), Box
             success: true,
         })?;
     }
+    let state = run(json!({"action":"get"}));
+    let readiness = &state["verification_readiness"];
+    assert_eq!(readiness["expected_coverage_entries"], 0);
+    assert_eq!(readiness["ready_to_complete"], false);
+    assert!(
+        !state["allowed_actions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("complete"))
+    );
     let first_page = run(json!({"action":"checks"}));
+    assert_eq!(
+        readiness["eligible_check_ids"],
+        first_page["eligible_check_ids"]
+    );
+    assert_eq!(
+        readiness["next_before_check_id"],
+        first_page["next_before_check_id"]
+    );
     assert_eq!(first_page["checks"].as_array().unwrap().len(), 32);
     let second_page =
         run(json!({"action":"checks", "before_check_id":first_page["next_before_check_id"]}));
@@ -137,6 +155,13 @@ fn older_checks_are_discoverable_but_not_implicitly_included() -> Result<(), Box
         json!({"action":"verify", "id":1,"revision":1,"passed":true,"evidence":"Reviewed both results"}),
     );
     assert!(manual["error"].is_null(), "{manual}");
+    assert_eq!(manual["verification_readiness"]["ready_to_complete"], true);
+    assert!(
+        manual["allowed_actions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("complete"))
+    );
     assert!(manual["goal"]["verification"].get("check_ids").is_none());
     let completed = run(json!({"action":"complete", "id":1,"revision":1}));
     assert!(completed["error"].is_null(), "{completed}");
@@ -149,6 +174,10 @@ fn older_checks_are_discoverable_but_not_implicitly_included() -> Result<(), Box
     let revised = run(retry.clone());
     assert_eq!(revised["goal"]["id"], 1);
     assert_eq!(revised["goal"]["revision"], 2);
+    assert_eq!(
+        revised["verification_readiness"]["ready_to_complete"],
+        false
+    );
     assert_eq!(revised["goal"]["spec"]["outcome"], "Next step");
     Ok(())
 }
@@ -201,6 +230,15 @@ fn checks_explain_which_passed_results_are_still_current() -> Result<(), Box<dyn
     };
     let report = run(json!({"action":"checks", "check_ids":[stale, fresh]}));
     assert_eq!(report["eligible_check_ids"], json!([fresh]));
+    let state = run(json!({"action":"get"}));
+    assert_eq!(
+        state["verification_readiness"]["eligible_check_ids"],
+        json!([fresh])
+    );
+    assert_eq!(
+        state["verification_readiness"]["stale_check_ids"],
+        json!([stale])
+    );
     assert_eq!(report["stale_check_ids"], json!([stale]));
     assert_eq!(
         report["stale_check_reasons"][stale.to_string()],

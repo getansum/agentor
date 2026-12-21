@@ -133,7 +133,7 @@ pub(super) fn build_request(
     summary: Option<&InstalledSummary>,
     turn_context: Option<&TurnContextSource>,
 ) -> Result<(ModelRequest, ContextReport), SessionError> {
-    build_request_with_status(full, goal, budget, summary, turn_context, None)
+    build_request_with_status(full, goal, budget, summary, turn_context, None, None)
 }
 
 /// `Some` enables late system messages; an empty string still moves the goal.
@@ -144,6 +144,7 @@ pub(super) fn build_request_with_status(
     summary: Option<&InstalledSummary>,
     turn_context: Option<&TurnContextSource>,
     late_team: Option<&str>,
+    turn_start: Option<usize>,
 ) -> Result<(ModelRequest, ContextReport), SessionError> {
     let envelope = |overlap| {
         let (mut request, goal) = request_envelope(full, goal, summary, overlap);
@@ -171,7 +172,11 @@ pub(super) fn build_request_with_status(
         (summary.covered_messages, summary.snapshot.covered_turns)
     });
     let tail = &full.messages[covered_messages..];
-    let (history, current) = tail.split_at(last_turn_start(tail));
+    let active = turn_start.map_or_else(
+        || last_turn_start(tail),
+        |start| start.saturating_sub(covered_messages),
+    );
+    let (history, current) = tail.split_at(active);
     let max_output_tokens = request.generation.max_output_tokens;
 
     let Some(budget) = budget else {
@@ -235,7 +240,7 @@ pub(super) fn build_request_with_status(
     }
     // Reduce observations across the entire unsummarized conversation before
     // dropping a turn. The journal and compaction candidate always use originals.
-    let (projection, _) = counter.fit(&request, tail, available_input_tokens)?;
+    let (projection, _) = counter.fit(&request, tail, available_input_tokens, active)?;
     let (history, current) = projection.split_at(history.len());
     let history = turns(history)
         .map(|turn| Ok(HistoryGroup::new(turn, counter.messages(turn)?)?))
@@ -600,9 +605,16 @@ mod tests {
                         constraints: vec!["Keep logs".into()],
                     },
                 );
-                let (request, report) =
-                    build_request_with_status(&full, Some(&goal), budget, None, None, Some(team))
-                        .unwrap();
+                let (request, report) = build_request_with_status(
+                    &full,
+                    Some(&goal),
+                    budget,
+                    None,
+                    None,
+                    Some(team),
+                    None,
+                )
+                .unwrap();
                 assert_eq!(request.instructions, full.instructions);
                 assert!(request.messages[..2] == full.messages[..2]);
                 assert!(
@@ -613,12 +625,19 @@ mod tests {
                 );
                 assert!(request.messages[4] == full.messages[2]);
                 let (legacy, _) =
-                    build_request_with_status(&full, Some(&goal), budget, None, None, None)
+                    build_request_with_status(&full, Some(&goal), budget, None, None, None, None)
                         .unwrap();
                 assert!(matches!(&legacy.messages[0], Message::System { .. }));
-                let (without_team, bare) =
-                    build_request_with_status(&full, Some(&goal), budget, None, None, Some(""))
-                        .unwrap();
+                let (without_team, bare) = build_request_with_status(
+                    &full,
+                    Some(&goal),
+                    budget,
+                    None,
+                    None,
+                    Some(""),
+                    None,
+                )
+                .unwrap();
                 assert!(without_team.messages[..2] == full.messages[..2]);
                 assert!(
                     report.estimate.unwrap().required_json_bytes

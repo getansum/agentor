@@ -10,7 +10,7 @@ mod context;
 mod context_bridge;
 mod conversation;
 mod coordinator;
-mod execution;
+mod diagnostic_choice;
 mod gallery;
 mod inspector;
 mod layout;
@@ -20,28 +20,23 @@ mod projects;
 mod questions;
 mod session;
 mod sessions;
-mod settings;
+mod setup;
 mod spinner;
+mod startup;
 mod tasks;
 mod team_bridge;
 use agentor_desktop_model::contracts;
 use agentor_diagnostics::{self as diagnostics, Mode};
 use agentor_ui::{self as ui, theme};
-mod saved_history;
 mod workspace;
 
-use gpui::{prelude::*, *};
-use gpui_component::{Root, Theme, ThemeMode};
-mod diagnostic_choice;
+use gpui::*;
+use gpui_component::{Theme, ThemeMode};
 use std::{cell::OnceCell, env, path::PathBuf, rc::Rc};
 
 type Recorder = Rc<OnceCell<diagnostics::Guard>>;
 
-struct ActiveMode(Mode);
-impl Global for ActiveMode {}
-
-fn begin(mode: Mode, guard: &Recorder, cx: &mut App) {
-    let mut active = Mode::Off;
+fn begin(mode: Mode, guard: &Recorder) {
     if mode != Mode::Off {
         if mode == Mode::Full {
             eprintln!("Warning: {}", diagnostics::preference::WARNING);
@@ -49,12 +44,10 @@ fn begin(mode: Mode, guard: &Recorder, cx: &mut App) {
         match diagnostics::directory().and_then(|dir| diagnostics::start(&dir, mode)) {
             Ok(recording) => {
                 let _ = guard.set(recording);
-                active = mode;
             }
             Err(error) => eprintln!("Could not start diagnostics: {error}"),
         }
     }
-    cx.set_global(ActiveMode(active));
     diagnostics::info!(event = "run_started", mode = "desktop");
 }
 
@@ -115,13 +108,16 @@ fn main() -> std::io::Result<()> {
                 eprintln!("Desktop fonts: {error}");
             }
             gpui_component::init(cx);
-            settings::init(cx);
-            execution::init(cx);
+            composer::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
             let theme = Theme::global_mut(cx);
             theme.font_family = "IBM Plex Sans".into();
-            theme.title_bar = rgb(theme::PANEL).into();
-            theme.border = rgb(theme::EDGE).into();
+            // Root paints the theme background below every workspace view.
+            if !gallery {
+                theme.background = theme::window_bg();
+                theme.title_bar = theme::canvas_bg();
+            }
+            theme.border = theme::edge_color();
             cx.on_window_closed(|cx| {
                 if cx.windows().is_empty() {
                     cx.quit();
@@ -129,7 +125,7 @@ fn main() -> std::io::Result<()> {
             })
             .detach();
             if let Some(mode) = mode {
-                begin(mode, &startup, cx);
+                begin(mode, &startup);
             }
             if gallery {
                 gallery::open(cx, rows);
@@ -141,9 +137,12 @@ fn main() -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+mod backdrop;
+
 fn open_workspace(directory: Option<PathBuf>, prompt: Option<Recorder>, cx: &mut App) {
     let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
-    let options = WindowOptions {
+    let mut options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(780.), px(480.))),
         titlebar: Some(TitlebarOptions {
@@ -152,25 +151,19 @@ fn open_workspace(directory: Option<PathBuf>, prompt: Option<Recorder>, cx: &mut
         }),
         ..Default::default()
     };
+    if theme::GLASS {
+        options.window_background = if cfg!(target_os = "macos") {
+            gpui::WindowBackgroundAppearance::Transparent
+        } else {
+            gpui::WindowBackgroundAppearance::Blurred
+        };
+    }
     if let Err(error) = cx.open_window(options, |window, cx| {
-        if let Some(guard) = prompt {
-            let view = cx.new(|_| diagnostic_choice::Choice::new(None, Ok(None)));
-            window
-                .subscribe(&view, cx, move |view, mode: &Mode, window, cx| {
-                    if let Err(error) = diagnostics::preference::save(*mode) {
-                        view.update(cx, |choice, cx| choice.confirm(Err(error), cx));
-                        return;
-                    }
-                    begin(*mode, &guard, cx);
-                    let folders =
-                        cx.new(|cx| coordinator::Folders::new(directory.clone(), window, cx));
-                    window.replace_root(cx, |window, cx| Root::new(folders, window, cx));
-                })
-                .detach();
-            return cx.new(|cx| Root::new(view, window, cx));
+        #[cfg(target_os = "macos")]
+        if theme::GLASS && !backdrop::install(window) {
+            Theme::global_mut(cx).background = gpui::rgb(theme::PANEL).into();
         }
-        let view = cx.new(|cx| coordinator::Folders::new(directory, window, cx));
-        cx.new(|cx| Root::new(view, window, cx))
+        startup::root(directory, prompt, window, cx)
     }) {
         diagnostics::error!(event = "window_open_failed");
         eprintln!("Agentor: {error}");

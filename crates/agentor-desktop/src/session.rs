@@ -1,15 +1,20 @@
 //! One worker owns project focus. Turn receipts live independently of that focus.
-use agentor_desktop_model::activity::QueueId;
+use agentor_desktop_model::{
+    activity::QueueId,
+    composer::{ModelOption, ModelSelection},
+    conversation::RecoveryNotice,
+};
 use agentor_protocol::{
-    AnswerQuestion, QuestionAnswer, SessionCommand, SessionPhase, SessionSnapshot,
+    AnswerQuestion, QuestionAnswer, ReasoningEffort, SessionCommand, SessionPhase, SessionSnapshot,
 };
 use agentor_runtime::{
     BootstrapOptions, SessionHandle,
     application::SessionServices,
-    interactive::{InteractiveSessions, LaunchSession},
+    interactive::{DesktopFollowUp, InteractiveSessions, LaunchSession, TurnChoices},
+    saved_sessions::{ExternalActionKind, ExternalActionStatus},
 };
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet},
     env,
     error::Error,
     path::{Path, PathBuf},
@@ -18,7 +23,13 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-use crate::contracts::{Attachment, Entry};
+use crate::{
+    agent_chat::Key,
+    contracts::{Attachment, Entry},
+};
+use agentor_protocol::{PermissionRequestId, PermissionResponse, SessionInstanceId, TaskIdentity};
+mod worker;
+pub use worker::AgentChatState;
 
 pub enum Action {
     Agent(agentor_desktop_model::agents::Event),
@@ -28,15 +39,28 @@ pub enum Action {
         agentor_protocol::SessionInstanceId,
         String,
     ),
+    SendAgentImages(Key, SessionInstanceId, String, Vec<Attachment>),
+    AnswerAgent(Key, SessionInstanceId, AnswerQuestion),
+    ResumeAgent(Key, SessionInstanceId),
+    StopAgent(Key, SessionInstanceId),
+    CancelAgentTask(Key, SessionInstanceId, TaskIdentity),
+    ChangeAgentQueue(Key, SessionInstanceId, QueueId, Option<String>),
+    ResolveAgent(
+        Key,
+        SessionInstanceId,
+        PermissionRequestId,
+        PermissionResponse,
+    ),
     Answer(agentor_protocol::AnswerQuestion),
     Send(String, Vec<Attachment>),
     Mode(agentor_runtime::PermissionMode),
-    Model(Option<String>),
+    Model(ModelSelection),
     Profile(Option<String>),
     Stop,
+    CancelTask(TaskIdentity),
     Queue(crate::conversation::QueueAction),
     Switch(i64),
-    Preview(i64),
+    DismissNotification(i64),
     Create(String),
     Fork(i64, usize),
     Rename(i64, String),
@@ -49,11 +73,14 @@ pub enum Action {
 
 #[derive(Clone, Default)]
 pub struct State {
+    pub media_root: Option<PathBuf>,
     pub inbox: agentor_desktop_model::notifications::Inbox,
     pub snapshot: Option<SessionSnapshot>,
-    pub preview: Option<(i64, Arc<agentor_runtime::interactive::SavedDialoguePage>)>,
+    pub recovery: RecoveryNotice,
     pub agents: agentor_desktop_model::agents::Props,
-    pub agent_chats: HashMap<crate::agent_chat::Key, SessionSnapshot>,
+    pub agent_chats: HashMap<Key, AgentChatState>,
+    pub attention: Vec<agentor_desktop_model::notifications::Attention>,
+    pub agent_ack_error: Option<String>,
     pub activity: agentor_desktop_model::activity::Activity,
     pub live_tools: HashMap<String, [String; 2]>,
     pub context: agentor_desktop_model::context::Props,
@@ -68,9 +95,49 @@ pub struct State {
     pub mode: String,
     pub model: Option<String>,
     pub profile: Option<String>,
-    pub models: Vec<String>,
+    pub models: Vec<ModelOption>,
     pub profiles: Vec<String>,
+    pub effort: Option<ReasoningEffort>,
     pub requests: Vec<agentor_protocol::PermissionRequest>,
+}
+
+fn recovery_notice(
+    latest_turn_cancelled: bool,
+    attempts: impl IntoIterator<Item = (ExternalActionKind, ExternalActionStatus)>,
+) -> RecoveryNotice {
+    let mut notice = RecoveryNotice {
+        interrupted_turns: usize::from(latest_turn_cancelled),
+        unknown_actions: 0,
+    };
+    for (kind, status) in attempts {
+        // Unresolved worker questions are NeedsInput, not unknown outcomes.
+        if matches!(
+            status,
+            ExternalActionStatus::OutcomeUnknown | ExternalActionStatus::EffectsUnconfirmed
+        ) {
+            if matches!(
+                kind,
+                ExternalActionKind::Turn | ExternalActionKind::ContinueTurn
+            ) {
+                notice.interrupted_turns += 1;
+            } else {
+                notice.unknown_actions += 1;
+            }
+        }
+    }
+    notice
+}
+
+fn cancel_task(session: &SessionHandle, id: TaskIdentity) -> Result<()> {
+    let task = session
+        .list_tasks()?
+        .into_iter()
+        .find(|task| task.key.identity() == id)
+        .ok_or("Task is no longer available")?;
+    if session.cancel_task(task.key)? == agentor_runtime::tasks::CancelOutcome::NotFound {
+        return Err("Task is no longer available".into());
+    }
+    Ok(())
 }
 
 pub fn connect(
@@ -113,39 +180,31 @@ use std::sync::{Arc, Mutex};
 
 enum Notice {
     Progress,
+    Worker,
     Finished(i64, CommandId, bool, Option<String>),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct TurnChoices {
-    mode: agentor_runtime::PermissionMode,
-    model: String,
-    profile: Option<String>,
-}
-
-struct FollowUp {
-    id: u64,
-    request: SessionCommand,
-    choices: TurnChoices,
-}
-
-impl FollowUp {
-    fn message(&self) -> Option<QueuedMessage> {
-        let (text, images) = match &self.request {
-            SessionCommand::Send(text) => (text, 0),
-            SessionCommand::SendImages { text, images } => (text, images.len()),
-            _ => return None,
-        };
-        Some(QueuedMessage {
-            id: QueueId::FollowUp(self.id),
-            text: text.clone(),
-            images,
-        })
+fn queued_message(entry: DesktopFollowUp) -> QueuedMessage {
+    let (text, images) = match entry.request {
+        SessionCommand::Send(text) => (text, 0),
+        SessionCommand::SendImages { text, images } => (text, images.len()),
+        SessionCommand::UseSkill { id, .. } => (format!("Skill: {id}"), 0),
+        _ => ("Unsupported queued command".into(), 0),
+    };
+    QueuedMessage {
+        id: QueueId::FollowUp(entry.id),
+        text,
+        images,
     }
 }
 
+enum TurnStop {
+    Cancel,
+    Suspend,
+}
+
 struct Receipt {
-    stop: Option<oneshot::Sender<()>>,
+    stop: Option<oneshot::Sender<TurnStop>>,
     preview: String,
     choices: TurnChoices,
 }
@@ -155,13 +214,17 @@ struct Project {
     sessions: InteractiveSessions,
     media: agentor_runtime::media::MediaStore,
     current: SessionHandle,
+    resume_on_start: bool,
     turns: HashMap<i64, HashMap<CommandId, Receipt>>,
+    enabled: HashMap<i64, SessionInstanceId>,
+    sleeping: HashMap<i64, (SessionHandle, TurnChoices)>,
     selected: HashMap<i64, TurnChoices>,
-    follow_ups: HashMap<i64, VecDeque<FollowUp>>,
-    next_follow_up: u64,
+    // A restored FIFO is visible immediately but not armed for dispatch.
+    live_follow_ups: HashSet<i64>,
     errors: HashMap<i64, String>,
     state: State,
     catalog_stamp: Option<(i64, u64)>,
+    worker_watches: HashMap<Key, worker::Watch>,
 }
 
 impl Project {
@@ -171,6 +234,7 @@ impl Project {
     }
 
     fn launch(directory: &Path, home: Option<&Path>, selection: LaunchSession) -> Result<Self> {
+        let resume_on_start = matches!(&selection, LaunchSession::Restore { .. });
         let (policy, _) =
             agentor_runtime::application::interactive_policy(directory, home, false, None, false)?;
         let (sessions, view) = InteractiveSessions::launch(
@@ -186,18 +250,25 @@ impl Project {
             policy.workspace_trust() != agentor_runtime::WorkspaceTrust::Untrusted,
             selection,
         )?;
+        sessions.init_desktop_queue()?;
         let mut project = Self {
             sessions,
             media: agentor_runtime::media::MediaStore::new(view.workspace.root()),
             current: view.session,
+            resume_on_start,
             activity: HashMap::new(),
             turns: HashMap::new(),
+            enabled: HashMap::new(),
+            sleeping: HashMap::new(),
             selected: HashMap::new(),
-            follow_ups: HashMap::new(),
-            next_follow_up: 0,
+            live_follow_ups: HashSet::new(),
             errors: HashMap::new(),
-            state: State::default(),
+            state: State {
+                media_root: Some(view.workspace.root().to_owned()),
+                ..State::default()
+            },
             catalog_stamp: None,
+            worker_watches: HashMap::new(),
         };
         project.refresh()?;
         Ok(project)
@@ -207,14 +278,30 @@ impl Project {
         if let Some(choices) = self.selected.get(&self.sessions.current().number) {
             return Ok(choices.clone());
         }
+        self.applied_choices()
+    }
+
+    fn applied_choices(&self) -> Result<TurnChoices> {
         Ok(TurnChoices {
             mode: self.sessions.mode(),
             model: self.sessions.model().ok_or("No selected model")?.to_owned(),
             profile: self.sessions.profile().map(str::to_owned),
+            effort: self.sessions.reasoning_effort(),
         })
     }
 
+    fn enable_wakeup(&mut self, number: i64, session: &SessionHandle) -> Result<()> {
+        let instance = session.snapshot().instance_id;
+        if self.enabled.get(&number) != Some(&instance) && session.phase() == SessionPhase::Idle {
+            session.enable_wakeup()?;
+            self.enabled.insert(number, instance);
+            self.sleeping.remove(&number);
+        }
+        Ok(())
+    }
+
     fn refresh(&mut self) -> Result<()> {
+        self.enable_wakeup(self.sessions.current().number, &self.current.clone())?;
         // Load once per session, including switches and forks. Live callbacks
         // append to the same log; never replay on top of a running command.
         if let std::collections::hash_map::Entry::Vacant(slot) =
@@ -238,6 +325,8 @@ impl Project {
                                 arguments: detail.arguments.clone(),
                                 result: detail.result.clone(),
                                 diff: None,
+                                summary: None,
+                                images: detail.images.clone(),
                             }
                         });
                         Some((tool.after, tool.label.clone(), tool.outcome, detail))
@@ -247,7 +336,15 @@ impl Project {
             slot.insert(Arc::new(Mutex::new(log)));
         }
         self.sessions.update_models(false);
-        self.state.models = self.sessions.models().map(str::to_owned).collect();
+        self.state.models = self
+            .sessions
+            .models()
+            .map(|key| ModelOption {
+                key: key.to_owned(),
+                configured_effort: self.sessions.configured_reasoning_effort(key),
+                efforts: self.sessions.reasoning_efforts(key),
+            })
+            .collect();
         self.state.profiles = self.sessions.profiles().map(str::to_owned).collect();
         self.refresh_catalog()?;
         Ok(())
@@ -282,6 +379,59 @@ impl Project {
         Ok(true)
     }
 
+    // Observe all live workers, including those without an open chat tab.
+    fn refresh_attention(&mut self) -> bool {
+        use agentor_desktop_model::notifications::Attention;
+        let mut next = vec![];
+        for (owner, session) in
+            self.sessions
+                .background_sessions()
+                .into_iter()
+                .chain(std::iter::once((
+                    self.sessions.current().number,
+                    self.current.clone(),
+                )))
+        {
+            let Ok(workers) = session.coordination().worker_phases() else {
+                continue;
+            };
+            for (id, instance, phase) in workers {
+                if let SessionPhase::WaitingForAnswer(q) = phase {
+                    next.push(Attention {
+                        owner,
+                        agent: id.0.clone(),
+                        instance: instance.0,
+                        request: q.id.0,
+                        permission: false,
+                        text: q.text,
+                    });
+                }
+                for r in session
+                    .permissions()
+                    .subscribe_for_session(instance)
+                    .snapshot()
+                {
+                    let p = agentor_desktop_model::permissions::prompt(&r.operation);
+                    next.push(Attention {
+                        owner,
+                        agent: id.0.clone(),
+                        instance: instance.0,
+                        request: r.id.0,
+                        permission: true,
+                        text: format!("{} · {}", p.title, p.target),
+                    });
+                }
+            }
+        }
+        next.sort_by_key(|r| (r.owner, r.instance, r.permission, r.request));
+        if next == self.state.attention {
+            return false;
+        }
+        self.state.inbox.workers(&next);
+        self.state.attention = next;
+        true
+    }
+
     fn publish(&mut self, updates: &watch::Sender<State>) {
         let current = self.sessions.current().number;
         if self.state.current != Some(current) {
@@ -291,13 +441,23 @@ impl Project {
         self.state.current = Some(current);
         crate::team_bridge::refresh(&self.current, &mut self.state.agents);
         if let Ok(choices) = self.selected_choices() {
+            self.state.effort = choices.effort;
             self.state.mode = format!("{:?}", choices.mode);
             self.state.model = Some(choices.model);
             self.state.profile = choices.profile;
+        } else {
+            self.state.effort = None;
         }
-        self.state.busy = self.turns.contains_key(&current);
+        self.state.busy = self.turns.contains_key(&current) || self.sleeping.contains_key(&current);
         self.state.error = self.errors.get(&current).cloned();
-        let snapshot = self.current.snapshot();
+        let (snapshot, pending, activity) = {
+            let log = self.activity.get(&current).map(|log| {
+                log.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            });
+            let (snapshot, pending) = self.current.snapshot_with_pending_input();
+            (snapshot, pending, log.map(|log| log.clone()))
+        };
         let mut waiting = HashMap::new();
         for (number, session) in self.sessions.background_sessions() {
             waiting.insert(
@@ -309,36 +469,50 @@ impl Project {
             current,
             matches!(snapshot.phase, SessionPhase::WaitingForAnswer(_)),
         );
+        for r in &self.state.attention {
+            waiting.insert(r.owner, true);
+        }
+        if !self.state.requests.is_empty() {
+            waiting.insert(current, true);
+        }
         for entry in &mut self.state.entries {
-            entry.busy = self.turns.contains_key(&entry.number);
+            entry.busy =
+                self.turns.contains_key(&entry.number) || self.sleeping.contains_key(&entry.number);
             entry.waiting = waiting.get(&entry.number).copied().unwrap_or(false);
         }
         self.state.inbox.sync(current, &self.state.entries);
         let mut state = self.state.clone();
-        if let Some(log) = self.activity.get(&current) {
-            state.activity = log
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
+        if let Some(activity) = activity {
+            state.activity = activity;
         }
         state.activity.working = state.busy;
         state.activity.waiting_permission = !state.requests.is_empty();
         state.activity.queued.clear();
-        for input in self.current.pending_input().snapshot().1 {
+        for input in pending {
             state
                 .activity
                 .queued
                 .push(agentor_desktop_model::activity::QueuedMessage {
                     id: QueueId::Input(input.id),
                     text: input.text,
-                    images: 0,
+                    images: input.images.len(),
                 });
         }
-        if let Some(follow_ups) = self.follow_ups.get(&current) {
-            state
-                .activity
-                .queued
-                .extend(follow_ups.iter().filter_map(FollowUp::message));
+        match self.sessions.desktop_follow_ups(current) {
+            Ok(entries) => {
+                if !entries.is_empty() && !self.live_follow_ups.contains(&current) {
+                    state.notice.get_or_insert_with(|| {
+                        "Follow-up queue paused. Send /continue to resume.".into()
+                    });
+                }
+                state
+                    .activity
+                    .queued
+                    .extend(entries.into_iter().map(queued_message));
+            }
+            Err(error) => {
+                state.error.get_or_insert_with(|| error.to_string());
+            }
         }
         // GoalChanged also wakes the focused session's event subscription.
         state.goal = self
@@ -350,6 +524,13 @@ impl Project {
         state.tasks = agentor_desktop_model::tasks::Props::from_snapshot(&snapshot, |id| {
             self.current.process_label(id)
         });
+        state.recovery = recovery_notice(
+            self.current.latest_cancelled_turn_at_open(),
+            self.current
+                .unresolved_attempts_at_open()
+                .iter()
+                .map(|attempt| (attempt.kind, attempt.status)),
+        );
         state.snapshot = Some(snapshot);
         updates.send_replace(state);
     }
@@ -365,33 +546,21 @@ impl Project {
             .ok_or_else(|| "Agent owner is no longer open".into())
     }
 
-    fn refresh_agent_chats(&mut self) -> bool {
-        let mut changed = false;
-        for key in self.state.agent_chats.keys().cloned().collect::<Vec<_>>() {
-            let snapshot = self.agent_owner(key.owner).ok().and_then(|owner| {
-                owner
-                    .coordination()
-                    .agent_snapshot(&agentor_runtime::team::AgentInstanceId(key.id.clone()))
-                    .ok()
-            });
-            let previous = &self.state.agent_chats[&key];
-            match snapshot {
-                Some(snapshot) if snapshot.instance_id == previous.instance_id => {
-                    if snapshot.revision != previous.revision {
-                        self.state.agent_chats.insert(key, snapshot);
-                        changed = true;
-                    }
-                }
-                _ => {
-                    self.state.agent_chats.remove(&key);
-                    changed = true;
-                }
-            }
+    fn select_model(&mut self, choices: &mut TurnChoices, model: String) {
+        if model != choices.model
+            && let Some(effort) = choices.effort
+            && !self.sessions.reasoning_efforts(&model).contains(&effort)
+        {
+            choices.effort = None;
+            self.state.notice = Some(format!(
+                "{model} does not support reasoning effort '{effort}'; using its default."
+            ));
         }
-        changed
+        choices.model = model;
     }
 
     async fn handle(&mut self, action: Action, notices: &mpsc::Sender<Notice>) -> Result<()> {
+        self.state.notice = None;
         let number = self.sessions.current().number;
         match action {
             Action::Mode(mode) => {
@@ -400,23 +569,33 @@ impl Project {
                 self.selected.insert(number, choices);
                 Ok(())
             }
-            Action::Model(model) => {
+            Action::Model(ModelSelection { model, effort }) => {
                 let mut choices = self.selected_choices()?;
-                choices.model = self.sessions.resolve_turn_model(
+                let model = self.sessions.resolve_turn_model(
                     model.as_deref(),
                     choices.profile.as_deref(),
                     Some(&choices.model),
                 )?;
+                if let Some(effort) = effort
+                    && !self.sessions.reasoning_efforts(&model).contains(&effort)
+                {
+                    return Err(
+                        format!("{model} does not support reasoning effort '{effort}'.").into(),
+                    );
+                }
+                choices.model = model;
+                choices.effort = effort;
                 self.selected.insert(number, choices);
                 Ok(())
             }
             Action::Profile(profile) => {
                 let mut choices = self.selected_choices()?;
-                choices.model = self.sessions.resolve_turn_model(
+                let model = self.sessions.resolve_turn_model(
                     None,
                     profile.as_deref(),
                     Some(&choices.model),
                 )?;
+                self.select_model(&mut choices, model);
                 choices.profile = profile;
                 self.selected.insert(number, choices);
                 Ok(())
@@ -424,33 +603,16 @@ impl Project {
             Action::Agent(event) => {
                 crate::team_bridge::handle(&self.current, &mut self.state.agents, event).await
             }
-            Action::WatchAgent(key, watch) => {
-                if watch {
-                    let snapshot = self
-                        .agent_owner(key.owner)?
-                        .coordination()
-                        .agent_snapshot(&agentor_runtime::team::AgentInstanceId(key.id.clone()))?;
-                    self.state.agent_chats.insert(key, snapshot);
-                } else {
-                    self.state.agent_chats.remove(&key);
-                }
-                Ok(())
-            }
-            Action::SendAgent(key, instance, text) => {
-                let coordination = self.agent_owner(key.owner)?.coordination();
-                let id = agentor_runtime::team::AgentInstanceId(key.id);
-                let snapshot = coordination.agent_snapshot(&id)?;
-                if snapshot.instance_id != instance {
-                    return Err("Agent changed".into());
-                }
-                match snapshot.phase {
-                    SessionPhase::WaitingForAnswer(question) => {
-                        coordination.answer(&id, question.id, &text)?
-                    }
-                    phase => coordination.start(&id, command(&phase, text))?,
-                }
-                Ok(())
-            }
+            Action::CancelTask(id) => cancel_task(&self.current, id),
+            Action::WatchAgent(..)
+            | Action::SendAgent(..)
+            | Action::SendAgentImages(..)
+            | Action::AnswerAgent(..)
+            | Action::ResumeAgent(..)
+            | Action::StopAgent(..)
+            | Action::CancelAgentTask(..)
+            | Action::ChangeAgentQueue(..)
+            | Action::ResolveAgent(..) => self.handle_worker(action, notices).await,
             Action::Queue(change) => {
                 use crate::conversation::QueueAction::*;
                 let (session, id, text) = match change {
@@ -472,26 +634,7 @@ impl Project {
                         }
                     }
                     QueueId::FollowUp(id) => {
-                        let queue = self
-                            .follow_ups
-                            .get_mut(&session)
-                            .ok_or("Message is no longer queued")?;
-                        let index = queue
-                            .iter()
-                            .position(|item| item.id == id)
-                            .ok_or("Message is no longer queued")?;
-                        if let Some(text) = text {
-                            match &mut queue[index].request {
-                                SessionCommand::Send(body)
-                                | SessionCommand::SendImages { text: body, .. } => *body = text,
-                                _ => return Err("This command cannot be edited".into()),
-                            }
-                        } else {
-                            queue.remove(index);
-                            if queue.is_empty() {
-                                self.follow_ups.remove(&session);
-                            }
-                        }
+                        self.sessions.change_desktop_follow_up(session, id, text)?;
                     }
                 }
                 Ok(())
@@ -501,6 +644,33 @@ impl Project {
                 let request = match action {
                     Action::Answer(answer) => SessionCommand::Answer(answer),
                     Action::Send(text, attachments) => {
+                        if attachments.is_empty()
+                            && matches!(phase, SessionPhase::Idle)
+                            && !self.turns.contains_key(&number)
+                            && text.trim() == "/continue"
+                            && (!self.sessions.desktop_follow_ups(number)?.is_empty()
+                                || self.current.pending_input().is_paused())
+                        {
+                            let pending = self.current.pending_input();
+                            if !pending.unconfirmed().is_empty() || pending.question().is_some() {
+                                return Err("Review the outstanding question or unconfirmed input before resuming the queue".into());
+                            }
+                            pending.pause(false);
+                            self.live_follow_ups.insert(number);
+                            let result = self
+                                .continue_pending(
+                                    number,
+                                    self.current.clone(),
+                                    self.applied_choices()?,
+                                    true,
+                                    notices,
+                                )
+                                .await;
+                            if result.is_err() {
+                                self.live_follow_ups.remove(&number);
+                            }
+                            return result;
+                        }
                         if attachments.is_empty()
                             && !matches!(phase, SessionPhase::WaitingForAnswer(_))
                             && text.trim() == "/skills"
@@ -532,74 +702,125 @@ impl Project {
                     }
                     _ => unreachable!(),
                 };
-                let choices = self.selected_choices()?;
                 if matches!(request, SessionCommand::Answer(_) | SessionCommand::Resume) {
                     let owner = self.current.clone();
-                    let applied = TurnChoices {
-                        mode: self.sessions.mode(),
-                        model: self.sessions.model().ok_or("No selected model")?.to_owned(),
-                        profile: self.sessions.profile().map(str::to_owned),
-                    };
+                    let applied = self.applied_choices()?;
                     let progress = self.progress(number, owner.clone(), notices.clone());
                     let turn = self.sessions.submit_with_mode(request, None, progress)?;
                     self.track(number, turn, "Answer".into(), applied, notices);
                     return Ok(());
                 }
+                let choices = self.selected_choices()?;
+                let has_follow_ups = !self.sessions.desktop_follow_ups(number)?.is_empty();
                 if let Some(turns) = self.turns.get(&number) {
                     let pending = self.current.pending_input();
                     let snapshot = self.current.snapshot();
-                    if !self.follow_ups.contains_key(&number)
+                    if !has_follow_ups
                         && !pending.is_paused()
                         && snapshot.queued_commands.is_empty()
                         && snapshot
                             .active_command
                             .and_then(|id| turns.get(&id))
                             .is_some_and(|turn| turn.stop.is_some() && turn.choices == choices)
-                        && let SessionCommand::Send(text) = &request
+                        && matches!(
+                            request,
+                            SessionCommand::Send(_) | SessionCommand::SendImages { .. }
+                        )
                     {
-                        pending.push(agentor_runtime::InputKind::Steer, text.clone())?;
+                        let (text, images) = match request {
+                            SessionCommand::Send(text) => (text, Vec::new()),
+                            SessionCommand::SendImages { text, images } => (text, images),
+                            _ => unreachable!(),
+                        };
+                        pending.push_with_images(
+                            agentor_runtime::InputKind::Steer,
+                            text,
+                            images,
+                        )?;
                     } else {
-                        self.next_follow_up += 1;
-                        self.follow_ups
-                            .entry(number)
-                            .or_default()
-                            .push_back(FollowUp {
-                                id: self.next_follow_up,
-                                request,
-                                choices,
-                            });
+                        self.sessions
+                            .queue_desktop_follow_up(number, request, choices)?;
+                        if !has_follow_ups && turns.values().any(|receipt| receipt.stop.is_some()) {
+                            self.live_follow_ups.insert(number);
+                        }
                     }
                     return Ok(());
                 }
-                self.start_message(number, request, choices, notices).await
+                if has_follow_ups {
+                    // Keep later messages behind the restored FIFO, without
+                    // silently restarting work that the operator has not reviewed.
+                    self.sessions
+                        .queue_desktop_follow_up(number, request, choices)?;
+                    return Ok(());
+                }
+                let owner = self.prepare_message(number, &choices).await?;
+                self.start_message(number, owner, request, choices, notices)
             }
             other => self.handle_control(number, other).await,
         }
     }
 
-    async fn start_message(
+    async fn prepare_message(
         &mut self,
         number: i64,
+        choices: &TurnChoices,
+    ) -> Result<SessionHandle> {
+        let owner = self
+            .sessions
+            .change_turn_configuration_with_effort(
+                number,
+                &choices.model,
+                choices.profile.as_deref(),
+                choices.effort,
+            )
+            .await?;
+        if number == self.sessions.current().number {
+            self.current = owner.clone();
+        }
+        Ok(owner)
+    }
+
+    fn start_message(
+        &mut self,
+        number: i64,
+        owner: SessionHandle,
         request: SessionCommand,
         choices: TurnChoices,
         notices: &mpsc::Sender<Notice>,
     ) -> Result<()> {
-        let owner = self
-            .sessions
-            .change_turn_configuration(number, &choices.model, choices.profile.as_deref())
-            .await?;
-        if number == self.sessions.current().number {
-            self.current = owner.clone();
+        self.enable_wakeup(number, &owner)?;
+        if self.sleeping.remove(&number).is_some() {
+            owner.cancel_wakeup();
         }
         let preview = match &request {
             SessionCommand::Send(text) | SessionCommand::SendImages { text, .. } => text.clone(),
             _ => "Skill".into(),
         };
         let progress = self.progress(number, owner.clone(), notices.clone());
-        let turn =
-            self.sessions
-                .submit_for_session(number, request, Some(choices.mode), progress)?;
+        let turn = self.sessions.submit_recoverable_for_session(
+            number,
+            request,
+            Some(choices.mode),
+            progress,
+        )?;
         self.track(number, turn, preview, choices, notices);
+        Ok(())
+    }
+
+    fn resume_interrupted(&mut self, notices: &mpsc::Sender<Notice>) -> Result<()> {
+        let number = self.sessions.current().number;
+        let choices = self.applied_choices()?;
+        let owner = self.current.clone();
+        let progress = self.progress(number, owner.clone(), notices.clone());
+        if let Some(turn) = owner.try_resume_interrupted_with_progress(progress)? {
+            self.track(
+                number,
+                turn,
+                "Could not continue the interrupted turn".into(),
+                choices,
+                notices,
+            );
+        }
         Ok(())
     }
 
@@ -612,7 +833,7 @@ impl Project {
         notices: &mpsc::Sender<Notice>,
     ) {
         let id = turn.id();
-        let (stop, mut cancelled) = oneshot::channel();
+        let (stop, mut stopping) = oneshot::channel();
         self.turns.entry(number).or_default().insert(
             id,
             Receipt {
@@ -625,7 +846,14 @@ impl Project {
         tokio::spawn(async move {
             let result = tokio::select! {
                 result = turn.wait_mut() => result,
-                _ = &mut cancelled => { turn.cancel(); turn.wait().await }
+                signal = &mut stopping => {
+                    if matches!(signal, Ok(TurnStop::Suspend)) {
+                        turn.suspend_for_reopen();
+                    } else {
+                        turn.cancel();
+                    }
+                    turn.wait().await
+                }
             };
             let _ = notices
                 .send(Notice::Finished(
@@ -647,6 +875,9 @@ impl Project {
     async fn handle_control(&mut self, number: i64, action: Action) -> Result<()> {
         match action {
             Action::Stop => {
+                self.sleeping.remove(&number);
+                self.current.cancel_wakeup();
+                self.live_follow_ups.remove(&number);
                 let snapshot = self.current.snapshot();
                 if let Some(id) = snapshot
                     .active_command
@@ -661,10 +892,11 @@ impl Project {
                     if !pending.snapshot().1.is_empty() {
                         pending.pause(true);
                     }
-                    let _ = stop.send(());
+                    let _ = stop.send(TurnStop::Cancel);
                 }
                 return Ok(());
             }
+            Action::DismissNotification(target) => self.state.inbox.dismiss(target),
             Action::Switch(target) => self.current = self.sessions.switch(target)?.session,
             Action::Fork(source, index) => {
                 self.current = self.sessions.fork_at(source, index)?.session
@@ -676,13 +908,18 @@ impl Project {
                     self.current = next;
                 }
                 self.turns.remove(&target);
+                self.enabled.remove(&target);
+                self.sleeping.remove(&target);
                 self.selected.remove(&target);
-                self.follow_ups.remove(&target);
+                self.live_follow_ups.remove(&target);
                 self.activity.remove(&target);
                 self.errors.remove(&target);
             }
             Action::Resolve(id, response) => {
-                self.current.permissions().resolve(id, response)?;
+                let instance = self.current.snapshot().instance_id;
+                self.current
+                    .permissions()
+                    .resolve_for_session(instance, id, response)?;
                 return Ok(());
             }
             _ => unreachable!(),
@@ -736,11 +973,24 @@ impl Project {
         drain_steering: bool,
         notices: &mpsc::Sender<Notice>,
     ) -> Result<()> {
-        if matches!(
-            owner.phase(),
-            SessionPhase::WaitingForAnswer(_) | SessionPhase::Failed
-        ) {
+        let pending = owner.pending_input();
+        if owner.phase() != SessionPhase::Idle || pending.question().is_some() {
             return Ok(());
+        }
+        if !pending.unconfirmed().is_empty() {
+            self.live_follow_ups.remove(&number);
+            return Ok(());
+        }
+        if owner.pending_wakeup().is_some() {
+            if drain_steering
+                && self.sessions.next_desktop_follow_up(number)?.is_none()
+                && owner.pending_input().snapshot().1.is_empty()
+                && owner.phase() == SessionPhase::Idle
+            {
+                self.sleeping.insert(number, (owner, choices));
+                return Ok(());
+            }
+            owner.cancel_wakeup();
         }
         if drain_steering && let Some(input) = owner.pending_input().take_next()? {
             let turn = owner.try_submit_pending_with_progress(
@@ -750,28 +1000,49 @@ impl Project {
             self.track(number, turn, input.text, choices, notices);
             return Ok(());
         }
-        while let Some(queue) = self.follow_ups.get_mut(&number) {
-            let next = queue.pop_front();
-            if queue.is_empty() {
-                self.follow_ups.remove(&number);
-            }
-            if let Some(next) = next {
-                let preview = next.message().map_or_else(|| "Skill".into(), |m| m.text);
-                match self
-                    .start_message(number, next.request, next.choices, notices)
-                    .await
-                {
-                    Ok(()) => break,
-                    Err(error) => {
-                        self.errors.insert(
-                            number,
-                            format!("{}: {error}", preview.chars().take(100).collect::<String>()),
-                        );
-                    }
-                }
+        if !self.live_follow_ups.remove(&number) {
+            return Ok(());
+        }
+        let Some(next) = self.sessions.next_desktop_follow_up(number)? else {
+            return Ok(());
+        };
+        if let SessionCommand::SendImages { images, .. } = &next.request {
+            for image in images {
+                self.media.load(image)?;
             }
         }
+        let owner = self.prepare_message(number, &next.choices).await?;
+        self.sessions.claim_desktop_follow_up(number, &next)?;
+        if let Err(error) = self.start_message(
+            number,
+            owner,
+            next.request.clone(),
+            next.choices.clone(),
+            notices,
+        ) {
+            self.sessions.release_desktop_follow_up(number, next)?;
+            return Err(error);
+        }
+        self.live_follow_ups.insert(number);
         Ok(())
+    }
+
+    // Wait for any yielded conversation, including those no longer in focus.
+    async fn wait_wakeup(&self) -> i64 {
+        let mut waits: Vec<_> = self
+            .sleeping
+            .iter()
+            .map(|(&number, (owner, _))| (number, Box::pin(owner.wait_wakeup())))
+            .collect();
+        std::future::poll_fn(|cx| {
+            for (number, wait) in &mut waits {
+                if wait.as_mut().poll(cx).is_ready() {
+                    return std::task::Poll::Ready(*number);
+                }
+            }
+            std::task::Poll::Pending
+        })
+        .await
     }
 
     async fn serve(
@@ -782,13 +1053,25 @@ impl Project {
         // Only wake-ups are coalesced. One session subscription tracks the focused
         // snapshot (including task updates after the last foreground turn).
         let (tx, mut rx) = mpsc::channel(1);
-        let mut permissions = self.current.permissions().subscribe();
+        let mut permissions = self
+            .current
+            .permissions()
+            .subscribe_for_session(self.current.snapshot().instance_id);
         self.state.requests = permissions.snapshot();
         let mut context = crate::context_bridge::subscribe(&self.current, &mut self.state.context);
         let mut events = self.current.updates();
         // Workers can finish after the parent stops publishing events.
         let mut team_tick = tokio::time::interval(std::time::Duration::from_millis(500));
         team_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        if self.resume_on_start
+            && !actions.is_closed()
+            && let Err(error) = self.resume_interrupted(&tx)
+        {
+            self.errors.insert(
+                self.sessions.current().number,
+                format!("Could not resume interrupted turn: {error}"),
+            );
+        }
         self.publish(updates);
         loop {
             let instance = self.current.snapshot().instance_id;
@@ -804,7 +1087,7 @@ impl Project {
                     let mut next = self.state.agents.clone();
                     crate::team_bridge::refresh(&self.current, &mut next);
                     // Other clients can change the catalog while this folder is idle.
-                    let changed = self.refresh_catalog().unwrap_or(false) | self.refresh_agent_chats();
+                    let changed = self.refresh_catalog().unwrap_or(false) | self.refresh_agent_chats() | self.refresh_attention();
                     let live_tools = self.current.live_tool_output().into_iter().collect();
                     if !changed && next == self.state.agents && live_tools == self.state.live_tools { continue; }
                     self.state.live_tools = live_tools;
@@ -813,43 +1096,49 @@ impl Project {
                 Some(requests) = permissions.changed()=> self.state.requests=requests,
                 action = actions.recv() => {
                     let Some(action) = action else { break };
-                    let action = match action {
-                        Action::Preview(number) => {
-                            if let Ok(Some(page)) = self.sessions.preview_saved_dialogue(number, crate::saved_history::PAGE) {
-                                self.errors.remove(&self.sessions.current().number);
-                                self.state.preview = Some((number, Arc::new(page)));
-                                self.state.ack += 1;
-                                self.publish(updates);
-                                continue;
-                            }
-                            Action::Switch(number)
-                        }
-                        action => action,
-                    };
-                    self.errors.remove(&self.sessions.current().number);
-                    let reconnect = matches!(action,Action::Switch(_) | Action::Create(..) | Action::Fork(..) | Action::Delete(_));
-                    let leaves_preview = match &action {
-                        Action::Delete(number) => self.state.preview.as_ref().is_some_and(|(target, _)| target == number),
-                        _ => reconnect,
-                    };
+                    let worker = action.is_worker_chat();
+                    self.state.agent_ack_error = None;
+                    if !worker { self.errors.remove(&self.sessions.current().number); }
                     if let Err(error) = self.handle(action, &tx).await {
-                        self.errors.insert(self.sessions.current().number, error.to_string());
-                    } else if leaves_preview {
-                        self.state.preview = None;
+                        if worker { self.state.agent_ack_error = Some(error.to_string()); }
+                        else { self.errors.insert(self.sessions.current().number, error.to_string()); }
                     }
                     self.state.ack += 1;
+                }
+                number = self.wait_wakeup(), if !self.sleeping.is_empty() => {
+                    if !actions.is_empty() || actions.is_closed() { continue; }
+                    let Some((owner, choices)) = self.sleeping.remove(&number) else { continue };
+                    let progress = self.progress(number, owner.clone(), tx.clone());
+                    if owner.pending_wakeup().is_none() {
+                        self.state.inbox.finished(number, false);
+                    } else {
+                        match owner.try_submit_wakeup_with_progress(progress) {
+                            Ok(turn) => self.track(number, turn, "Wakeup".into(), choices, &tx),
+                            Err(error) => {
+                                owner.cancel_wakeup();
+                                self.errors.insert(number, error.to_string());
+                                self.state.inbox.finished(number, true);
+                            }
+                        }
+                    }
                 }
                 Some(notice) = rx.recv() => {
                     if let Notice::Finished(number, id, completed, mut error) = notice {
                         let Some(receipt) = self.take_receipt(number, id) else { continue };
                         if !self.turns.contains_key(&number) {
-                            let drain_steering = completed && receipt.stop.is_some();
-                            if let Ok(owner) = self.agent_owner(number)
-                                && let Err(err) = self.continue_pending(number, owner, receipt.choices, drain_steering, &tx).await {
-                                error = Some(err.to_string());
+                            let drain_steering = completed && receipt.stop.is_some() && !actions.is_closed();
+                            if let Ok(owner) = self.agent_owner(number) {
+                                if drain_steering {
+                                    if let Err(err) = self.continue_pending(number, owner, receipt.choices, true, &tx).await {
+                                        self.live_follow_ups.remove(&number);
+                                        error = Some(err.to_string());
+                                    }
+                                } else if error.is_some() || !matches!(owner.phase(), SessionPhase::WaitingForAnswer(_) | SessionPhase::AnswerRecorded(_)) {
+                                    self.live_follow_ups.remove(&number);
+                                }
                             }
                         }
-                        if !self.turns.contains_key(&number) && receipt.stop.is_some() {
+                        if !self.turns.contains_key(&number) && !self.sleeping.contains_key(&number) && receipt.stop.is_some() {
                             self.state.inbox.finished(number, error.is_some());
                         }
                         // The model may have renamed a foreground or background session.
@@ -862,14 +1151,22 @@ impl Project {
                     }
                 }
             }
-            if self.current.snapshot().instance_id != instance {
-                permissions = self.current.permissions().subscribe();
+            let next_instance = self.current.snapshot().instance_id;
+            if next_instance != instance {
+                permissions = self
+                    .current
+                    .permissions()
+                    .subscribe_for_session(next_instance);
                 self.state.requests = permissions.snapshot();
                 self.state.live_tools = self.current.live_tool_output().into_iter().collect();
                 events = self.current.updates();
                 context = crate::context_bridge::subscribe(&self.current, &mut self.state.context);
             }
+            self.refresh_agent_chats();
             self.publish(updates);
+        }
+        for (owner, _) in self.sleeping.values() {
+            owner.cancel_wakeup();
         }
         for stop in self
             .turns
@@ -877,7 +1174,7 @@ impl Project {
             .flat_map(|turns| turns.values_mut())
             .filter_map(|receipt| receipt.stop.take())
         {
-            let _ = stop.send(());
+            let _ = stop.send(TurnStop::Suspend);
         }
         while !self.turns.is_empty() {
             if let Some(Notice::Finished(number, id, _, _)) = rx.recv().await {
@@ -892,25 +1189,60 @@ impl Project {
 }
 
 #[cfg(test)]
+mod queue_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use agentor_protocol::{Question, QuestionId};
 
-    #[tokio::test]
-    async fn opening_a_folder_starts_one_untitled_session() -> Result<()> {
-        let project = tempfile::tempdir()?;
-        let home = tempfile::tempdir()?;
-        let config = home.path().join(".config/agentor");
+    #[test]
+    fn saved_recovery_distinguishes_interrupted_turns_and_unknown_actions() {
+        use ExternalActionKind as Kind;
+        use ExternalActionStatus as Status;
+
+        assert_eq!(recovery_notice(false, []), RecoveryNotice::default());
+        assert_eq!(
+            recovery_notice(true, []),
+            RecoveryNotice {
+                interrupted_turns: 1,
+                unknown_actions: 0,
+            },
+        );
+        assert_eq!(
+            recovery_notice(
+                true,
+                [
+                    (Kind::Turn, Status::OutcomeUnknown),
+                    (Kind::ContinueTurn, Status::EffectsUnconfirmed),
+                    (Kind::Exec, Status::OutcomeUnknown),
+                    (Kind::AgentTurn, Status::EffectsUnconfirmed),
+                    (Kind::AgentTurn, Status::NeedsInput),
+                    (Kind::Shell, Status::Completed),
+                ]
+            ),
+            RecoveryNotice {
+                interrupted_turns: 3,
+                unknown_actions: 2,
+            },
+        );
+    }
+
+    fn fixture(project: &Path, home: &Path) -> Result<Project> {
+        let config = home.join(".config/agentor");
         std::fs::create_dir_all(&config)?;
         std::fs::write(
             config.join("config.toml"),
             "[defaults]\nmodel='fixture/default'\n[providers.fixture]\ntype='openai-compatible'\nbase_url='http://127.0.0.1:1/v1'\ndiscovery=false\napi_key='fixture'\n[providers.fixture.models.default]\nid='local'",
         )?;
-        let mut desktop = Project::launch(
-            project.path(),
-            Some(home.path()),
-            LaunchSession::New(String::new()),
-        )?;
+        Project::launch(project, Some(home), LaunchSession::New(String::new()))
+    }
+
+    #[tokio::test]
+    async fn opening_a_folder_starts_one_untitled_session() -> Result<()> {
+        let project = tempfile::tempdir()?;
+        let home = tempfile::tempdir()?;
+        let mut desktop = fixture(project.path(), home.path())?;
         let first = desktop.sessions.current().number;
         let (updates, state) = watch::channel(State::default());
         desktop.publish(&updates);
@@ -937,10 +1269,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn yielded_turn_stays_stoppable_across_focus_changes() -> Result<()> {
+        let project = tempfile::tempdir()?;
+        let home = tempfile::tempdir()?;
+        let mut desktop = fixture(project.path(), home.path())?;
+        let number = desktop.sessions.current().number;
+        let choices = desktop.applied_choices()?;
+        desktop
+            .sleeping
+            .insert(number, (desktop.current.clone(), choices));
+        let (tx, _rx) = mpsc::channel(1);
+        let (updates, state) = watch::channel(State::default());
+        desktop.handle(Action::Create(String::new()), &tx).await?;
+        desktop.publish(&updates);
+        assert!(!state.borrow().busy);
+        assert!(
+            state
+                .borrow()
+                .entries
+                .iter()
+                .any(|e| e.number == number && e.busy)
+        );
+        desktop.handle(Action::Switch(number), &tx).await?;
+        desktop.publish(&updates);
+        assert!(state.borrow().busy);
+        desktop.handle(Action::Stop, &tx).await?;
+        desktop.publish(&updates);
+        assert!(!state.borrow().busy);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn shared_catalog_keeps_cli_mode_and_restores_focus() -> Result<()> {
         let server = std::net::TcpListener::bind("127.0.0.1:0")?;
         let address = server.local_addr()?;
         let (release, gate) = std::sync::mpsc::channel();
+        let (second_request, second_arrived) = oneshot::channel();
+        let mut second_request = Some(second_request);
+        let (release_second, second_response) = std::sync::mpsc::channel();
         let fixture = std::thread::spawn(move || -> std::io::Result<()> {
             use std::io::{BufRead, BufReader, Read, Write};
             for reply in [
@@ -981,9 +1347,15 @@ mod tests {
                         "first-desktop-reply" => {
                             assert_eq!(json["model"], "local");
                             assert!(!body.contains("with reviewer"));
+                            assert!(body.contains("До"));
+                            second_request.take().unwrap().send(()).unwrap();
+                            second_response
+                                .recv_timeout(std::time::Duration::from_secs(10))
+                                .unwrap();
                         }
                         "second-desktop-reply" => {
                             assert_eq!(json["model"], "second");
+                            assert_eq!(json["reasoning_effort"], "high");
                             assert!(
                                 body.contains("Review changes") && body.contains("with reviewer")
                             );
@@ -991,6 +1363,7 @@ mod tests {
                         }
                         _ => {
                             assert_eq!(json["model"], "local");
+                            assert!(json.get("reasoning_effort").is_none());
                             assert!(!body.contains("Review changes"));
                             assert!(
                                 body.contains("with reviewer") && body.contains("without reviewer")
@@ -1003,7 +1376,12 @@ mod tests {
                 } else {
                     serde_json::json!({"choices":[{"index":0,"delta":{"content":reply},"finish_reason":"stop"}]})
                 };
-                let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+                let mut body = String::new();
+                if reply == "desktop-tools" {
+                    let text = serde_json::json!({"choices":[{"index":0,"delta":{"content":"До"},"finish_reason":null}]});
+                    body.push_str(&format!("data: {text}\n\n"));
+                }
+                body.push_str(&format!("data: {chunk}\n\ndata: [DONE]\n\n"));
                 write!(
                     stream,
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -1021,7 +1399,7 @@ mod tests {
         std::fs::write(
             config.join("config.toml"),
             format!(
-                "[defaults]\nmodel='fixture/default'\n[providers.fixture]\ntype='openai-compatible'\nbase_url='http://{address}/v1'\ndiscovery=false\napi_key='fixture'\n[providers.fixture.models.default]\nid='local'\n[providers.fixture.models.second]\nid='second'\n[agents.reviewer]\ninstructions='Review changes'\nmodel='fixture/default'"
+                "[defaults]\nmodel='fixture/default'\n[providers.fixture]\ntype='openai-compatible'\nbase_url='http://{address}/v1'\ndiscovery=false\napi_key='fixture'\n[providers.fixture.models.default]\nid='local'\n[providers.fixture.models.second]\nid='second'\nreasoning_efforts=['high']\n[agents.reviewer]\ninstructions='Review changes'\nmodel='fixture/default'"
             ),
         )?;
         let cli = |mode| {
@@ -1205,7 +1583,10 @@ mod tests {
             assert!(matches!(id, QueueId::Input(_)));
             for action in [
                 Action::Profile(Some("reviewer".into())),
-                Action::Model(Some("fixture/second".into())),
+                Action::Model(ModelSelection {
+                    model: Some("fixture/second".into()),
+                    effort: Some(ReasoningEffort::High),
+                }),
                 Action::Send("with reviewer".into(), vec![]),
                 Action::Profile(None),
                 Action::Send("without reviewer".into(), vec![]),
@@ -1224,20 +1605,96 @@ mod tests {
                 assert_eq!(s.profile, None);
             }
             release.send(()).unwrap();
-            tokio::time::timeout(limit, state.wait_for(|s| s.ack == 10 && !s.busy))
+            tokio::time::timeout(limit, second_arrived)
                 .await
                 .unwrap()
-                .unwrap()
-                .clone()
+                .unwrap();
+            {
+                use agentor_desktop_model::conversation::{Role, Row, ViewModel};
+                use agentor_protocol::DialogueMessage;
+
+                let steering = DialogueMessage::User("edited follow-up".into());
+                let s = tokio::time::timeout(
+                    limit,
+                    state.wait_for(|s| {
+                        s.snapshot
+                            .as_ref()
+                            .is_some_and(|snap| snap.messages.contains(&steering))
+                    }),
+                )
+                .await
+                .expect("Desktop did not show steering before the second response")
+                .unwrap();
+                assert!(s.busy);
+                let snapshot = s.snapshot.clone().unwrap();
+                assert_eq!(
+                    &snapshot.messages[2..],
+                    &[
+                        DialogueMessage::User("continue".into()),
+                        DialogueMessage::Agent("До".into()),
+                        steering,
+                    ]
+                );
+                assert!(snapshot.partial_answer.is_empty());
+                assert!(!s.activity.queued.iter().any(|item| item.id == id));
+                assert_eq!(s.activity.queued.len(), 2);
+
+                let mut chat = ViewModel::default();
+                chat.activity = s.activity.clone();
+                chat.sync(s.current, Some(snapshot), false, 0.);
+                let pos = chat
+                    .rows
+                    .iter()
+                    .position(|row| {
+                        matches!(row,
+                            Row::Message(3, Role::Agent, text) if text == "До"
+                        )
+                    })
+                    .unwrap();
+                assert!(matches!(chat.rows[pos + 1], Row::Tool(..)));
+                assert!(
+                    matches!(&chat.rows[pos + 2], Row::Message(4, Role::User, text)
+                    if text == "edited follow-up")
+                );
+            }
+            // Leave the running turn and let it drain its queue out of sight.
+            actions.send(Action::Create(String::new())).await.unwrap();
+            let temporary = {
+                let other = tokio::time::timeout(limit, state.wait_for(|s| s.ack == 11))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_ne!(other.current, Some(first));
+                assert!(!other.busy);
+                assert!(other.entries.iter().any(|e| e.number == first && e.busy));
+                other.current.unwrap()
+            };
+            release_second.send(()).unwrap();
+            tokio::time::timeout(
+                limit,
+                state.wait_for(|s| s.entries.iter().any(|e| e.number == first && !e.busy)),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            actions.send(Action::Delete(temporary)).await.unwrap();
+            tokio::time::timeout(
+                limit,
+                state.wait_for(|s| s.ack == 12 && s.current == Some(first) && !s.busy),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .clone()
         };
         let (served, final_state) = tokio::join!(desktop.serve(rx, &updates), client);
         served?;
         assert!(final_state.error.is_none(), "{:?}", final_state.error);
         assert!(final_state.activity.queued.is_empty());
         let messages = final_state.snapshot.unwrap().messages;
-        assert_eq!(messages.len(), 9);
+        assert_eq!(messages.len(), 10);
         assert_eq!(
-            messages[3],
+            messages[4],
             agentor_protocol::DialogueMessage::User("edited follow-up".into())
         );
         let mut desktop = Project::open(root, home)?;
@@ -1248,17 +1705,29 @@ mod tests {
                 .iter()
                 .map(|step| step.after)
                 .collect::<Vec<_>>(),
-            [1, 3]
+            [1, 4]
         );
         let (published, restored) = watch::channel(State::default());
         desktop.publish(&published);
         assert_eq!(restored.borrow().activity.steps, final_state.activity.steps);
         fixture.join().map_err(|_| "local provider failed")??;
         let (tx, _) = mpsc::channel(1);
-        assert!(desktop.state.models.iter().any(|m| m == "fixture/default"));
         assert!(
             desktop
-                .handle(Action::Model(Some("missing/model".into())), &tx)
+                .state
+                .models
+                .iter()
+                .any(|m| m.key == "fixture/default")
+        );
+        assert!(
+            desktop
+                .handle(
+                    Action::Model(ModelSelection {
+                        model: Some("missing/model".into()),
+                        effort: None
+                    }),
+                    &tx
+                )
                 .await
                 .is_err()
         );
@@ -1273,13 +1742,20 @@ mod tests {
             .handle(Action::Profile(Some("reviewer".into())), &tx)
             .await?;
         desktop
-            .handle(Action::Model(Some("fixture/second".into())), &tx)
+            .handle(
+                Action::Model(ModelSelection {
+                    model: Some("fixture/second".into()),
+                    effort: Some(ReasoningEffort::High),
+                }),
+                &tx,
+            )
             .await?;
         let selected = desktop.selected_choices()?;
         assert_eq!(selected.profile.as_deref(), Some("reviewer"));
         assert_eq!(selected.model, "fixture/second");
+        assert_eq!(selected.effort, Some(ReasoningEffort::High));
         let saved = desktop.sessions.current().settings.clone();
-        assert_eq!(desktop.current.snapshot().messages.len(), 9);
+        assert_eq!(desktop.current.snapshot().messages.len(), 10);
         desktop
             .handle(Action::Rename(first, "Источник".into()), &tx)
             .await?;
@@ -1350,29 +1826,25 @@ mod tests {
             reopened.sessions.current().title,
             format!("Fork #{first} · 2")
         );
-        // A cold selection returns a bounded page without changing runtime focus.
+        // A single switch also restores a cold session in an already open folder.
         let (requests, rx) = mpsc::channel(2);
         let (updates, mut state) = watch::channel(State::default());
         let expected = original_messages.last().cloned();
         let browse = async move {
-            requests.send(Action::Preview(first)).await.unwrap();
-            {
-                let view = state.wait_for(|s| s.ack == 1).await.unwrap();
-                assert_eq!(view.current, Some(fork));
-                let (number, page) = view.preview.as_ref().unwrap();
-                assert_eq!(*number, first);
-                assert_eq!(page.messages.last().cloned(), expected);
-            }
             requests.send(Action::Switch(first)).await.unwrap();
             {
-                let view = state.wait_for(|s| s.ack == 2).await.unwrap();
+                let view = state.wait_for(|s| s.ack == 1).await.unwrap();
                 assert_eq!(view.current, Some(first));
-                assert!(view.preview.is_none());
+                assert!(view.error.is_none());
+                assert_eq!(
+                    view.snapshot.as_ref().unwrap().messages.last().cloned(),
+                    expected
+                );
             }
-            requests.send(Action::Preview(fork)).await.unwrap();
-            let view = state.wait_for(|s| s.ack == 3).await.unwrap();
+            requests.send(Action::Switch(fork)).await.unwrap();
+            let view = state.wait_for(|s| s.ack == 2).await.unwrap();
             assert_eq!(view.current, Some(fork));
-            assert!(view.preview.is_none());
+            assert!(view.error.is_none());
         };
         let (served, completed) = tokio::join!(
             reopened.serve(rx, &updates),
@@ -1380,6 +1852,13 @@ mod tests {
         );
         completed?;
         served?;
+        // Opening a folder at a saved session restores that session on launch.
+        let resumed = Project::launch(root, home, LaunchSession::Resume(first))?;
+        assert_eq!(resumed.sessions.current().number, first);
+        assert_eq!(resumed.current.snapshot().messages, original_messages);
+        assert_eq!(resumed.state.entries.len(), 2);
+        drop(resumed);
+
         let mut reopened = Project::open(root, home)?;
         reopened.handle(Action::Delete(first), &tx).await?;
         assert_eq!(reopened.sessions.current().number, fork);

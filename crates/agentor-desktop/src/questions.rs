@@ -1,12 +1,14 @@
 //! Pending question. The parent owns delivery and removes resolved questions via sync.
-use crate::theme::{DIM, PANEL, row};
+use crate::theme::{ACCENT, DIM, MUTED, TEXT};
 use agentor_desktop_model::questions::Draft;
 use agentor_protocol::{AnswerQuestion, Question};
 use gpui::{prelude::*, *};
 use gpui_component::{
-    Disableable, Selectable,
-    button::Button,
+    Disableable, Sizable,
+    button::{Button, ButtonVariants},
+    checkbox::Checkbox,
     input::{Enter, Input, InputEvent, InputState},
+    radio::Radio,
 };
 
 pub struct Questions {
@@ -48,13 +50,47 @@ impl Questions {
     }
 }
 
+fn choice_style<T: Styled + InteractiveElement + IntoElement>(
+    control: T,
+    selected: bool,
+    disabled: bool,
+) -> T {
+    control
+        .w_full()
+        .min_w_0()
+        .items_start()
+        .gap(px(8.))
+        .px(px(8.))
+        .py(px(4.))
+        .rounded(px(6.))
+        .text_size(px(13.))
+        .line_height(px(18.))
+        .text_color(rgb(if disabled {
+            DIM
+        } else if selected {
+            ACCENT
+        } else {
+            TEXT
+        }))
+        .when(selected, |s| s.bg(rgba(0x4daafc20)))
+        .when(!disabled && !selected, |s| {
+            s.hover(|s| s.bg(rgba(0xffffff0d)))
+        })
+}
+
 impl Render for Questions {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(draft) = &self.draft else {
             return div();
         };
+        let question = draft.question();
         let input = self.input.get_or_insert_with(|| {
-            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Custom answer…"));
+            let placeholder = if question.options.is_empty() {
+                "Type your answer…"
+            } else {
+                "Or type your own answer…"
+            };
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
             cx.subscribe(&input, |_, _, _: &InputEvent, cx| cx.notify())
                 .detach();
             input
@@ -62,67 +98,114 @@ impl Render for Questions {
         let editor = input.entity_id();
         let text = input.read(cx).value();
         let custom = !text.trim().is_empty();
-        let question = draft.question();
-        let mut choices = div()
-            .id("choices")
-            .max_h(px(180.))
+        let mut prompt = div()
+            .id(("choices", editor))
+            .w_full()
+            .min_w_0()
+            .max_h(px(
+                (f32::from(window.viewport_size().height) * 0.4).clamp(100., 280.)
+            ))
             .overflow_y_scroll()
-            .child(question.text.clone());
+            .child(
+                div()
+                    .min_w_0()
+                    .text_size(px(14.))
+                    .line_height(px(20.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(question.text.clone()),
+            );
         if !question.options.is_empty() {
-            choices = choices.child(div().text_color(rgb(DIM)).child(if custom {
-                "Clear the custom answer to choose options"
+            let hint = if custom {
+                "Clear your answer to use the options"
             } else if question.multiple {
                 "Select one or more"
             } else {
                 "Select one"
-            }));
-        }
-        for (index, option) in question.options.iter().enumerate() {
-            choices = choices.child(
-                div().child(
-                    Button::new(("choice", index))
-                        .label(option.label.clone())
-                        .selected(!custom && draft.selected(index))
+            };
+            let mut choices = div().w_full().min_w_0().flex().flex_col().gap_1().mt_2();
+            for (index, option) in question.options.iter().enumerate() {
+                let selected = !custom && draft.selected(index);
+                let toggle = cx.listener(move |this, _: &bool, _, cx| {
+                    if this
+                        .input
+                        .as_ref()
+                        .is_some_and(|input| input.entity_id() == editor)
+                        && let Some(draft) = &mut this.draft
+                    {
+                        draft.toggle(index);
+                        cx.notify();
+                    }
+                });
+                let label = div()
+                    .debug_selector(|| format!("question-option-{index}"))
+                    .min_w_0()
+                    .line_height(px(18.))
+                    .child(option.label.clone());
+                let id = ("choice", index);
+                choices = if question.multiple {
+                    let control = Checkbox::new(id)
+                        .checked(selected)
                         .disabled(custom)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if this
-                                .input
-                                .as_ref()
-                                .is_some_and(|input| input.entity_id() == editor)
-                                && let Some(draft) = &mut this.draft
-                            {
-                                draft.toggle(index);
-                                cx.notify();
-                            }
-                        })),
-                ),
-            );
+                        .child(label)
+                        .on_click(toggle);
+                    choices.child(choice_style(control, selected, custom))
+                } else {
+                    let control = Radio::new(id)
+                        .checked(selected)
+                        .disabled(custom)
+                        .child(label)
+                        .on_click(toggle);
+                    choices.child(choice_style(control, selected, custom))
+                };
+            }
+            prompt = prompt
+                .child(
+                    div()
+                        .mt(px(4.))
+                        .text_size(px(12.))
+                        .text_color(rgb(MUTED))
+                        .child(hint),
+                )
+                .child(choices);
         }
         div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
-            .gap_1()
-            .p_2()
-            .bg(rgb(PANEL))
-            .child(choices)
+            .gap_2()
+            .px_3()
+            .py_2()
+            .rounded(px(10.))
+            .bg(rgba(0x4daafc0c))
+            .text_color(rgb(TEXT))
+            .child(prompt)
             .child(
                 div()
-                    .id("custom-answer")
-                    .capture_action(cx.listener(move |this, _: &Enter, _, cx| {
-                        cx.stop_propagation();
-                        this.submit(editor, false, cx);
-                    }))
-                    .child(Input::new(input).w_full()),
-            )
-            .child(
-                row(34.)
+                    .debug_selector(|| "question-answer-footer".into())
+                    .flex()
+                    .items_center()
+                    .gap_1()
                     .child(
-                        Button::new("skip").label("Skip").on_click(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .id("custom-answer")
+                            .capture_action(cx.listener(move |this, _: &Enter, _, cx| {
+                                cx.stop_propagation();
+                                this.submit(editor, false, cx);
+                            }))
+                            .child(Input::new(input).small().bordered(false).w_full()),
+                    )
+                    .child(
+                        Button::new("skip").small().ghost().label("Skip").on_click(
                             cx.listener(move |this, _, _, cx| this.submit(editor, true, cx)),
                         ),
                     )
                     .child(
                         Button::new("answer")
+                            .small()
+                            .primary()
                             .label("Answer")
                             .disabled(draft.answer(&text).is_none())
                             .on_click(

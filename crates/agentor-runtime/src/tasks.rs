@@ -89,6 +89,7 @@ pub struct TaskService {
     compaction: CompactionTasks,
     turns: TaskRegistry<(), ()>,
     agent_turns: TaskRegistry<(), ()>,
+    wakeups: TaskRegistry<(), ()>,
     workspace: PathBuf,
 }
 
@@ -116,6 +117,7 @@ impl TaskService {
             compaction: CompactionTasks::new(workspace, compaction_owner, provider),
             turns: TaskRegistry::default(),
             agent_turns: TaskRegistry::default(),
+            wakeups: TaskRegistry::default(),
             workspace: workspace.to_owned(),
         }
     }
@@ -138,6 +140,22 @@ impl TaskService {
             },
         });
         (self.key(kind, execution.handle().id()), execution)
+    }
+
+    /// Starts tracking a session wakeup. Its driver must acknowledge cancellation and finish it.
+    pub(crate) fn register_wakeup(&self, owner: String, label: String) -> (TaskKey, TurnExecution) {
+        let execution = self.wakeups.register(TaskInfo {
+            initiator: label,
+            owner: TaskOwner::Session(owner),
+            parent: None,
+            workspace: self.workspace.clone(),
+            kind: TaskKind::Tool,
+        });
+        execution.start();
+        (
+            self.key(TaskType::Wakeup, execution.handle().id()),
+            execution,
+        )
     }
 
     /// Starts a prompt from a Tokio runtime and returns its identity and typed handle.
@@ -233,6 +251,12 @@ impl TaskService {
                     .iter()
                     .map(|task| self.summarize(TaskType::Agent, task)),
             )
+            .chain(
+                self.wakeups
+                    .list()
+                    .iter()
+                    .map(|task| self.summarize(TaskType::Wakeup, task)),
+            )
             .collect()
     }
 
@@ -243,7 +267,7 @@ impl TaskService {
             Task::Prompt(task) => self.summarize(key.task_type, &task),
             Task::WorkflowCheck(task) => self.summarize(key.task_type, &task),
             Task::Compaction(task) => self.summarize(key.task_type, task),
-            Task::Turn(task) => self.summarize(key.task_type, &task),
+            Task::Unit(task) => self.summarize(key.task_type, &task),
         })
     }
 
@@ -280,7 +304,7 @@ impl TaskService {
             Some(Task::Prompt(task)) => task.cancel(),
             Some(Task::WorkflowCheck(task)) => task.cancel(),
             Some(Task::Compaction(task)) => task.cancel(),
-            Some(Task::Turn(task)) => task.cancel(),
+            Some(Task::Unit(task)) => task.cancel(),
             None => return CancelOutcome::NotFound,
         };
         if requested {
@@ -304,7 +328,7 @@ impl TaskService {
             Task::Prompt(task) => wait(task),
             Task::WorkflowCheck(task) => wait(task),
             Task::Compaction(task) => wait(task.clone()),
-            Task::Turn(task) => wait(task),
+            Task::Unit(task) => wait(task),
         })
     }
 
@@ -313,8 +337,9 @@ impl TaskService {
             return None;
         }
         match key.task_type {
-            TaskType::Turn => self.turns.get(key.local_id).map(Task::Turn),
-            TaskType::Agent => self.agent_turns.get(key.local_id).map(Task::Turn),
+            TaskType::Turn => self.turns.get(key.local_id).map(Task::Unit),
+            TaskType::Agent => self.agent_turns.get(key.local_id).map(Task::Unit),
+            TaskType::Wakeup => self.wakeups.get(key.local_id).map(Task::Unit),
             TaskType::Process => self.processes.get(key.local_id).map(Task::Process),
             TaskType::Prompt => self.prompts.get_local(key.local_id).map(Task::Prompt),
             TaskType::WorkflowCheck => self
@@ -355,7 +380,7 @@ enum Task<'a> {
     Prompt(PromptTaskHandle),
     WorkflowCheck(WorkflowTaskHandle),
     Compaction(&'a CompactionTaskHandle),
-    Turn(TaskHandle<(), ()>),
+    Unit(TaskHandle<(), ()>),
 }
 
 #[cfg(test)]
@@ -370,6 +395,30 @@ mod tests {
         fn stream(&self, _: ModelRequest, _: CancellationToken) -> ModelStream {
             Box::pin(futures_util::stream::pending())
         }
+    }
+
+    #[tokio::test]
+    async fn wakeup_is_listed_and_waitable_through_cancellation() {
+        let tasks = TaskService::new(
+            Path::new("fixture"),
+            Arc::new(PendingProvider),
+            "fixture",
+            TaskOwner::Runtime,
+        );
+        let (key, execution) = tasks.register_wakeup("session".into(), "monitor".into());
+        let summary = tasks.get(key).unwrap();
+        assert_eq!(key.identity().task_type, TaskType::Wakeup);
+        assert_eq!(summary.status, TaskStatus::Running);
+        assert_eq!(summary.info.initiator, "monitor");
+        assert_eq!(summary.info.owner, TaskOwner::Session("session".into()));
+        assert_eq!(summary.info.kind, TaskKind::Tool);
+        assert_eq!(tasks.list(), [summary]);
+
+        let wait = tasks.waiter(key).unwrap();
+        assert_eq!(tasks.cancel(key), CancelOutcome::Requested);
+        assert_eq!(tasks.get(key).unwrap().status, TaskStatus::Cancelling);
+        execution.finish(TaskOutcome::Cancelled);
+        assert_eq!(wait.await, TaskStatus::Cancelled);
     }
 
     #[tokio::test]

@@ -95,6 +95,10 @@ pub enum EditFormat {
 #[derive(Clone, Debug)]
 pub struct ModelConfig {
     pub vision: Option<bool>,
+    /// Explicit default for requests using this model; absent leaves the provider default.
+    pub reasoning_effort: Option<agentor_protocol::ReasoningEffort>,
+    /// Explicit capability list, used in place of catalog metadata when present.
+    pub reasoning_efforts: Option<Vec<agentor_protocol::ReasoningEffort>>,
     pub deepseek_thinking: bool,
     pub require_responses_state: bool,
     /// Имя подключения в `[providers]`.
@@ -148,26 +152,27 @@ impl fmt::Debug for ApiKeySource {
 /// Декларативный профиль с выбранной моделью и текстом инструкций.
 #[derive(Clone)]
 pub struct AgentProfile {
-    model: Arc<ModelEntry>,
+    model: Option<Arc<ModelEntry>>,
     instructions: String,
 }
 
 impl AgentProfile {
-    pub(crate) fn new(model: Arc<ModelEntry>, instructions: String) -> Self {
+    pub(crate) fn new(model: Option<Arc<ModelEntry>>, instructions: String) -> Self {
         Self {
             model,
             instructions,
         }
     }
 
-    /// Возвращает модель, на которую ссылается профиль.
-    pub fn model(&self) -> &ModelConfig {
-        &self.model.model
+    /// `None` означает `model = "current"`: модель выбирает вызывающий контекст.
+    pub fn model(&self) -> Option<&ModelConfig> {
+        self.model_entry().map(|(model, _)| model)
     }
 
-    /// Возвращает `edit_format` модели профиля или `Exact`, если поле не задано.
-    pub fn edit_format(&self) -> EditFormat {
-        self.model.edit_format
+    pub fn model_entry(&self) -> Option<(&ModelConfig, EditFormat)> {
+        self.model
+            .as_ref()
+            .map(|entry| (&entry.model, entry.edit_format))
     }
 
     /// Возвращает текст из TOML. Строка не интерпретируется как путь к файлу.
@@ -180,8 +185,7 @@ impl fmt::Debug for AgentProfile {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("AgentProfile")
-            .field("model", self.model())
-            .field("edit_format", &self.edit_format())
+            .field("model", &self.model_entry())
             .finish_non_exhaustive()
     }
 }
@@ -258,6 +262,20 @@ impl Config {
         self.model(self.default_model.as_deref()?).map(|m| m.0)
     }
 
+    /// Defaults for contexts that do not have a current conversation.
+    pub fn default_or_single_model(&self) -> Option<(&ModelConfig, EditFormat)> {
+        if let Some(model) = self
+            .default_model
+            .as_deref()
+            .and_then(|key| self.model(key))
+        {
+            return Some(model);
+        }
+        let mut models = self.models();
+        let key = models.next()?;
+        (models.next().is_none()).then(|| self.model(key)).flatten()
+    }
+
     pub fn providers(&self) -> &BTreeMap<String, ProviderConfig> {
         &self.providers
     }
@@ -292,6 +310,8 @@ impl Config {
                     Arc::new(ModelEntry {
                         model: ModelConfig {
                             vision: None,
+                            reasoning_effort: None,
+                            reasoning_efforts: None,
                             deepseek_thinking: false,
                             require_responses_state: false,
                             provider_name: name,
@@ -310,9 +330,10 @@ impl Config {
             enrich(&mut Arc::make_mut(entry).model);
         }
         for profile in next.agent_profiles.values_mut() {
-            let model = profile.model();
-            profile.model =
-                next.models[&format!("{}/{}", model.provider_name, model.alias)].clone();
+            if let Some(model) = profile.model() {
+                profile.model =
+                    Some(next.models[&format!("{}/{}", model.provider_name, model.alias)].clone());
+            }
         }
         next
     }

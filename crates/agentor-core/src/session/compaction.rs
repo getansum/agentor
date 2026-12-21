@@ -3,7 +3,7 @@ use std::{num::NonZeroU32, sync::Arc};
 use agentor_context::{CompactionError, CompactionPrefix, HistoryGroup};
 use agentor_model::{AssistantMessage, Message};
 
-use super::{Session, SessionError, context, last_turn_start, turns};
+use super::{Session, SessionError, context, turns};
 
 /// Owned snapshot of a session's oldest completed turns for caller-supplied summarization.
 pub struct CompactionCandidate {
@@ -152,12 +152,14 @@ impl Session {
         if self.abort_boundary.is_none() || !self.pending.is_empty() {
             return Ok(None);
         }
-        let (_, report) = context::build_request(
+        let (_, report) = context::build_request_with_status(
             &self.request,
             self.goal(),
             Some(budget),
             self.compaction.summary.as_ref(),
             None,
+            None,
+            self.media_guidance_turn_start,
         )?;
         self.compaction_for_report(&report)
     }
@@ -279,11 +281,7 @@ impl Session {
             &groups[..covered_turns],
         );
         if let Some(budget) = self.context_budget {
-            let current = if self.abort_boundary.is_some() {
-                &self.request.messages[last_turn_start(&self.request.messages)..]
-            } else {
-                &[]
-            };
+            let current = self.active_turn_messages();
             context::validate_compaction_budget(
                 &self.request,
                 self.goal(),
@@ -313,7 +311,7 @@ impl Session {
     fn completed_history_groups(&self) -> Result<Vec<HistoryGroup<'_>>, SessionError> {
         let messages = &self.request.messages;
         let completed = if self.abort_boundary.is_some() {
-            &messages[..last_turn_start(messages)]
+            &messages[..self.active_turn_start()]
         } else {
             messages
         };

@@ -111,7 +111,11 @@ fn collect_search_scopes(
     let Some(rows) = data.get(field).and_then(Value::as_array) else {
         return;
     };
-    let directory = call.arguments.get("directory").and_then(Value::as_str);
+    let directory = call
+        .arguments
+        .get("path")
+        .or_else(|| call.arguments.get("directory"))
+        .and_then(Value::as_str);
     let Ok(scope) = workspace.resolve(Path::new(directory.unwrap_or_default())) else {
         return;
     };

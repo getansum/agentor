@@ -6,7 +6,16 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::{FinishReason, Message, ModelError, ModelRequest, TokenUsage, ToolDefinition};
+use crate::{
+    FinishReason, Message, ModelError, ModelRequest, ReasoningEffort, TokenUsage, ToolDefinition,
+};
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Think {
+    Enabled(bool),
+    Level(&'static str),
+}
 
 #[derive(Serialize)]
 pub(super) struct Request<'a> {
@@ -14,6 +23,8 @@ pub(super) struct Request<'a> {
     stream: bool,
     truncate: bool,
     shift: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    think: Option<Think>,
     options: Options,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tools: Vec<FunctionTool<'a>>,
@@ -170,6 +181,13 @@ pub(super) fn encode(
         stream: true,
         truncate: false,
         shift: false,
+        think: request
+            .generation
+            .reasoning_effort
+            .map(|effort| match effort {
+                ReasoningEffort::None => Think::Enabled(false),
+                effort => Think::Level(effort.as_str()),
+            }),
         options: Options {
             num_ctx,
             num_predict: request.generation.max_output_tokens,

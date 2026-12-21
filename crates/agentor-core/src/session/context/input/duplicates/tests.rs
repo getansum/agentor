@@ -54,7 +54,7 @@ fn repeated_outputs_keep_originals_and_last_diagnostics() {
     let original = serde_json::to_vec(&messages).unwrap();
     let counter = Counter::new("fixture");
     let before = counter.required(&envelope, &messages).unwrap();
-    let (out, cost) = counter.fit(&envelope, &messages, 128000).unwrap();
+    let (out, cost) = counter.fit(&envelope, &messages, 128000, 0).unwrap();
     eprintln!("repeat fixture: {before} → {cost} normalized JSON bytes");
     assert!(cost < before / 2);
     assert!(out[13..18] == messages[13..18]);
@@ -75,9 +75,9 @@ fn repeated_outputs_keep_originals_and_last_diagnostics() {
     }
     assert_eq!(serde_json::to_vec(&messages).unwrap(), original);
     let restored: Vec<Message> = serde_json::from_slice(&original).unwrap();
-    let (again, _) = counter.fit(&envelope, &restored, cost).unwrap();
+    let (again, _) = counter.fit(&envelope, &restored, cost, 0).unwrap();
     assert!(out == again);
-    let (small, _) = counter.fit(&envelope, &messages, 512).unwrap();
+    let (small, _) = counter.fit(&envelope, &messages, 512, 0).unwrap();
     assert!(
         !serde_json::to_string(&small)
             .unwrap()

@@ -301,7 +301,14 @@ impl AgentHandle {
     /// Starts or continues a turn immediately; concurrent commands to this agent
     /// receive `RuntimeError::Busy`. Other agents can continue independently.
     pub fn start(&self, input: SessionCommand) -> Result<AgentTurn, RuntimeError> {
-        let turn = self.session.try_submit(input)?;
+        self.wrap_turn(self.session.try_submit(input)?)
+    }
+
+    pub(crate) fn start_pending(&self, id: u64) -> Result<AgentTurn, RuntimeError> {
+        self.wrap_turn(self.session.try_submit_pending(id)?)
+    }
+
+    fn wrap_turn(&self, turn: RunningTurn) -> Result<AgentTurn, RuntimeError> {
         Ok(AgentTurn {
             instance_id: self.member.instance_id.clone(),
             turn,
@@ -368,6 +375,13 @@ impl AgentMailbox {
             team,
         }
     }
+    pub(crate) fn recipients(&self) -> Option<serde_json::Value> {
+        Some(serde_json::json!({
+            "coordinator": self.team.coordinator().0,
+            "available": self.team.members().ok()?.into_iter().take(32).map(|m| m.instance_id.0).collect::<Vec<_>>()
+        }))
+    }
+
     pub(crate) fn instance_id(&self) -> &AgentInstanceId {
         &self.instance_id
     }

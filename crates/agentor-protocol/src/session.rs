@@ -22,7 +22,7 @@ pub enum SessionCommand {
 }
 
 /// Portable image descriptor. The project store resolves the digest, never a path from history.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ImageRef {
     /// Request-only longest edge. Never changes the stored original or its identity.
     #[serde(skip)]
@@ -131,6 +131,7 @@ pub struct SessionSnapshot {
 pub enum DialogueMessage {
     User(String),
     Agent(String),
+    UserMedia { text: String, images: Vec<ImageRef> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,6 +155,8 @@ pub enum SessionEventKind {
     TaskUpdated(TaskProjection),
     Queued,
     Started,
+    /// Queued guidance and the preceding model steps entered the dialogue.
+    SteeringAdmitted,
     TextDelta(String),
     ToolStarted(ActiveTool),
     ToolFinished {

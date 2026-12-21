@@ -104,11 +104,26 @@ pub fn example() -> Activity {
         },
         Progress::ToolDetail {
             id: "a",
-            result: r#"{"lines":["[workspace]"]}"#,
+            result: r#"{"lines":[{"number":1,"text":"[workspace]"},{"number":2,"text":"resolver = \"3\""}],"next_line":3}"#,
             diff: None,
         },
         Progress::ToolFinished {
             id: "a",
+            name: "read",
+            ok: true,
+        },
+        Progress::ToolStarted {
+            id: "source",
+            name: "read",
+            arguments_json: r#"{"path":"src/main.rs"}"#,
+        },
+        Progress::ToolDetail {
+            id: "source",
+            result: r#"{"lines":[{"number":1,"text":"fn main() {}"}]}"#,
+            diff: None,
+        },
+        Progress::ToolFinished {
+            id: "source",
             name: "read",
             ok: true,
         },
@@ -119,7 +134,7 @@ pub fn example() -> Activity {
         },
         Progress::ToolDetail {
             id: "b",
-            result: r#"{"exit_code":1,"stderr":"error: build failed"}"#,
+            result: r#"{"exit_code":1,"stderr":{"text":"error: build failed"}}"#,
             diff: None,
         },
         Progress::ToolFinished {
@@ -153,7 +168,17 @@ pub fn example() -> Activity {
         Progress::ToolDetail {
             id: "edit-example",
             result: r#"{"path":"README.md","status":"edited"}"#,
-            diff: Some("File: README.md\n-Old title\n+Agentor Desktop\n"),
+            diff: Some(
+                "File: README.md\n@@ -1,2 +1,2 @@\n-Old title\n+Agentor Desktop\n Local workspace\n",
+            ),
+        },
+        Progress::ToolSummary {
+            id: "edit-example",
+            name: "edit",
+            summary: agentor_protocol::ToolSummary::Changes {
+                files: 1,
+                lines: Some((1, 1)),
+            },
         },
         Progress::ToolFinished {
             id: "edit-example",
@@ -162,6 +187,43 @@ pub fn example() -> Activity {
         },
     ] {
         cursor.record(&mut data, event, || 101, label);
+    }
+    for (name, arguments_json, result) in [
+        (
+            "grep",
+            r#"{"pattern":"main"}"#,
+            r#"{"lines":[{"path":"src/main.rs","number":5,"matched":true,"text":"fn main() {"},{"path":"src/main.rs","number":6,"matched":false,"text":"    start();"}]}"#,
+        ),
+        (
+            "git_status",
+            "{}",
+            r#"{"text":"? docs/guide.md\n1 .M N... 100644 100644 100644 abc def src/main.rs"}"#,
+        ),
+        (
+            "web_search",
+            r#"{"query":"Rust book"}"#,
+            r#"{"results":[{"title":"The Rust Programming Language","url":"https://doc.rust-lang.org/book/","snippet":"Chapters and examples"}]}"#,
+        ),
+    ] {
+        for event in [
+            Progress::ToolStarted {
+                id: name,
+                name,
+                arguments_json,
+            },
+            Progress::ToolDetail {
+                id: name,
+                result,
+                diff: None,
+            },
+            Progress::ToolFinished {
+                id: name,
+                name,
+                ok: true,
+            },
+        ] {
+            cursor.record(&mut data, event, || 101, label);
+        }
     }
     cursor.record_at(
         &mut data,

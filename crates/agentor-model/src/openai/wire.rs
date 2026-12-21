@@ -1,7 +1,22 @@
 use serde::{Deserialize, Serialize, Serializer, ser::Error};
 use serde_json::{Map, Value};
 
-use crate::{Message, ModelError, ModelRequest, TokenUsage, ToolCall, ToolDefinition};
+use crate::{
+    Message, ModelError, ModelRequest, ReasoningEffort, TokenUsage, ToolCall, ToolDefinition,
+};
+
+#[derive(Serialize)]
+pub(super) struct Reasoning {
+    effort: &'static str,
+}
+
+impl Reasoning {
+    pub(super) fn new(effort: ReasoningEffort) -> Self {
+        Self {
+            effort: effort.as_str(),
+        }
+    }
+}
 
 #[derive(Serialize)]
 pub(super) struct Request<'a> {
@@ -22,6 +37,10 @@ pub(super) struct Request<'a> {
     top_p: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     thinking: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<Reasoning>,
     // Serialize growing history last, after stable settings and schemas.
     messages: Vec<ChatMessage<'a>>,
 }
@@ -30,6 +49,8 @@ impl<'a> Request<'a> {
     pub(super) fn chat(
         request: &'a ModelRequest,
         llama_cpp: bool,
+        openrouter: bool,
+        deepseek: bool,
         reasoning: Option<&'a [Option<String>]>,
     ) -> Self {
         let mut messages: Vec<_> = request
@@ -95,12 +116,16 @@ impl<'a> Request<'a> {
             max_completion_tokens: request
                 .generation
                 .max_output_tokens
-                .filter(|_| !llama_cpp && reasoning.is_none()),
+                .filter(|_| !llama_cpp && !deepseek),
             max_tokens: request
                 .generation
                 .max_output_tokens
-                .filter(|_| llama_cpp || reasoning.is_some()),
-            thinking: reasoning.map(|_| serde_json::json!({"type":"enabled"})),
+                .filter(|_| llama_cpp || deepseek),
+            thinking: deepseek.then(|| serde_json::json!({"type": if reasoning.is_some() { "enabled" } else { "disabled" }})),
+            reasoning_effort: request.generation.reasoning_effort
+                .filter(|effort| !openrouter && !(deepseek && *effort == ReasoningEffort::None))
+                .map(ReasoningEffort::as_str),
+            reasoning: request.generation.reasoning_effort.filter(|_| openrouter).map(Reasoning::new),
             return_progress: llama_cpp.then_some(true),
             temperature: request.generation.temperature,
             top_p: request.generation.top_p,

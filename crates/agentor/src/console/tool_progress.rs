@@ -95,7 +95,7 @@ impl From<Progress<'_>> for Update {
                     ToolSummary::Done => None,
                 },
             },
-            Progress::ToolDetail { .. } => Self::Ignored,
+            Progress::ToolDetail { .. } | Progress::ToolImages { .. } => Self::Ignored,
             Progress::HistoryFailure(error) => Self::Error(error.to_owned()),
         }
     }
@@ -370,7 +370,9 @@ fn tool_label(name: &str, arguments: &str) -> String {
             } else {
                 query("pattern")
             },
-            get("directory").unwrap_or_else(|| ".".into())
+            get("path")
+                .or_else(|| get("directory"))
+                .unwrap_or_else(|| ".".into())
         ),
         "glob" => target("Find", get("pattern").unwrap_or_default()),
         "write" => target("Write", path()),
@@ -487,7 +489,10 @@ fn tool_label(name: &str, arguments: &str) -> String {
         "team_add" => target("Add task", id()),
         "team_claim" => target("Claim task", id()),
         "team_finish" => target("Finish task", id()),
-        "team_send" => target("Send message to", list("to")),
+        "team_send" => target(
+            "Send message to",
+            get("recipient").unwrap_or_else(|| list("to")),
+        ),
         "team_receive" => "Receive team messages".into(),
         "question" if fields.contains_key("withdraw_id") => "Withdraw question".into(),
         "question" => "Ask a question".into(),

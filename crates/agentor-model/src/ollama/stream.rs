@@ -25,6 +25,7 @@ pub(super) fn chat(
 ) -> ModelStream {
     Box::pin(async_stream::try_stream! {
         check_cancel(&cancellation)?;
+        request.validate_reasoning_effort(&provider)?;
         if provider.vision == Some(false) && !request.images.is_empty() {
             Err(ModelError::VisionUnsupported)?;
         }

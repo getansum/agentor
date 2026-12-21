@@ -112,9 +112,13 @@ async fn patch_conflict_in_last_evicted_base_leaves_every_target_untouched() {
         panic!("expected stale read");
     };
     assert!(matches!(
-        error.downcast_ref(),
+        error.source().and_then(|cause| cause.downcast_ref()),
         Some(MutationError::StaleRead)
     ));
+    let failure = agentor_tools::builtin::file_error("apply_patch", None, error.as_ref()).unwrap();
+    assert_eq!(failure["code"], "stale_read");
+    assert_eq!(failure["path"], "file-0.txt");
+    assert_eq!(failure["file_index"], files.len() - 1);
     assert_eq!(
         fs::read(dir.path().join("file-0.txt")).unwrap(),
         b"old\nuser edit\n"

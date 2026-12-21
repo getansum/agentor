@@ -37,6 +37,8 @@ pub(super) struct Request<'a> {
     temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     top_p: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<super::wire::Reasoning>,
     tools: Vec<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     instructions: Option<&'a str>,
@@ -131,6 +133,10 @@ impl State {
             max_output_tokens: request.generation.max_output_tokens,
             temperature: request.generation.temperature,
             top_p: request.generation.top_p,
+            reasoning: request
+                .generation
+                .reasoning_effort
+                .map(super::wire::Reasoning::new),
             tools,
             instructions: request.instructions.as_deref(),
             input,

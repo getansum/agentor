@@ -40,12 +40,12 @@ pub fn open(cx: &mut App, rows: Option<usize>) {
     }
 }
 struct Gallery {
-    execution: Entity<crate::execution::Execution>,
-    settings: Entity<crate::settings::Settings>,
-    first_launch: Entity<crate::diagnostic_choice::Choice>,
+    _media: Option<tempfile::TempDir>,
+    worker_workspace: Entity<crate::workspace::Workspace>,
+    diagnostics: Entity<crate::diagnostic_choice::Choice>,
+    provider_setup: Entity<crate::setup::Wizard>,
     sessions: Entity<Sessions>,
     conversation: Entity<Conversation>,
-    saved_preview: Entity<crate::saved_history::SavedHistory>,
     editor: Entity<Composer>,
     running: Entity<Composer>,
     feedback: String,
@@ -80,7 +80,6 @@ impl Gallery {
                         },
                     ],
                     current: Some(1),
-                    tabs: vec![1, 2],
                     entries: ["Selected", "Running", "Waiting"]
                         .into_iter()
                         .enumerate()
@@ -113,9 +112,36 @@ impl Gallery {
             cx.notify();
         })
         .detach();
+        let media = rows.is_none().then(tempfile::tempdir).and_then(Result::ok);
+        let media_root = media
+            .as_ref()
+            .and_then(|dir| dir.path().canonicalize().ok());
+        let sample = media_root.as_ref().and_then(|root| {
+            let pixels = (0..144)
+                .flat_map(|y| {
+                    (0..240).flat_map(move |x| {
+                        if (x - 120_i32).pow(2) + (y - 72_i32).pow(2) < 38_i32.pow(2) {
+                            [249, 194, 110, 255]
+                        } else {
+                            [32 + x as u8 / 4, 53 + y as u8 / 2, 105, 255]
+                        }
+                    })
+                })
+                .collect();
+            agentor_runtime::media::MediaStore::new(root)
+                .rgba(240, 144, pixels)
+                .ok()
+        });
         let conversation = cx.new(|cx| {
             let mut view = Conversation::default();
+            view.media_root.clone_from(&media_root);
             view.activity(crate::activity::example());
+            if rows.is_none() {
+                view.set_recovery(agentor_desktop_model::conversation::RecoveryNotice {
+                    interrupted_turns: 1,
+                    unknown_actions: 2,
+                });
+            }
             view.sync(
                 Some(1),
                 Some(SessionSnapshot {
@@ -128,7 +154,7 @@ impl Gallery {
                     revision: 1,
                     phase: SessionPhase::Idle,
                     messages: rows.map_or_else(|| (0..100).map(|_| DialogueMessage::Agent("Before\n\n- **Tasks** — новые задачи сверху.\n- **Agents** — список и статусы обновляются автоматически каждые 500 мс.\n- **Context** — закреплён сверху и остаётся видимым при прокрутке задач.\n\nAfter".into())).chain(vec![
-                        DialogueMessage::User("Show a sample.".into()),
+                        DialogueMessage::UserMedia { text: "Can you describe this image?".into(), images: sample.into_iter().collect() },
                         DialogueMessage::Agent(
                             "Готово. На Windows **Agentor Desktop запускается без терминального окна**, как обычное графическое приложение.\n\n- В EXE встроена иконка синего робота в 10 разрешениях от 16×16 до 256×256.\n- Иконка отображается в Проводнике и ярлыках.\n- CLI продолжает работать в терминале без изменений.\n\nПроверил прямой запуск приложения и извлечение иконки из EXE средствами Windows. Все 20 тестов Desktop, сборка и lint прошли.\n\n**Запускать двойным кликом:**\n`C:\\Dev\\agentor\\target\\debug\\agentor-desktop.exe`".into(),
                         ),
@@ -150,8 +176,24 @@ impl Gallery {
                 mode: "ReadWrite".into(),
                 model: busy.then(|| "example/long-context-instruct-preview".into()),
                 profile: busy.then(|| "Workspace security reviewer".into()),
-                models: vec!["Preview".into()],
+                models: vec![
+                    agentor_desktop_model::composer::ModelOption {
+                        key: "example/long-context-instruct-preview".into(),
+                        configured_effort: Some(agentor_protocol::ReasoningEffort::Medium),
+                        efforts: vec![
+                            agentor_protocol::ReasoningEffort::Low,
+                            agentor_protocol::ReasoningEffort::Medium,
+                            agentor_protocol::ReasoningEffort::High,
+                        ],
+                    },
+                    agentor_desktop_model::composer::ModelOption {
+                        key: "example/fast".into(),
+                        configured_effort: None,
+                        efforts: vec![],
+                    },
+                ],
                 profiles: vec!["Reviewer".into()],
+                effort: busy.then_some(agentor_protocol::ReasoningEffort::High),
                 ..Default::default()
             };
             let view = cx.new(|cx| Composer::new(props.clone(), w, cx));
@@ -172,15 +214,135 @@ impl Gallery {
             .detach();
             view
         };
+        let worker_editor = editor(false);
+        let running = editor(true);
+        let editor = editor(false);
+        let mut worker_tabs = Vec::new();
+        for (index, id) in ["reviewer", "researcher", "unavailable"]
+            .into_iter()
+            .enumerate()
+        {
+            let key = crate::agent_chat::Key {
+                owner: 1,
+                id: id.into(),
+            };
+            let chat = cx.new(|cx| {
+                use agentor_desktop_model::activity::{QueueId, QueuedMessage};
+                let mut chat = crate::agent_chat::Chat::new(w, cx);
+                let phase = if index == 0 {
+                    SessionPhase::Running
+                } else {
+                    SessionPhase::WaitingForAnswer(agentor_desktop_model::questions::example())
+                };
+                let mut activity = if index == 0 {
+                    crate::activity::example()
+                } else {
+                    Default::default()
+                };
+                if index == 0 {
+                    activity.queued.push(QueuedMessage {
+                        id: QueueId::FollowUp(3),
+                        text: "Check dark mode next.".into(),
+                        images: 0,
+                    });
+                }
+                let state = crate::session::AgentChatState {
+                    available: index != 2,
+                    error: (index == 2).then(|| "This worker is no longer available.".into()),
+                    activity,
+                    snapshot: (index != 2).then(|| SessionSnapshot {
+                        instance_id: SessionInstanceId(100 + index as u64),
+                        agent_id: Some(id.into()),
+                        session_id: None,
+                        tasks: vec![],
+                        active_command: None,
+                        queued_commands: vec![],
+                        revision: 1,
+                        phase,
+                        messages: vec![
+                            DialogueMessage::User("Review accessibility.".into()),
+                            DialogueMessage::Agent("I checked the navigation and contrast.".into()),
+                        ]
+                        .into(),
+                        partial_answer: if index == 0 {
+                            "Reviewing keyboard focus…".into()
+                        } else {
+                            String::new()
+                        },
+                        active_tool: None,
+                    }),
+                    ..Default::default()
+                };
+                chat.sync(Some(&state), false, w, cx);
+                chat
+            });
+            cx.subscribe_in(
+                &chat,
+                w,
+                |this, chat, _: &crate::agent_chat::Event, w, cx| {
+                    chat.update(cx, |chat, cx| chat.ack(None, w, cx));
+                    this.feedback = "Subagent action preview — nothing sent".into();
+                    cx.notify();
+                },
+            )
+            .detach();
+            worker_tabs.push((key, chat));
+        }
+        let worker_workspace = cx.new(|cx| crate::workspace::Workspace {
+            panel: crate::workspace::Panel {
+                project: "Example".into(),
+                layout: crate::layout::Layout {
+                    sidebar: false,
+                    activity: Some(false),
+                    ..Default::default()
+                },
+                attention: vec![agentor_desktop_model::notifications::Attention {
+                    owner: worker_tabs[0].0.owner,
+                    agent: worker_tabs[0].0.id.clone(),
+                    instance: 1,
+                    request: 1,
+                    permission: false,
+                    text: "Which checks should I run?".into(),
+                }],
+                notification: None,
+                error: None,
+                notice: None,
+                show_dialog: true,
+            },
+            sessions: sessions.clone(),
+            composer: worker_editor,
+            conversation: conversation.clone(),
+            inspector: cx.new(|cx| Inspector::new(w, cx)),
+            active_agent: Some(worker_tabs[0].0.clone()),
+            agent_tabs: worker_tabs,
+        });
+        cx.subscribe(&worker_workspace, |_, workspace, event, cx| {
+            use crate::workspace::Event;
+            workspace.update(cx, |view, cx| {
+                match event {
+                    Event::SelectAgent(key) => view.active_agent = Some(key.clone()),
+                    Event::CloseAgent(key) => {
+                        view.agent_tabs.retain(|(tab, _)| tab != key);
+                        if view.active_agent.as_ref() == Some(key) {
+                            view.active_agent = None;
+                        }
+                    }
+                    Event::OpenSession(_) | Event::ShowMainChat => view.active_agent = None,
+                    _ => return,
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         Self {
+            _media: media,
+            worker_workspace,
             sessions,
             conversation,
-            editor: editor(false),
-            running: editor(true),
-            saved_preview: cx.new(|_| crate::saved_history::SavedHistory::example()),
-            execution: cx.new(crate::execution::Execution::example),
-            settings: cx.new(crate::settings::Settings::example),
-            first_launch: cx.new(|_| crate::diagnostic_choice::Choice::new(None, Ok(None))),
+            editor,
+            running,
+            diagnostics: cx.new(|_| crate::diagnostic_choice::Choice::default()),
+            provider_setup: cx.new(|cx| crate::setup::Wizard::new(w, cx, true)),
             inspector: cx.new(|cx| Inspector::example(w, cx)),
             feedback: "Offline · no project connected".into(),
         }
@@ -198,6 +360,7 @@ impl Render for Gallery {
             .text_size(px(13.))
             .p_4()
             .child(heading().child("Agentor · Component Gallery"))
+            .child(heading().child("Tool details · expand a file, command or edit"))
             .child(
                 div()
                     .flex()
@@ -207,28 +370,33 @@ impl Render for Gallery {
                     .max_w_full()
                     .child(self.conversation.clone()),
             )
-            .child(heading().child("Saved session · read-only preview"))
-            .child(div().h(px(280.)).child(self.saved_preview.clone()))
-            .child(heading().child("First launch · local diagnostics"))
-            .child(div().h(px(240.)).child(self.first_launch.clone()))
-            .child(div().h(px(480.)).child(self.settings.clone()))
-            .child(div().h(px(540.)).child(self.execution.clone()))
-            .children({
+            .child(div().h(px(480.)).child(self.diagnostics.clone()))
+            .child(div().h(px(600.)).child(self.provider_setup.clone()))
+            .child(heading().child("Background notifications"))
+            .child(div().flex().flex_col().gap_2().py_2().children({
                 use agentor_desktop_model::notifications::{Banner, Outcome::*};
                 [Finished, Question, Failed]
                     .into_iter()
                     .enumerate()
                     .map(|(i, outcome)| {
-                        crate::notification::bar(
+                        crate::notification::card(
                             Banner {
                                 number: i as i64 + 1,
                                 outcome,
                                 remaining: 2 - i,
                             },
+                            Some(
+                                [
+                                    "Review the release",
+                                    "Update the onboarding flow",
+                                    "Build the macOS package",
+                                ][i],
+                            ),
+                            |_, _, _| {},
                             |_, _, _| {},
                         )
                     })
-            })
+            }))
             .child(
                 row(HEADER)
                     .child(control("Default", IconName::Plus, false))
@@ -238,24 +406,15 @@ impl Render for Gallery {
                     .child(self.feedback.clone()),
             )
             .child(
-                div()
-                    .flex()
-                    .h(px(320.))
-                    .child(
-                        div()
-                            .bg(rgb(PANEL))
-                            .w(px(SIDE))
-                            .child(self.sessions.clone()),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .child(Sessions::tabs(&self.sessions, cx)),
-                    ),
+                div().flex().h(px(320.)).child(
+                    div()
+                        .bg(rgb(PANEL))
+                        .w(px(SIDE))
+                        .child(self.sessions.clone()),
+                ),
             )
+            .child(heading().child("Subagents · queue / question / unavailable"))
+            .child(div().h(px(500.)).child(self.worker_workspace.clone()))
             .child(heading().child("Composer · editable / running"))
             .child(self.editor.clone())
             .child(

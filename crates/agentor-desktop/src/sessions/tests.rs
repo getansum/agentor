@@ -8,7 +8,6 @@ fn fixture() -> Props {
     Props {
         directory: "example".into(),
         current: Some(1),
-        tabs: vec![1, 2],
         entries: (1..=3)
             .map(|number| Entry {
                 number,
@@ -22,9 +21,10 @@ fn fixture() -> Props {
 }
 
 #[test]
-fn active_close_waits_for_success_and_failed_close_does_not_leak() {
+fn selection_follows_snapshots_and_reselecting_shows_main_chat() {
     let mut vm = ViewModel::new(fixture());
-    assert_eq!(vm.close(1), Some(Event::Switch(2)));
+    assert_eq!(vm.select(1), Some(Event::ShowMain));
+    assert_eq!(vm.select(2), Some(Event::Switch(2)));
     vm.sync(
         Props {
             pending: true,
@@ -32,9 +32,8 @@ fn active_close_waits_for_success_and_failed_close_does_not_leak() {
         },
         None,
     );
-    assert_eq!(vm.props.tabs, [1, 2]);
+    assert_eq!(vm.props.current, Some(1));
     assert_eq!(vm.select(3), None);
-    assert_eq!(vm.close(2), None);
     vm.sync(fixture(), Some(false));
     assert_eq!(vm.select(3), Some(Event::Switch(3)));
     vm.sync(
@@ -44,26 +43,8 @@ fn active_close_waits_for_success_and_failed_close_does_not_leak() {
         },
         Some(true),
     );
-    assert_eq!(vm.props.tabs, [1, 2, 3]);
-    assert_eq!(vm.close(3), Some(Event::Switch(1)));
-    vm.sync(fixture(), Some(true));
-    assert_eq!(vm.props.tabs, [1, 2]);
-}
-
-#[test]
-fn restore_prunes_unknown_tabs_and_last_tab_can_be_reopened() {
-    let mut vm = ViewModel::new(Props {
-        tabs: vec![2, 99],
-        ..Props::default()
-    });
-    vm.sync(fixture(), None);
-    assert_eq!(vm.props.tabs, [2, 1]);
-    assert_eq!(vm.close(2), Some(Event::Changed));
-    assert_eq!(vm.close(1), Some(Event::Changed));
-    vm.sync(fixture(), None);
-    assert!(vm.props.tabs.is_empty());
-    assert_eq!(vm.select(1), Some(Event::Changed));
-    assert_eq!(vm.props.tabs, [1]);
+    assert_eq!(vm.select(3), Some(Event::ShowMain));
+    assert_eq!(vm.select(99), None);
 }
 
 #[test]
@@ -97,8 +78,8 @@ fn edits_validate_and_survive_failed_ack() {
     props.entries.remove(0);
     props.current = Some(2);
     vm.sync(props, Some(true));
-    assert!(!vm.props.tabs.contains(&1));
-    assert!(vm.props.tabs.contains(&2));
+    assert_eq!(vm.select(1), None);
+    assert_eq!(vm.select(2), Some(Event::ShowMain));
 }
 
 #[gpui::test]
@@ -261,7 +242,7 @@ fn catalogue_keeps_saved_sessions_until_live_snapshot_arrives() {
 }
 
 #[gpui::test]
-fn running_indicator_moves_left_when_row_actions_appear(cx: &mut TestAppContext) {
+fn session_title_only_reserves_action_space_while_hovered(cx: &mut TestAppContext) {
     use gpui::{Modifiers, point, px, size};
 
     cx.update(gpui_component::init);
@@ -269,6 +250,7 @@ fn running_indicator_moves_left_when_row_actions_appear(cx: &mut TestAppContext)
         let view = cx.new(|cx| {
             let mut props = fixture();
             props.entries[0].busy = true;
+            props.entries[0].title = "Длинное название работающей сессии".repeat(3);
             props.groups = vec![agentor_desktop_model::sessions::Group {
                 directory: props.directory.clone(),
                 label: "Example".into(),
@@ -281,7 +263,10 @@ fn running_indicator_moves_left_when_row_actions_appear(cx: &mut TestAppContext)
     window.simulate_resize(size(px(300.), px(440.)));
     window.run_until_parked();
     let edge = window.debug_bounds("activity-at-edge").unwrap();
+    let idle_title = window.debug_bounds("session-title-1").unwrap();
     assert!(window.debug_bounds("activity-with-actions").is_none());
+    assert!(window.debug_bounds("session-actions").is_none());
+    assert!(edge.left() - idle_title.right() < px(10.));
 
     window.simulate_mouse_move(
         point(edge.left() - px(80.), edge.center().y),
@@ -294,6 +279,13 @@ fn running_indicator_moves_left_when_row_actions_appear(cx: &mut TestAppContext)
     let actions = window.debug_bounds("session-actions").unwrap();
     assert_eq!(edge.right(), actions.right());
     assert!(hovered.right() < actions.left());
+    let hover_title = window.debug_bounds("session-title-1").unwrap();
+    assert!(hover_title.right() <= hovered.left());
+    assert!(idle_title.size.width - hover_title.size.width >= actions.size.width);
+
+    window.simulate_mouse_move(point(edge.center().x, px(420.)), None, Modifiers::default());
+    window.run_until_parked();
+    assert_eq!(window.debug_bounds("session-title-1"), Some(idle_title));
 }
 
 #[gpui::test]
@@ -416,7 +408,13 @@ fn tab_strip_builds_only_visible_tabs(cx: &mut TestAppContext) {
     struct TabStrip(Entity<Sessions>);
     impl Render for TabStrip {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            div().size_full().child(Sessions::tabs(&self.0, cx))
+            div().size_full().child(Sessions::agent_tabs(
+                &self.0,
+                cx,
+                COUNT as usize,
+                None,
+                |i, _| div().child(i.to_string()).into_any_element(),
+            ))
         }
     }
 
@@ -424,16 +422,7 @@ fn tab_strip_builds_only_visible_tabs(cx: &mut TestAppContext) {
     cx.update(gpui_component::init);
     let mut sessions = None;
     let (_, window) = cx.add_window_view(|w, cx| {
-        let mut props = fixture();
-        props.entries = (1..=COUNT)
-            .map(|number| Entry {
-                number,
-                title: format!("Session {number}"),
-                busy: false,
-                waiting: false,
-            })
-            .collect();
-        props.tabs = (1..=COUNT).collect();
+        let props = fixture();
         let view = cx.new(|cx| Sessions::new(props, w, cx));
         sessions = Some(view.clone());
         let strip = cx.new(|_| TabStrip(view));
@@ -443,7 +432,6 @@ fn tab_strip_builds_only_visible_tabs(cx: &mut TestAppContext) {
     window.simulate_resize(size(px(640.), px(300.)));
     window.run_until_parked();
     view.update(window, |v, cx| {
-        assert_eq!(v.open_tabs().len(), COUNT as usize);
         assert!((1..100).contains(&v.rendered_tabs.replace(0)));
         v.tab_scroll
             .scroll_to_item(COUNT as usize - 1, ScrollStrategy::Top);
@@ -453,6 +441,6 @@ fn tab_strip_builds_only_visible_tabs(cx: &mut TestAppContext) {
     window.update(|_, cx| {
         let v = view.read(cx);
         assert!((1..100).contains(&v.rendered_tabs.get()));
-        assert!(v.tab_scroll.base_handle().offset().x < px(-2_000_000.));
+        assert!(v.tab_scroll.base_handle().offset().x < px(-1_570_000.));
     });
 }

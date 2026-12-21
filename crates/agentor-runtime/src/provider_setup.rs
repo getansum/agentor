@@ -63,6 +63,28 @@ pub enum ProviderSetupError {
     Provider(#[from] OpenAiConfigError),
 }
 
+/// Wire capability only; model-specific catalog metadata is checked separately.
+pub(super) fn accepts_reasoning_effort(
+    provider: &ProviderConfig,
+    model: &ModelConfig,
+    effort: agentor_protocol::ReasoningEffort,
+) -> bool {
+    let responses = provider.protocol == Protocol::Responses;
+    match provider.kind {
+        ProviderKind::OpenAi | ProviderKind::OpenAiCompatible => {
+            OpenAiCompatible::accepts_reasoning_effort(
+                &provider.base_url,
+                responses,
+                model.deepseek_thinking,
+                effort,
+            )
+        }
+        ProviderKind::YandexAiStudio => YandexAiStudio::accepts_reasoning_effort(responses, effort),
+        ProviderKind::Ollama => Ollama::accepts_reasoning_effort(&model.id, effort),
+        ProviderKind::LlamaCpp => LlamaCpp::accepts_reasoning_effort(effort),
+    }
+}
+
 /// Builds a fresh inference adapter for a session without sending a request.
 pub fn connect(
     config: &Config,

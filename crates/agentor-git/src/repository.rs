@@ -464,9 +464,8 @@ impl Repository {
         Ok(argument)
     }
 
-    /// Removes a verified clean linked checkout without force. The caller owns
-    /// the checkout and must exclude external writers for the entire operation.
-    pub fn remove_clean_detached(
+    /// Verify that a linked checkout is unchanged and has no ignored content.
+    pub fn check_clean_detached(
         &self,
         commit: &CommitOid,
         destination: &Path,
@@ -478,8 +477,14 @@ impl Repository {
         }
         let target =
             Self::discover(&checked)?.ok_or_else(|| io::Error::other("missing worktree"))?;
-        if target.git_dir() != expected_git_dir || !target.status()?.is_clean() {
-            return Err(io::Error::other("worktree changed or is not clean").into());
+        if target.git_dir() != expected_git_dir {
+            return Err(io::Error::other("worktree Git directory changed").into());
+        }
+        if target.git_dir().join("locked").try_exists()? {
+            return Err(io::Error::other("worktree is locked").into());
+        }
+        if !target.status()?.is_clean() {
+            return Err(io::Error::other("worktree has tracked or untracked changes").into());
         }
         let operation = GitOperation::RemoveDetachedWorktree;
         let index = run(
@@ -512,8 +517,21 @@ impl Repository {
         if !output.stdout.is_empty() {
             return Err(io::Error::other("worktree contains untracked or ignored content").into());
         }
-        let argument =
-            worktree_argument(&checked).ok_or_else(|| io::Error::other("invalid worktree path"))?;
+        Ok(())
+    }
+
+    /// Removes a verified clean linked checkout without force. The caller owns
+    /// the checkout and must exclude external writers for the entire operation.
+    pub fn remove_clean_detached(
+        &self,
+        commit: &CommitOid,
+        destination: &Path,
+        expected_git_dir: &Path,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.check_clean_detached(commit, destination, expected_git_dir)?;
+        let argument = worktree_argument(destination)
+            .ok_or_else(|| io::Error::other("invalid worktree path"))?;
+        let operation = GitOperation::RemoveDetachedWorktree;
         let output = run(
             self.command()
                 .args(["-c", "core.fsmonitor=false", "worktree", "remove", "--"])

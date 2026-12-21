@@ -47,7 +47,35 @@ impl Repository {
         commit: &CommitOid,
         destination: impl AsRef<Path>,
     ) -> Result<PathBuf, CheckWorktreeError> {
-        let path = destination.as_ref();
+        let (root, target, head) = self.linked_worktree(destination.as_ref())?;
+        let WorktreeHead::Detached { commit: actual } = head else {
+            return Err(CheckWorktreeError::NotDetached { path: root });
+        };
+        if actual.as_deref() != Some(commit.as_str())
+            || !target.verify_exact_commit(commit, GitOperation::CheckWorktreeDestination)?
+        {
+            return Err(CheckWorktreeError::CommitMismatch {
+                path: root,
+                expected: commit.clone(),
+            });
+        }
+        Ok(root)
+    }
+
+    /// Verify the on-disk identity and registration of a linked checkout.
+    /// Unlike the creation check, this accepts branches and later HEAD changes.
+    pub fn check_linked_worktree(
+        &self,
+        destination: impl AsRef<Path>,
+    ) -> Result<PathBuf, CheckWorktreeError> {
+        self.linked_worktree(destination.as_ref())
+            .map(|(root, _, _)| root)
+    }
+
+    fn linked_worktree(
+        &self,
+        path: &Path,
+    ) -> Result<(PathBuf, Self, WorktreeHead), CheckWorktreeError> {
         let invalid = || CheckWorktreeError::InvalidDestination { path: path.into() };
         if !path.is_absolute() {
             return Err(invalid());
@@ -95,18 +123,7 @@ impl Repository {
             return Err(not_linked());
         }
 
-        let WorktreeHead::Detached { commit: actual } = &entry.head else {
-            return Err(CheckWorktreeError::NotDetached { path: root });
-        };
-        if actual.as_deref() != Some(commit.as_str())
-            || !target.verify_exact_commit(commit, GitOperation::CheckWorktreeDestination)?
-        {
-            return Err(CheckWorktreeError::CommitMismatch {
-                path: root,
-                expected: commit.clone(),
-            });
-        }
-        Ok(root)
+        Ok((root, target, entry.head.clone()))
     }
 }
 

@@ -773,15 +773,31 @@ fn unresolved(actions: Vec<ExternalAction>) -> Vec<ExternalAction> {
 }
 
 impl Journal {
+    #[cfg(test)]
     pub(crate) fn unresolved_attempts(&self) -> Result<Vec<ExternalAction>, SessionReadError> {
+        self.recovery_at_open().map(|(unresolved, _)| unresolved)
+    }
+
+    pub(crate) fn recovery_at_open(&self) -> Result<(Vec<ExternalAction>, bool), SessionReadError> {
         let actions = Self::external_actions(&self.path, &self.id, &self.root)?;
-        Ok(unresolved(actions)
+        let latest_turn_cancelled = actions
+            .iter()
+            .rev()
+            .find(|action| {
+                matches!(
+                    action.kind,
+                    ExternalActionKind::Turn | ExternalActionKind::ContinueTurn
+                )
+            })
+            .is_some_and(|action| action.status == ExternalActionStatus::Cancelled);
+        let unresolved = unresolved(actions)
             .into_iter()
             .filter(|action| {
                 action.status != ExternalActionStatus::NeedsInput
                     || action.kind == ExternalActionKind::AgentTurn
             })
-            .collect())
+            .collect();
+        Ok((unresolved, latest_turn_cancelled))
     }
 
     pub(crate) fn operation_scope(&self) -> ExternalActions {

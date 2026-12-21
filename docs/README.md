@@ -16,6 +16,9 @@
 
 ## Устройство и диагностика
 
+- Управление по распоряжениям (проект): [первые поставки и приёмка](environment-rollout.md) · [видимость и действия модели](environment-control.md) · [контракт настроек](settings-contract.md).
+
+- Проект архитектуры: [как собирать harness](harness.md) · [план развития](agentor-os.md) · [среда пользователя](environment.md) · [хранилище](environment-storage.md) · [Application API](application-api.md).
 - [Сценарии использования](vision.md), [дорожная карта LLM-ядра](roadmap.md) и [границы ядра](roadmap.md#границы-ядра-agentor).
 - [Архитектура](architecture.md) и [исполнение запросов](runtime.md).
 - [Диагностика](diagnostics.md), [проверки](testing.md) и [метрики](metrics.md).

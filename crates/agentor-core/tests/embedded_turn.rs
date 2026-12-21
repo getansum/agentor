@@ -41,6 +41,13 @@ impl TurnHost for Host {
     }
 
     async fn invoke(&mut self, call: &ToolCall) -> io::Result<ToolOutcome> {
+        if call.name == "session_yield" {
+            assert_eq!(call.id, "solo");
+            return Ok(ToolOutcome::Result {
+                content: r#"{"status":"armed"}"#.into(),
+                ok: true,
+            });
+        }
         if call.name == "question" {
             return Ok(ToolOutcome::Question(Question {
                 id: QuestionId(0),
@@ -54,6 +61,80 @@ impl TurnHost for Host {
             ok: true,
         })
     }
+}
+
+#[tokio::test]
+async fn only_standalone_yield_stops_and_wakeup_does_not_invent_a_user() {
+    let response = |calls: &[(&str, &str)]| ModelResponse {
+        message: AssistantMessage {
+            content: calls.is_empty().then(|| "done".into()),
+            tool_calls: calls
+                .iter()
+                .map(|&(id, name)| ToolCall {
+                    id: id.into(),
+                    name: name.into(),
+                    arguments: Default::default(),
+                })
+                .collect(),
+        },
+        finish_reason: if calls.is_empty() {
+            FinishReason::Stop
+        } else {
+            FinishReason::ToolCalls
+        },
+        usage: None,
+    };
+    let provider = Provider(Mutex::new(VecDeque::from([
+        response(&[
+            ("first", "session_yield"),
+            ("read", "read"),
+            ("last", "session_yield"),
+        ]),
+        response(&[("solo", "session_yield")]),
+    ])));
+    let mut session = Session::new("fixture".into(), String::new(), Vec::new());
+    let mut host = Host::default();
+    session.start_turn("start".into()).unwrap();
+    assert!(session.start_wakeup("early".into()).is_err());
+    assert!(matches!(
+        Turn::default()
+            .advance(
+                &mut session,
+                &provider,
+                &mut host,
+                &CancellationToken::new()
+            )
+            .await
+            .unwrap(),
+        TurnOutcome::Finished(FinishReason::Stop)
+    ));
+    assert_eq!(host.finished, ["read", "solo"]);
+    assert!(
+        matches!(session.history().unwrap().last(), Some(Message::Tool(result)) if result.tool_call_id == "solo")
+    );
+    session.start_wakeup("process finished".into()).unwrap();
+    session.abort_turn().unwrap();
+    let provider = Provider(Mutex::new(VecDeque::from([response(&[]), response(&[])])));
+    session.start_turn("other".into()).unwrap();
+    session
+        .step(&provider, CancellationToken::new(), |_| Ok(()))
+        .await
+        .unwrap();
+    session.start_wakeup("process finished".into()).unwrap();
+    assert_eq!(session.current_user_request(), Some("other"));
+    session
+        .step(&provider, CancellationToken::new(), |_| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(
+        session
+            .history()
+            .unwrap()
+            .iter()
+            .filter(|m| matches!(m, Message::User { .. }))
+            .count(),
+        2
+    );
 }
 
 #[tokio::test]

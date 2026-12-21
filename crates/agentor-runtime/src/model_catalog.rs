@@ -149,6 +149,9 @@ impl Snapshot {
                 m.context_window = m.context_window.or(e.data.window);
                 m.vision = m.vision.or(e.data.vision);
                 m.max_output_tokens = m.max_output_tokens.or(e.data.output);
+                if m.reasoning_efforts.is_none() {
+                    m.reasoning_efforts = e.data.reasoning_efforts.clone();
+                }
             }
         })
     }
@@ -190,16 +193,58 @@ impl Snapshot {
             flag(d.stream),
             flag(m.vision.or(d.vision)),
             flag(d.reasoning),
-            d.efforts.join(", ")
+            reasoning_efforts(base, m)
+                .iter()
+                .map(|e| e.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         )
     }
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
+    Cached,
     Initial,
     Update,
     Force,
+}
+
+pub(super) fn reasoning_efforts(
+    config: &Config,
+    model: &ModelConfig,
+) -> Vec<agentor_protocol::ReasoningEffort> {
+    let Some(provider) = config.providers().get(&model.provider_name) else {
+        return Vec::new();
+    };
+    // Unknown model capability does not justify populating the picker with guesses.
+    agentor_protocol::ReasoningEffort::ALL
+        .into_iter()
+        .filter(|&effort| {
+            model
+                .reasoning_efforts
+                .as_ref()
+                .map_or(model.reasoning_effort == Some(effort), |levels| {
+                    levels.contains(&effort)
+                })
+                && provider_setup::accepts_reasoning_effort(provider, model, effort)
+        })
+        .collect()
+}
+
+pub(super) fn check_reasoning_effort(
+    config: &Config,
+    model: &ModelConfig,
+    effort: agentor_protocol::ReasoningEffort,
+) -> Result<(), crate::SetupError> {
+    if reasoning_efforts(config, model).contains(&effort) {
+        Ok(())
+    } else {
+        Err(crate::SetupError::ModelEffort {
+            model: format!("{}/{}", model.provider_name, model.alias),
+            effort,
+        })
+    }
 }
 
 fn compatible(data: &ModelMetadata, protocol: agentor_config::Protocol) -> bool {
@@ -210,6 +255,15 @@ fn compatible(data: &ModelMetadata, protocol: agentor_config::Protocol) -> bool 
         }
     };
     supported != Some(false) && data.stream != Some(false) && data.tools != Some(false)
+}
+
+pub(super) async fn for_setup(config: &Config, home: &Path, refresh: bool) -> Snapshot {
+    load(
+        config,
+        Some(home),
+        if refresh { Mode::Force } else { Mode::Cached },
+    )
+    .await
 }
 
 async fn load(config: &Config, home: Option<&Path>, mode: Mode) -> Snapshot {
@@ -223,8 +277,10 @@ async fn load(config: &Config, home: Option<&Path>, mode: Mode) -> Snapshot {
                 let path = home.and_then(|h| cache_path(h, p));
                 let cached = path.as_deref().and_then(read::<ModelList>);
                 let expired = !path.as_deref().is_some_and(|path| fresh(path, HOUR));
-                let fetch =
-                    cached.is_none() || mode == Mode::Force || (mode == Mode::Update && expired);
+                let fetch = mode != Mode::Cached
+                    && (cached.is_none()
+                        || mode == Mode::Force
+                        || (mode == Mode::Update && expired));
                 let live = if fetch {
                     match provider_setup::connection(p, None) {
                         Ok(client) => client.list_models().await,
@@ -286,7 +342,7 @@ async fn load(config: &Config, home: Option<&Path>, mode: Mode) -> Snapshot {
     {
         let path = home.join(".cache/agentor/models/reference.json");
         let mut index = read::<Index>(&path);
-        if index.is_none() || !fresh(&path, HOUR * 24) {
+        if mode != Mode::Cached && (index.is_none() || !fresh(&path, HOUR * 24)) {
             if mode == Mode::Initial && index.is_some() {
                 snapshot.stale = true;
             } else if let Some(data) = agentor_model::load_reference().await {
@@ -475,6 +531,7 @@ mod tests {
                 .agent_profile("reader")
                 .unwrap()
                 .model()
+                .unwrap()
                 .context_window
                 .unwrap()
                 .get(),
@@ -588,7 +645,7 @@ mod tests {
         let (second, _) = resolved.model("second/deepseek").unwrap();
         assert_eq!(first.id, pin("folder-a"));
         assert_eq!(second.id, pin("folder-b"));
-        let reader = resolved.agent_profile("reader").unwrap().model();
+        let reader = resolved.agent_profile("reader").unwrap().model().unwrap();
         assert!(std::ptr::eq(first, reader));
         assert_eq!(reader.context_window.unwrap().get(), 12345);
     }

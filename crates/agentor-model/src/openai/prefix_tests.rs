@@ -62,7 +62,7 @@ fn appending_history_keeps_everything_before_the_closing_array() {
     let state = responses::State::default();
     let encode = |request: &ModelRequest| {
         [
-            serde_json::to_vec(&wire::Request::chat(request, false, None)).unwrap(),
+            serde_json::to_vec(&wire::Request::chat(request, false, false, false, None)).unwrap(),
             serde_json::to_vec(&state.body(request).unwrap()).unwrap(),
         ]
     };

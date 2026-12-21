@@ -2,6 +2,84 @@
 use super::*;
 use std::collections::BTreeMap;
 
+/// Explain local prerequisites, not authorization: the host checks dependencies
+/// separately and the stop boundary must revalidate the recorded evidence.
+pub(super) fn describe(
+    data: &mut Value,
+    goal: Option<&GoalSnapshot>,
+    journal: Option<&ExternalActions>,
+    workspace: Option<&Workspace>,
+) {
+    let Some(goal) = goal.filter(|g| g.status == GoalStatus::Active) else {
+        data["allowed_actions"] = json!(["get", "start"]);
+        data["verification_readiness"] =
+            json!({"ready_to_complete":false,"blocker":"no active goal"});
+        data["next_step"] = json!("Start a goal with outcome and title; omit id and revision.");
+        return;
+    };
+    let mut actions = vec!["get", "revise", "continue", "blocked", "verify"];
+    if journal.is_some() {
+        actions.push("checks");
+    }
+    if !goal.acceptance().constraints.is_empty() || !goal.spec.constraints.is_empty() {
+        actions.push("progress");
+    }
+    let blocker = crate::goal::gate::eligible(goal, journal, workspace).err();
+    if blocker.is_none() {
+        actions.push("complete");
+    }
+    let mut fields = vec!["id", "revision", "passed", "evidence"];
+    let expected = goal
+        .assignment
+        .as_ref()
+        .map_or(0, |a| a.acceptance.constraints.len() + 1);
+    if expected > 0 {
+        fields.push("coverage");
+    }
+    if workspace.is_some() {
+        fields.push("sources");
+    }
+    data["allowed_actions"] = json!(actions);
+    data["verification_readiness"] = json!({
+        "ready_to_complete":blocker.is_none(),
+        "blocker":blocker,
+        "passing_verify_requires":fields,
+        "expected_coverage_entries":expected,
+        "coverage_order":"Original outcome first, then original acceptance constraints, not the revised plan.",
+        "checks_after":goal.checks_after,
+        "check_ids":if workspace.is_some() || journal.is_none() {"omit"} else {"optional; cite relevant eligible_check_ids only"},
+        "complete_requires":"Passing verification, resolved dependencies and a final turn-end check."
+    });
+    data["next_step"] = json!(if blocker.is_none() {
+        "If finished, request complete with current id and revision."
+    } else if goal.verification.as_ref().is_some_and(|v| v.passed) {
+        "Resolve the blocker and recheck evidence before requesting complete."
+    } else if workspace.is_some() {
+        "Verify with exact current sources and no check_ids when ready."
+    } else if journal.is_some() {
+        "Inspect checks before citing command results in verify."
+    } else {
+        "Verify with evidence when ready."
+    });
+}
+
+/// The same bounded page and freshness rules as an unfiltered checks call.
+pub(super) fn recent_checks(
+    data: &mut Value,
+    goal: Option<&GoalSnapshot>,
+    journal: Option<&ExternalActions>,
+) {
+    let readiness = &mut data["verification_readiness"];
+    let result = check_history(journal, goal).and_then(|history| {
+        let (page, next) = check_page(&history, None, &[]);
+        readiness["next_before_check_id"] = json!(next);
+        eligibility(readiness, goal, &page)
+    });
+    if let Err(error) = result {
+        readiness["checks_error"] = json!(error);
+    }
+}
+
 /// Offer an exact retry only when removing the goal selector fixes the request.
 pub(super) fn goal_read_retry(args: &Map<String, Value>) -> Option<Value> {
     if !matches!(

@@ -2,11 +2,10 @@
 mod folders;
 pub use folders::Folders;
 use folders::Navigation;
-mod inspection;
-mod preferences;
 #[cfg(test)]
 mod tests;
 use crate::{
+    agent_chat,
     composer::{self, Composer},
     conversation::Conversation,
     layout::{self, Layout},
@@ -15,20 +14,17 @@ use crate::{
     workspace::{self, Panel, Workspace},
 };
 use agentor_desktop_model::{Delivery, Origin};
-use gpui::{prelude::*, *};
+use gpui::*;
 use std::path::PathBuf;
 use tokio::sync::mpsc;
 
 pub struct Coordinator {
-    settings: Option<Entity<crate::settings::Settings>>,
-    execution: Option<Entity<crate::execution::Execution>>,
-    previous: Option<FocusHandle>,
     view: Entity<Workspace>,
     directory: PathBuf,
     layout: Layout,
     actions: Option<mpsc::Sender<Action>>,
     remote_rename_pending: bool,
-    agent_send: Option<Entity<crate::agent_chat::Chat>>,
+    agent_send: Option<Entity<agent_chat::Chat>>,
     delivery: Delivery,
     state: State,
     notice: Option<String>,
@@ -41,12 +37,24 @@ fn connect(
     cx: &mut Context<Coordinator>,
 ) -> Coordinator {
     let layout = layout::load(&directory);
+    let restoring = matches!(
+        &selection,
+        agentor_runtime::interactive::LaunchSession::Restore { .. }
+    );
     let (actions, mut updates) = session::connect(directory.clone(), selection);
     cx.spawn_in(w, async move |host, cx| {
         loop {
             let state = updates.borrow_and_update().clone();
             if host
-                .update_in(cx, |host, w, cx| host.receive(state, w, cx))
+                .update_in(cx, |host, w, cx| {
+                    if restoring
+                        && state.current.is_none()
+                        && let Some(error) = state.error.clone()
+                    {
+                        cx.emit(Navigation::RestoreFailed(error));
+                    }
+                    host.receive(state, w, cx);
+                })
                 .is_err()
             {
                 break;
@@ -61,30 +69,8 @@ fn connect(
 }
 
 impl Render for Coordinator {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .relative()
-            .on_action(cx.listener(Self::toggle_settings))
-            .child(self.view.clone())
-            .children(
-                self.execution
-                    .clone()
-                    .map(AnyView::from)
-                    .or_else(|| self.settings.clone().map(AnyView::from))
-                    .map(|settings| {
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .occlude()
-                            .bg(rgba(0x00000080))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .p_4()
-                            .child(settings)
-                    }),
-            )
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.view.clone()
     }
 }
 
@@ -105,7 +91,6 @@ impl Coordinator {
             Sessions::new(
                 sessions::Props {
                     directory: directory.clone(),
-                    tabs: layout.tabs.clone(),
                     ..Default::default()
                 },
                 w,
@@ -131,6 +116,14 @@ impl Coordinator {
                     w,
                     cx,
                 );
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &conversation,
+            w,
+            |host, _, event: &crate::conversation::OpenSubagent, w, cx| {
+                host.open_agent(event.0.clone(), w, cx);
             },
         )
         .detach();
@@ -167,6 +160,7 @@ impl Coordinator {
         let panel = Panel {
             project,
             layout: layout.clone(),
+            attention: vec![],
             notification: None,
             error: None,
             notice: None,
@@ -181,6 +175,7 @@ impl Coordinator {
                 let action = match event.clone() {
                     Event::Resolve(event) => Action::Resolve(event.id, event.response),
                     Event::Answer(answer) => Action::Answer(answer),
+                    Event::CancelTask(id) => Action::CancelTask(id),
                     Event::Agent(agentor_desktop_model::agents::Event::Inspect(id)) => {
                         return host.open_agent(id, w, cx);
                     }
@@ -196,17 +191,12 @@ impl Coordinator {
             conversation,
             composer,
             panel,
-            preview: None,
-            preview_pending: false,
             agent_tabs: Vec::new(),
             active_agent: None,
         });
         cx.subscribe_in(&view, w, |host, _, event, w, cx| host.shell(event, w, cx))
             .detach();
         Self {
-            settings: None,
-            execution: None,
-            previous: None,
             view,
             directory,
             layout,
@@ -222,60 +212,89 @@ impl Coordinator {
         let Some(owner) = self.state.current else {
             return;
         };
-        if self.delivery.pending() || self.state.preview.is_some() {
+        let key = agent_chat::Key { owner, id };
+        if self.view.read(cx).agent_tabs.iter().any(|(k, _)| k == &key) {
+            self.set_active_agent(Some(key), cx);
             return;
         }
-        let key = crate::agent_chat::Key { owner, id };
-        if !self.view.read(cx).agent_tabs.iter().any(|(k, _)| k == &key) {
-            let chat = cx.new(|cx| crate::agent_chat::Chat::new(w, cx));
-            let target = key.clone();
-            cx.subscribe_in(
-                &chat,
-                w,
-                move |host, chat, send: &crate::agent_chat::Send, w, cx| {
-                    if host.delivery.pending() {
-                        chat.update(cx, |chat, cx| chat.ack(false, w, cx));
-                        return;
+        let chat = cx.new(|cx| agent_chat::Chat::new(w, cx));
+        let target = key.clone();
+        cx.subscribe_in(&chat, w, move |host, chat, event, w, cx| {
+            use agent_chat::{Command, Event};
+            let key = target.clone();
+            let action = match event {
+                Event::Watch => Action::WatchAgent(key, true),
+                Event::Run(instance, command) => match command.clone() {
+                    Command::Send(text, images) if images.is_empty() => {
+                        Action::SendAgent(key, *instance, text)
                     }
-                    let action = Action::SendAgent(target.clone(), send.0, send.1.clone());
-                    host.dispatch(action, Origin::Other, w, cx);
-                    if host.delivery.pending() && host.notice.is_none() {
-                        host.agent_send = Some(chat.clone());
-                    } else {
-                        chat.update(cx, |chat, cx| chat.ack(false, w, cx));
+                    Command::Send(text, images) => {
+                        Action::SendAgentImages(key, *instance, text, images)
                     }
+                    Command::Answer(answer) => Action::AnswerAgent(key, *instance, answer),
+                    Command::Resolve(id, response) => {
+                        Action::ResolveAgent(key, *instance, id, response)
+                    }
+                    Command::Resume => Action::ResumeAgent(key, *instance),
+                    Command::Stop => Action::StopAgent(key, *instance),
+                    Command::CancelTask(id) => Action::CancelAgentTask(key, *instance, id),
+                    Command::Queue(id, text) => Action::ChangeAgentQueue(key, *instance, id, text),
                 },
-            )
-            .detach();
-            self.view.update(cx, |view, cx| {
-                view.agent_tabs.push((key.clone(), chat));
-                cx.notify();
-            });
-        }
+            };
+            host.dispatch_agent(action, chat.clone(), w, cx);
+        })
+        .detach();
+        self.view.update(cx, |view, cx| {
+            view.agent_tabs.push((key.clone(), chat.clone()));
+            cx.notify();
+        });
         self.set_active_agent(Some(key.clone()), cx);
-        self.dispatch(Action::WatchAgent(key, true), Origin::Other, w, cx);
+        self.dispatch_agent(Action::WatchAgent(key, true), chat, w, cx);
     }
 
     fn set_active_agent(&self, key: Option<crate::agent_chat::Key>, cx: &mut Context<Self>) {
         self.view.update(cx, |view, cx| {
+            if let Some(key) = &key {
+                let sessions = view.sessions.read(cx);
+                let Some(index) = view
+                    .agent_tabs
+                    .iter()
+                    .filter(|(tab, _)| Some(tab.owner) == sessions.current())
+                    .position(|(tab, _)| tab == key)
+                else {
+                    return;
+                };
+                sessions.reveal_tab(index);
+            }
             view.active_agent = key;
             cx.notify();
         });
     }
 
+    fn focus_composer(&self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.state.current.is_some() {
+            self.view
+                .read(cx)
+                .composer
+                .clone()
+                .update(cx, |composer, cx| composer.focus(w, cx));
+        }
+    }
+
     fn navigate(&mut self, event: sessions::Event, w: &mut Window, cx: &mut Context<Self>) {
         use sessions::Event::*;
         let action = match event {
-            Switch(n) => {
+            Switch(n) => Action::Switch(n),
+            ShowMain => {
                 self.set_active_agent(None, cx);
-                Action::Preview(n)
+                self.sync(None, w, cx);
+                return self.focus_composer(w, cx);
             }
 
             Rename(path, n, name) if path == self.directory => Action::Rename(n, name),
             Rename(path, n, name) => return cx.emit(Navigation::Rename(path, n, name)),
             Delete(path, n) if path == self.directory => Action::Delete(n),
             Delete(path, n) => return cx.emit(Navigation::Delete(path, n)),
-            Toggle => return self.shell(&workspace::Event::ToggleSidebar, w, cx),
             PickFolder => return self.pick(cx),
             RemoveFolder(path) => return cx.emit(Navigation::RemoveFolder(path)),
             NewSession(path) => return cx.emit(Navigation::NewSession(path)),
@@ -287,18 +306,33 @@ impl Coordinator {
     fn shell(&mut self, event: &workspace::Event, w: &mut Window, cx: &mut Context<Self>) {
         use workspace::Event::*;
         match event {
-            SelectAgent(key) => {
-                self.set_active_agent(Some(key.clone()), cx);
+            ShowMainChat => {
+                self.set_active_agent(None, cx);
                 return;
             }
-            MainChat => {
-                self.set_active_agent(None, cx);
+            ReviewAgent(key) => {
+                if self.state.current == Some(key.owner) {
+                    self.open_agent(key.id.clone(), w, cx);
+                }
+                return;
+            }
+            SelectAgent(key) => {
+                self.set_active_agent(Some(key.clone()), cx);
                 return;
             }
             CloseAgent(key) => {
                 if self.delivery.pending() {
                     return;
                 }
+                if !self
+                    .view
+                    .read(cx)
+                    .agent_tabs
+                    .iter()
+                    .any(|(tab, _)| tab == key)
+                {
+                    return;
+                };
                 self.view.update(cx, |view, cx| {
                     view.agent_tabs.retain(|(tab, _)| tab != key);
                     if view.active_agent.as_ref() == Some(key) {
@@ -310,19 +344,13 @@ impl Coordinator {
                 return;
             }
             OpenSession(number) => {
+                self.set_active_agent(None, cx);
                 let sessions = self.view.read(cx).sessions.clone();
                 sessions.update(cx, |nav, cx| nav.select(*number, cx));
                 return;
             }
-            ContinueSession(number) => {
-                if self
-                    .state
-                    .preview
-                    .as_ref()
-                    .is_some_and(|(target, _)| target == number)
-                {
-                    self.dispatch(Action::Switch(*number), Origin::Navigation, w, cx);
-                }
+            DismissNotification(number) => {
+                self.dispatch(Action::DismissNotification(*number), Origin::Other, w, cx);
                 return;
             }
             ToggleSidebar => self.layout.sidebar = !self.layout.sidebar,
@@ -335,7 +363,6 @@ impl Coordinator {
                     self.layout.right = width.clamp(210., 600.);
                 }
             }
-            PickProject => return self.pick(cx),
         }
         self.refresh_panel(cx);
     }
@@ -374,20 +401,6 @@ impl Coordinator {
         if self.delivery.pending() {
             return;
         }
-        if self.state.preview.is_some()
-            && !matches!(
-                action,
-                Action::Preview(_)
-                    | Action::Switch(_)
-                    | Action::Create(_)
-                    | Action::Delete(_)
-                    | Action::Rename(..)
-            )
-        {
-            self.notice = Some("Continue the saved session before making changes.".into());
-            self.sync((origin == Origin::Navigation).then_some(false), w, cx);
-            return;
-        }
         let failed = match actions.try_send(action) {
             Ok(()) => {
                 self.delivery.sent(self.state.ack, origin);
@@ -405,6 +418,30 @@ impl Coordinator {
             cx,
         );
     }
+    fn dispatch_agent(
+        &mut self,
+        action: Action,
+        chat: Entity<agent_chat::Chat>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let result = if self.delivery.pending() || self.remote_rename_pending {
+            Err("Another action is being delivered. Try again shortly.".into())
+        } else if let Some(actions) = &self.actions {
+            actions.try_send(action).map_err(|e| e.to_string())
+        } else {
+            Err("The project is not connected.".into())
+        };
+        match result {
+            Ok(()) => {
+                self.delivery.sent(self.state.ack, Origin::Other);
+                self.agent_send = Some(chat);
+                self.sync(None, w, cx);
+            }
+            Err(error) => chat.update(cx, |chat, cx| chat.ack(Some(error), w, cx)),
+        }
+    }
+
     fn receive(&mut self, mut state: State, w: &mut Window, cx: &mut Context<Self>) {
         let origin = self.delivery.receive(state.ack);
         let success = state.error.is_none();
@@ -414,10 +451,15 @@ impl Coordinator {
         if origin.is_some()
             && let Some(chat) = self.agent_send.take()
         {
-            chat.update(cx, |chat, cx| chat.ack(success, w, cx));
+            chat.update(cx, |chat, cx| {
+                chat.ack(state.agent_ack_error.clone(), w, cx)
+            });
         }
         for (key, chat) in self.view.read(cx).agent_tabs.clone() {
-            chat.update(cx, |chat, cx| chat.sync(state.agent_chats.get(&key), cx));
+            chat.update(cx, |chat, cx| {
+                chat.set_media_root(state.media_root.clone(), cx);
+                chat.sync(state.agent_chats.get(&key), self.delivery.pending(), w, cx)
+            });
         }
         let follow = origin == Some(Origin::Submit) && success;
         let inspector = self.view.read(cx).inspector.clone();
@@ -432,35 +474,24 @@ impl Coordinator {
         inspector.update(cx, |panel, cx| panel.sync(props, cx));
         let conversation = self.view.read(cx).conversation.clone();
         conversation.update(cx, |view, cx| {
+            view.media_root.clone_from(&state.media_root);
             state.activity.agents = state.agents.clone();
             view.activity(std::mem::take(&mut state.activity));
+            view.set_recovery(state.recovery);
             view.live_tools = std::mem::take(&mut state.live_tools);
             view.sync(state.current, state.snapshot.take(), follow, cx)
         });
         if self.state.entries != state.entries {
             cx.emit(Navigation::Changed);
         }
-        let preview_changed = match (&self.state.preview, &state.preview) {
-            (Some((_, old)), Some((_, new))) => !std::sync::Arc::ptr_eq(old, new),
-            (None, None) => false,
-            _ => true,
-        };
-        if preview_changed {
-            let preview = state.preview.as_ref().map(|(number, page)| {
-                let directory = self.directory.clone();
-                (
-                    *number,
-                    cx.new(|_| {
-                        crate::saved_history::SavedHistory::preview(directory, *number, page)
-                    }),
-                )
-            });
-            self.view.update(cx, |view, cx| {
-                view.preview = preview;
-                cx.notify();
-            });
+        let focus_changed = self.state.current != state.current;
+        if focus_changed {
+            self.set_active_agent(None, cx);
         }
         self.state = state;
+        if focus_changed {
+            cx.emit(Navigation::FocusChanged);
+        }
         self.sync(
             (origin == Some(Origin::Navigation)).then_some(success),
             w,
@@ -480,33 +511,26 @@ impl Coordinator {
             directory: self.directory.clone(),
 
             entries: state.entries.clone(),
-            current: state
-                .preview
-                .as_ref()
-                .map(|(number, _)| *number)
-                .or(state.current),
+            current: state.current,
             pending,
             ..Default::default()
         };
         sessions.update(cx, |view, cx| view.sync(props, ack, cx));
         let nav = sessions.read(cx);
-        self.layout.tabs = nav.open_tabs().to_vec();
         let props = composer::Props {
             current: state.current,
             sessions: state.entries.iter().map(|e| e.number).collect(),
             busy: state.busy,
-            enabled: state.current.is_some()
-                && state.preview.is_none()
-                && !pending
-                && !nav.editing()
-                && !self.layout.tabs.is_empty(),
+            enabled: state.current.is_some() && !pending && !nav.editing(),
             mode: state.mode.clone(),
             model: state.model.clone(),
             profile: state.profile.clone(),
             models: state.models.clone(),
             profiles: state.profiles.clone(),
+            effort: state.effort,
             ack: state.ack,
             error: state.error.is_some(),
+            ..Default::default()
         };
         composer.update(cx, |editor, cx| editor.sync(props, w, cx));
         self.refresh_panel(cx);
@@ -519,18 +543,27 @@ impl Coordinator {
         {
             self.notice = Some(e.to_string());
         }
-        let pending = self.delivery.pending();
         self.view.update(cx, |view, cx| {
-            view.preview_pending = pending;
             let panel = &mut view.panel;
             panel.layout.clone_from(&self.layout);
-            panel.notification = state.inbox.banner().filter(|_| self.layout.notifications);
+            panel.attention.clone_from(&state.attention);
+            panel.notification = state.inbox.banner().map(|banner| {
+                let title = state
+                    .entries
+                    .iter()
+                    .find(|entry| entry.number == banner.number)
+                    .map(|entry| entry.title.clone());
+                let title = match state.inbox.worker(banner.number, banner.outcome) {
+                    Some(r) => Some(format!("{} · {}", r.agent, title.unwrap_or_default())),
+                    None => title,
+                };
+                (banner, title)
+            });
             panel.notice.clone_from(&state.notice);
             panel.error = self.notice.clone().or_else(|| state.error.clone());
-            panel.show_dialog = state.current.is_some() && !self.layout.tabs.is_empty();
+            panel.show_dialog = state.current.is_some();
 
             cx.notify();
         });
-        self.sync_settings(cx);
     }
 }

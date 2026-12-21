@@ -16,12 +16,15 @@ pub(super) enum Navigation {
     Rename(PathBuf, i64, String),
     RenameDone(Option<String>),
     Changed,
+    FocusChanged,
+    RestoreFailed(String),
 }
 impl EventEmitter<Navigation> for Coordinator {}
 
 pub struct Folders {
     hosts: Vec<Entity<Coordinator>>,
     active: Option<usize>,
+    restore_focus: bool,
     saved: Vec<Group>,
     registry_dir: Option<PathBuf>,
     registry_write: bool,
@@ -34,6 +37,7 @@ impl Folders {
     pub fn new(directory: Option<PathBuf>, w: &mut Window, cx: &mut Context<Self>) -> Self {
         let directory_result = layout::directory();
         let mut this = Self::empty(directory_result.as_ref().ok().cloned(), w, cx);
+        this.restore_focus = directory.is_none();
         if let Some(path) = directory {
             this.add(&this.empty.clone(), path, w, cx);
         }
@@ -50,6 +54,7 @@ impl Folders {
         Self {
             hosts: Vec::new(),
             active: None,
+            restore_focus: true,
             saved: Vec::new(),
             registry_dir,
             registry_write: false,
@@ -62,18 +67,47 @@ impl Folders {
     fn restore(&mut self, dir: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
         self.removed_during_restore = Some(Default::default());
         let scan = cx.background_spawn(async move {
-            Registry::open(&dir)?
-                .restore(&dir)
-                .map(|paths| paths.into_iter().map(projects::group).collect::<Vec<_>>())
+            let mut registry = Registry::open(&dir)?;
+            let groups = registry
+                .restore(&dir)?
+                .into_iter()
+                .map(projects::group)
+                .collect::<Vec<_>>();
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((groups, registry.focus()?))
         });
         cx.spawn_in(w, async move |folders, cx| {
             let result = scan.await;
             let _ = folders.update_in(cx, |folders, w, cx| {
                 let removed = folders.removed_during_restore.take().unwrap_or_default();
                 match result {
-                    Ok(mut groups) => {
+                    Ok((mut groups, focus)) => {
                         groups.retain(|group| !removed.contains(&group.directory));
+                        let focus = focus.filter(|focus| {
+                            groups.iter().any(|group| {
+                                group.directory == focus.directory
+                                    && group
+                                        .entries
+                                        .iter()
+                                        .any(|entry| entry.number == focus.number)
+                            })
+                        });
                         folders.merge(groups, cx);
+                        if folders.restore_focus
+                            && folders.active.is_none()
+                            && !folders.registry_write
+                            && let Some(focus) = focus
+                        {
+                            let (index, _, _) = folders.host(
+                                focus.directory,
+                                LaunchSession::Restore {
+                                    number: focus.number,
+                                    id: focus.session_id,
+                                },
+                                w,
+                                cx,
+                            );
+                            folders.show(index, cx);
+                        }
                     }
                     Err(error) => Self::error(folders.active_host(), error.to_string(), w, cx),
                 }
@@ -84,11 +118,13 @@ impl Folders {
 
     fn merge(&mut self, groups: Vec<Group>, cx: &mut Context<Self>) {
         for group in groups {
-            if !self
+            if let Some(known) = self
                 .saved
-                .iter()
-                .any(|known| known.directory == group.directory)
+                .iter_mut()
+                .find(|known| known.directory == group.directory)
             {
+                *known = group;
+            } else {
                 self.saved.push(group);
             }
         }
@@ -187,6 +223,10 @@ impl Folders {
         if let Some(removed) = &mut self.removed_during_restore {
             removed.insert(path.clone());
         }
+        self.detach_host(&path, w, cx);
+    }
+
+    fn detach_host(&mut self, path: &std::path::Path, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(index) = self
             .hosts
             .iter()
@@ -285,6 +325,23 @@ impl Folders {
                     }
                 }
                 Navigation::Changed => this.refresh(cx),
+                Navigation::FocusChanged if this.active_host() == source => {
+                    source.update(cx, |host, cx| host.focus_composer(w, cx));
+                    this.remember_focus(cx);
+                }
+                Navigation::FocusChanged => {}
+                Navigation::RestoreFailed(error) => {
+                    let was_active = this.active_host() == source;
+                    this.detach_host(&source.read(cx).directory.clone(), w, cx);
+                    if was_active {
+                        Self::error(
+                            this.active_host(),
+                            format!("Could not reopen the previous session: {error}"),
+                            w,
+                            cx,
+                        );
+                    }
+                }
             },
         )
         .detach();
@@ -304,11 +361,18 @@ impl Folders {
 
     // A session number is only meaningful inside its own directory.
     fn open_saved(&mut self, path: PathBuf, number: i64, w: &mut Window, cx: &mut Context<Self>) {
-        let (index, host, _) = self.host(path, LaunchSession::Default, w, cx);
-        host.update(cx, |host, cx| {
-            host.set_active_agent(None, cx);
-            host.dispatch(Action::Preview(number), Origin::Navigation, w, cx);
-        });
+        let (index, host, started) = self.host(path, LaunchSession::Resume(number), w, cx);
+        if !started {
+            host.update(cx, |host, cx| {
+                use crate::sessions::Event;
+                let event = if host.state.current == Some(number) {
+                    Event::ShowMain
+                } else {
+                    Event::Switch(number)
+                };
+                host.navigate(event, w, cx);
+            });
+        }
         self.show(index, cx);
     }
 
@@ -322,7 +386,35 @@ impl Folders {
                 .read(cx)
                 .scroll_catalogue_to(previous.read(cx).catalogue_offset());
         }
+        self.remember_focus(cx);
         cx.notify();
+    }
+
+    fn remember_focus(&self, cx: &App) {
+        let Some(dir) = &self.registry_dir else {
+            return;
+        };
+        let host = self.active_host().read(cx);
+        if host.delivery.pending() {
+            return;
+        }
+        let Some(number) = host.state.current else {
+            return;
+        };
+        let Ok((_, entries)) = agentor_runtime::project_data::sessions(&host.directory) else {
+            return;
+        };
+        let Some(entry) = entries.into_iter().find(|entry| entry.number == number) else {
+            return;
+        };
+        let focus = projects::Focus {
+            directory: host.directory.clone(),
+            number,
+            session_id: entry.id.as_str().into(),
+        };
+        if let Err(error) = Registry::remember_focus(dir, &focus) {
+            agentor_diagnostics::warn!(event = "desktop_focus_not_saved", %error);
+        }
     }
 
     fn host(

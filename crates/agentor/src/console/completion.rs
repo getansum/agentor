@@ -4,6 +4,7 @@ use super::{
     catalog::{Availability, COMMANDS, Source, Spec},
     mode, task_commands,
 };
+use agentor_protocol::ReasoningEffort;
 use agentor_runtime::{SessionHandle, interactive::InteractiveSessions, tasks::TaskStatus};
 use agentor_tui::{Candidate, Completions, Suggest};
 
@@ -49,6 +50,15 @@ pub(super) fn provider(
             .push(Candidate::new("info", "Show model limits and sources"));
         data.models
             .push(Candidate::new("refresh", "Reload provider models"));
+        data.efforts = choices(
+            manager
+                .current_reasoning_efforts()
+                .into_iter()
+                .map(ReasoningEffort::as_str),
+            manager
+                .current_reasoning_effort()
+                .map(ReasoningEffort::as_str),
+        );
         data.profiles = choices(manager.profiles(), manager.profile());
         let mut sessions = manager.list().unwrap_or_default();
         // Goal tools can update the catalog title without changing the open handle.
@@ -91,6 +101,7 @@ type TurnChoices = Box<dyn Fn(&str) -> Vec<Candidate> + Send>;
 struct Data {
     mode: Option<&'static str>,
     models: Vec<Candidate>,
+    efforts: Vec<Candidate>,
     profiles: Vec<Candidate>,
     sessions: Vec<Candidate>,
     others: Vec<(i64, SessionHandle)>,
@@ -221,6 +232,7 @@ impl Data {
                 })
                 .collect(),
             Source::Models => self.models.clone(),
+            Source::Efforts => self.efforts.clone(),
             Source::Profiles => self.profiles.clone(),
             Source::Sessions => self.sessions.clone(),
             Source::Queue => session
@@ -243,6 +255,9 @@ impl Data {
                 .map_or_else(Vec::new, |choices| choices(spec.name)),
             Source::Tasks => {
                 let mut items = Vec::new();
+                if root == "/stop" && session.pending_wakeup().is_some() {
+                    items.push(Candidate::new("wake", "Cancel automatic continuation"));
+                }
                 for owner in std::iter::once(session).chain(self.others.iter().map(|(_, s)| s)) {
                     for task in owner.list_tasks().unwrap_or_default() {
                         if root == "/stop"
@@ -262,5 +277,63 @@ impl Data {
                 items
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agentor_runtime::{BootstrapOptions, application::SessionServices, read_only_policy};
+    use std::path::Path;
+
+    #[test]
+    fn effort_completion_uses_the_current_models_levels() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(
+            dir.path().join("config.toml"),
+            r#"
+[defaults]
+model = "fixture/default"
+[providers.fixture]
+type = "openai-compatible"
+base_url = "http://127.0.0.1:1/v1"
+api_key = "fixture"
+discovery = false
+[providers.fixture.models.default]
+id = "local"
+reasoning_effort = "low"
+reasoning_efforts = ["low", "high"]
+"#,
+        )?;
+        let (manager, view) = InteractiveSessions::open(
+            BootstrapOptions {
+                directory: dir.path(),
+                home: Some(dir.path()),
+                config_path: Some(Path::new("config.toml")),
+                profile: None,
+                policy: read_only_policy(),
+            },
+            SessionServices::default(),
+            None,
+        )?;
+        let turns = BackgroundTurns::new(Default::default());
+        let (suggest, _) = provider(&view.session, Some(&manager), &turns, &[]);
+        let completion = suggest("/effort ", true).ok_or("missing effort completion")?;
+        let values: Vec<_> = completion
+            .items
+            .iter()
+            .map(|item| item.value.as_str())
+            .collect();
+        assert_eq!(values, ["low", "high", "default"]);
+        assert_eq!(completion.items[0].detail, "✓ current");
+        assert!(completion.submit_as_typed);
+        assert!(
+            suggest("/effort high", true)
+                .ok_or("missing hint for an explicit effort")?
+                .hint
+                .contains("Choose when to apply")
+        );
+        Ok(())
     }
 }

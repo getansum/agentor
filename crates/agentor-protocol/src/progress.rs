@@ -29,6 +29,10 @@ pub enum Progress<'a> {
         result: &'a str,
         diff: Option<&'a str>,
     },
+    ToolImages {
+        id: &'a str,
+        images: &'a [crate::ImageRef],
+    },
     HistoryFailure(&'a str),
 }
 

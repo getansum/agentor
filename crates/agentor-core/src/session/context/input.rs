@@ -61,13 +61,13 @@ impl Counter {
         envelope: &ModelRequest,
         current: &'a [Message],
         available: u64,
+        active: usize,
     ) -> serde_json::Result<(Cow<'a, [Message]>, u64)> {
         let base = self.count(envelope)?;
         // Leave headroom for further tool rounds. Keep the request prefix stable
         // between reductions rather than rewriting it for each small addition.
         let target = available / 2;
         let mut projected = Cow::Borrowed(current);
-        let active = super::last_turn_start(current);
         let latest = recent_batches(current, active, 1);
         let started = std::time::Instant::now();
         let reads = reads::project(current, latest);

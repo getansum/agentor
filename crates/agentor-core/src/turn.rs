@@ -68,6 +68,17 @@ pub trait TurnHost {
         false
     }
 
+    /// Called before dispatching any tools from the pending response.
+    fn before_tools(&mut self) -> Result<(), SessionError> {
+        Ok(())
+    }
+
+    /// Called after the results for every call in a model response were submitted.
+    /// Failure stops the turn before it can request another response.
+    fn tool_batch_completed(&mut self, _session: &Session) -> Result<(), SessionError> {
+        Ok(())
+    }
+
     /// Called at a consistent boundary, before the next model request.
     /// A host may replace the provider after reconfiguring the existing session.
     fn before_model_provider(
@@ -127,12 +138,16 @@ impl Turn {
         cancellation: &CancellationToken,
     ) -> Result<TurnOutcome, SessionError> {
         loop {
+            if session.next_tool().is_some() {
+                check_cancellation(cancellation)?;
+                host.before_tools()?;
+            }
             while let Some(call) = session.next_tool().cloned() {
                 check_cancellation(cancellation)?;
                 let batch: Vec<_> = session
                     .pending_tools()
                     .take(8)
-                    .take_while(|call| host.can_batch(call))
+                    .take_while(|call| call.name != "session_yield" && host.can_batch(call))
                     .cloned()
                     .collect();
                 if batch.len() > 1 {
@@ -162,19 +177,30 @@ impl Turn {
                             content,
                         })?;
                     }
+                    if session.next_tool().is_none() {
+                        host.tool_batch_completed(session)?;
+                    }
                     continue;
                 }
                 host.event(TurnEvent::ToolStarted(&call))?;
                 let batch =
                     agentor_diagnostics::info_span!("tool_batch", request_index = self.requests);
                 let waits_for_cleanup = host.waits_for_cleanup(&call);
-                let outcome = tokio::select! {
-                    biased;
-                    () = cancellation.cancelled(), if !waits_for_cleanup => {
-                        batch.in_scope(|| agentor_diagnostics::info!(event = "tool_interrupted", tool_call_id = call.id, tool = call.name));
-                        return Err(ModelError::Cancelled.into());
+                let is_yield = call.name == "session_yield";
+                let outcome = if is_yield && !session.standalone_call() {
+                    ToolOutcome::Result {
+                        content: "Call session_yield alone, without other tool calls.".into(),
+                        ok: false,
                     }
-                    outcome = host.invoke_with_session(session, &call).instrument(batch.clone()) => outcome?,
+                } else {
+                    tokio::select! {
+                        biased;
+                        () = cancellation.cancelled(), if !waits_for_cleanup => {
+                            batch.in_scope(|| agentor_diagnostics::info!(event = "tool_interrupted", tool_call_id = call.id, tool = call.name));
+                            return Err(ModelError::Cancelled.into());
+                        }
+                        outcome = host.invoke_with_session(session, &call).instrument(batch.clone()) => outcome?,
+                    }
                 };
                 check_cancellation(cancellation)?;
                 let (content, ok, images) = match outcome {
@@ -194,11 +220,22 @@ impl Turn {
                 record_step_tool(self.requests, &call, ok, content.len());
                 host.event(TurnEvent::ToolFinished { call: &call, ok })?;
                 check_cancellation(cancellation)?;
+                let armed = is_yield
+                    && ok
+                    && serde_json::from_str::<serde_json::Value>(&content)
+                        .is_ok_and(|result| result["status"] == "armed");
                 session.submit_result(ToolResult {
                     images,
                     tool_call_id: call.id.clone(),
                     content,
                 })?;
+                if session.next_tool().is_none() {
+                    host.tool_batch_completed(session)?;
+                }
+                if armed {
+                    session.finish_turn();
+                    return Ok(TurnOutcome::Finished(FinishReason::Stop));
+                }
                 if let Some(selected) = host.tool_selection() {
                     session.select_tools(selected);
                 }

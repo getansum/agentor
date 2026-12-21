@@ -29,6 +29,14 @@ impl Terminal {
         match *self {}
     }
 
+    pub async fn run_observed(
+        &self,
+        _cancellation: CancellationToken,
+        _observe: impl FnMut(&[u8]) + Send,
+    ) -> Result<(ExecTermination, Option<u32>), TerminalError> {
+        match *self {}
+    }
+
     pub fn output(&self) -> Result<TerminalOutput, TerminalError> {
         match *self {}
     }

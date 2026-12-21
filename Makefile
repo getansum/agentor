@@ -17,7 +17,9 @@ BIN_DIR ?= target
 OS := $(shell uname -s)
 DESKTOP = crates/agentor-desktop
 APP = $(BIN_DIR)/release/Agentor.app
-MACOS_SIGN_IDENTITY ?= -
+# Выбираем по отпечатку: имена сертификатов в Связке ключей могут совпадать.
+APPLE_DEVELOPMENT = $(shell security find-identity -v -p codesigning | awk '/"Apple Development:/ {print $$2; exit}')
+MACOS_SIGN_IDENTITY ?= $(or $(APPLE_DEVELOPMENT),-)
 
 .PHONY: help build-cli build-desktop bundle-macos
 

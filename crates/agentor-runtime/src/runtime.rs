@@ -22,6 +22,7 @@ struct RunOptions<'a> {
     admission: Option<i64>,
     handoff: Option<u64>,
     mode: Option<QueuedMode>,
+    suspend: Option<&'a std::sync::atomic::AtomicBool>,
     reconfigure: &'a Arc<Mutex<Option<PreparedModel>>>,
 }
 
@@ -97,14 +98,20 @@ use agentor_tools::Workspace;
 
 mod model_switch;
 mod queue;
+mod recovery;
+pub(crate) use recovery::RecoveryMarker;
 mod task_updates;
 mod usage;
+mod wakeup;
+mod worker_view;
 pub use agentor_protocol::{
     CommandId, CommandResult, QueryResult, SessionCommand, SessionInstanceId, SessionQuery,
     SessionUpdate,
 };
 use queue::Queue;
 pub use queue::{RunningTurn, SessionSubscription};
+use wakeup::TurnCommand;
+pub use worker_view::{WorkerActivity, WorkerTool};
 
 #[cfg(any(test, feature = "test-support"))]
 use crate::tools::Editing;
@@ -365,6 +372,16 @@ impl Runtime {
         agent_id: Option<String>,
     ) {
         handle.inner.span.record("session_id", key.1.as_str());
+        if agent_id.is_some() && handle.inner.local_only {
+            let mut activity = WorkerActivity::default();
+            activity.restored = handle.restored_transcript_with_tools().ok().map(Arc::new);
+            *handle
+                .inner
+                .view
+                .worker_activity
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(activity);
+        }
         handle.inner.view.snapshot.send_modify(|snapshot| {
             snapshot.session_id = Some(key.1.as_str().to_owned());
             snapshot.agent_id = agent_id;
@@ -441,6 +458,7 @@ pub struct SessionHandle {
 struct RegisteredSession {
     local_only: bool,
     unresolved_attempts: Arc<[crate::saved_sessions::ExternalAction]>,
+    latest_cancelled_turn: bool,
     workflow: Arc<Mutex<crate::workflow::ManualWorkflowRuns>>,
     state: Arc<tokio::sync::Mutex<Option<LiveSession>>>,
     queue: Queue,
@@ -531,6 +549,11 @@ impl SessionHandle {
         &self.inner.unresolved_attempts
     }
 
+    /// Whether the most recent recorded foreground turn was cancelled before opening.
+    pub fn latest_cancelled_turn_at_open(&self) -> bool {
+        self.inner.latest_cancelled_turn
+    }
+
     /// Shares the original registry and permission requests with background agents.
     pub fn runtime(&self) -> Arc<Runtime> {
         Arc::clone(&self.runtime)
@@ -580,9 +603,9 @@ impl SessionHandle {
         if history.is_some() {
             dispatcher.enable_history(&mut session)?;
         }
-        let unresolved_attempts = journal
+        let (unresolved_attempts, latest_cancelled_turn) = journal
             .as_ref()
-            .map(Journal::unresolved_attempts)
+            .map(Journal::recovery_at_open)
             .transpose()
             .map_err(|error| RuntimeError::Persistence(error.to_string()))?
             .unwrap_or_default();
@@ -661,9 +684,9 @@ impl SessionHandle {
         if !dispatcher.is_local_only()
             && let Some(scope) = &scope
         {
-            runtime
-                .coordination()
-                .reconcile_workers(scope, dispatcher.policy());
+            let coordination = runtime.coordination();
+            coordination.reconcile_workers(scope, dispatcher.policy());
+            coordination.collect_worker_checkouts(scope, dispatcher.policy());
         }
         let task_journal = scope.map(ExternalActions::without_goal);
         let span = agentor_diagnostics::info_span!("runtime_session", workspace = %workspace.root().display(), session_id = agentor_diagnostics::field::Empty);
@@ -675,7 +698,9 @@ impl SessionHandle {
             totals: runtime.coordination.usage.clone(),
         });
         dispatcher.sampling = Some((provider.clone(), session.model().to_owned()));
+        let tasks = Arc::new(Mutex::new(Some(tasks)));
         let state = LiveSession {
+            tasks: tasks.clone(),
             session,
             provider: provider.clone(),
             workspace,
@@ -693,11 +718,12 @@ impl SessionHandle {
             inner: RegisteredSession {
                 local_only,
                 unresolved_attempts: unresolved_attempts.into(),
+                latest_cancelled_turn,
                 workflow: Arc::default(),
                 state: Arc::new(tokio::sync::Mutex::new(Some(state))),
                 queue: Queue::default(),
                 view,
-                tasks: Arc::new(Mutex::new(Some(tasks))),
+                tasks,
                 task_journal,
                 reconfigure: Arc::default(),
                 span,
@@ -759,6 +785,39 @@ impl SessionHandle {
         self.inner.view.snapshot.borrow().clone()
     }
 
+    pub(crate) fn worker_snapshot(
+        &self,
+    ) -> (
+        (SessionSnapshot, WorkerActivity),
+        (bool, Vec<crate::PendingMessage>),
+    ) {
+        self.inner
+            .view
+            .input
+            .snapshot_with(|| self.worker_dialogue())
+    }
+
+    fn worker_dialogue(&self) -> (SessionSnapshot, WorkerActivity) {
+        let snapshot = self.inner.view.snapshot.borrow();
+        let activity = self
+            .inner
+            .view
+            .worker_activity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (snapshot.clone(), activity.clone().unwrap_or_default())
+    }
+
+    pub(crate) fn watch_worker(&self) -> watch::Receiver<SessionSnapshot> {
+        self.inner.view.snapshot.subscribe()
+    }
+
+    /// Read the dialogue and editable queue together at a guidance boundary.
+    pub fn snapshot_with_pending_input(&self) -> (SessionSnapshot, Vec<crate::PendingMessage>) {
+        let (snapshot, (_, pending)) = self.inner.view.input.snapshot_with(|| self.snapshot());
+        (snapshot, pending)
+    }
+
     /// Live tools, model calls and worker dependencies, even when a turn holds
     /// the session writer. Quiet is advisory; it does not imply failure.
     pub fn operations(&self) -> Vec<crate::OperationSnapshot> {
@@ -791,6 +850,11 @@ impl SessionHandle {
     /// Lightweight projection for clients watching multiple conversations.
     pub fn task_projections(&self) -> Vec<crate::tasks::TaskProjection> {
         self.inner.view.snapshot.borrow().tasks.clone()
+    }
+
+    /// Identify pending requests without copying the full transcript.
+    pub fn instance_id(&self) -> agentor_protocol::SessionInstanceId {
+        self.inner.view.snapshot.borrow().instance_id
     }
 
     pub fn phase(&self) -> SessionPhase {
@@ -1160,19 +1224,22 @@ impl SessionHandle {
         self.inner.view.goal.subscribe()
     }
 
-    /// Short command label for a process in this session's task projection.
+    /// Short label for a process or wakeup in this session's task projection.
     /// The task registry owns it so it does not depend on a separate UI cache.
     pub fn process_label(&self, id: crate::tasks::TaskIdentity) -> Option<String> {
-        if id.task_type != crate::tasks::TaskType::Process {
+        if !matches!(
+            id.task_type,
+            crate::tasks::TaskType::Process | crate::tasks::TaskType::Wakeup
+        ) {
             return None;
         }
         let mut tasks = self.inner.tasks.try_lock().ok()?;
         let tasks = tasks.as_mut()?;
-        let key = tasks.key_by_number(crate::tasks::TaskType::Process, id.local_number)?;
+        let key = tasks.key_by_number(id.task_type, id.local_number)?;
         if key.identity() != id {
             return None;
         }
-        Some(tasks.process(key)?.info().initiator.clone())
+        Some(tasks.get(key)?.info.initiator.clone())
     }
 
     /// Configured model window and the last request's usage, read together while idle.
@@ -1451,6 +1518,7 @@ impl SessionHandle {
         progress: impl for<'event> FnMut(Progress<'event>) -> io::Result<()> + Send,
     ) -> Result<CommandResult, RuntimeError> {
         let token = token.child_token();
+        let command = TurnCommand::Client(command);
         let (id, receiver) = self.reserve(&command, &token, false)?;
         let mut slot = receiver.await.map_err(|_| RuntimeError::Cancelled)?;
         let state = slot.state()?;
@@ -1471,6 +1539,7 @@ impl SessionHandle {
                     admission: None,
                     handoff: None,
                     mode: None,
+                    suspend: None,
                     reconfigure: &self.inner.reconfigure,
                 },
                 progress,
@@ -1532,6 +1601,7 @@ impl Drop for ScopedTurn<'_> {
 }
 
 struct LiveSession {
+    tasks: Arc<Mutex<Option<TaskService>>>,
     session: Session,
     provider: Arc<dyn ModelProvider>,
     workspace: Workspace,
@@ -1598,10 +1668,24 @@ impl LiveSession {
         Ok(())
     }
 
-    fn validate(&self, command: &SessionCommand) -> Result<(), RuntimeError> {
+    fn validate(&self, command: &TurnCommand) -> Result<(), RuntimeError> {
         if self.failed {
             return Err(RuntimeError::ReopenRequired);
         }
+        if matches!(command, TurnCommand::Recover) {
+            return if self.can_resume()? {
+                Ok(())
+            } else {
+                Err(RuntimeError::NoRecordedAnswer)
+            };
+        }
+        let (TurnCommand::Client(command) | TurnCommand::Recoverable(command)) = command else {
+            return if self.pending.is_none() {
+                Ok(())
+            } else {
+                Err(RuntimeError::WaitingForAnswer)
+            };
+        };
         match (command, &self.pending) {
             (
                 SessionCommand::Send(_)
@@ -1627,7 +1711,7 @@ impl LiveSession {
 
     async fn run(
         &mut self,
-        command: SessionCommand,
+        command: TurnCommand,
         view: &View,
         token: &CancellationToken,
         cancelled: CancelRecovery,
@@ -1639,6 +1723,7 @@ impl LiveSession {
             handoff,
             mode,
             reconfigure,
+            ..
         } = options;
         if token.is_cancelled() {
             view.publish(SessionEventKind::Cancelled, |_| {});
@@ -1664,6 +1749,24 @@ impl LiveSession {
             self.dispatcher.sampling =
                 Some((self.provider.clone(), self.session.model().to_owned()));
         }
+        let recover = matches!(command, TurnCommand::Recover);
+        let recoverable = recover
+            || matches!(
+                command,
+                TurnCommand::Recoverable(
+                    SessionCommand::Send(_)
+                        | SessionCommand::SendImages { .. }
+                        | SessionCommand::UseSkill { .. }
+                )
+            );
+        let _lease = if recoverable {
+            self.checkpoints.recovery_lease()?
+        } else {
+            None
+        };
+        if recover && !self.can_resume()? {
+            return Err(RuntimeError::NoRecordedAnswer);
+        }
         self.dispatcher.settle_mail(&self.session)?;
         let mut actions = self.checkpoints.external_actions(
             &self.session,
@@ -1685,6 +1788,11 @@ impl LiveSession {
                 view.publish(SessionEventKind::Failed, |_| {});
                 RuntimeError::Persistence(error.to_string())
             })?;
+        self.checkpoints.recoverable_attempt = if recoverable {
+            attempt.as_ref().map(|a| a.id())
+        } else {
+            None
+        };
         if let Some(command) = view.command_id {
             let instance = view.snapshot.borrow().instance_id;
             self.dispatcher.scope_permissions(instance, command);
@@ -1708,6 +1816,7 @@ impl LiveSession {
                     handoff,
                     mode,
                     reconfigure,
+                    suspend: options.suspend,
                 },
                 |event| {
                     if let Some(worker) = &worker {
@@ -1718,8 +1827,15 @@ impl LiveSession {
                 },
             )
             .await;
+        self.checkpoints.recoverable_attempt = None;
+        let suspended = matches!(result, Err(RuntimeError::Cancelled))
+            && options
+                .suspend
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
         if let Err(error) = &result {
-            if matches!(error, RuntimeError::Persistence(_)) {
+            if suspended && self.checkpoints.recovery_marker().is_some() {
+                let _ = self.session.interrupt_turn();
+            } else if matches!(error, RuntimeError::Persistence(_)) {
                 self.failed = true;
             } else {
                 // A partially executed turn may have durable tool effects already.
@@ -1780,6 +1896,11 @@ impl LiveSession {
                 Err(_) if question.is_some() && invoked_tool && self.pending.is_some() => {
                     Some(ExternalActionStatus::EffectsUnconfirmed)
                 }
+                Err(RuntimeError::Cancelled)
+                    if suspended && self.checkpoints.recovery_marker().is_some() =>
+                {
+                    None
+                }
                 Err(RuntimeError::Cancelled) => Some(ExternalActionStatus::Cancelled),
                 Err(RuntimeError::Persistence(_)) => None,
                 Err(_) => Some(ExternalActionStatus::Failed),
@@ -1793,7 +1914,7 @@ impl LiveSession {
 
     async fn execute(
         &mut self,
-        command: SessionCommand,
+        command: TurnCommand,
         view: &View,
         token: &CancellationToken,
         (actions, interrupted): (Option<crate::journal::ExternalActions>, Option<i64>),
@@ -1806,10 +1927,56 @@ impl LiveSession {
             reconfigure,
             ..
         } = options;
+        let wakes = &view.wakes;
+        let command = match command {
+            TurnCommand::Recoverable(command) => TurnCommand::Client(command),
+            command => command,
+        };
         match command {
-            SessionCommand::Send(_)
-            | SessionCommand::SendImages { .. }
-            | SessionCommand::UseSkill { .. } => {
+            TurnCommand::Recoverable(_) => unreachable!(),
+            TurnCommand::Recover => {
+                let marker = self
+                    .checkpoints
+                    .recovery_marker()
+                    .ok_or(RuntimeError::NoRecordedAnswer)?;
+                self.session.resume_model_request()?;
+                self.dispatcher.reset_turn();
+                if let Some((id, args)) = marker.skill {
+                    let activation = self.dispatcher.prepare_skill(&id, &args)?;
+                    self.dispatcher.activate_skill(activation);
+                }
+                self.execution = Execution::default();
+                if marker.assignment {
+                    self.execution.resume_wakeup(&self.session);
+                }
+                self.restored = false;
+                self.active_reconfigure = Some(Arc::clone(reconfigure));
+                view.publish(SessionEventKind::Started, |snapshot| {
+                    snapshot.phase = SessionPhase::Running
+                });
+            }
+            TurnCommand::Wake(wake) => {
+                self.session.start_wakeup(wake.notice())?;
+                self.dispatcher.reset_turn();
+                self.execution = Execution::default();
+                if wake.assigned {
+                    self.execution.resume_wakeup(&self.session);
+                }
+                self.active_reconfigure = Some(Arc::clone(reconfigure));
+                self.restored = false;
+                view.publish(SessionEventKind::Started, |snapshot| {
+                    snapshot.phase = SessionPhase::Running;
+                });
+                self.checkpoints
+                    .save(&self.session, None)
+                    .map_err(|error| RuntimeError::Persistence(error.to_string()))?;
+            }
+            TurnCommand::Client(
+                command @ (SessionCommand::Send(_)
+                | SessionCommand::SendImages { .. }
+                | SessionCommand::UseSkill { .. }),
+            ) => {
+                wakes.user_turn();
                 let (message, images, activation) = match command {
                     SessionCommand::Send(message) => (message, vec![], None),
                     SessionCommand::SendImages { text, images } => (text, images, None),
@@ -1847,7 +2014,8 @@ impl LiveSession {
                         }
                     }
                 }
-                self.session.start_with_images(message.clone(), images)?;
+                let prompt = user_dialogue(message.clone(), images.clone());
+                self.session.start_with_images(message, images)?;
                 self.dispatcher.reset_turn();
                 if let Some(activation) = activation {
                     self.dispatcher.activate_skill(activation);
@@ -1855,7 +2023,8 @@ impl LiveSession {
                 let guidance =
                     handoff.map_or_else(Vec::new, |id| view.input.replacement_guidance(id));
                 for item in &guidance {
-                    self.session.steer(item.text.clone())?;
+                    self.session
+                        .steer_with_images(item.text.clone(), item.images.clone())?;
                 }
                 self.execution = Execution::default();
                 self.active_reconfigure = Some(Arc::clone(reconfigure));
@@ -1867,11 +2036,11 @@ impl LiveSession {
                 self.restored = false;
                 view.publish(SessionEventKind::Started, |snapshot| {
                     let messages = Arc::make_mut(&mut snapshot.messages);
-                    messages.push(DialogueMessage::User(message));
+                    messages.push(prompt);
                     messages.extend(
                         guidance
                             .iter()
-                            .map(|item| DialogueMessage::User(item.text.clone())),
+                            .map(|item| user_dialogue(item.text.clone(), item.images.clone())),
                     );
                     snapshot.phase = SessionPhase::Running;
                 });
@@ -1890,7 +2059,7 @@ impl LiveSession {
                     return Err(RuntimeError::Cancelled);
                 }
             }
-            SessionCommand::Answer(_) | SessionCommand::Resume => {
+            TurnCommand::Client(command @ (SessionCommand::Answer(_) | SessionCommand::Resume)) => {
                 let checkpoint = self
                     .pending
                     .as_mut()
@@ -1939,11 +2108,19 @@ impl LiveSession {
                 .external_actions(&self.session, None, None)
                 .map(ExternalActions::without_goal);
         }
+        self.execution.yield_allowed = wakes.allowed();
         self.execution.input = view.input.clone();
         self.execution.set_context_observer(view.context.clone());
         let goal_view = view.clone();
         self.execution
             .set_goal_observer(move |goal| goal_view.update_goal(goal));
+        let steering_view = view.clone();
+        self.execution.set_steering_observer(move |messages| {
+            steering_view.publish(SessionEventKind::SteeringAdmitted, |snapshot| {
+                snapshot.messages = messages;
+                snapshot.partial_answer.clear();
+            });
+        });
         let outcome = self
             .execution
             .advance(
@@ -1963,28 +2140,37 @@ impl LiveSession {
             .await
             .map_err(|error| match error {
                 SessionError::Model(ModelError::Cancelled) => RuntimeError::Cancelled,
+                SessionError::ToolBatchCheckpoint(error) => RuntimeError::Persistence(error),
                 error => RuntimeError::Session(error),
             })?;
         match outcome {
             TurnOutcome::Finished(finish_reason) => {
+                let yielded = self.dispatcher.take_yield();
                 let verified = self.execution.take_verified_goal();
                 let completed_goal = verified.as_ref().map(agentor_core::Goal::snapshot);
-                let mut result = self
-                    .checkpoints
-                    .finish_turn(
+                // Yield ends on a tool result, not an assistant answer. Persist the
+                // complete batch without final-answer validation or memory capture.
+                let mut result = if yielded.is_some() {
+                    self.checkpoints
+                        .save(&self.session, None)
+                        .map(|_| None)
+                        .map_err(FinishError::Save)
+                } else {
+                    self.checkpoints.finish_turn(
                         &mut self.session,
                         token,
                         verified,
                         finish_reason,
                         &self.dispatcher,
                     )
-                    .map_err(|error| match error {
-                        FinishError::Session(SessionError::Model(ModelError::Cancelled)) => {
-                            RuntimeError::Cancelled
-                        }
-                        FinishError::Session(error) => RuntimeError::Session(error),
-                        FinishError::Save(error) => RuntimeError::Persistence(error.to_string()),
-                    })?;
+                }
+                .map_err(|error| match error {
+                    FinishError::Session(SessionError::Model(ModelError::Cancelled)) => {
+                        RuntimeError::Cancelled
+                    }
+                    FinishError::Session(error) => RuntimeError::Session(error),
+                    FinishError::Save(error) => RuntimeError::Persistence(error.to_string()),
+                })?;
                 if let Some(goal) = completed_goal {
                     if let Some(check) = &goal.verification
                         && !check.sources.is_empty()
@@ -2026,6 +2212,17 @@ impl LiveSession {
                 }
                 self.pending = None;
                 let messages = self.session.history()?;
+                if let Some(trigger) = yielded {
+                    let guard = self.tasks.lock().map_err(|_| RuntimeError::Closed)?;
+                    let tasks = guard.as_ref().ok_or(RuntimeError::Closed)?;
+                    wakes.arm(
+                        trigger,
+                        (view, tasks),
+                        &self.session,
+                        self.execution.assignment_attached(),
+                        token,
+                    );
+                }
                 view.publish(SessionEventKind::Completed, |snapshot| {
                     snapshot.phase = SessionPhase::Idle;
                     snapshot.messages = dialogue(messages);
@@ -2066,6 +2263,7 @@ impl LiveSession {
 
 #[derive(Clone)]
 struct View {
+    wakes: wakeup::WakeRegistry,
     supervisor: crate::supervisor::Supervisor,
     input: crate::PendingInput,
     command_id: Option<CommandId>,
@@ -2073,6 +2271,7 @@ struct View {
     events: broadcast::Sender<SessionEvent>,
     context: watch::Sender<Option<ContextReport>>,
     goal: watch::Sender<Option<GoalSnapshot>>,
+    worker_activity: Arc<Mutex<Option<WorkerActivity>>>,
 }
 
 impl View {
@@ -2080,6 +2279,7 @@ impl View {
         let (snapshot, _) = watch::channel(snapshot);
         let (events, _) = broadcast::channel(128);
         Self {
+            wakes: Default::default(),
             supervisor: Default::default(),
             snapshot,
             events,
@@ -2087,6 +2287,7 @@ impl View {
             goal: watch::channel(goal).0,
             command_id: None,
             input: crate::PendingInput::default(),
+            worker_activity: Arc::default(),
         }
     }
 
@@ -2117,6 +2318,23 @@ impl View {
         self.snapshot.send_if_modified(|snapshot| {
             if !update(snapshot) {
                 return false;
+            }
+            if let Some(activity) = self
+                .worker_activity
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_mut()
+            {
+                match kind {
+                    SessionEventKind::Completed
+                    | SessionEventKind::Cancelled
+                    | SessionEventKind::Failed
+                    | SessionEventKind::QuestionAsked(_) => {
+                        activity.end_turn(snapshot.messages.len())
+                    }
+                    SessionEventKind::SteeringAdmitted => activity.reset_text(),
+                    _ => {}
+                }
             }
             snapshot.revision += 1;
             if let Some(id) = self.command_id {
@@ -2151,9 +2369,21 @@ impl View {
     }
 
     fn progress(&self, event: &Progress<'_>) {
+        let record = |snapshot: &SessionSnapshot| {
+            let mut overlay = self
+                .worker_activity
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(activity) = overlay.as_mut() else {
+                return false;
+            };
+            activity.record(*event, snapshot.messages.len());
+            true
+        };
         match event {
             Progress::TextDelta(text) => {
                 self.publish(SessionEventKind::TextDelta((*text).into()), |snapshot| {
+                    record(snapshot);
                     snapshot.partial_answer.push_str(text)
                 });
             }
@@ -2163,6 +2393,7 @@ impl View {
                     name: (*name).into(),
                 };
                 self.publish(SessionEventKind::ToolStarted(tool.clone()), |snapshot| {
+                    record(snapshot);
                     snapshot.active_tool = Some(tool)
                 });
             }
@@ -2172,28 +2403,47 @@ impl View {
                         id: (*id).into(),
                         ok: *ok,
                     },
-                    |snapshot| snapshot.active_tool = None,
+                    |snapshot| {
+                        record(snapshot);
+                        snapshot.active_tool = None;
+                    },
                 );
+            }
+            Progress::ModelStepEnded
+            | Progress::ToolDetail { .. }
+            | Progress::ToolImages { .. } => {
+                self.snapshot.send_if_modified(|snapshot| record(snapshot));
             }
             _ => {}
         }
     }
 }
 
-fn dialogue(messages: &[Message]) -> Arc<Vec<DialogueMessage>> {
+pub(crate) fn dialogue(messages: &[Message]) -> Arc<Vec<DialogueMessage>> {
     Arc::new(messages.iter().filter_map(visible_message).collect())
 }
 
 pub(crate) fn visible_message(message: &Message) -> Option<DialogueMessage> {
     match message {
-        Message::User { content }
-        | Message::UserMedia { content, .. }
-        | Message::Steering { content } => Some(DialogueMessage::User(content.clone())),
+        Message::User { content } | Message::Steering { content } => {
+            Some(DialogueMessage::User(content.clone()))
+        }
+        Message::UserMedia { content, images } => {
+            Some(user_dialogue(content.clone(), images.clone()))
+        }
         Message::Assistant(message) => message
             .content
             .as_ref()
             .map(|content| DialogueMessage::Agent(content.clone())),
         _ => None,
+    }
+}
+
+fn user_dialogue(text: String, images: Vec<agentor_protocol::ImageRef>) -> DialogueMessage {
+    if images.is_empty() {
+        DialogueMessage::User(text)
+    } else {
+        DialogueMessage::UserMedia { text, images }
     }
 }
 

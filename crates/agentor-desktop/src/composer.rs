@@ -19,6 +19,14 @@ mod selectors;
 use selectors::Selectors;
 use std::collections::HashMap;
 
+pub fn init(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new(
+        "shift-enter",
+        gpui_component::input::Enter { secondary: true },
+        Some("AgentorComposer"),
+    )]);
+}
+
 pub struct Composer {
     vm: ViewModel,
     selectors: Selectors,
@@ -79,7 +87,6 @@ impl Composer {
         cx.notify();
     }
 
-    #[cfg(test)]
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.input.update(cx, |input, cx| input.focus(window, cx));
     }
@@ -119,7 +126,8 @@ impl Composer {
     }
 
     fn paste(&mut self, _: &gpui_component::input::Paste, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(n) = self.vm.props.current
+        if !self.vm.props.attachments_blocked
+            && let Some(n) = self.vm.props.current
             && let Some(item) = cx.read_from_clipboard()
             && let Some(ClipboardEntry::Image(image)) = item.entries().first()
         {
@@ -153,74 +161,97 @@ impl Composer {
 }
 
 impl Render for Composer {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let enabled = self.vm.enabled(&self.input.read(cx).value());
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let focused = self.input.focus_handle(cx).is_focused(window);
+        let text = self.input.read(cx).value();
+        let enabled = self.vm.enabled(&text);
+        let busy = self.vm.props.busy;
+        let compact = self.vm.props.fixed_configuration;
+        let can_queue = enabled && self.vm.can_send(&text);
+        let prompt = div()
+            .id("prompt")
+            .debug_selector(|| "prompt".into())
+            .key_context("AgentorComposer")
+            .min_w_0()
+            .capture_action(cx.listener(
+                |this, enter: &gpui_component::input::Enter, window, cx| {
+                    cx.stop_propagation();
+                    if enter.secondary {
+                        this.input
+                            .update(cx, |input, cx| input.insert("\n", window, cx));
+                    } else {
+                        this.submit(false, cx);
+                    }
+                },
+            ))
+            .capture_action(cx.listener(Self::paste))
+            .child(Input::new(&self.input).appearance(false).w_full());
+        let attach = (!self.vm.props.attachments_blocked).then(|| {
+            control("Attach images", IconName::Plus, false)
+                .on_click(cx.listener(Self::choose_images))
+        });
+        let queue = (busy
+            && if compact {
+                !self.vm.props.send_blocked
+            } else {
+                can_queue
+            })
+        .then(|| {
+            row(CONTROL)
+                .id("queue")
+                .debug_selector(|| "queue".into())
+                .px_2()
+                .rounded(px(4.))
+                .bg(rgb(if can_queue { SELECTED } else { RAISED }))
+                .text_color(rgb(if can_queue { ACCENT } else { MUTED }))
+                .when(can_queue, |v| {
+                    v.cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| this.submit(false, cx)))
+                })
+                .child("Queue")
+        });
+        let submit = div()
+            .debug_selector(|| "submit".into())
+            .flex_shrink_0()
+            .child(
+                send(busy, enabled).on_click(cx.listener(|this, _, _, cx| this.submit(true, cx))),
+            );
+        let content = if compact {
+            div()
+                .flex()
+                .items_end()
+                .gap(px(4.))
+                .children(attach)
+                .child(prompt.flex_1())
+                .children(queue)
+                .child(submit)
+        } else {
+            div().flex().flex_col().child(prompt).child(
+                row(CONTROL)
+                    .w_full()
+                    .children(attach)
+                    .children(self.selectors.controls(&self.vm.props))
+                    .children(queue)
+                    .child(submit),
+            )
+        };
         let panel = div()
             .flex()
             .flex_col()
             .flex_shrink_0()
             .mx(px(16.))
             .px(px(8.))
-            .py(px(4.))
-            .rounded(px(5.))
-            .bg(rgb(PANEL))
+            .py(px(7.))
+            .rounded(px(12.))
+            .bg(rgb(0x26272b))
+            .shadow_md()
             .border_1()
-            .border_color(rgb(EDGE))
+            .border_color(rgba(0xffffff24))
+            .when(focused, |v| v.border_color(rgba(0x4daafcb0)))
             .when(!self.vm.attachments().is_empty(), |v| {
                 v.child(self.files(cx))
             })
-            .child(
-                div()
-                    .id("prompt")
-                    .debug_selector(|| "prompt".into())
-                    .capture_action(cx.listener(
-                        |this, enter: &gpui_component::input::Enter, _, cx| {
-                            if !enter.secondary {
-                                cx.stop_propagation();
-                                this.submit(false, cx);
-                            }
-                        },
-                    ))
-                    .capture_action(cx.listener(Self::paste))
-                    .child(Input::new(&self.input).appearance(false).w_full()),
-            )
-            .child(
-                row(CONTROL)
-                    .w_full()
-                    .child(
-                        control("Attach images", IconName::Plus, false)
-                            .on_click(cx.listener(Self::choose_images)),
-                    )
-                    .children(self.selectors.controls(&self.vm.props))
-                    .when(
-                        self.vm.props.busy
-                            && enabled
-                            && (!self.input.read(cx).value().trim().is_empty()
-                                || !self.vm.attachments().is_empty()),
-                        |v| {
-                            v.child(
-                                row(CONTROL)
-                                    .id("queue")
-                                    .px_2()
-                                    .rounded(px(4.))
-                                    .bg(rgb(SELECTED))
-                                    .text_color(rgb(ACCENT))
-                                    .cursor_pointer()
-                                    .child("Queue")
-                                    .on_click(cx.listener(|this, _, _, cx| this.submit(false, cx))),
-                            )
-                        },
-                    )
-                    .child(
-                        div()
-                            .debug_selector(|| "submit".into())
-                            .flex_shrink_0()
-                            .child(
-                                send(self.vm.props.busy, enabled)
-                                    .on_click(cx.listener(|this, _, _, cx| this.submit(true, cx))),
-                            ),
-                    ),
-            );
+            .child(content);
         div()
             .w_full()
             .min_w_0()
@@ -244,7 +275,7 @@ impl Render for Composer {
                         v.text_color(rgb(AMBER)).child(msg)
                     })
                     .when(self.vm.notice.is_none(), |v| {
-                        v.child(if self.vm.props.busy {
+                        v.child(if self.vm.props.busy && !self.vm.props.send_blocked {
                             "Enter to queue · Shift+Enter for a new line"
                         } else {
                             "Shift+Enter for a new line"

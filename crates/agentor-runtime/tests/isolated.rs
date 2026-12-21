@@ -85,6 +85,11 @@ async fn attached_images_survive_reopen_after_source_removal() -> Result<(), Box
         };
         let (stream, request) =
             timeout(Duration::from_secs(10), accept(&fixture.listener)).await??;
+        assert!(matches!(
+            view.session.snapshot().messages.first(),
+            Some(agentor_protocol::DialogueMessage::UserMedia { text, images })
+                if text == "compare" && images == &[original.clone(), second.clone()]
+        ));
         let parts = request["messages"]
             .as_array()
             .ok_or("messages")?
@@ -458,6 +463,118 @@ async fn interactive_delegation_publishes_worker_edits_without_git_commands()
 #[tokio::test]
 async fn interactive_delegation_publishes_without_a_git_repository() -> Result<(), Box<dyn Error>> {
     verify_interactive_delegation(false).await
+}
+
+#[tokio::test]
+async fn clean_managed_checkout_is_collected_when_closed_or_reopened() -> Result<(), Box<dyn Error>>
+{
+    use agentor_runtime::{application::SessionServices, interactive::InteractiveSessions};
+
+    for reopen in [false, true] {
+        let fixture = Fixture::new().await?;
+        git(
+            fixture.source(),
+            &[
+                "restore",
+                "--source=HEAD",
+                "--staged",
+                "--worktree",
+                "--",
+                "file",
+            ],
+        )?;
+        let open = || {
+            InteractiveSessions::open(
+                fixture.options()?.source,
+                SessionServices::default(),
+                Some(PermissionMode::Bypass),
+            )
+        };
+        let (interactive, view) = open()?;
+        let number = interactive.current().number;
+        let run = view
+            .session
+            .send_message("Inspect without editing".into())?;
+        let model = async {
+            let (stream, _) = accept(&fixture.listener).await?;
+            tool(
+                stream,
+                "team_add",
+                json!({"id":"inspect","expected_result":"Inspect file"}),
+            )
+            .await?;
+            let (stream, _) = accept(&fixture.listener).await?;
+            tool(
+                stream,
+                "agent_start",
+                json!({"id":"inspector","item":"inspect","prompt":"Inspect file","paths":["file"]}),
+            )
+            .await?;
+            let (owner, worker) = started(&fixture.listener).await?;
+            let report = tool_result(&owner.1)?;
+            let checkout = std::path::PathBuf::from(
+                report["work"]["checkout"]
+                    .as_str()
+                    .ok_or_else(|| io::Error::other("missing checkout"))?,
+            );
+            tool(owner.0, "agent_wait", json!({"id":"inspector"})).await?;
+            complete(worker.0, "stop").await?;
+            let (stream, reply) = accept(&fixture.listener).await?;
+            assert_eq!(tool_result(&reply)?["work"]["changed_paths"], json!([]));
+            complete(stream, "stop").await?;
+            Ok::<_, io::Error>(checkout)
+        };
+        let (turn, checkout) = timeout(Duration::from_secs(20), async {
+            tokio::join!(run.wait(), model)
+        })
+        .await?;
+        turn?;
+        let checkout = checkout?;
+        assert!(
+            checkout.starts_with(
+                fixture
+                    .directory
+                    .path()
+                    .canonicalize()?
+                    .join(".local/state/agentor/worktrees")
+            )
+        );
+        let owner = view.session.coordination();
+        let policy = view.session.permission_policy()?;
+        assert_eq!(
+            owner.worker_checkouts(policy)?[0].reason,
+            "worker session is open"
+        );
+        if reopen {
+            drop(owner);
+            drop(view);
+            drop(interactive);
+            let (mut interactive, view) = open()?;
+            let view = if interactive.current().number == number {
+                view
+            } else {
+                interactive.switch(number)?
+            };
+            assert!(
+                view.session
+                    .coordination()
+                    .worker_checkouts(view.session.permission_policy()?)?
+                    .is_empty()
+            );
+        } else {
+            owner.close(&AgentInstanceId("inspector".into()))?;
+            assert!(owner.worker_checkouts(policy)?.is_empty());
+        }
+        assert!(!checkout.exists());
+        assert!(!checkout.parent().unwrap().exists());
+        assert_eq!(
+            git(fixture.source(), &["worktree", "list", "--porcelain"])?
+                .matches("worktree ")
+                .count(),
+            1
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -1237,7 +1354,11 @@ async fn cancelled_implementation_worker_cannot_publish() -> Result<(), Box<dyn 
         drop(worker);
         tool(stream, "agent_status", json!({"id":"editor"})).await?;
         let (stream, reply) = accept(&fixture.listener).await?;
-        let work = &tool_result(&reply)?["work"];
+        let report = tool_result(&reply)?;
+        assert_eq!(report["status"], "blocked");
+        assert!(report["blocker"].is_string());
+        assert!(report.get("error").is_none());
+        let work = &report["work"];
         assert_eq!(work["execution"]["status"], "cancelled", "{work}");
         assert_eq!(work["source"], "checkpoint");
         assert_eq!(work["changed_paths"], json!(["file"]));
@@ -1252,6 +1373,19 @@ async fn cancelled_implementation_worker_cannot_publish() -> Result<(), Box<dyn 
             tool_result(&reply)?["error"]
                 .as_str()
                 .is_some_and(|error| error.contains("no publishable")),
+            "{reply}"
+        );
+        tool(
+            stream,
+            "agent_start",
+            json!({"id":"replacement","prompt":"Rework body","item":"body","paths":["file"]}),
+        )
+        .await?;
+        let (stream, reply) = accept(&fixture.listener).await?;
+        assert!(
+            tool_result(&reply)?["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("team_rework")),
             "{reply}"
         );
         tool(stream, "team_rework", json!({"id":"editor","item":"body"})).await?;
@@ -1323,6 +1457,13 @@ async fn failed_worker_checkpoint_survives_reopen_and_late_edits() -> Result<(),
         let (stream, reply) = accept(&fixture.listener).await?;
         let result = tool_result(&reply)?;
         assert_eq!(result["attempt"]["status"], "failed", "{result}");
+        assert_eq!(result["status"], "blocked");
+        assert!(
+            result["blocker"]
+                .as_str()
+                .is_some_and(|s| s.contains("team_rework"))
+        );
+        assert!(result.get("error").is_none());
         assert_eq!(result["work"]["review"], "partial");
         let checkout = result["work"]["checkout"]
             .as_str()
@@ -1361,7 +1502,12 @@ async fn failed_worker_checkpoint_survives_reopen_and_late_edits() -> Result<(),
         for action in ["agent_publish", "agent_accept"] {
             tool(stream, action, json!({"id":"editor"})).await?;
             let (next, reply) = accept(&fixture.listener).await?;
-            assert!(tool_result(&reply)?["error"].is_string(), "{reply}");
+            assert!(
+                tool_result(&reply)?["error"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("agent_status")),
+                "{reply}"
+            );
             stream = next;
         }
         complete(stream, "stop").await
@@ -1386,6 +1532,14 @@ async fn resumes_saved_worker_question_with_original_baseline() -> Result<(), Bo
     };
     for (in_git, commit_only) in [(true, false), (false, false), (true, true)] {
         let fixture = Fixture::with_repository(in_git).await?;
+        let config = fixture.directory.path().join("config.toml");
+        let settings = fs::read_to_string(&config)?;
+        fs::write(
+            &config,
+            format!(
+                "{settings}\n[providers.fixture.models.special]\nid = 'isolated-special'\n[agents.default]\nmodel = 'fixture/special'\ninstructions = 'Special isolated worker instructions.'\n"
+            ),
+        )?;
         if commit_only {
             fs::create_dir(fixture.source().join("src"))?;
             fs::write(fixture.source().join("src/lib.rs"), "source\n")?;
@@ -1424,10 +1578,17 @@ async fn resumes_saved_worker_question_with_original_baseline() -> Result<(), Bo
             tool(
                 stream,
                 "agent_start",
-                json!({"id":"editor","prompt":"Edit body","item":"body","paths":[path]}),
+                json!({"id":"editor","prompt":"Edit body","profile":"default","item":"body","paths":[path]}),
             )
             .await?;
             let (coordinator, worker) = started(&fixture.listener).await?;
+            assert_eq!(coordinator.1["model"], "local");
+            assert_eq!(worker.1["model"], "isolated-special");
+            assert!(
+                worker.1["messages"]
+                    .to_string()
+                    .contains("Special isolated worker instructions.")
+            );
             let (worker, _) = fixture.edit(worker.0, "old body", "agent body").await?;
             tool(coordinator.0, "agent_wait", json!({"id":"editor"})).await?;
             send(worker, json!({"choices":[{"index":0,"delta":{"tool_calls":[
@@ -1472,6 +1633,8 @@ async fn resumes_saved_worker_question_with_original_baseline() -> Result<(), Bo
         owner.answer(&id, question.id, "yes")?;
         timeout(Duration::from_secs(20), async {
             let (stream, request) = accept(&fixture.listener).await?;
+            assert_eq!(request["model"], "isolated-special");
+            assert!(request["messages"].to_string().contains("Special isolated worker instructions."));
             let request = request.to_string();
             assert!(
                 request.contains("yes") && request.contains("interrupted"),

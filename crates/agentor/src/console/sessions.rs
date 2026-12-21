@@ -2,6 +2,8 @@ use agentor_runtime::{application::ConfiguredSession, interactive::InteractiveSe
 use agentor_tui::{PromptInput, TerminalEvent, TerminalRenderer};
 use std::{error::Error, io::Write};
 
+use super::catalog::{effort_name, format_efforts, parse_effort};
+
 pub(super) fn show(
     manager: &InteractiveSessions,
     command: &str,
@@ -19,6 +21,10 @@ pub(super) fn show(
         "new" => format!("Created session {name}"),
         "fork" => format!("Forked session {name}"),
         "model" => format!("Model changed · {}", manager.model().unwrap_or("default")),
+        "effort" => format!(
+            "Reasoning effort changed · {}",
+            effort_name(manager.current_reasoning_effort())
+        ),
         "profile" => format!(
             "Profile changed · {}",
             manager.profile().unwrap_or("default")
@@ -48,6 +54,30 @@ pub(super) async fn handle(
     let value = value.trim();
     let mut renderer = TerminalRenderer::new(&mut *output);
     match (action, value) {
+        ("effort", "") => {
+            renderer.render(TerminalEvent::Result(&format!(
+                "Reasoning effort · {}",
+                effort_name(manager.current_reasoning_effort())
+            )))?;
+            let supported = manager.current_reasoning_efforts();
+            if supported.is_empty() {
+                renderer.render(TerminalEvent::Result(
+                    "This model does not support explicit reasoning effort levels.",
+                ))?;
+            } else {
+                renderer.render(TerminalEvent::Result(&format!(
+                    "Available: {}",
+                    format_efforts(&supported)
+                )))?;
+            }
+        }
+        ("effort", value) => {
+            let effort = parse_effort(value, &manager.current_reasoning_efforts())?;
+            let view = super::wait_or_interrupt(manager.change_reasoning_effort(effort))
+                .await?
+                .ok_or("Reasoning effort change cancelled")??;
+            return Ok(Some(view));
+        }
         ("model", "info") => {
             let info = manager
                 .model_info()

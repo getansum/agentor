@@ -581,7 +581,10 @@ pub fn set_default(directory: &Path, key: &str) -> Result<()> {
     {
         return Err("Unknown model. Run agentor models".into());
     }
-    let mut doc = Document::open()?;
+    save_default(Document::open()?, key)
+}
+
+fn save_default(mut doc: Document, key: &str) -> Result<()> {
     if !doc.data.contains_key("defaults") {
         doc.data["defaults"] = Item::Table(Table::new());
     }
@@ -589,9 +592,115 @@ pub fn set_default(directory: &Path, key: &str) -> Result<()> {
     doc.save()
 }
 
+/// Readiness of the global profile. The startup check never contacts a provider.
+pub struct Setup {
+    pub ready: bool,
+    pub connected: bool,
+    pub models: Vec<String>,
+}
+
+fn has_credential(p: &ProviderConfig) -> bool {
+    match &p.api_key {
+        ApiKeySource::Disconnected => false,
+        ApiKeySource::Stored { id, .. } => Account::new(id, p.base_url.as_str())
+            .and_then(|account| account.exists())
+            .unwrap_or(false),
+        ApiKeySource::Env(var) => std::env::var(var).is_ok_and(|s| !s.is_empty()),
+        ApiKeySource::Inline(_) | ApiKeySource::Anonymous => true,
+    }
+}
+
+pub async fn setup(refresh: bool) -> Result<Setup> {
+    setup_profile(Document::open()?, &home()?, refresh).await
+}
+
+async fn setup_profile(doc: Document, home: &Path, refresh: bool) -> Result<Setup> {
+    if doc
+        .data
+        .get("providers")
+        .is_none_or(|p| p.as_table_like().is_some_and(|t| t.is_empty()))
+    {
+        return Ok(Setup {
+            ready: false,
+            connected: false,
+            models: vec![],
+        });
+    }
+    let config = doc.config()?;
+    let connected = config.providers().values().any(has_credential);
+    let ready = config
+        .default_model()
+        .is_some_and(|m| has_credential(&config.providers()[&m.provider_name]));
+    if !connected || (ready && !refresh) {
+        return Ok(Setup {
+            ready,
+            connected,
+            models: vec![],
+        });
+    }
+    let snapshot = model_catalog::for_setup(&config, home, refresh).await;
+    let config = snapshot.resolve(&config);
+    let models = config
+        .models()
+        .filter(|name| {
+            config.model(name).is_some_and(|(m, _)| {
+                has_credential(&config.providers()[&m.provider_name])
+                    && snapshot.check_compatible(&config, m).is_ok()
+            })
+        })
+        .map(str::to_owned)
+        .collect();
+    Ok(Setup {
+        ready,
+        connected,
+        models,
+    })
+}
+
+/// Persist a model from the global catalog without doing another network check.
+pub async fn finish_setup(key: &str) -> Result<()> {
+    let doc = Document::open()?;
+    let config = doc.config()?;
+    let snapshot = model_catalog::for_setup(&config, &home()?, false).await;
+    let config = snapshot.resolve(&config);
+    let (model, _) = config
+        .model(key)
+        .ok_or("The selected model is no longer available")?;
+    if !has_credential(&config.providers()[&model.provider_name]) {
+        return Err("The selected model's provider is disconnected".into());
+    }
+    snapshot.check_compatible(&config, model)?;
+    save_default(doc, key)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Kind;
+    use super::{Document, Kind, setup_profile};
+
+    #[tokio::test]
+    async fn setup_reads_saved_offline_configuration_without_discovery() {
+        let home = tempfile::tempdir().unwrap();
+        let doc = |text: &str| Document {
+            path: home.path().join("config.toml"),
+            original: Some(text.to_owned()),
+            data: text.parse().unwrap(),
+        };
+        let blank = setup_profile(doc(""), home.path(), false).await.unwrap();
+        assert!(!blank.ready && !blank.connected && blank.models.is_empty());
+
+        let provider =
+            "[providers.local]\ntype = 'ollama'\nbase_url = 'http://127.0.0.1:1'\nauth = 'none'\n";
+        let pending = setup_profile(doc(provider), home.path(), false)
+            .await
+            .unwrap();
+        assert!(!pending.ready && pending.connected && pending.models.is_empty());
+
+        let saved = format!("{provider}\n[defaults]\nmodel = 'local/fixture'\n");
+        let ready = setup_profile(doc(&saved), home.path(), false)
+            .await
+            .unwrap();
+        assert!(ready.ready && ready.connected);
+    }
 
     #[test]
     fn local_logins_use_the_provider_protocol_and_reject_responses() {

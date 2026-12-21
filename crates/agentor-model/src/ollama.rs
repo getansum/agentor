@@ -12,7 +12,7 @@ use reqwest::{Client, RequestBuilder, Response, Url, header::HeaderValue, redire
 
 use crate::{
     CancellationToken, ModelError, ModelList, ModelProvider, ModelRequest, ModelStream,
-    OpenAiConfigError,
+    OpenAiConfigError, ReasoningEffort,
 };
 
 #[derive(Clone)]
@@ -80,6 +80,18 @@ impl Ollama {
         self
     }
 
+    /// Named effort levels require model support. The stock GPT-OSS template only
+    /// supports three levels and cannot actually disable thinking.
+    pub fn accepts_reasoning_effort(model: &str, effort: ReasoningEffort) -> bool {
+        let name = model.rsplit('/').next().unwrap_or(model);
+        let name = name.split_once(':').map_or(name, |(name, _)| name);
+        !name.eq_ignore_ascii_case("gpt-oss")
+            || matches!(
+                effort,
+                ReasoningEffort::Low | ReasoningEffort::Medium | ReasoningEffort::High
+            )
+    }
+
     /// `/api/tags` grants availability; best-effort `/api/show` adds local metadata.
     pub async fn list_models(&self) -> Option<ModelList> {
         discovery::list(self).await
@@ -119,6 +131,10 @@ impl Ollama {
 }
 
 impl ModelProvider for Ollama {
+    fn supports_reasoning_effort(&self, model: &str, effort: ReasoningEffort) -> bool {
+        Self::accepts_reasoning_effort(model, effort)
+    }
+
     fn stream(&self, request: ModelRequest, cancellation: CancellationToken) -> ModelStream {
         stream::chat(self.clone(), request, cancellation)
     }

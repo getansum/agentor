@@ -68,6 +68,8 @@ pub enum WorkflowStepRunError {
     Config(#[from] ConfigError),
     #[error("step's named agent profile not found in configuration (names are case-sensitive)")]
     MissingProfile,
+    #[error("workflow profile uses current; configure defaults.model or a single model")]
+    ModelRequired,
     #[error("workflow step instructions and prompt exceed {MAX_INPUT_BYTES} bytes combined")]
     InputTooLarge,
     #[error("could not encode workflow step input")]
@@ -528,7 +530,7 @@ async fn run_configured(
     let profile = config
         .agent_profile(&step.agent)
         .ok_or(WorkflowStepRunError::MissingProfile)?;
-    let model = profile.model();
+    let model = workflow_model(config, profile).ok_or(WorkflowStepRunError::ModelRequired)?;
     let request = build_request(config, profile, step, dependency_results)?;
     if let Some(workspace) = inspection_workspace {
         if cancellation.is_cancelled() {
@@ -575,13 +577,23 @@ struct DependencyResult<'a> {
     result: &'a str,
 }
 
+fn workflow_model<'a>(
+    config: &'a Config,
+    profile: &'a AgentProfile,
+) -> Option<&'a agentor_config::ModelConfig> {
+    profile
+        .model()
+        .or_else(|| config.default_or_single_model().map(|(model, _)| model))
+}
+
 fn build_request(
     config: &Config,
     profile: &AgentProfile,
     step: &StepSpec,
     dependency_results: &[(&StepId, &String)],
 ) -> Result<TextRequest, WorkflowStepRunError> {
-    let mut instructions = instructions::workflow(config, profile.model(), profile.instructions());
+    let model = workflow_model(config, profile).ok_or(WorkflowStepRunError::ModelRequired)?;
+    let mut instructions = instructions::workflow(config, model, profile.instructions());
     let prompt = if dependency_results.is_empty() {
         Cow::Borrowed(step.prompt.as_str())
     } else {
@@ -600,7 +612,6 @@ fn build_request(
         return Err(WorkflowStepRunError::InputTooLarge);
     }
 
-    let model = profile.model();
     let max_output_tokens = model
         .max_output_tokens
         .unwrap_or(MAX_OUTPUT_TOKENS)

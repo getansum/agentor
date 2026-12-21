@@ -1,3 +1,4 @@
+use agentor_protocol::ReasoningEffort;
 use futures_util::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -72,6 +73,9 @@ pub struct GenerationOptions {
     pub max_output_tokens: Option<u32>,
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
+    /// Unset uses the provider default; `Some(ReasoningEffort::None)` explicitly disables reasoning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -86,9 +90,29 @@ pub struct ModelRequest {
     pub generation: GenerationOptions,
 }
 
+impl ModelRequest {
+    pub(crate) fn validate_reasoning_effort(
+        &self,
+        provider: &dyn ModelProvider,
+    ) -> Result<(), ModelError> {
+        if let Some(effort) = self.generation.reasoning_effort
+            && !provider.supports_reasoning_effort(&self.model, effort)
+        {
+            return Err(ModelError::ReasoningEffortUnsupported(effort));
+        }
+        Ok(())
+    }
+}
+
 pub type ModelStream = BoxStream<'static, Result<ModelEvent, ModelError>>;
 
 pub trait ModelProvider: Send + Sync {
+    /// Whether this adapter can encode the effort for this model identifier.
+    /// Consult provider metadata for additional model-specific restrictions.
+    fn supports_reasoning_effort(&self, _model: &str, _effort: ReasoningEffort) -> bool {
+        false
+    }
+
     /// Whether system messages retain their role and position after completed turns.
     fn supports_late_system_messages(&self) -> bool {
         false
@@ -169,6 +193,8 @@ impl TokenUsage {
 /// В ошибках нет URL, заголовков, содержимого запроса или ответа провайдера.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum ModelError {
+    #[error("The model adapter does not support reasoning effort {}.", .0.as_str())]
+    ReasoningEffortUnsupported(ReasoningEffort),
     #[error("This model does not support images. Choose a Vision model with /model.")]
     VisionUnsupported,
     #[error("An attached image is missing or corrupt. Restore the project's media store.")]

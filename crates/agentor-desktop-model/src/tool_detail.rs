@@ -1,5 +1,17 @@
 //! Human-readable tool arguments. Raw JSON is an input format, not a view.
 use serde_json::{Map, Value};
+pub mod changes;
+mod collab;
+mod external;
+mod output;
+mod repository;
+pub mod sources;
+mod strip;
+pub mod terminal;
+pub use output::{Block, Detail, Style, project};
+pub use strip::Strip;
+mod summary;
+pub use summary::Summary;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Props {
@@ -17,11 +29,8 @@ impl Props {
     pub fn new(name: &str, arguments: &str) -> Self {
         let Ok(Value::Object(arguments)) = serde_json::from_str(arguments) else {
             return Self {
-                action: format!("Run {name}"),
-                fields: vec![Field {
-                    label: "Request".into(),
-                    value: arguments.into(),
-                }],
+                action: action(name),
+                fields: vec![],
             };
         };
         let mut props = Self {
@@ -49,6 +58,19 @@ impl Props {
                         ("background", "Run in background"),
                         ("pty", "Use a terminal"),
                     ],
+                );
+            }
+            "move" => {
+                props.text("From", "path", &arguments);
+                props.text("To", "destination", &arguments);
+            }
+            "git_diff" | "git_show" | "git_log" => {
+                props.text("Commit", "commit", &arguments);
+                props.list("Files", "paths", &arguments);
+                props.number("Commits", "count", &arguments);
+                props.flags(
+                    &arguments,
+                    &[("staged", "Staged changes"), ("summary", "Summary only")],
                 );
             }
             "read" => {
@@ -80,10 +102,12 @@ impl Props {
             }
             "glob" => {
                 props.text("File pattern", "pattern", &arguments);
+                props.text("Path", "path", &arguments);
                 props.text("Directory", "directory", &arguments);
             }
             "grep" => {
                 props.list("Search for", "pattern", &arguments);
+                props.text("Path", "path", &arguments);
                 props.text("Directory", "directory", &arguments);
                 props.list("Include", "include", &arguments);
                 props.list("Exclude", "exclude", &arguments);
@@ -99,6 +123,35 @@ impl Props {
                         ("pcre2", "PCRE2 syntax"),
                     ],
                 );
+            }
+            "definitions"
+            | "references"
+            | "diagnostics"
+            | "rename_symbol"
+            | "apply_rename_symbol" => {
+                props.action = match name {
+                    "definitions" => "Find definitions",
+                    "references" => "Find references",
+                    "diagnostics" => "Check file for issues",
+                    "rename_symbol" => "Preview rename",
+                    _ => "Rename symbol",
+                }
+                .into();
+                props.text("File", "path", &arguments);
+                if let (Some(line), Some(column)) = (
+                    arguments.get("line").and_then(Value::as_u64),
+                    arguments.get("character").and_then(Value::as_u64),
+                ) {
+                    props.push(
+                        "Position",
+                        format!(
+                            "Line {}, column {}",
+                            line.saturating_add(1),
+                            column.saturating_add(1)
+                        ),
+                    );
+                }
+                props.text("New name", "new_name", &arguments);
             }
             "symbols" | "project_map" => {
                 props.text("File", "path", &arguments);
@@ -121,6 +174,8 @@ impl Props {
             "web_fetch" | "web_download" => {
                 props.text("URL", "url", &arguments);
                 props.text("Save to", "path", &arguments);
+                props.text("Find", "query", &arguments);
+                props.text("Expected type", "media_type", &arguments);
             }
             "tool_search" => {
                 props.list("Tools", "names", &arguments);
@@ -148,6 +203,7 @@ impl Props {
             }
             "team_send" => {
                 props.text("Recipient", "to", &arguments);
+                props.text("Recipient", "recipient", &arguments);
                 props.text("Message", "body", &arguments);
             }
             "team_add" => {
@@ -157,13 +213,30 @@ impl Props {
                 props.list("Depends on", "dependencies", &arguments);
             }
             "session_goal" => {
-                props.text("Operation", "action", &arguments);
+                if let Some(op) = arguments.get("action").and_then(Value::as_str) {
+                    props.action = match op {
+                        "get" => "View session goal".into(),
+                        "checks" => "Review goal checks".into(),
+                        "progress" => "Update goal progress".into(),
+                        _ => format!("{} session goal", title(op)),
+                    };
+                }
+                props.text("Title", "title", &arguments);
+                props.text("Status", "status", &arguments);
                 props.text("Outcome", "outcome", &arguments);
                 props.list("Requirements", "constraints", &arguments);
                 props.text("Evidence", "evidence", &arguments);
             }
             "question" => {
                 props.text("Question", "question", &arguments);
+                props.number("Withdraw question", "withdraw_id", &arguments);
+                props.flags(
+                    &arguments,
+                    &[
+                        ("multiple", "Multiple answers"),
+                        ("defer", "Optional response"),
+                    ],
+                );
                 if let Some(options) = arguments.get("options").and_then(Value::as_array) {
                     let options = options
                         .iter()
@@ -185,6 +258,7 @@ impl Props {
                     props.action = match action {
                         "status" => "Check background command",
                         "output" => "Read command output",
+                        "log" => "Inspect command log",
                         "wait" => "Wait for background command",
                         "stop" => "Stop background command",
                         "input" => "Write to terminal",
@@ -192,17 +266,29 @@ impl Props {
                         _ => "Manage background command",
                     }
                     .into();
-                    props.number("Process", "id", &arguments);
-                    props.list("Also wait for", "also", &arguments);
                     props.text("Input", "text", &arguments);
+                    props.text("Stream", "stream", &arguments);
+                    props.text("Find", "query", &arguments);
                     props.number("Rows", "rows", &arguments);
                     props.number("Columns", "columns", &arguments);
                 } else if let Some(action) = name.strip_prefix("agent_") {
-                    props.action = format!("{} agent", title(action));
+                    props.action = match action {
+                        "reply" => "Read agent reply".into(),
+                        "status" => "Check agent status".into(),
+                        "publish" => "Publish agent changes".into(),
+                        "accept" => "Accept agent work".into(),
+                        _ => format!("{} agent", title(action)),
+                    };
+                    props.list("Additional files", "additional_paths", &arguments);
                     props.text("Agent", "id", &arguments);
                     props.text("Work item", "item", &arguments);
                 } else if let Some(action) = name.strip_prefix("team_") {
-                    props.action = format!("Team: {}", title(action));
+                    props.action = match action {
+                        "board" => "Review team board".into(),
+                        "receive" => "Read team messages".into(),
+                        "members" => "List team members".into(),
+                        _ => format!("{} team work", title(action)),
+                    };
                     props.text("Work item", "item", &arguments);
                     props.text("Member", "id", &arguments);
                     props.text("Outcome", "outcome", &arguments);
@@ -214,19 +300,6 @@ impl Props {
                     props.generic(&arguments);
                 }
             }
-        }
-        if props.fields.is_empty()
-            && !matches!(
-                name,
-                "tool_list"
-                    | "skills_list"
-                    | "team_receive"
-                    | "team_members"
-                    | "team_board"
-                    | "artifact_list"
-            )
-        {
-            props.generic(&arguments);
         }
         props
     }
@@ -318,15 +391,12 @@ impl Props {
 
     fn generic(&mut self, args: &Map<String, Value>) {
         for (key, value) in args {
-            if matches!(
-                key.as_str(),
-                "snapshot_id" | "if_unchanged" | "revision" | "offset" | "start_byte"
-            ) {
+            if metadata(key) {
                 continue;
             }
             let value = display(value);
             if !value.is_empty() {
-                self.push(&title(key), value.clone());
+                self.push(&title(key), value);
             }
         }
     }
@@ -334,6 +404,34 @@ impl Props {
 
 fn action(name: &str) -> String {
     match name {
+        "mkdir" => "Create folder",
+        "delete" => "Delete file",
+        "move" => "Move file",
+        "view_image" => "Inspect image",
+        "git_status" => "Review working tree",
+        "git_diff" => "Compare changes",
+        "git_log" => "Browse commit history",
+        "git_show" => "Inspect commit",
+        "git_worktrees" => "List worktrees",
+        "file_history" => "Browse file history",
+        "file_restore" => "Restore file version",
+        "file_undo" => "Undo file change",
+        "file_redo" => "Redo file change",
+        "references" => "Find references",
+        "semantic_search" => "Search by meaning",
+        "mcp_servers" => "List MCP servers",
+        "mcp_tools" => "Browse server tools",
+        "mcp_resources" => "Browse server resources",
+        "mcp_resource_templates" => "Browse resource templates",
+        "mcp_prompts" => "Browse server prompts",
+        "mcp_complete" => "Complete server argument",
+        "mcp_subscribe" => "Update subscriptions",
+        "mcp_task" => "Check server task",
+        "mcp_cancel_task" => "Cancel server task",
+        "mcp_read_resource" => "Read server resource",
+        "mcp_get_prompt" => "Render server prompt",
+        "mcp_call" => "Call server tool",
+        "mcp_result" => "Read server response",
         "shell" => "Run shell command",
         "exec" => "Run executable",
         "read" => "Read file or directory",
@@ -381,6 +479,29 @@ fn title(text: &str) -> String {
             .collect::<String>()
 }
 
+fn metadata(key: &str) -> bool {
+    matches!(
+        key,
+        "id" | "snapshot_id"
+            | "if_unchanged"
+            | "revision"
+            | "offset"
+            | "start_byte"
+            | "attempt_id"
+            | "tool_call_id"
+            | "elapsed_ms"
+            | "sha256"
+            | "cursor"
+            | "bytes"
+            | "schema"
+            | "inputSchema"
+            | "provenance"
+            | "execution"
+            | "command_id"
+            | "parent_id"
+    ) || key.starts_with("next_")
+}
+
 fn display(value: &Value) -> String {
     match value {
         Value::String(value) => value.clone(),
@@ -395,6 +516,7 @@ fn display(value: &Value) -> String {
             .join("\n"),
         Value::Object(values) => values
             .iter()
+            .filter(|(key, value)| !metadata(key) && !value.is_null())
             .map(|(key, value)| format!("{}: {}", title(key), display(value)))
             .collect::<Vec<_>>()
             .join("\n"),

@@ -238,6 +238,7 @@ impl Runtime {
         } else {
             None
         };
+        let queue_store = recall_memory.then(|| journal.pending_input_store());
         let session = SessionHandle::restore(
             runtime,
             state,
@@ -247,6 +248,12 @@ impl Runtime {
             Some(journal),
             history,
         )?;
+        if let Some(store) = queue_store {
+            session
+                .pending_input()
+                .restore_with_store(store, id.clone())
+                .map_err(|error| OpenError::Persistence(Box::new(error)))?;
+        }
         let session = self.register_configured(root, id, session, agent_id)?;
         Ok(ConfiguredSession {
             session,
@@ -326,7 +333,9 @@ pub fn profiles(path: &Path) -> Result<Vec<ProfileSummary>, ConfigError> {
         .agent_profiles()
         .map(|(name, profile)| ProfileSummary {
             name: name.to_owned(),
-            model: profile.model().id.clone(),
+            model: profile
+                .model()
+                .map_or_else(|| "current".into(), |model| model.id.clone()),
         })
         .collect())
 }

@@ -17,9 +17,38 @@ pub enum Role {
 pub enum Row {
     Queued(usize, crate::activity::QueuedMessage),
     Message(usize, Role, String),
+    Media(usize, String, Vec<agentor_protocol::ImageRef>),
     OptionLabel(String),
     Progress(Status, String),
+    Subagent(Status, String, String),
     Tool(Status, String, Arc<crate::activity::ToolDetail>),
+    Reads(Vec<Arc<crate::activity::ToolDetail>>),
+}
+
+/// Saved attempts observed when the session opened, independent of live activity.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RecoveryNotice {
+    pub interrupted_turns: usize,
+    pub unknown_actions: usize,
+}
+
+impl RecoveryNotice {
+    pub fn summary(self) -> Option<String> {
+        let turns = match self.interrupted_turns {
+            0 => None,
+            1 => Some("1 interrupted turn".into()),
+            n => Some(format!("{n} interrupted turns")),
+        };
+        let actions = match self.unknown_actions {
+            0 => None,
+            1 => Some("1 action with an unknown outcome".into()),
+            n => Some(format!("{n} actions with unknown outcomes")),
+        };
+        match (turns, actions) {
+            (Some(turns), Some(actions)) => Some(format!("{turns} · {actions}")),
+            (turns, actions) => turns.or(actions),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -140,15 +169,13 @@ impl ViewModel {
                 SessionPhase::Idle | SessionPhase::Failed => continue,
                 _ => Status::Info,
             };
-            self.rows.push(Row::Progress(
-                status,
-                format!(
-                    "Agent {} · {} · {}",
-                    agent.id,
-                    agent.profile,
-                    agent.status()
-                ),
-            ));
+            let label = format!(
+                "Agent {} · {} · {}",
+                agent.id,
+                agent.profile,
+                agent.status()
+            );
+            self.rows.push(Row::Subagent(status, agent.id, label));
         }
         for task in snapshot.tasks {
             // Only live work without a visible launch needs a temporary row.
@@ -212,11 +239,13 @@ impl ViewModel {
                     running |= push_step(&mut self.rows, &mut processes, step);
                 }
             }
-            let (role, text) = match item {
-                DialogueMessage::User(text) => (Role::User, text),
-                DialogueMessage::Agent(text) => (Role::Agent, text),
-            };
-            self.rows.push(Row::Message(index, role, text.clone()));
+            self.rows.push(match item {
+                DialogueMessage::User(text) => Row::Message(index, Role::User, text.clone()),
+                DialogueMessage::Agent(text) => Row::Message(index, Role::Agent, text.clone()),
+                DialogueMessage::UserMedia { text, images } => {
+                    Row::Media(index, text.clone(), images.clone())
+                }
+            });
         }
         Committed {
             instance: snapshot.instance_id,
@@ -238,6 +267,25 @@ fn push_step(rows: &mut Vec<Row>, processes: &mut HashMap<usize, TaskState>, ste
         .and_then(|id| processes.remove(&id))
         .map(task_status)
         .unwrap_or(step.status);
+    // Keep groups bounded: each group occupies a single virtual list row.
+    let readable =
+        |tool: &crate::activity::ToolDetail| tool.name == "read" && tool.images.is_empty();
+    if status == Status::Done
+        && let Some(tool) = step.tool.as_ref().filter(|tool| readable(tool))
+        && let Some(last) = rows.last_mut()
+    {
+        match last {
+            Row::Tool(Status::Done, _, prev) if readable(prev) => {
+                *last = Row::Reads(vec![prev.clone(), tool.clone()]);
+                return false;
+            }
+            Row::Reads(group) if group.len() < 12 => {
+                group.push(tool.clone());
+                return false;
+            }
+            _ => {}
+        }
+    }
     rows.push(match &step.tool {
         Some(tool) => Row::Tool(status, step.label.clone(), tool.clone()),
         None => Row::Progress(status, step.label.clone()),

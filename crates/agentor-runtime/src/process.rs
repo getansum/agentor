@@ -26,6 +26,7 @@ pub use crate::journal::{ExternalActionError, ExternalActionKind};
 pub use agentor_process::{CancellationToken, ExecOutcome, ExecTermination, LocalExecError};
 
 const OUTPUT_LIMIT: usize = 64 * 1024;
+static PIPE_COMMAND_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(5);
 
 /// Model-visible state shared by status queries and turn notifications. Never
 /// include commands or output in the automatic projection.
@@ -65,7 +66,10 @@ pub(crate) fn process_summary(
                 summary[key] = value.clone();
             }
         }
-        if let Some(attempt) = data["diagnostics"]["attempt_id"].as_u64() {
+        if let Some(attempt) = data["attempt_id"]
+            .as_u64()
+            .or_else(|| data["diagnostics"]["attempt_id"].as_u64())
+        {
             summary["attempt_id"] = json!(attempt);
         }
     }
@@ -212,6 +216,19 @@ impl LocalCommand {
             PermissionDecision::Allow | PermissionDecision::RequireConfirmation(_) => {}
         }
 
+        // PTYs use separate nonblocking admission so their control calls
+        // cannot get stuck behind a saturated command queue.
+        let _slot = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Ok(ExecOutcome {
+                termination: ExecTermination::Cancelled,
+                status: None,
+                stdout: Default::default(),
+                stderr: Default::default(),
+                elapsed: std::time::Duration::ZERO,
+            }),
+            Ok(slot) = PIPE_COMMAND_SLOTS.acquire() => slot,
+        };
         Ok(self
             .output
             .run(
@@ -279,12 +296,8 @@ pub(crate) async fn run_authorized_retained(
     };
     let attempt_id = attempt.id();
     let monitor = command.output();
-    let slot = if let Some(live) = &live {
-        live.outputs.slot().await.map(Some)
-    } else {
-        Ok(None)
-    };
-    match slot.and_then(|slot| spool::SpoolWriter::pair(spool::COMMAND_CAP, slot)) {
+    let slot = spool::slot(&cancellation).await;
+    match slot.and_then(|slot| spool::SpoolWriter::pair(spool::COMMAND_CAP, Some(slot))) {
         Ok((mut stdout, mut stderr)) => {
             let registration = live.as_ref().map(|live| {
                 let entry = live.outputs.register(attempt_id, &stdout, &stderr);
@@ -413,6 +426,34 @@ mod tests {
     use agentor_core::{DeletionPolicy, PermissionMode, WorkspaceTrust};
 
     use super::*;
+
+    #[tokio::test]
+    async fn pipe_admission_waits_without_launching_and_can_be_cancelled()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let deadline = std::time::Duration::from_secs(8);
+        let slots = tokio::time::timeout(deadline, PIPE_COMMAND_SLOTS.acquire_many(5)).await??;
+        let cancel = CancellationToken::new();
+        let command =
+            LocalCommand::direct(PathBuf::from("invalid relative executable"), Vec::new());
+        let run = command.run(
+            Path::new("unused working directory"),
+            PermissionPolicy::new(
+                PermissionMode::Bypass,
+                DeletionPolicy::Deny,
+                WorkspaceTrust::Undecided,
+            ),
+            Confirmation::NotProvided,
+            cancel.clone(),
+        );
+        tokio::pin!(run);
+        assert!(futures_util::poll!(&mut run).is_pending());
+        cancel.cancel();
+        let outcome = tokio::time::timeout(deadline, run).await??;
+        assert_eq!(outcome.termination, ExecTermination::Cancelled);
+        assert!(outcome.status.is_none());
+        drop(slots);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn confirmation_cannot_override_denial_and_unconfirmed_commands_do_not_launch() {

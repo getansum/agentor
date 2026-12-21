@@ -29,12 +29,20 @@ impl<T, E> Default for TaskRegistry<T, E> {
 impl<T, E> TaskRegistry<T, E> {
     /// Отсутствующий класс не ограничен. При повторе класса берётся последний лимит.
     pub fn new(limits: impl IntoIterator<Item = (TaskKind, NonZeroU16)>) -> Self {
+        Self::with_shared_limits(
+            limits
+                .into_iter()
+                .map(|(kind, count)| (kind, Arc::new(Semaphore::new(usize::from(count.get()))))),
+        )
+    }
+
+    /// Share scheduling limits without sharing task IDs, ownership or outcomes.
+    pub fn with_shared_limits(
+        limits: impl IntoIterator<Item = (TaskKind, Arc<Semaphore>)>,
+    ) -> Self {
         Self {
             tasks: Mutex::new(Vec::new()),
-            limits: limits
-                .into_iter()
-                .map(|(kind, count)| (kind, Arc::new(Semaphore::new(usize::from(count.get())))))
-                .collect(),
+            limits: limits.into_iter().collect(),
         }
     }
 

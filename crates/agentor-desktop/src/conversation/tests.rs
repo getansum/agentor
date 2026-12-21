@@ -26,10 +26,31 @@ fn tool_details_toggle_on_click(cx: &mut TestAppContext) {
             Progress::ToolDetail {
                 id: "edit",
                 result: "{}",
-                diff: Some("-old\n+new"),
+                diff: Some("File: src/main.rs\n@@ -2,1 +2,1 @@\n-let old = 1;\n+let new = 2;"),
             },
         ] {
             cursor.record_at(&mut activity, event, 0, crate::activity::label);
+        }
+        for id in ["first", "second"] {
+            for event in [
+                Progress::ToolStarted {
+                    id,
+                    name: "read",
+                    arguments_json: r#"{"path":"src/main.rs"}"#,
+                },
+                Progress::ToolDetail {
+                    id,
+                    result: r#"{"lines":[{"number":3,"text":"fn main() {}"}]}"#,
+                    diff: None,
+                },
+                Progress::ToolFinished {
+                    id,
+                    name: "read",
+                    ok: true,
+                },
+            ] {
+                cursor.record_at(&mut activity, event, 0, crate::activity::label);
+            }
         }
         let mut data = snapshot();
         data.messages = vec![DialogueMessage::User("Edit a file".into())].into();
@@ -64,9 +85,26 @@ fn tool_details_toggle_on_click(cx: &mut TestAppContext) {
         cx.simulate_mouse_up(point, MouseButton::Left, Modifiers::default());
         cx.run_until_parked();
         view.update(cx, |v, _| {
-            assert_eq!(v.expanded_tools.contains(&0), expanded)
+            assert_eq!(v.expanded_tools.contains(&0), expanded);
         });
+        let row = cx.debug_bounds("tool-row-0").unwrap();
+        let header = cx.debug_bounds("tool-toggle-0").unwrap();
+        assert_eq!(row.size.height > header.size.height, expanded);
     }
+    cx.simulate_resize(gpui::size(gpui::px(340.), gpui::px(480.)));
+    cx.run_until_parked();
+    for selector in ["read-group-1", "tool-toggle-2", "read-group-1"] {
+        let point = cx.debug_bounds(selector).unwrap().center();
+        cx.simulate_mouse_down(point, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(point, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        if selector == "tool-toggle-2" {
+            view.update(cx, |v, _| assert!(v.expanded_tools.contains(&2)));
+        }
+    }
+    view.update(cx, |v, _| {
+        assert!(v.expanded_tools.is_empty() && v.expanded_reads.is_empty())
+    });
 }
 
 #[test]
@@ -124,7 +162,7 @@ fn process_status_stays_at_launch_across_turns() {
         vm.activity = log.clone();
         vm.sync(Some(1), Some(data.clone()), false, 0.);
         assert!(
-            matches!(&vm.rows[1], Row::Tool(status, text, _) if *status == expected && text.contains("cargo test") && text.contains("#17"))
+            matches!(&vm.rows[1], Row::Tool(status, text, _) if *status == expected && text.contains("cargo test") && !text.contains("#17"))
         );
         assert!(matches!(
             vm.rows.last(),
@@ -133,7 +171,7 @@ fn process_status_stays_at_launch_across_turns() {
         assert_eq!(
             vm.rows
                 .iter()
-                .filter(|row| matches!(row, Row::Tool(_, text, _) | Row::Progress(_, text) if text.contains("#17")))
+                .filter(|row| matches!(row, Row::Tool(_, text, _) | Row::Progress(_, text) if text.contains("cargo test")))
                 .count(),
             1
         );
@@ -149,10 +187,12 @@ fn process_status_stays_at_launch_across_turns() {
         Some(agentor_desktop_model::activity::ToolDetail {
             key: 0,
             id: "17".into(),
+            summary: None,
             name: "shell".into(),
             arguments: "{}".into(),
             result: None,
             diff: None,
+            images: Vec::new(),
         }),
     )]);
     data.tasks[17].status = TaskState::Running;
@@ -371,6 +411,147 @@ impl gpui::Render for TranscriptColumn {
 }
 
 #[gpui::test]
+fn chat_images_open_originals(cx: &mut TestAppContext) {
+    use agentor_desktop_model::activity::{Activity, Cursor};
+    use agentor_protocol::Progress;
+    use agentor_runtime::media::MediaStore;
+    use gpui::{Modifiers, MouseButton};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let store = MediaStore::new(&root);
+    let attachment = store.rgba(64, 48, vec![255; 64 * 48 * 4]).unwrap();
+    let result = store.rgba(100, 64, vec![220; 100 * 64 * 4]).unwrap();
+    cx.update(|app| {
+        gpui_component::init(app);
+        app.set_global(super::images::OpenProbe(Default::default()));
+    });
+    let view = cx.new(|cx| {
+        let mut view = Conversation {
+            media_root: Some(root.clone()),
+            ..Default::default()
+        };
+        let mut data = snapshot();
+        data.phase = SessionPhase::Idle;
+        data.messages = vec![DialogueMessage::UserMedia {
+            text: String::new(),
+            images: vec![attachment.clone()],
+        }]
+        .into();
+        let mut activity = Activity::default();
+        let mut cursor = Cursor::default();
+        for event in [
+            Progress::ToolStarted {
+                id: "image",
+                name: "view_image",
+                arguments_json: "{}",
+            },
+            Progress::ToolImages {
+                id: "image",
+                images: std::slice::from_ref(&result),
+            },
+            Progress::ToolFinished {
+                id: "image",
+                name: "view_image",
+                ok: true,
+            },
+        ] {
+            cursor.record_at(&mut activity, event, 1, crate::activity::label);
+        }
+        view.activity(activity);
+        view.sync(Some(1), Some(data), false, cx);
+        view
+    });
+    let column = cx.new(|_| TranscriptColumn(view));
+    let (_, cx) = cx.add_window_view(|w, cx| Root::new(column, w, cx));
+    cx.simulate_resize(gpui::size(gpui::px(640.), gpui::px(480.)));
+    cx.run_until_parked();
+    for image in [&attachment, &result] {
+        let selector = format!("chat-image-{}", image.digest).leak();
+        let point = cx.debug_bounds(selector).unwrap().center();
+        cx.simulate_mouse_down(point, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(point, MouseButton::Left, Modifiers::default());
+    }
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let opened = app.global::<super::images::OpenProbe>().0.borrow();
+        assert_eq!(opened.len(), 2);
+        let bytes: Vec<_> = opened
+            .iter()
+            .map(|path| {
+                assert_eq!(path.extension().unwrap(), "png");
+                std::fs::read(path).unwrap()
+            })
+            .collect();
+        for image in [attachment, result] {
+            assert!(bytes.contains(&store.load(&image).unwrap()));
+        }
+    });
+}
+
+#[gpui::test]
+fn long_heading_and_table_reflow_with_the_column(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    let view = cx.new(|_| Conversation::default());
+    let mut data = snapshot();
+    data.phase = SessionPhase::Idle;
+    data.partial_answer.clear();
+    let heading =
+        "## Важный момент — безопасное изменение настроек собственной среды после запуска\n\n";
+    let table = "Момент | Пример\n---|---\nСо следующего пользовательского хода | Совместимое изменение представления контекста после запуска\n\n";
+    data.messages = vec![DialogueMessage::Agent(format!(
+        "{heading}{table}Продолжение"
+    ))]
+    .into();
+    view.update(cx, |v, cx| v.sync(Some(1), Some(data), false, cx));
+    let column = cx.new(|_| TranscriptColumn(view));
+    let (_, cx) = cx.add_window_view(|w, cx| Root::new(column, w, cx));
+    let mut wide = None;
+    for width in [740., 360.] {
+        cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(900.)));
+        cx.run_until_parked();
+        let h = cx.debug_bounds("md-0-0").unwrap();
+        let grid = cx.debug_bounds("md-0-1").unwrap();
+        let tail = cx.debug_bounds("md-0-2").unwrap();
+        assert!(h.bottom() < grid.top() && grid.bottom() < tail.top());
+        if let Some((title, table)) = wide {
+            assert!(
+                h.size.height > title && grid.size.height > table,
+                "{h:?} {grid:?}"
+            );
+        }
+        wide = Some((h.size.height, grid.size.height));
+    }
+}
+
+#[gpui::test]
+fn prompts_align_right_and_do_not_overlap_replies(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    let view = cx.new(|_| Conversation::default());
+    let mut data = snapshot();
+    data.messages = vec![
+        DialogueMessage::User("Да".into()),
+        DialogueMessage::Agent("Проверяю.".into()),
+        DialogueMessage::User("Длинное сообщение с переносами. ".repeat(6)),
+    ]
+    .into();
+    view.update(cx, |view, cx| view.sync(Some(1), Some(data), false, cx));
+    let column = cx.new(|_| TranscriptColumn(view));
+    let (_, cx) = cx.add_window_view(|w, cx| Root::new(column, w, cx));
+    for width in [720., 360.] {
+        cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(1000.)));
+        cx.run_until_parked();
+        let short = cx.debug_bounds("chat-block-0").unwrap();
+        let reply = cx.debug_bounds("chat-block-1").unwrap();
+        let long = cx.debug_bounds("chat-block-2").unwrap();
+        assert!(short.bottom() < reply.top() && reply.bottom() < long.top());
+        assert!(short.left() > reply.left() && long.left() > reply.left());
+        assert_eq!(long.right(), reply.right());
+        assert_eq!(short.right(), reply.right());
+    }
+}
+
+#[gpui::test]
 fn list_items_reserve_space_before_the_next_paragraph(cx: &mut TestAppContext) {
     cx.update(gpui_component::init);
     let view = cx.new(|_| Conversation::default());
@@ -448,6 +629,35 @@ fn renders_markdown_stream_and_question_in_isolation(cx: &mut TestAppContext) {
         assert_eq!(view.scroll.item_count(), 5);
         assert!(view.rendered_rows >= 5);
     });
+}
+
+#[gpui::test]
+fn shows_recovery_only_for_the_focused_saved_session(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    let view = cx.new(|_| Conversation::default());
+    let mut data = snapshot();
+    data.phase = SessionPhase::Idle;
+    data.partial_answer.clear();
+    view.update(cx, |view, cx| {
+        view.set_recovery(super::RecoveryNotice {
+            interrupted_turns: 1,
+            unknown_actions: 2,
+        });
+        view.sync(Some(1), Some(data.clone()), false, cx);
+    });
+    let column = cx.new(|_| TranscriptColumn(view.clone()));
+    let (_, cx) = cx.add_window_view(|w, cx| Root::new(column, w, cx));
+    cx.simulate_resize(gpui::size(gpui::px(640.), gpui::px(480.)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("session-recovery").is_some());
+
+    view.update(cx, |view, cx| {
+        view.set_recovery(super::RecoveryNotice::default());
+        data.instance_id = SessionInstanceId(2);
+        view.sync(Some(2), Some(data), false, cx);
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| assert!(view.read(cx).recovery_summary().is_none()));
 }
 
 #[gpui::test]

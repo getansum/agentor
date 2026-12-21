@@ -282,6 +282,9 @@ fn outcome(result: Result<CommandResult, OneShotError>) -> io::Result<Outcome> {
         Err(OneShotError::Session(error @ SessionError::Model(_))) => {
             Outcome::failed(FailureCode::Model, error)
         }
+        Err(OneShotError::Session(SessionError::ToolBatchCheckpoint(_))) => {
+            Outcome::failed(FailureCode::Session, "could not save completed tool batch")
+        }
         Err(OneShotError::Save(error)) => save_failure(error, false),
         Err(OneShotError::Checkpoint(QuestionCheckpointError::Save(error))) => {
             save_failure(error, true)

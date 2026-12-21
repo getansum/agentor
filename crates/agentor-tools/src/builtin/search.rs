@@ -11,17 +11,17 @@ pub(super) fn definitions() -> [Value; 2] {
     let strings = json!({"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"},"minItems":1}]});
     let context = json!({"type":"integer","minimum":0});
     [
-        json!({"name":Tool::Glob.name(), "description":"Find files: *.rs or Cargo.toml at any depth; ./*.rs only in directory. Paths relative to directory.", "parameters":{
+        json!({"name":Tool::Glob.name(), "description":"Find files: *.rs or Cargo.toml at any depth; ./*.rs only in directory. Scope with path (directory is an alias).", "parameters":{
             "type":"object", "required":["pattern"], "additionalProperties":false,
-            "properties":{"pattern":{"type":"string"}, "directory":{"type":"string"}}
+            "properties":{"pattern":{"type":"string"}, "path":{"type":"string"}, "directory":{"type":"string"}}
         }}),
-        json!({"name":Tool::Grep.name(), "description":"Ripgrep: OR patterns; directory may name a file or directory. Include/exclude *.rs at any depth, ./*.rs only in directory or file's parent. Default content. Count matching lines per file; resume at next_offset.", "parameters":{
+        json!({"name":Tool::Grep.name(), "description":"Ripgrep: OR patterns; path (alias directory) may name a file or directory. Include/exclude *.rs at any depth, ./*.rs only in directory or file's parent. Default content. Count matching lines per file; resume at next_offset.", "parameters":{
             "type":"object", "required":["pattern"], "additionalProperties":false,
             "properties":{"pattern":strings, "literal":{"type":"boolean"}, "include":strings,"exclude":strings,
                 "mode":{"type":"string","enum":["content","files","count","files_without_match"]},
                 "file_type":{"type":"string"},
                 "smart_case":{"type":"boolean"},"word":{"type":"boolean"},"multiline":{"type":"boolean"},"pcre2":{"type":"boolean"},
-                "directory":{"type":"string"}, "case_insensitive":{"type":"boolean"},
+                "path":{"type":"string"}, "directory":{"type":"string"}, "case_insensitive":{"type":"boolean"},
                 "context":context,"before_context":context,"after_context":context,"offset":context,
                 "limit":{"type":"integer","minimum":1,"maximum":OutputLimits::default().max_items}}
         }}),
@@ -84,8 +84,21 @@ struct GrepArgs {
     context: usize,
 }
 
+fn normalize_scope(mut args: Value) -> std::io::Result<Value> {
+    if let Some(fields) = args.as_object_mut()
+        && let Some(path) = fields.remove("path")
+        && fields.entry("directory").or_insert_with(|| path.clone()) != &path
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path and directory conflict; supply only path",
+        ));
+    }
+    Ok(args)
+}
+
 pub(super) fn glob(workspace: &Workspace, args: Value) -> Result<Value, Box<dyn Error>> {
-    let args: GlobArgs = decode(args)?;
+    let args: GlobArgs = decode(normalize_scope(args)?)?;
     let result = workspace.glob(
         &args.pattern,
         SearchOptions {
@@ -107,7 +120,7 @@ pub(super) fn glob(workspace: &Workspace, args: Value) -> Result<Value, Box<dyn 
 }
 
 pub(super) fn grep(workspace: &Workspace, args: Value) -> Result<Value, Box<dyn Error>> {
-    let mut args: GrepArgs = decode(args)?;
+    let mut args: GrepArgs = decode(normalize_scope(args)?)?;
     let empty_file_type = args.file_type.as_deref() == Some("");
     if empty_file_type {
         args.file_type = None;
@@ -201,6 +214,41 @@ fn render(row: GrepRow, with_context: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_path_alias_respects_scope_and_rejects_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/file"), "needle").unwrap();
+        std::fs::write(dir.path().join("other"), "needle").unwrap();
+        let workspace = Workspace::new(dir.path()).unwrap();
+        for (search, pattern) in [
+            (
+                grep as fn(&Workspace, Value) -> Result<Value, Box<dyn Error>>,
+                "needle",
+            ),
+            (glob, "*"),
+        ] {
+            let mut q = json!({"pattern":pattern,"path":"src"});
+            let scoped = search(&workspace, q.clone()).unwrap();
+            assert_eq!(
+                scoped[if pattern == "*" { "paths" } else { "lines" }]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
+            q["directory"] = json!("src");
+            assert_eq!(search(&workspace, q.clone()).unwrap(), scoped);
+            q["directory"] = json!(".");
+            assert!(
+                search(&workspace, q)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("conflict")
+            );
+        }
+    }
 
     #[test]
     fn empty_file_type_is_unfiltered_but_unknown_type_is_rejected() {

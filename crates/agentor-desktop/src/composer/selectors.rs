@@ -1,36 +1,36 @@
 use super::{Composer, Event, Props, model::Mode};
+mod picker;
 use gpui::{prelude::*, *};
 use gpui_component::{
     Sizable,
-    select::{Select, SelectEvent, SelectState},
+    select::{Select, SelectEvent, SelectItem, SelectState},
 };
-
-type Combo = Entity<SelectState<Vec<String>>>;
+use picker::Picker;
 
 pub(super) struct Selectors {
-    mode: Combo,
-    model: Combo,
-    profile: Combo,
+    mode: Entity<SelectState<Vec<String>>>,
+    model: Entity<Picker>,
+    profile: Entity<SelectState<Vec<String>>>,
 }
 
-fn combo(
+fn combo<D: gpui_component::select::SelectDelegate + 'static>(
+    items: D,
+    searchable: bool,
     window: &mut Window,
     cx: &mut Context<Composer>,
-    event: impl Fn(&str) -> Option<Event> + 'static,
-) -> Combo {
-    let state = cx.new(|cx| SelectState::new(Vec::<String>::new(), None, window, cx));
-    cx.subscribe(
-        &state,
-        move |this, _, choice: &SelectEvent<Vec<String>>, cx| {
-            if this.vm.props.enabled
-                && this.vm.props.current.is_some()
-                && let SelectEvent::Confirm(Some(value)) = choice
-                && let Some(action) = event(value)
-            {
-                cx.emit(action);
-            }
-        },
-    )
+    event: impl Fn(&<D::Item as SelectItem>::Value) -> Option<Event> + 'static,
+) -> Entity<SelectState<D>> {
+    let state = cx.new(|cx| SelectState::new(items, None, window, cx).searchable(searchable));
+    cx.subscribe(&state, move |this, _, choice: &SelectEvent<D>, cx| {
+        if this.vm.props.enabled
+            && !this.vm.props.fixed_configuration
+            && this.vm.props.current.is_some()
+            && let SelectEvent::Confirm(Some(value)) = choice
+            && let Some(action) = event(value)
+        {
+            cx.emit(action);
+        }
+    })
     .detach();
     state
 }
@@ -38,26 +38,23 @@ fn combo(
 impl Selectors {
     pub(super) fn new(props: &Props, window: &mut Window, cx: &mut Context<Composer>) -> Self {
         let controls = Self {
-            mode: combo(window, cx, |label| {
+            mode: combo(Vec::new(), false, window, cx, |label: &String| {
                 Mode::ALL
                     .into_iter()
                     .find(|m| m.label() == label)
                     .map(Event::Mode)
             }),
-            model: combo(window, cx, |label| {
-                Some(Event::Model(
-                    (label != "Default model").then(|| label.to_owned()),
-                ))
-            }),
-            profile: combo(window, cx, |label| {
+            model: Picker::create(props, window, cx),
+            profile: combo(Vec::new(), false, window, cx, |label: &String| {
                 Some(Event::Profile(
-                    (label != "Default profile").then(|| label.to_owned()),
+                    (label != "Default profile").then(|| label.clone()),
                 ))
             }),
         };
         controls.update(props, window, cx);
         controls
     }
+
     pub(super) fn sync(
         &mut self,
         old: &Props,
@@ -73,11 +70,13 @@ impl Selectors {
             || old.profile != new.profile
             || old.models != new.models
             || old.profiles != new.profiles
+            || old.effort != new.effort
             || old.enabled != new.enabled
         {
             self.update(new, window, cx);
         }
     }
+
     fn update(&self, p: &Props, w: &mut Window, cx: &mut Context<Composer>) {
         let mode = match p.mode.as_str() {
             "ReadOnly" => Some(Mode::ReadOnly),
@@ -93,43 +92,60 @@ impl Selectors {
                 s.set_selected_index(None, w, cx);
             }
         });
-        for (select, default, items, value) in [
-            (&self.model, "Default model", &p.models, &p.model),
-            (&self.profile, "Default profile", &p.profiles, &p.profile),
-        ] {
-            let mut values = vec![default.to_string()];
-            values.extend(items.iter().cloned());
-            let selected = value.as_deref().unwrap_or(default).to_owned();
+        self.model.update(cx, |s, cx| s.sync(p, cx));
+        self.profile.update(cx, |s, cx| {
+            let default = "Default profile";
+            let mut values = vec![default.to_owned()];
+            values.extend(p.profiles.iter().cloned());
+            let selected = p.profile.as_deref().unwrap_or(default).to_owned();
             if !values.contains(&selected) {
                 values.push(selected.clone());
             }
-            select.update(cx, |s, cx| {
-                s.set_items(values, w, cx);
-                s.set_selected_value(&selected, w, cx);
-            });
-        }
+            s.set_items(values, w, cx);
+            s.set_selected_value(&selected, w, cx);
+        });
     }
-    pub(super) fn controls(&self, p: &Props) -> [impl IntoElement; 3] {
+
+    pub(super) fn controls(&self, p: &Props) -> [Stateful<Div>; 3] {
+        let disabled = !p.enabled || p.current.is_none();
         [
-            ("mode", &self.mode, "Mode", 128., 174.),
-            ("model", &self.model, "Model", 240., 290.),
-            ("profile", &self.profile, "Profile", 176., 210.),
-        ]
-        .map(|(id, state, label, max, menu)| {
+            field(
+                "mode",
+                128.,
+                Select::new(&self.mode)
+                    .placeholder("Mode")
+                    .menu_width(px(174.))
+                    .disabled(disabled),
+            ),
             div()
-                .id(id)
-                .debug_selector(|| id.into())
+                .id("model")
+                .debug_selector(|| "model".into())
                 .flex_1()
                 .min_w_0()
-                .max_w(px(max))
-                .child(
-                    Select::new(state)
-                        .placeholder(label)
-                        .xsmall()
-                        .w_full()
-                        .menu_width(px(menu))
-                        .disabled(!p.enabled || p.current.is_none()),
-                )
-        })
+                .max_w(px(240.))
+                .child(self.model.clone()),
+            field(
+                "profile",
+                176.,
+                Select::new(&self.profile)
+                    .placeholder("Profile")
+                    .menu_width(px(210.))
+                    .disabled(disabled),
+            ),
+        ]
     }
+}
+
+fn field<D: gpui_component::select::SelectDelegate + 'static>(
+    id: &'static str,
+    width: f32,
+    select: Select<D>,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(|| id.into())
+        .flex_1()
+        .min_w_0()
+        .max_w(px(width))
+        .child(select.xsmall().w_full())
 }

@@ -35,6 +35,15 @@ pub trait PromptInput {
         remember: bool,
     ) -> io::Result<PromptLine>;
 
+    /// Poll chat in raw mode. A pending draft survives a switch to turn input.
+    fn poll_chat_prompt(
+        &mut self,
+        output: &mut impl Write,
+        prompt: &str,
+    ) -> io::Result<Option<PromptLine>> {
+        self.read_prompt(output, prompt, true).map(Some)
+    }
+
     /// `None` allows a host to detach without deciding this request.
     fn read_turn_confirmation(
         &mut self,
@@ -126,27 +135,19 @@ impl TerminalInput {
     }
 }
 
-impl PromptInput for TerminalInput {
-    fn prefill_prompt(&mut self, text: String) {
-        self.prefill = text;
-    }
-    fn while_pending(&mut self, pending: Box<dyn Fn() -> bool + Send>) {
-        self.pending_question = Some(pending);
-    }
-    fn answer_choices(&mut self, options: Vec<String>) {
-        self.options = options;
-    }
-    fn suggestions(&mut self, provider: crate::Suggest) {
-        self.editing.completion = crate::completion::Completion::new(provider);
-    }
-    fn read_prompt(
+impl TerminalInput {
+    fn read_line(
         &mut self,
         output: &mut impl Write,
         prompt: &str,
         remember: bool,
-    ) -> io::Result<PromptLine> {
+        poll: bool,
+    ) -> io::Result<Option<PromptLine>> {
         let Some(status) = &self.status else {
-            return io::stdin().lock().read_prompt(output, prompt, remember);
+            return io::stdin()
+                .lock()
+                .read_prompt(output, prompt, remember)
+                .map(Some);
         };
         output.flush()?;
         let _raw = RawInput::open()?;
@@ -173,7 +174,9 @@ impl PromptInput for TerminalInput {
             prompt,
             history,
             &mut editor,
-            if remember {
+            if poll {
+                Shortcut::PollChat
+            } else if remember {
                 Shortcut::Chat
             } else {
                 Shortcut::None
@@ -184,6 +187,10 @@ impl PromptInput for TerminalInput {
                 &mut separate
             },
         );
+        if matches!(result, Ok(EditResult::Idle)) {
+            self.draft = editor;
+            return Ok(None);
+        }
         if remember {
             self.editing.reset();
         }
@@ -207,7 +214,39 @@ impl PromptInput for TerminalInput {
                 self.history.push(entry.to_owned());
             }
         }
-        result
+        result.map(Some)
+    }
+}
+
+impl PromptInput for TerminalInput {
+    fn prefill_prompt(&mut self, text: String) {
+        self.prefill = text;
+    }
+    fn while_pending(&mut self, pending: Box<dyn Fn() -> bool + Send>) {
+        self.pending_question = Some(pending);
+    }
+    fn answer_choices(&mut self, options: Vec<String>) {
+        self.options = options;
+    }
+    fn suggestions(&mut self, provider: crate::Suggest) {
+        self.editing.completion = crate::completion::Completion::new(provider);
+    }
+    fn read_prompt(
+        &mut self,
+        output: &mut impl Write,
+        prompt: &str,
+        remember: bool,
+    ) -> io::Result<PromptLine> {
+        self.read_line(output, prompt, remember, false)?
+            .ok_or_else(|| io::Error::other("Blocking prompt returned idle"))
+    }
+
+    fn poll_chat_prompt(
+        &mut self,
+        output: &mut impl Write,
+        prompt: &str,
+    ) -> io::Result<Option<PromptLine>> {
+        self.read_line(output, prompt, true, true)
     }
 
     fn read_turn_confirmation(
@@ -355,6 +394,7 @@ enum EditResult {
 enum Shortcut {
     None,
     Chat,
+    PollChat,
     Running,
 }
 
@@ -384,7 +424,7 @@ fn edit_line(
                 editor.cursor(),
                 state.completion.menu.clone(),
             )?;
-            if running && !event::poll(Duration::ZERO)? {
+            if (running || shortcut == Shortcut::PollChat) && !event::poll(Duration::ZERO)? {
                 state.index = Some(history_index);
                 state.last_text = last_text;
                 state.pasting = pasting;
@@ -446,7 +486,8 @@ fn edit_line(
                 }
                 // Windows reports the character in the active keyboard layout.
                 (KeyCode::Char('v' | 'м'), KeyModifiers::CONTROL)
-                    if shortcut == Shortcut::Chat && key.kind == KeyEventKind::Press =>
+                    if matches!(shortcut, Shortcut::Chat | Shortcut::PollChat)
+                        && key.kind == KeyEventKind::Press =>
                 {
                     if let Ok(text) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
                         insert_paste(editor, &text);
@@ -461,7 +502,7 @@ fn edit_line(
                 }
                 (KeyCode::Up, KeyModifiers::NONE)
                     if editor.value().is_empty()
-                        && matches!(shortcut, Shortcut::Chat | Shortcut::Running)
+                        && shortcut != Shortcut::None
                         && status.has_pending()? =>
                 {
                     return Ok(EditResult::Recall);

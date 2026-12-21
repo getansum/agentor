@@ -16,6 +16,7 @@ use std::{
 
 use tokio::{
     io::AsyncWrite,
+    sync::{Semaphore, SemaphorePermit},
     task::{JoinHandle, spawn_blocking},
 };
 
@@ -24,23 +25,16 @@ use tokio::{
 pub(super) const COMMAND_CAP: usize = 128 * 1024 * 1024;
 pub(crate) type DiagnosticPage = (Vec<u8>, u64, bool);
 
-#[derive(Clone)]
+// Across sessions and diagnostic owners; covers archival too, until both
+// anonymous files and any in-flight readers are gone.
+static SPOOL_SLOTS: Semaphore = Semaphore::const_new(5);
+
+#[derive(Clone, Default)]
 pub(crate) struct LiveOutputs(Arc<Registry>);
 
+#[derive(Default)]
 struct Registry {
     spools: Mutex<BTreeMap<i64, [Arc<Spool>; 2]>>,
-    slots: Arc<tokio::sync::Semaphore>,
-}
-
-impl Default for LiveOutputs {
-    fn default() -> Self {
-        Self(Arc::new(Registry {
-            spools: Mutex::default(),
-            // Four background tasks plus a foreground command. The slot
-            // covers archival too, until both anonymous files are dropped.
-            slots: Arc::new(tokio::sync::Semaphore::new(5)),
-        }))
-    }
 }
 
 pub(crate) struct LiveCapture<'a> {
@@ -48,16 +42,17 @@ pub(crate) struct LiveCapture<'a> {
     pub(crate) attempt: Option<&'a OnceLock<i64>>,
 }
 
-impl LiveOutputs {
-    pub(super) async fn slot(&self) -> io::Result<tokio::sync::OwnedSemaphorePermit> {
-        self.0
-            .slots
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(io::Error::other)
+pub(super) async fn slot(
+    cancellation: &agentor_process::CancellationToken,
+) -> io::Result<SemaphorePermit<'static>> {
+    tokio::select! {
+        biased;
+        () = cancellation.cancelled() => Err(io::ErrorKind::Interrupted.into()),
+        slot = SPOOL_SLOTS.acquire() => slot.map_err(io::Error::other),
     }
+}
 
+impl LiveOutputs {
     pub(crate) fn page(
         &self,
         attempt: i64,
@@ -115,7 +110,7 @@ struct State {
     file: File,
     bytes: u64,
     complete: bool,
-    _slot: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    _slot: Option<Arc<SemaphorePermit<'static>>>,
 }
 
 impl Spool {
@@ -190,7 +185,7 @@ pub(super) struct SpoolWriter {
 impl SpoolWriter {
     pub(super) fn pair(
         cap: usize,
-        slot: Option<tokio::sync::OwnedSemaphorePermit>,
+        slot: Option<SemaphorePermit<'static>>,
     ) -> io::Result<(Self, Self)> {
         let remaining = Arc::new(AtomicUsize::new(cap));
         let slot = slot.map(Arc::new);
@@ -373,6 +368,44 @@ mod tests {
         assert_eq!(saved, b"err");
         drop(registration);
         assert!(live.page(7, "stdout", offset, 16)?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn spool_slots_outlive_registration_but_not_the_last_file() -> io::Result<()> {
+        use std::time::Duration;
+
+        let deadline = Duration::from_secs(8);
+        let cancel = agentor_process::CancellationToken::new();
+        // Reserve the entire shared budget atomically, so other tests using
+        // the same limiter cannot interleave partial acquisitions.
+        let mut slots = tokio::time::timeout(deadline, SPOOL_SLOTS.acquire_many(5))
+            .await?
+            .map_err(io::Error::other)?;
+        let (stdout, stderr) = SpoolWriter::pair(16, slots.split(1))?;
+        let owner = LiveOutputs::default();
+        let other_owner = LiveOutputs::default();
+        let registration = owner.register(7, &stdout, &stderr);
+        assert!(other_owner.page(7, "stdout", 0, 16)?.is_none());
+        drop(registration);
+        drop(stdout);
+        assert!(SPOOL_SLOTS.try_acquire().is_err());
+
+        let waiting = slot(&cancel);
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        cancel.cancel();
+        assert_eq!(
+            waiting.await.unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+
+        drop(stderr);
+        drop(slots);
+        drop(
+            tokio::time::timeout(deadline, slot(&agentor_process::CancellationToken::new()))
+                .await??,
+        );
         Ok(())
     }
 }

@@ -176,7 +176,12 @@ fn observed_paths(workspace: &Workspace, messages: &[Message]) -> Vec<PathBuf> {
                 }
             }
             "glob" | "grep" => {
-                if let Some(directory) = call.arguments.get("directory").and_then(Value::as_str) {
+                if let Some(directory) = call
+                    .arguments
+                    .get("path")
+                    .or_else(|| call.arguments.get("directory"))
+                    .and_then(Value::as_str)
+                {
                     add(directory);
                 }
                 for rows in ["paths", "counts", "lines"]

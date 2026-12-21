@@ -1,5 +1,6 @@
 //! Draft behavior independent of the editor, window and transport.
 use crate::contracts::Attachment;
+use agentor_protocol::ReasoningEffort;
 use std::collections::HashMap;
 
 #[derive(Default, Clone)]
@@ -9,14 +10,62 @@ pub struct Props {
     pub busy: bool,
     /// Host permits a submission (including Stop). False while awaiting an ack.
     pub enabled: bool,
+    pub fixed_configuration: bool,
+    pub send_blocked: bool,
+    pub attachments_blocked: bool,
     /// Permission mode reported by the session.
     pub mode: String,
     pub model: Option<String>,
     pub profile: Option<String>,
-    pub models: Vec<String>,
+    pub models: Vec<ModelOption>,
     pub profiles: Vec<String>,
+    pub effort: Option<ReasoningEffort>,
     pub ack: u64,
     pub error: bool,
+}
+
+/// Available effort levels for a concrete model, independent of current selection.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ModelOption {
+    pub key: String,
+    pub configured_effort: Option<ReasoningEffort>,
+    pub efforts: Vec<ReasoningEffort>,
+}
+
+impl ModelOption {
+    pub fn effort_options(&self) -> impl Iterator<Item = (String, Option<ReasoningEffort>)> + '_ {
+        let default = self.configured_effort.map_or_else(
+            || "Default effort".into(),
+            |effort| format!("Default effort ({effort})"),
+        );
+        std::iter::once((default, None)).chain(
+            self.efforts
+                .iter()
+                .map(|&effort| (effort.to_string(), Some(effort))),
+        )
+    }
+}
+
+/// One selection from the model menu. An absent effort selects the model default.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelSelection {
+    pub model: Option<String>,
+    pub effort: Option<ReasoningEffort>,
+}
+
+impl Props {
+    pub fn model_label(&self) -> String {
+        let Some(key) = &self.model else {
+            return "Default model".into();
+        };
+        let effort = self.effort.or_else(|| {
+            self.models
+                .iter()
+                .find(|model| &model.key == key)?
+                .configured_effort
+        });
+        effort.map_or_else(|| key.clone(), |effort| format!("{key} · {effort}"))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,29 +101,8 @@ pub enum Event {
     Send(String, Vec<Attachment>),
     Stop,
     Mode(Mode),
-    Model(Option<String>),
+    Model(ModelSelection),
     Profile(Option<String>),
-}
-
-#[derive(Clone, Copy, PartialEq)]
-pub enum Picker {
-    Model,
-    Profile,
-}
-
-impl Picker {
-    pub fn options(self, props: &Props) -> (&str, &[String]) {
-        match self {
-            Self::Model => (
-                props.model.as_deref().unwrap_or("Default model"),
-                &props.models,
-            ),
-            Self::Profile => (
-                props.profile.as_deref().unwrap_or("Default profile"),
-                &props.profiles,
-            ),
-        }
-    }
 }
 
 pub struct Submission {
@@ -119,7 +147,10 @@ impl ViewModel {
     }
 
     pub fn attach(&mut self, n: i64, items: impl IntoIterator<Item = Attachment>) {
-        if self.props.sessions.contains(&n) && self.submitted.is_none() {
+        if !self.props.attachments_blocked
+            && self.props.sessions.contains(&n)
+            && self.submitted.is_none()
+        {
             self.attachments.entry(n).or_default().extend(items);
             self.notice = None;
         }
@@ -146,20 +177,26 @@ impl ViewModel {
         self.props.enabled
             && self.props.current.is_some()
             && self.submitted.is_none()
-            && (self.props.busy || !text.trim().is_empty() || !self.attachments().is_empty())
+            && (self.props.busy || self.can_send(text))
+    }
+
+    pub fn can_send(&self, text: &str) -> bool {
+        !self.props.send_blocked
+            && (!text.trim().is_empty() || !self.attachments().is_empty())
+            && (!self.props.attachments_blocked || self.attachments().is_empty())
     }
 
     pub fn submit(&mut self, text: &str, button: bool) -> Option<Event> {
         if !self.enabled(text) {
             return None;
         }
-        if !button && text.trim().is_empty() && self.attachments().is_empty() {
-            return None;
-        }
-        self.notice = None;
         if self.props.busy && button {
             return Some(Event::Stop);
         }
+        if !self.can_send(text) {
+            return None;
+        }
+        self.notice = None;
         self.submitted = Some(Submission {
             session: self.props.current?,
             text: text.to_owned(),
@@ -171,6 +208,51 @@ impl ViewModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effort_default_is_distinct_from_explicit_none() {
+        use ReasoningEffort::{High, Low, None as Disabled};
+        let mut props = Props {
+            model: Some("a".into()),
+            models: vec![
+                ModelOption {
+                    key: "a".into(),
+                    configured_effort: Some(Low),
+                    efforts: vec![Disabled, Low],
+                },
+                ModelOption {
+                    key: "b".into(),
+                    configured_effort: None,
+                    efforts: vec![High],
+                },
+                ModelOption {
+                    key: "c".into(),
+                    configured_effort: None,
+                    efforts: vec![],
+                },
+            ],
+            ..Props::default()
+        };
+        assert_eq!(
+            props.models[0].effort_options().collect::<Vec<_>>(),
+            [
+                ("Default effort (low)".into(), None),
+                ("none".into(), Some(Disabled)),
+                ("low".into(), Some(Low))
+            ]
+        );
+        assert_eq!(
+            props.models[1]
+                .effort_options()
+                .map(|(_, effort)| effort)
+                .collect::<Vec<_>>(),
+            [None, Some(High)]
+        );
+        assert_eq!(props.models[2].effort_options().count(), 1);
+        assert_eq!(props.model_label(), "a · low");
+        props.effort = Some(Disabled);
+        assert_eq!(props.model_label(), "a · none");
+    }
 
     fn ready() -> Props {
         Props {

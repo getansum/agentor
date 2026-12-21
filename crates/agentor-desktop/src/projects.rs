@@ -1,6 +1,6 @@
 //! Desktop-owned folder registry. Conversation data stays in the project catalogues.
 use agentor_desktop_model::{contracts::Entry, sessions::Group};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -8,6 +8,13 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Focus {
+    pub directory: PathBuf,
+    pub number: i64,
+    pub session_id: String,
+}
 
 pub struct Registry(Connection);
 
@@ -19,7 +26,13 @@ impl Registry {
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS folders (
             id INTEGER PRIMARY KEY, path BLOB NOT NULL UNIQUE
-        );",
+        );
+        CREATE TABLE IF NOT EXISTS desktop_focus (
+            slot INTEGER PRIMARY KEY CHECK (slot = 1),
+            path BLOB NOT NULL, number INTEGER NOT NULL, session_id TEXT NOT NULL
+        );
+        CREATE TRIGGER IF NOT EXISTS clear_desktop_focus AFTER DELETE ON folders
+        BEGIN DELETE FROM desktop_focus WHERE path = OLD.path; END;",
         )?;
         Ok(Self(db))
     }
@@ -46,6 +59,41 @@ impl Registry {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         transaction.commit()?;
         Ok(folders)
+    }
+
+    pub fn focus(&self) -> Result<Option<Focus>> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT path, number, session_id FROM desktop_focus WHERE slot = 1",
+                [],
+                |row| {
+                    Ok(Focus {
+                        directory: decode(row.get(0)?),
+                        number: row.get(1)?,
+                        session_id: row.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn remember_focus(dir: &Path, focus: &Focus) -> Result<()> {
+        // Very small UI-thread write: do not wait behind a registry writer.
+        // Opening with no CREATE keeps the registry as the owner of this row.
+        let db = Connection::open_with_flags(
+            dir.join("desktop.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?;
+        db.busy_timeout(Duration::ZERO)?;
+        db.execute(
+            "INSERT INTO desktop_focus (slot, path, number, session_id)
+             SELECT 1, path, ?2, ?3 FROM folders WHERE path = ?1
+             ON CONFLICT(slot) DO UPDATE SET path = excluded.path, number = excluded.number,
+                 session_id = excluded.session_id",
+            params![encode(&focus.directory), focus.number, focus.session_id],
+        )?;
+        Ok(())
     }
 
     pub fn register(&self, path: &Path) -> Result<()> {
@@ -132,4 +180,27 @@ fn decode(bytes: Vec<u8>) -> PathBuf {
         .map(u16::from_le_bytes)
         .collect::<Vec<_>>();
     std::ffi::OsString::from_wide(&wide).into()
+}
+
+#[test]
+fn foreground_focus_survives_reopen_and_forgets_removed_folders() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let workspace = dir.join("workspace");
+    let db = Registry::open(dir).unwrap();
+    let focus = Focus {
+        directory: workspace.clone(),
+        number: 12,
+        session_id: "saved-session".into(),
+    };
+    Registry::remember_focus(dir, &focus).unwrap();
+    assert!(db.focus().unwrap().is_none());
+    db.register(&workspace).unwrap();
+    Registry::remember_focus(dir, &focus).unwrap();
+    drop(db);
+    let db = Registry::open(dir).unwrap();
+    assert_eq!(db.focus().unwrap(), Some(focus));
+    db.unregister(&workspace).unwrap();
+    db.register(&workspace).unwrap();
+    assert!(db.focus().unwrap().is_none());
 }

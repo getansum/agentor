@@ -54,6 +54,8 @@ pub struct ToolDetail {
     pub arguments: String,
     pub result: Option<String>,
     pub diff: Option<String>,
+    pub summary: Option<crate::tool_detail::Summary>,
+    pub images: Vec<agentor_protocol::ImageRef>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,7 +104,11 @@ impl Activity {
                     label,
                     status,
                     id: None,
-                    tool: tool.map(|tool| Arc::new(ToolDetail { key, ..tool })),
+                    tool: tool.map(|mut tool| {
+                        tool.key = key;
+                        tool.summary = crate::tool_detail::Summary::for_tool(&tool);
+                        Arc::new(tool)
+                    }),
                     process: None,
                 }
             })
@@ -148,7 +154,7 @@ impl Activity {
 }
 
 /// A fresh cursor for each command. Streaming text is concatenated in the snapshot
-/// until commit, when the model steps become individual dialogue messages.
+/// until the next steering admission or turn completion commits the model steps.
 #[derive(Default)]
 pub struct Cursor {
     text_bytes: usize,
@@ -162,6 +168,17 @@ impl Cursor {
         base: impl FnOnce() -> usize,
         label: impl FnOnce(&str, &str) -> String,
     ) {
+        if matches!(event, Progress::Steering(_)) {
+            if self.base.is_none() {
+                log.end_turn();
+            }
+            // The runtime committed the streamed prefix and the guidance. Only
+            // new text needs splitting; existing tool anchors are already absolute.
+            log.boundaries.clear();
+            self.text_bytes = 0;
+            self.base = Some(base());
+            return;
+        }
         let base = *self.base.get_or_insert_with(|| {
             log.end_turn();
             base()
@@ -202,6 +219,8 @@ impl Cursor {
                     arguments: bounded(arguments_json),
                     result: None,
                     diff: None,
+                    summary: None,
+                    images: Vec::new(),
                 }));
                 (
                     label(name, arguments_json),
@@ -214,6 +233,13 @@ impl Cursor {
                     let detail = Arc::make_mut(detail);
                     detail.result = Some(bounded(result));
                     detail.diff = diff.map(bounded);
+                    detail.summary = crate::tool_detail::Summary::for_tool(detail);
+                }
+                return;
+            }
+            Progress::ToolImages { id, images } => {
+                if let Some(detail) = log.live_step_mut(id).and_then(|s| s.tool.as_mut()) {
+                    Arc::make_mut(detail).images = images.to_vec();
                 }
                 return;
             }
@@ -225,12 +251,16 @@ impl Cursor {
             }
             Progress::ToolSummary { id, summary, .. } => {
                 if let Some(step) = log.live_step_mut(id) {
+                    if let Some(tool) = step.tool.as_mut()
+                        && let Some(value) = crate::tool_detail::Summary::from_event(&summary)
+                    {
+                        Arc::make_mut(tool).summary = Some(value);
+                    }
                     if let ToolSummary::Process {
                         id: Some(number), ..
                     } = summary
                     {
                         step.process = usize::try_from(number).ok();
-                        step.label.push_str(&format!(" · Process #{number}"));
                     } else if let Some(detail) = describe(summary) {
                         step.label.push_str(" · ");
                         step.label.extend(detail.chars().take(200));

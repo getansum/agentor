@@ -22,11 +22,26 @@ use crate::{
 
 mod changes;
 mod integration;
+mod lifecycle;
 mod plain_checkout;
 mod recovery;
+pub use lifecycle::WorkerCheckoutStatus;
+pub(super) use lifecycle::may_collect;
 use plain_checkout::PlainCheckout;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct WorkerSelection {
+    pub(super) profile: Option<String>,
+    pub(super) model: String,
+}
+
+pub(super) struct WorkerLaunch<'a> {
+    pub(super) id: &'a AgentInstanceId,
+    pub(super) selection: &'a WorkerSelection,
+    pub(super) home: Option<&'a Path>,
+}
 
 pub(super) struct CodingWork {
     team: Arc<Team>,
@@ -51,11 +66,38 @@ impl CodingWork {
         item: WorkItemId,
         paths: Vec<String>,
         dispatch: &ExternalActions,
-        id: &AgentInstanceId,
+        worker: WorkerLaunch<'_>,
     ) -> Result<Self> {
+        let WorkerLaunch {
+            id,
+            selection,
+            home,
+        } = worker;
         authorize(policy)?;
-        if team.work_item(&item)?.requirement != WorkRequirement::Implementation {
-            return Err(crate::team::TeamError::WrongRequirement(item).into());
+        // Fail before creating a persistent checkout. assign_implementation still
+        // checks readiness atomically after startup in case the board changed.
+        let work = team.work_item(&item).map_err(|error| match error {
+            crate::team::TeamError::UnknownWorkItem(_) => format!(
+                "{error}; use team_board or create an implementation item with team_add first"
+            ),
+            _ => error.to_string(),
+        })?;
+        if work.requirement != WorkRequirement::Implementation {
+            return Err(format!("agent_start item {:?} is not implementation; omit item for research and instruct the worker to use team_claim and team_submit", item.0).into());
+        }
+        if work.goal != team.current_goal()? {
+            return Err(format!("item {:?} belongs to a different goal revision; use team_add for the current revision", item.0).into());
+        }
+        if work.status != crate::team::WorkStatus::Open {
+            return Err(format!("agent_start requires an open implementation item; {:?} is {:?}. Check team_board; use team_rework only for stopped unpublished assignments, team_add for follow-up work", item.0, work.status).into());
+        }
+        for dependency in &work.spec.dependencies {
+            if !matches!(
+                team.work_item(dependency)?.status,
+                crate::team::WorkStatus::Completed(_)
+            ) {
+                return Err(format!("work item {:?} is blocked by {:?}; complete the dependency first and check team_board", item.0, dependency.0).into());
+            }
         }
         let root = WorkspaceRoot::new(workspace.root())?;
         if dispatch
@@ -87,7 +129,9 @@ impl CodingWork {
             goal: dispatch.goal_reference(),
             session: session.as_str().to_owned(),
             initial: FrozenSnapshot::default(),
+            selection: Some(selection.clone()),
         };
+        let storage = lifecycle::storage(&root, home)?;
         let (owned, initial) = match &repository {
             Some(repository) => prepare_git_checkout(
                 &root,
@@ -95,9 +139,10 @@ impl CodingWork {
                 repository,
                 &mut selected,
                 serde_json::to_vec(&saved)?.len(),
+                &storage,
             )?,
             None => (
-                PlainCheckout::prepare(&root, &selected.files, &selected.directories)?,
+                PlainCheckout::prepare(&root, &selected.files, &selected.directories, &storage)?,
                 selected.files.clone(),
             ),
         };
@@ -138,7 +183,13 @@ impl CodingWork {
         scope: &ExternalActions,
         id: &AgentInstanceId,
         team: &Arc<Team>,
-    ) -> Result<(Self, crate::SessionId, PathBuf, agentor_protocol::Question)> {
+    ) -> Result<(
+        Self,
+        crate::SessionId,
+        PathBuf,
+        agentor_protocol::Question,
+        Option<WorkerSelection>,
+    )> {
         authorize(policy)?;
         let root = WorkspaceRoot::new(workspace.root())?;
         let baseline_path = record_path(&root, scope, id, "baseline")?;
@@ -208,6 +259,7 @@ impl CodingWork {
             session,
             database,
             question,
+            saved.selection,
         ))
     }
 }
@@ -224,6 +276,8 @@ struct SavedBaseline {
     goal: Option<(agentor_core::GoalId, agentor_core::GoalRevision)>,
     session: String,
     initial: FrozenSnapshot,
+    #[serde(default)]
+    selection: Option<WorkerSelection>,
 }
 
 fn prepare_git_checkout(
@@ -232,6 +286,7 @@ fn prepare_git_checkout(
     repository: &Repository,
     selected: &mut changes::Selection,
     record_overhead: usize,
+    storage: &Path,
 ) -> Result<(OwnedCheckout, Vec<SnapshotPath>)> {
     let commit: CommitOid = repository
         .worktrees()?
@@ -245,10 +300,20 @@ fn prepare_git_checkout(
         .parse()?;
     let startup = changes::startup(root, workspace, repository, selected, record_overhead)?;
     let parent = tempfile::Builder::new()
-        .prefix("agentor-work-")
-        .tempdir_in(root.as_path().parent().ok_or("workspace has no parent")?)?;
-    let destination = parent.keep().join("checkout");
-    let checkout = changes::seed(repository, &commit, &destination, &startup)?;
+        .prefix(lifecycle::GIT_PREFIX)
+        .tempdir_in(storage)?;
+    let destination = parent.path().join("checkout");
+    let seeded = changes::seed(repository, &commit, &destination, &startup);
+    // Only remove an empty wrapper on failure; Git or startup transfer may have
+    // left a recoverable checkout. TempDir must not recursively remove it.
+    let parent = parent.keep();
+    let checkout = seeded.map_err(|error| {
+        if std::fs::remove_dir(parent).is_ok() {
+            error
+        } else {
+            format!("checkout retained at {}: {error}", destination.display()).into()
+        }
+    })?;
     let checkout = repository.check_detached_worktree(&commit, &checkout)?;
     let target = Workspace::new(&checkout)?;
     for path in &selected.directories {
@@ -266,6 +331,7 @@ fn prepare_git_checkout(
                 commit: commit.as_str().into(),
             }),
             plain: None,
+            storage: Some(storage.to_owned()),
         },
         startup
             .entries()
@@ -378,7 +444,7 @@ impl Coordination {
                         | agentor_protocol::SessionPhase::AnswerRecorded(_)
                 )
             {
-                return Err("stop the assigned worker before returning the item".into());
+                return Err("stop the assigned worker before returning the item; use agent_status, then agent_wait or agent_cancel".into());
             }
         }
         let root = WorkspaceRoot::new(workspace.root())?;
@@ -387,7 +453,8 @@ impl Coordination {
         } else {
             Some(checkout_lease(&root, scope, id)?)
         };
-        let _publication = IsolatedWorkItemRun::lock_unpublished(&root, scope, item)?;
+        let _publication = IsolatedWorkItemRun::lock_unpublished(&root, scope, item)
+            .map_err(|error| format!("{error}; team_rework requires unpublished work. Check agent_status and session_actions; for a completed publication review integration with agent_accept"))?;
         let team = self.team().shared_team()?;
         let reference = team.work_item(item)?.goal.map(|goal| {
             (
@@ -430,22 +497,7 @@ impl Coordination {
         if work.checkout != confirmed {
             return Err("approved checkout changed".into());
         }
-        match (work.git, work.plain) {
-            (Some(git), None) => {
-                let repository =
-                    Repository::discover(root.as_path())?.ok_or("missing source repository")?;
-                repository.remove_clean_detached(
-                    &git.commit.parse()?,
-                    &work.checkout,
-                    &git.git_dir,
-                )?;
-                if let Some(parent) = work.checkout.parent() {
-                    let _ = std::fs::remove_dir(parent);
-                }
-            }
-            (None, Some(plain)) => plain.remove(&root, &work.checkout)?,
-            _ => return Err("checkout has no verified cleanup baseline".into()),
-        }
+        work.clean(&root, true)?;
         Ok(json!({"status":"removed", "checkout":work.checkout}))
     }
 
@@ -478,13 +530,14 @@ impl Coordination {
         authorize(policy).ok()?;
         self.reconcile_workers(scope, policy);
         let root = WorkspaceRoot::new(workspace.root()).ok()?;
+        let checkout_status = self.checkout_status(&root, scope, id);
         let review = match recovery::Review::read(&root, scope, id) {
             Ok(review) => review,
             Err(error) => {
                 let owned: OwnedCheckout =
                     load_record(&record_path(&root, scope, id, "checkout").ok()?).ok()?;
                 return Some(
-                    json!({"checkout":owned.checkout, "ready":false, "review":"unavailable", "reason":error.to_string()}),
+                    json!({"checkout":owned.checkout, "checkout_status":checkout_status, "ready":false, "review":"unavailable", "reason":error.to_string()}),
                 );
             }
         };
@@ -502,6 +555,7 @@ impl Coordination {
             .and_then(|a| a.publication.as_ref())
             .map(|p| p.change_set.as_str());
         let mut details = work.details(change_set);
+        details["checkout_status"] = json!(checkout_status);
         details["source"] = json!(review.source);
         details["partial"] = json!(review.partial());
         details["execution"] = json!(review.execution);
@@ -795,6 +849,8 @@ struct OwnedCheckout {
     checkout: PathBuf,
     git: Option<GitCheckout>,
     plain: Option<PlainCheckout>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    storage: Option<PathBuf>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -895,7 +951,8 @@ impl SavedWork {
                 team.submit_implementation(id, &self.item)?
             }
             WorkStatus::Submitted(owner) if owner == *id => (),
-            _ => return Err("worker no longer owns this submission".into()),
+            WorkStatus::Completed(_) => return Err("item already accepted; use team_add for follow-up work".into()),
+            _ => return Err("worker no longer owns this submission; check team_board for the current assignment".into()),
         }
         Ok(())
     }
@@ -973,7 +1030,7 @@ impl SavedWork {
 fn load_record<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     let metadata = path.symlink_metadata().map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
-            std::io::Error::other("worker has no publishable normal completion")
+            std::io::Error::other("worker has no publishable normal completion; check agent_status and team_board. Wait for running implementation with agent_wait; research requires team_submit and team_accept, not publication")
         } else {
             error
         }

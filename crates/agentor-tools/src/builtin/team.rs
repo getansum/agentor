@@ -13,8 +13,57 @@ use serde_json::{Map, Value, json};
 pub enum CoordinationToolError {
     #[error("invalid coordination tool arguments: {0}")]
     Arguments(#[from] serde_json::Error),
-    #[error(transparent)]
+    #[error("{0}{hint}", hint = team_hint(.0))]
     Team(#[from] TeamError),
+    #[error("team_send requires exactly one of to (instance ID) or recipient (coordinator)")]
+    Address,
+    #[error(
+        "parent is unknown in this mailbox; use recipient=coordinator or to with a known instance ID"
+    )]
+    UnknownParent,
+}
+
+impl CoordinationToolError {
+    /// Stable code and recovery hint for model-facing tool errors.
+    pub fn diagnostic(&self) -> Option<Value> {
+        let (code, hint) = match self {
+            Self::Team(error) => team_diagnostic(error)?,
+            Self::Address => ("invalid_recipient", ADDRESS_HINT),
+            Self::UnknownParent => ("unknown_recipient", ADDRESS_HINT),
+            Self::Arguments(_) => return None,
+        };
+        let message = match self {
+            Self::Team(error) => error.to_string(),
+            _ => self.to_string(),
+        };
+        Some(json!({"error": message, "code": code, "hint": hint}))
+    }
+}
+
+const ADDRESS_HINT: &str = "Use recipient=coordinator or to with a known instance ID";
+
+fn team_hint(error: &TeamError) -> String {
+    team_diagnostic(error).map_or_else(String::new, |(_, hint)| format!("; {hint}"))
+}
+
+fn team_diagnostic(error: &TeamError) -> Option<(&'static str, &'static str)> {
+    Some(match error {
+        TeamError::UnknownMember(_) => ("unknown_recipient", ADDRESS_HINT),
+        TeamError::UnknownWorkItem(_) => ("unknown_item", "Check the exact item ID in team_board"),
+        TeamError::Blocked { .. } => (
+            "item_blocked",
+            "Complete the dependency before claiming the item",
+        ),
+        TeamError::WrongRequirement(_) => (
+            "wrong_workflow",
+            "Check requirement in team_board. For implementation the coordinator uses agent_start with item, not team_claim",
+        ),
+        TeamError::WorkItemUnavailable(_) => (
+            "item_unavailable",
+            "Check status and assignee in team_board. Only open items can be claimed. To reopen stopped, unpublished work, the coordinator uses team_rework with item and former assignee id",
+        ),
+        _ => return None,
+    })
 }
 
 const SEND: &str = "team_send";
@@ -32,9 +81,9 @@ pub fn definitions() -> [ToolDefinition; 7] {
     [
         definition(
             SEND,
-            "Send a direct message to another team member by instance ID.",
-            &["to", "body"],
-            json!({"to": {"type": "string"}, "body": {"type": "string"}}),
+            "Send a direct message. Use exactly one of to (literal instance ID) or recipient (coordinator).",
+            &["body"],
+            json!({"to": {"type": "string"}, "recipient": {"type":"string","enum":["coordinator"]}, "body": {"type": "string"}}),
         ),
         definition(
             RECEIVE,
@@ -56,7 +105,7 @@ pub fn definitions() -> [ToolDefinition; 7] {
         ),
         definition(
             CLAIM,
-            "Claim ready research or manual work. For implementation use agent_start with item.",
+            "Claim open research or manual work after dependencies complete. For implementation the coordinator uses agent_start with item. To reopen stopped, unpublished work ask the coordinator for team_rework.",
             &["item"],
             json!({"item": {"type": "string"}}),
         ),
@@ -87,9 +136,18 @@ pub fn invoke(
     let result = match call.name.as_str() {
         SEND => {
             let args: SendArgs = arguments(call)?;
+            let to = match (args.to, args.recipient) {
+                (Some(id), None) => AgentInstanceId(id),
+                (None, Some(Recipient::Coordinator)) => team.coordinator().clone(),
+                // Team membership alone does not establish a parent relationship.
+                (None, Some(Recipient::Parent)) => {
+                    return Err(CoordinationToolError::UnknownParent);
+                }
+                _ => return Err(CoordinationToolError::Address),
+            };
             team.send_direct(DirectMessage {
                 from: actor.clone(),
-                to: AgentInstanceId(args.to),
+                to,
                 body: args.body,
             })?;
             json!({"sent": true})
@@ -278,8 +336,16 @@ struct NoArgs {}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SendArgs {
-    to: String,
+    to: Option<String>,
+    recipient: Option<Recipient>,
     body: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Recipient {
+    Coordinator,
+    Parent,
 }
 
 #[derive(Deserialize)]
@@ -309,13 +375,90 @@ mod tests {
     use super::*;
     use agentor_agents::{AgentProfileId, Member, TeamId, WorkItemSpec, WorkRequirement};
 
-    #[test]
-    fn only_whole_board_rows_count_as_presented_research() {
-        let member = |id: &str| Member {
+    fn member(id: &str) -> Member {
+        Member {
             instance_id: AgentInstanceId(id.into()),
             profile_id: AgentProfileId("test".into()),
             identity_id: None,
+        }
+    }
+
+    fn call(name: &str, args: Value) -> ToolCall {
+        ToolCall {
+            id: "call".into(),
+            name: name.into(),
+            arguments: args.as_object().unwrap().clone(),
+        }
+    }
+
+    #[test]
+    fn logical_recipient_never_guesses_or_overrides_literal_ids() {
+        let team = Team::new(TeamId("team".into()), "goal".into(), member("lead"));
+        for name in ["worker", "coordinator", "parent"] {
+            team.add_member(member(name)).unwrap();
+        }
+        let worker = member("worker").instance_id;
+        let send = |args| invoke(&team, &worker, &call(SEND, args));
+        send(json!({"recipient":"coordinator","body":"logical"})).unwrap();
+        send(json!({"to":"coordinator","body":"literal"})).unwrap();
+        let message = team.receive_direct(team.coordinator()).unwrap().unwrap();
+        assert_eq!(message.body, "logical");
+        assert_eq!(message.from, worker);
+        assert_eq!(
+            team.receive_direct(&member("coordinator").instance_id)
+                .unwrap()
+                .unwrap()
+                .body,
+            "literal"
+        );
+        for args in [
+            json!({"recipient":"parent","body":"no"}),
+            json!({"to":"parent","recipient":"coordinator","body":"no"}),
+            json!({"body":"no"}),
+            json!({"to":"outside","body":"no"}),
+        ] {
+            let err = send(args).unwrap_err();
+            assert!(
+                err.diagnostic().unwrap()["hint"]
+                    .as_str()
+                    .unwrap()
+                    .contains("recipient=coordinator")
+            );
+        }
+        for member in team.members().unwrap() {
+            assert!(team.peek_direct(&member.instance_id).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn claim_errors_explain_the_workflow_without_reassigning_work() {
+        let team = Team::new(TeamId("team".into()), "goal".into(), member("lead"));
+        let item = WorkItemId("task".into());
+        team.add_work_item(WorkItemSpec {
+            id: item.clone(),
+            expected_result: "check".into(),
+            dependencies: BTreeSet::new(),
+        })
+        .unwrap();
+        let claim = || {
+            invoke(
+                &team,
+                team.coordinator(),
+                &call(CLAIM, json!({"item":"task"})),
+            )
         };
+        claim().unwrap();
+        let err = claim().unwrap_err().diagnostic().unwrap();
+        assert_eq!(err["code"], "item_unavailable");
+        assert!(err["hint"].as_str().unwrap().contains("team_rework"));
+        assert_eq!(
+            team.work_item(&item).unwrap().status,
+            WorkStatus::Assigned(team.coordinator().clone())
+        );
+    }
+
+    #[test]
+    fn only_whole_board_rows_count_as_presented_research() {
         let lead = member("lead");
         let lead_id = lead.instance_id.clone();
         let researcher = member("researcher");

@@ -81,7 +81,7 @@ pub use runtime::{
     CommandId, CommandResult, DeletionPolicy, PermissionMode, PermissionPolicy, QueryResult,
     RunningTurn, Runtime, RuntimeError, SessionCommand, SessionHandle, SessionId,
     SessionInstanceId, SessionLocalCommand, SessionOptions, SessionQuery, SessionSubscription,
-    SessionUpdate, WorkspaceTrust,
+    SessionUpdate, WorkerActivity, WorkerTool, WorkspaceTrust,
 };
 pub use skill_commands::{format_skill_list, parse_skill_command};
 pub use tools::{ParseAnswerError, parse_answer, read_only_policy};

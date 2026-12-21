@@ -1356,6 +1356,55 @@ fn provider_only_startup_selects_and_restores_nested_id_from_cache() -> io::Resu
 }
 
 #[test]
+fn interactive_reasoning_effort_validates_overrides_and_restores_model_default() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let listener = profile_model_fixture(directory.path())?;
+    let config = directory.path().join("config.toml");
+    let contents = std::fs::read_to_string(&config)?.replace(
+        "id = \"default-fixture\"",
+        "id = \"default-fixture\"\nreasoning_effort = \"low\"\nreasoning_efforts = [\"none\", \"low\", \"high\"]",
+    );
+    std::fs::write(config, contents)?;
+
+    let run = |script: &str| -> io::Result<(Value, String)> {
+        let mut child = profile_fixture_command(directory.path())
+            .args(["--config", "config.toml"])
+            .stdin(Stdio::piped())
+            .spawn_fixture()?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("missing fixture stdin"))?;
+        writeln!(stdin, "{script}\n/exit")?;
+        drop(stdin);
+        let (_, request) = serve_model_fixture(&listener, &mut child)?;
+        let output = wait_without_model_request(&listener, child)?;
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).map_err(io::Error::other)?;
+        Ok((request, text))
+    };
+
+    let (request, text) = run("/help\n/effort\n/effort none\n/effort medium\n/effort typo\nFirst")?;
+    for expected in [
+        "/effort [level|default]",
+        "Reasoning effort · low",
+        "Available: default none low high",
+        "Reasoning effort changed · none",
+        "Reasoning effort 'medium' is not supported by this model",
+        "Unknown reasoning effort 'typo'",
+    ] {
+        assert!(text.contains(expected), "expected {expected:?} in {text:?}");
+    }
+    assert_eq!(request["reasoning_effort"], "none");
+
+    let (request, text) = run("/effort\n/effort default\nSecond")?;
+    assert!(text.contains("Reasoning effort · none"), "{text:?}");
+    assert!(text.contains("Reasoning effort changed · low"), "{text:?}");
+    assert_eq!(request["reasoning_effort"], "low");
+    Ok(())
+}
+
+#[test]
 fn interactive_choices_follow_the_session_across_processes() -> io::Result<()> {
     let directory = tempfile::tempdir()?;
     let listener = profile_model_fixture(directory.path())?;

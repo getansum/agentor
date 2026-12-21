@@ -139,6 +139,24 @@ impl MediaStore {
         }
         Ok(bytes)
     }
+    /// A bounded PNG preview. The original remains unchanged in the store.
+    pub fn preview(&self, descriptor: &ImageRef) -> io::Result<Vec<u8>> {
+        let bytes = self.load(descriptor)?;
+        let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+        let mut limits = image::Limits::default();
+        limits.max_alloc = Some(128 * 1024 * 1024);
+        reader.limits(limits);
+        let preview = reader
+            .decode()
+            .map_err(io::Error::other)?
+            .thumbnail(640, 640);
+        let mut png = Cursor::new(Vec::new());
+        preview
+            .write_to(&mut png, ImageFormat::Png)
+            .map_err(io::Error::other)?;
+        Ok(png.into_inner())
+    }
+
     pub(crate) fn url(&self, image: &ImageRef) -> io::Result<String> {
         if image.render_edge.is_some() {
             let (w, h) = image.dimensions();

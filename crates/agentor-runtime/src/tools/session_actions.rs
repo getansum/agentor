@@ -71,6 +71,14 @@ pub(super) fn read(scope: &ExternalActions, args: Value) -> Result<Value, Box<dy
         let mut entry = serde_json::to_value(a.status)?;
         entry["id"] = json!(a.id);
         entry["kind"] = json!(a.kind);
+        if matches!(
+            a.kind,
+            super::super::journal::ExternalActionKind::Exec
+                | super::super::journal::ExternalActionKind::Shell
+        ) && let Some(call) = a.tool_call_id
+        {
+            entry["tool_call_id"] = json!(call);
+        }
         entry["parent_id"] = json!(a.parent_id);
         entry["executor"] = json!(a.executor);
         entry["goal"] = json!(a.goal);

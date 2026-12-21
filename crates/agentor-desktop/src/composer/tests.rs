@@ -16,6 +16,7 @@ fn ready() -> Props {
 #[gpui::test]
 fn multiline_editor_emits_text_and_pasted_image(cx: &mut TestAppContext) {
     cx.update(gpui_component::init);
+    cx.update(super::init);
     let (tx, rx) = mpsc::channel();
     let mut editor = None;
     let (_, cx) = cx.add_window_view(|window, cx| {
@@ -31,6 +32,7 @@ fn multiline_editor_emits_text_and_pasted_image(cx: &mut TestAppContext) {
     cx.update(|window, cx| view.update(cx, |view, cx| view.focus(window, cx)));
     cx.run_until_parked();
     cx.simulate_keystrokes("a shift-enter b");
+    cx.update(|_, cx| assert_eq!(view.read(cx).input.read(cx).value().as_ref(), "a\nb"));
     assert!(rx.try_recv().is_err());
     let bytes = vec![137, 80, 78, 71];
     cx.update(|_, cx| {
@@ -56,6 +58,50 @@ fn multiline_editor_emits_text_and_pasted_image(cx: &mut TestAppContext) {
             assert!(view.vm.attachments().is_empty());
         })
     });
+}
+
+#[gpui::test]
+fn compact_editor_places_submit_to_the_right_and_exposes_queue_when_busy(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    let mut editor = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| {
+            Composer::new(
+                Props {
+                    fixed_configuration: true,
+                    ..ready()
+                },
+                window,
+                cx,
+            )
+        });
+        editor = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = editor.unwrap();
+    cx.run_until_parked();
+    let prompt = cx.debug_bounds("prompt").unwrap();
+    let submit = cx.debug_bounds("submit").unwrap();
+    assert!(prompt.right() <= submit.left());
+    assert!(submit.top() < prompt.bottom() && prompt.top() < submit.bottom());
+    assert!(cx.debug_bounds("queue").is_none());
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.sync(
+                Props {
+                    busy: true,
+                    fixed_configuration: true,
+                    ..ready()
+                },
+                window,
+                cx,
+            );
+        })
+    });
+    cx.run_until_parked();
+    let queue = cx.debug_bounds("queue").unwrap();
+    assert!(cx.debug_bounds("prompt").unwrap().right() <= queue.left());
+    assert!(queue.right() <= cx.debug_bounds("submit").unwrap().left());
 }
 
 #[gpui::test]

@@ -1,5 +1,7 @@
-use crate::theme::{AMBER, PANEL, TEXT};
-use agentor_desktop_model::permissions::{Event, Queue, details};
+use crate::theme::{AMBER, MUTED, TEXT};
+use agentor_desktop_model::permissions::{
+    Event, Queue, display_arg, form_schema, prompt, valid_answer,
+};
 use agentor_protocol::{
     PermissionOperation, PermissionRequest, PermissionRequestId, PermissionResponse,
 };
@@ -9,7 +11,6 @@ use gpui_component::{
     button::{Button, ButtonVariants},
     input::{Input, InputState},
 };
-use serde_json::Value;
 
 #[derive(Default)]
 pub struct Permissions {
@@ -74,64 +75,97 @@ impl Permissions {
     }
 }
 
-// URL elicitations need consent only; form elicitations require a JSON object.
-fn form_schema(op: &PermissionOperation) -> Option<Value> {
-    let PermissionOperation::McpInput { request, .. } = op else {
-        return None;
-    };
-    let data = serde_json::from_str::<Value>(request).unwrap_or_default();
-    (data["mode"] != "url").then(|| data["requestedSchema"].clone())
-}
-
-fn valid_answer(schema: &Value, text: &str) -> bool {
-    let Ok(Value::Object(fields)) = serde_json::from_str(text) else {
-        return false;
-    };
-    fields
-        .keys()
-        .all(|key| schema["properties"].get(key).is_some())
-        && schema["required"].as_array().is_none_or(|keys| {
-            keys.iter()
-                .all(|key| key.as_str().is_some_and(|k| fields.contains_key(k)))
-        })
-}
-
 impl Render for Permissions {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some((id, op, count)) = self.queue.current() else {
             return div();
         };
         let form = form_schema(op).is_some();
-        let title = match op {
-            PermissionOperation::LocalCommand { .. } => "Run this command?",
-            PermissionOperation::ExternalPaths { .. } => "Allow access outside the workspace?",
-            PermissionOperation::DeleteFile { .. } => "Delete this file?",
-            PermissionOperation::McpInput { .. } => "Respond to this server?",
-            PermissionOperation::McpSampling { .. } => "Generate a response?",
-            PermissionOperation::McpTool { .. } => "Run this MCP tool?",
-        };
-        let mut card = crate::theme::card(AMBER)
-            .m_2()
-            .child(crate::theme::heading().child(title))
+        let prompt = prompt(op);
+        let mut card = div()
+            .my_1()
+            .px_3()
+            .py_2()
+            .rounded(px(10.))
+            .bg(rgba(0xe2c08d0e))
+            .text_size(px(13.))
+            .line_height(px(18.))
+            .flex()
+            .flex_col()
+            .gap_2()
             .text_color(rgb(TEXT))
             .child(
                 div()
-                    .my_1()
-                    .text_color(rgb(AMBER))
-                    .child(format!("Permission #{} · {count} pending", id.0)),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(AMBER))
+                                    .child(prompt.title),
+                            )
+                            .when(count > 1, |row| {
+                                row.child(
+                                    div()
+                                        .text_color(rgb(MUTED))
+                                        .child(format!("{count} pending")),
+                                )
+                            }),
+                    )
+                    .child(div().text_color(rgb(MUTED)).child(prompt.context)),
             )
             .child(
                 div()
                     .id(("operation", id.0 as usize))
-                    .p_2()
-                    .rounded(px(4.))
-                    .bg(rgb(PANEL))
+                    .px_2()
+                    .py_1()
+                    .rounded(px(5.))
+                    .bg(rgba(0x00000029))
+                    .text_size(px(12.))
                     .line_height(px(18.))
                     .max_h(px(128.))
                     .overflow_scroll()
                     .font_family("Lilex")
-                    .child(details(op)),
+                    .child(prompt.target),
             );
+        if form {
+            let input = self.input.get_or_insert_with(|| {
+                cx.new(|cx| InputState::new(window, cx).placeholder("Answer as a JSON object"))
+            });
+            card = card.child(Input::new(input).small().bordered(false).w_full());
+            if self.invalid {
+                card =
+                    card.child(div().text_color(rgb(AMBER)).child(
+                        "Enter a JSON object with all required fields and no unknown fields.",
+                    ));
+            }
+        }
+        card = card.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .justify_end()
+                .gap_1()
+                .child(
+                    Button::new(("deny", id.0 as usize))
+                        .ghost()
+                        .small()
+                        .label("Deny once")
+                        .on_click(cx.listener(move |this, _, _, cx| this.decide(id, false, cx))),
+                )
+                .child(
+                    Button::new(("allow", id.0 as usize))
+                        .small()
+                        .warning()
+                        .label(prompt.action)
+                        .on_click(cx.listener(move |this, _, _, cx| this.decide(id, true, cx))),
+                ),
+        );
         if let PermissionOperation::ExternalPaths { scopes, access, .. } = op
             && !scopes.is_empty()
         {
@@ -141,21 +175,24 @@ impl Render for Permissions {
                 .overflow_y_scroll();
             for (index, scope) in scopes.iter().enumerate() {
                 let kind = if scope.recursive {
-                    "Folder + subfolders"
+                    "Folder and all contents"
                 } else {
-                    "File"
+                    "This path only"
                 };
-                let mut row = div().mt_1().child(
+                let row = div().mt_1().child(
                     div()
                         .font_family("Lilex")
-                        .child(format!("{kind}: {:?}", scope.path)),
+                        .child(format!("{kind}: {}", display_arg(scope.path.as_os_str()))),
                 );
-                let mut actions = div().flex().gap_1();
+                let mut actions = div().mt_1().flex().flex_wrap().gap_1();
                 for (allow, label) in [(false, "Always deny"), (true, "Always allow")] {
                     let scope = scope.clone();
-                    actions =
-                        actions.child(Button::new((label, index)).xsmall().label(label).on_click(
-                            cx.listener(move |this, _, _, cx| {
+                    actions = actions.child(
+                        Button::new((label, index))
+                            .xsmall()
+                            .ghost()
+                            .label(label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
                                 this.answer(
                                     id,
                                     PermissionResponse::Remember {
@@ -164,52 +201,21 @@ impl Render for Permissions {
                                     },
                                     cx,
                                 )
-                            }),
-                        ));
+                            })),
+                    );
                 }
-                row = row.child(actions);
-                list = list.child(row);
+                list = list.child(row.child(actions));
             }
-            card = card
-                .child(
-                    div()
-                        .mt_2()
-                        .child(format!("Remember {access} access for this project")),
-                )
-                .child(list);
+            card = card.child(
+                div()
+                    .pt_1()
+                    .text_size(px(12.))
+                    .text_color(rgb(MUTED))
+                    .child(format!("Remember {access} access for this project"))
+                    .child(list),
+            );
         }
-        if form {
-            let input = self.input.get_or_insert_with(|| {
-                cx.new(|cx| InputState::new(window, cx).placeholder("Response as a JSON object"))
-            });
-            card = card.child(Input::new(input).w_full());
-            if self.invalid {
-                card =
-                    card.child(div().text_color(rgb(AMBER)).child(
-                        "Enter a JSON object with all required fields and no unknown fields.",
-                    ));
-            }
-        }
-        card.child(
-            div()
-                .mt_2()
-                .flex()
-                .flex_wrap()
-                .gap_1()
-                .child(
-                    Button::new(("deny", id.0 as usize))
-                        .xsmall()
-                        .label("Deny once")
-                        .on_click(cx.listener(move |this, _, _, cx| this.decide(id, false, cx))),
-                )
-                .child(
-                    Button::new(("allow", id.0 as usize))
-                        .xsmall()
-                        .warning()
-                        .label(if form { "Send once" } else { "Allow once" })
-                        .on_click(cx.listener(move |this, _, _, cx| this.decide(id, true, cx))),
-                ),
-        )
+        card
     }
 }
 

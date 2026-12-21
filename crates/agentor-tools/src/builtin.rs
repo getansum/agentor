@@ -201,10 +201,5 @@ pub fn path_definition(name: &str, description: &str, required: &[&str]) -> Valu
     }})
 }
 
-/// Decode model arguments with the common error returned for a schema mismatch.
-pub fn decode<T: serde::de::DeserializeOwned>(args: Value) -> io::Result<T> {
-    serde_json::from_value(args).map_err(|_| {
-        agentor_diagnostics::warn!(event = "tool_arguments_invalid");
-        io::Error::new(io::ErrorKind::InvalidInput, "invalid tool arguments")
-    })
-}
+mod arguments;
+pub use arguments::{argument_error, decode};

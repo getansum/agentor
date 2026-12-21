@@ -68,6 +68,10 @@ impl Agents {
                         }
                     })),
             )
+            .child(crate::assets::chat_button().on_click(cx.listener({
+                let id = agent.id.clone();
+                move |_, _, _, cx| cx.emit(Event::Inspect(id.clone()))
+            })))
             .when(agent.phase == SessionPhase::Running, |s| {
                 s.child(crate::spinner::running(ACCENT))
             })

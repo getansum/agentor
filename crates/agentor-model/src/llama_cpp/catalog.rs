@@ -49,6 +49,19 @@ pub(super) fn apply_props(models: &mut ModelList, props: &Value) {
         .vision
         .or_else(|| props["modalities"]["vision"].as_bool());
     let caps = &props["chat_template_caps"];
+    if let Some(levels) = caps["reasoning_effort_levels"].as_array() {
+        let rejected = caps["reasoning_effort_rejected"].as_array();
+        let mut efforts = Vec::new();
+        for level in levels {
+            if !rejected.is_some_and(|list| list.contains(level))
+                && let Some(effort) = level.as_str().and_then(|s| s.parse().ok())
+                && !efforts.contains(&effort)
+            {
+                efforts.push(effort);
+            }
+        }
+        model.reasoning_efforts = Some(efforts);
+    }
     // Native template support is useful evidence. Lack of it isn't a reliable
     // negative because llama-server can fall back to generic tool formatting.
     if caps["supports_tools"] == true && caps["supports_tool_calls"] == true {

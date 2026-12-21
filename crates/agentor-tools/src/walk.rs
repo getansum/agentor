@@ -1,4 +1,4 @@
-use std::fs::{self, DirEntry};
+use std::fs::{self, FileType};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -88,16 +88,18 @@ impl<'a> SearchWalk<'a> {
                 self.directories.pop();
                 continue;
             };
-            let path = entry.path();
+            let path = entry.path;
             if self.workspace.filtered(&path)
-                || entry.file_name().eq_ignore_ascii_case(".git")
+                || path
+                    .file_name()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
                 || (self.workspace.hides_private_state()
                     && crate::workspace::is_private_state(&path))
                 || !(path.starts_with(&self.scope) || self.scope.starts_with(&path))
             {
                 continue;
             }
-            let kind = entry.file_type()?;
+            let kind = entry.kind?;
             let ignored = self
                 .directories
                 .iter()
@@ -125,8 +127,13 @@ impl<'a> SearchWalk<'a> {
 }
 
 struct Directory {
-    entries: std::vec::IntoIter<DirEntry>,
+    entries: std::vec::IntoIter<Entry>,
     rules: Gitignore,
+}
+
+struct Entry {
+    path: PathBuf,
+    kind: io::Result<FileType>,
 }
 
 impl Directory {
@@ -145,8 +152,19 @@ impl Directory {
             Err(error) => return Err(error),
         }
         let rules = rules.build().map_err(io::Error::other)?;
-        let mut entries = fs::read_dir(path)?.collect::<Result<Vec<_>, _>>()?;
-        entries.sort_by_cached_key(DirEntry::file_name);
+        // On Unix, DirEntry keeps the open directory alive even after ReadDir
+        // is dropped. Keep only owned data in the DFS stack. Defer file type
+        // errors until the entry survives the path filters in next_file.
+        let mut entries = fs::read_dir(path)?
+            .map(|entry| {
+                let entry = entry?;
+                Ok(Entry {
+                    path: entry.path(),
+                    kind: entry.file_type(),
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        entries.sort_by(|a, b| a.path.file_name().cmp(&b.path.file_name()));
         Ok(Self {
             entries: entries.into_iter(),
             rules,

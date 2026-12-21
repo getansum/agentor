@@ -8,7 +8,7 @@ use agentor_runtime::{
 };
 use agentor_tui::{TerminalEvent, TerminalRenderer};
 
-const USAGE: &str = "Usage: /agent [list | open <id> [profile] [--identity <name>] | start <id> <prompt> | status <id> | answer <id> <question-id> [answer] | resume <id> | cancel <id> | close <id>]";
+const USAGE: &str = "Usage: /agent [list | worktrees | open <id> [profile] [--identity <name>] | start <id> <prompt> | status <id> | answer <id> <question-id> [answer] | resume <id> | cancel <id> | close <id>]";
 
 pub(super) struct AgentCommands(Coordination);
 
@@ -24,6 +24,25 @@ impl AgentCommands {
         output: &mut impl Write,
     ) -> io::Result<()> {
         let mut renderer = TerminalRenderer::new(output);
+        if argument.trim() == "worktrees" {
+            return match self.0.worker_checkouts(bootstrap.policy) {
+                Ok(checkouts) if checkouts.is_empty() => renderer.render(TerminalEvent::Result(
+                    "No retained worker checkouts in this conversation.",
+                )),
+                Ok(checkouts) => {
+                    for checkout in checkouts {
+                        renderer.render(TerminalEvent::Result(&format!(
+                            "{:?} · {} · {}",
+                            checkout.id,
+                            checkout.path.display(),
+                            checkout.reason
+                        )))?;
+                    }
+                    Ok(())
+                }
+                Err(error) => renderer.render(TerminalEvent::Error(&error.to_string())),
+            };
+        }
         if !self.0.team().exists() {
             return renderer.render(TerminalEvent::Error(
                 "Use /team create <goal> before opening background agents.",

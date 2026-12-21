@@ -45,6 +45,13 @@ pub(super) async fn handle_across(
             }
         }
         "/tasks" => show(session, others, &mut renderer)?,
+        "/stop" if argument.trim() == "wake" => {
+            renderer.render(TerminalEvent::Result(if session.cancel_wakeup() {
+                "Automatic continuation cancelled."
+            } else {
+                "No automatic continuation pending."
+            }))?;
+        }
         "/wait" | "/stop" if argument.trim().starts_with("process ") => {
             let id = argument.trim()["process ".len()..]
                 .trim()
@@ -267,6 +274,7 @@ pub(super) fn show(
 pub(super) fn label(key: TaskKey) -> String {
     let category = match key.task_type() {
         TaskType::Process => "process",
+        TaskType::Wakeup => "wakeup",
         TaskType::Prompt => "prompt",
         TaskType::Compaction => "compaction",
         TaskType::WorkflowCheck => "workflow",

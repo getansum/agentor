@@ -24,7 +24,7 @@ fn request(model: &str) -> ModelRequest {
         generation: GenerationOptions {
             max_output_tokens: Some(256),
             temperature: Some(0.0),
-            top_p: None,
+            ..GenerationOptions::default()
         },
     }
 }

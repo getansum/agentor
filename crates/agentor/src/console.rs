@@ -190,6 +190,7 @@ async fn run_loop(
     let mut changes = std::collections::HashMap::<i64, Vec<catalog::Change>>::new();
     let mut policies = std::collections::HashMap::new();
     let mut dismissed = None;
+    let mut wake_enabled = std::collections::HashSet::new();
     loop {
         if let Some(manager) = agents.sessions.as_mut() {
             manager.update_models(false);
@@ -227,6 +228,9 @@ async fn run_loop(
             }
         }
         let phase = session.phase();
+        if interactive && matches!(phase, SessionPhase::Idle) && wake_enabled.insert(instance) {
+            session.enable_wakeup()?;
+        }
         let pending = session.pending_input();
         input.select_chat(agents.sessions.as_ref().map_or(0, |s| s.current().number));
         if let Some(status) = &status {
@@ -317,7 +321,33 @@ async fn run_loop(
                     } else {
                         format!("[{count} images] > ")
                     };
-                    match read_prompt(&mut input, &mut output, &prompt, true)? {
+                    let line = if interactive
+                        && (turns.running(instance)
+                            || (matches!(phase, SessionPhase::Idle)
+                                && session.pending_wakeup().is_some()))
+                    {
+                        let Some(line) =
+                            read_or_wakeup(&session, turns, &mut input, &mut output, &prompt)
+                                .await?
+                        else {
+                            if session.pending_wakeup().is_none() {
+                                continue;
+                            }
+                            match foreground_turn::Live::start_wakeup(&session) {
+                                Ok(active) => live = Some(active),
+                                Err(error) => {
+                                    session.cancel_wakeup();
+                                    TerminalRenderer::new(&mut output)
+                                        .render(TerminalEvent::Error(&error.to_string()))?;
+                                }
+                            }
+                            continue;
+                        };
+                        line
+                    } else {
+                        read_prompt(&mut input, &mut output, &prompt, true)?
+                    };
+                    match line {
                         PromptLine::Submitted(line) => line,
                         PromptLine::Interrupted => continue,
                         PromptLine::Eof => return Ok(()),
@@ -350,15 +380,16 @@ async fn run_loop(
                         let mut renderer = TerminalRenderer::new(&mut output);
                         match spec.during_turn(argument.trim()) {
                             catalog::Availability::Choose if live.is_some() => {
-                                let Some(change) = catalog::Change::parse(
+                                let change = match catalog::Change::parse(
                                     command,
                                     argument.trim(),
                                     agents.sessions.as_ref(),
-                                ) else {
-                                    renderer.render(TerminalEvent::Error(
-                                        "Unknown selection. Choose a configured value.",
-                                    ))?;
-                                    continue;
+                                ) {
+                                    Ok(change) => change,
+                                    Err(error) => {
+                                        renderer.render(TerminalEvent::Error(&error))?;
+                                        continue;
+                                    }
                                 };
                                 renderer.render(TerminalEvent::Result(&format!(
                                     "When should I apply {}?",
@@ -577,12 +608,21 @@ async fn run_loop(
                         continue;
                     }
                 }
-                if matches!(
-                    command,
-                    "/session" | "/sessions" | "/model" | "/profile" | "/new" | "/fork" | "/resume"
-                ) && let Some(manager) = agents.sessions.as_mut()
+                let changes_settings = matches!(command, "/model" | "/profile" | "/effort");
+                if command == "/effort" && agents.sessions.is_none() {
+                    TerminalRenderer::new(&mut output).render(TerminalEvent::Error(
+                        "Reasoning effort requires a configured session.",
+                    ))?;
+                    continue;
+                }
+                if (changes_settings
+                    || matches!(
+                        command,
+                        "/session" | "/sessions" | "/new" | "/fork" | "/resume"
+                    ))
+                    && let Some(manager) = agents.sessions.as_mut()
                 {
-                    if matches!(command, "/model" | "/profile")
+                    if changes_settings
                         && !argument.trim().is_empty()
                         && turns.owns_question(instance, &session.phase())
                     {
@@ -643,7 +683,7 @@ async fn run_loop(
                                 *memory = MemoryView(selected);
                             }
                             sessions::show(manager, command, argument, &mut output)?;
-                            if interactive && changed && !matches!(command, "/model" | "/profile") {
+                            if interactive && changed && !changes_settings {
                                 if live.is_none() {
                                     trust::show(&session, Some(manager), &mut output)?;
                                 }
@@ -1090,6 +1130,53 @@ fn edit_images(
         })
         .collect::<Vec<_>>()
         .join("\n"))
+}
+
+/// A detached turn may arm a wake while the chat editor is already open.
+/// Poll once more on completion so buffered submissions (including /stop wake)
+/// win the race, without discarding a partially typed draft.
+async fn read_or_wakeup(
+    session: &SessionHandle,
+    turns: &background_turn::BackgroundTurns,
+    input: &mut impl PromptInput,
+    output: &mut impl Write,
+    prompt: &str,
+) -> io::Result<Option<PromptLine>> {
+    let _raw = input
+        .status()
+        .is_some()
+        .then(agentor_tui::RawInput::open)
+        .transpose()?;
+    let instance = session.snapshot().instance_id;
+    while turns.running(instance) {
+        if let Some(line) = input.poll_chat_prompt(output, prompt)? {
+            return Ok(Some(line));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(33)).await;
+    }
+    if !matches!(session.phase(), SessionPhase::Idle) || session.pending_wakeup().is_none() {
+        // Re-evaluate the session phase after a detached turn finishes.
+        return Ok(Some(PromptLine::Interrupted));
+    }
+    poll_until_wakeup(input, output, prompt, session.wait_wakeup()).await
+}
+
+async fn poll_until_wakeup(
+    input: &mut impl PromptInput,
+    output: &mut impl Write,
+    prompt: &str,
+    wake: impl Future<Output = ()>,
+) -> io::Result<Option<PromptLine>> {
+    tokio::pin!(wake);
+    loop {
+        if let Some(line) = input.poll_chat_prompt(output, prompt)? {
+            return Ok(Some(line));
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_millis(33)) => (),
+            _ = &mut wake => return input.poll_chat_prompt(output, prompt),
+        }
+    }
 }
 
 fn read_prompt(

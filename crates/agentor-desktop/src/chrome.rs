@@ -5,8 +5,10 @@ use gpui::{prelude::*, *};
 use gpui_component::{IconName, TitleBar};
 
 pub fn title(
+    projects: bool,
     activity: bool,
-    toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    toggle_projects: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    toggle_activity: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     TitleBar::new().child(
         row(HEADER)
@@ -15,6 +17,33 @@ pub fn title(
             .child(div().text_color(rgb(ACCENT)).child(icon(IconName::Bot)))
             .child("Agentor")
             .child(div().flex_1())
-            .child(control("Toggle activity", IconName::PanelRight, activity).on_click(toggle)),
+            .child(
+                div().debug_selector(|| "toggle-projects".into()).child(
+                    control(
+                        if projects {
+                            "Hide projects"
+                        } else {
+                            "Show projects"
+                        },
+                        IconName::PanelLeft,
+                        projects,
+                    )
+                    .on_click(toggle_projects),
+                ),
+            )
+            .child(
+                div().debug_selector(|| "toggle-activity".into()).child(
+                    control(
+                        if activity {
+                            "Hide activity"
+                        } else {
+                            "Show activity"
+                        },
+                        IconName::PanelRight,
+                        activity,
+                    )
+                    .on_click(toggle_activity),
+                ),
+            ),
     )
 }

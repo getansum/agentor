@@ -23,6 +23,7 @@ pub struct Sessions {
     tab_sizes: std::cell::RefCell<std::rc::Rc<Vec<Size<Pixels>>>>,
     // Exclusive end of each folder's heading + entries. No flattened copy of the entries.
     group_ends: Vec<usize>,
+    hovered_session: Option<Edit>,
     #[cfg(test)]
     rendered_rows: usize,
     #[cfg(test)]
@@ -41,6 +42,7 @@ impl Sessions {
             tab_scroll: gpui_component::VirtualListScrollHandle::new(),
             tab_sizes: Default::default(),
             group_ends: Vec::new(),
+            hovered_session: None,
             #[cfg(test)]
             rendered_rows: 0,
             #[cfg(test)]
@@ -103,8 +105,8 @@ impl Sessions {
         self.catalogue.scroll_to(offset);
     }
 
-    pub fn open_tabs(&self) -> &[i64] {
-        &self.vm.props.tabs
+    pub fn current(&self) -> Option<i64> {
+        self.vm.props.current
     }
     pub fn editing(&self) -> bool {
         self.vm.edit.is_some()
@@ -114,8 +116,11 @@ impl Sessions {
         let Some(title) = self.vm.begin(edit) else {
             return;
         };
-        self.name
-            .update(cx, |field, cx| field.set_value(title, window, cx));
+        self.name.update(cx, |field, cx| {
+            field.set_value(title, window, cx);
+            field.focus(window, cx);
+        });
+        window.dispatch_action(Box::new(gpui_component::input::SelectAll), cx);
         cx.emit(Event::Changed);
         cx.notify();
     }
@@ -184,7 +189,18 @@ impl Sessions {
 
 fn activity(entry: &Entry) -> Div {
     if entry.waiting {
-        div().text_color(rgb(AMBER)).child("?")
+        div()
+            .size(px(16.))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgb(AMBER))
+            .text_color(rgb(CANVAS))
+            .font_weight(FontWeight::BOLD)
+            .text_size(px(12.))
+            .line_height(px(16.))
+            .child("!")
     } else if entry.busy {
         div().child(crate::spinner::running(ACCENT))
     } else {
@@ -213,13 +229,14 @@ impl Sessions {
             let plus_path = path.clone();
             let remove_path = path.clone();
 
-            row(40.)
+            row(SESSION)
+                .when(group_index > 0, |v| v.mt(px(8.)))
                 .id("folder-heading")
                 .group("folder-row")
                 .px(px(6.))
                 .text_color(rgb(if active_group { ACCENT } else { MUTED }))
                 .child(
-                    row(40.)
+                    row(SESSION)
                         .id("open-folder")
                         .debug_selector(|| "open-folder".into())
                         .focusable()
@@ -270,14 +287,16 @@ impl Sessions {
             let entry = &props.catalogue_entries(group)[index - start - 1];
             let n = entry.number;
             let rename = Edit::Rename(group.directory.clone(), n);
+            let active = active_group && props.current == Some(n);
             if self.vm.edit.as_ref() == Some(&rename) {
                 return div()
                     .id(("folder", group_index))
                     .w_full()
-                    .children(self.editor(&cx.entity()))
+                    .child(self.editor(&cx.entity(), active))
                     .into_any_element();
             }
-            let active = active_group && props.current == Some(n);
+            let actions_visible = self.hovered_session.as_ref() == Some(&rename);
+            let hovered = rename.clone();
             let path = group.directory.clone();
             let live_group = active_group && !props.awaiting_snapshot();
             let select = move |this: &mut Self, cx: &mut Context<Self>| {
@@ -292,76 +311,83 @@ impl Sessions {
             let title = entry.title.clone();
             row(SESSION)
                 .id(("session", n as usize))
-                .group("session-row")
-                .relative()
                 .w_full()
-                .rounded(px(4.))
+                .on_hover(cx.listener(move |this, inside: &bool, _, cx| {
+                    if *inside && this.hovered_session.as_ref() != Some(&hovered) {
+                        this.hovered_session = Some(hovered.clone());
+                        cx.notify();
+                    } else if !*inside && this.hovered_session.as_ref() == Some(&hovered) {
+                        this.hovered_session = None;
+                        cx.notify();
+                    }
+                }))
+                .rounded(px(7.))
                 .px(px(6.))
-                .when(active, |v| v.bg(rgb(SELECTED)))
-                .when(!active, |v| v.hover(|s| s.bg(rgb(RAISED))))
+                .focusable()
+                .tab_index(0)
+                .border_1()
+                .border_color(transparent_black())
+                .focus(|s| s.border_color(rgb(ACCENT)))
+                .on_key_down(cx.listener(move |this, key: &KeyDownEvent, _, cx| {
+                    if key.keystroke.key == "enter" {
+                        enter(this, cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .when(active, |v| {
+                    v.bg(rgba(0x4daafc32))
+                        .text_color(rgb(0xf1f7ff))
+                        .font_weight(FontWeight::SEMIBOLD)
+                })
+                .when(!active, |v| v.hover(|s| s.bg(rgba(0xffffff12))))
                 .active(|s| s.bg(rgb(FOCUS)))
                 .child(
                     row(SESSION - 2.)
                         .flex_1()
                         .min_w_0()
                         .id("select")
-                        .focusable()
-                        .tab_index(0)
-                        .rounded(px(3.))
-                        .border_1()
-                        .border_color(transparent_black())
-                        .focus(|s| s.border_color(rgb(ACCENT)))
                         .cursor_pointer()
-                        .child(div().min_w_0().truncate().child(entry.title.clone()))
-                        .on_key_down(cx.listener(move |this, key: &KeyDownEvent, _, cx| {
-                            if key.keystroke.key == "enter" {
-                                enter(this, cx);
-                                cx.stop_propagation();
-                            }
-                        }))
+                        .child(
+                            div()
+                                .debug_selector(|| format!("session-title-{n}"))
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(entry.title.clone()),
+                        )
                         .on_click(cx.listener(move |this, _, _, cx| select(this, cx))),
                 )
                 .when(entry.busy || entry.waiting, |row| {
-                    // GPUI resolves group hover at paint time, so keep both positions laid out.
+                    row.child(activity(entry).flex_shrink_0().debug_selector(move || {
+                        if actions_visible {
+                            "activity-with-actions"
+                        } else {
+                            "activity-at-edge"
+                        }
+                        .into()
+                    }))
+                })
+                // Invisible GPUI elements still reserve layout space. Only render actions on hover.
+                .when(actions_visible, |row| {
                     row.child(
                         div()
-                            .id("activity-with-actions")
-                            .invisible()
-                            .group_hover("session-row", |s| s.visible())
-                            .child(
-                                activity(entry).debug_selector(|| "activity-with-actions".into()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("activity-at-edge")
-                            .absolute()
-                            .right(px(6.))
-                            .top_0()
-                            .bottom_0()
+                            .id("session-actions")
+                            .debug_selector(|| "session-actions".into())
                             .flex()
+                            .flex_shrink_0()
                             .items_center()
-                            .group_hover("session-row", |s| s.invisible())
-                            .child(activity(entry).debug_selector(|| "activity-at-edge".into())),
+                            .child(crate::assets::edit_button("Rename session").on_click(
+                                cx.listener(move |this, _, w, cx| {
+                                    this.begin(rename.clone(), w, cx)
+                                }),
+                            ))
+                            .child(control("Delete session", IconName::Delete, false).on_click(
+                                cx.listener(move |this, _, w, cx| {
+                                    this.confirm_delete(path.clone(), n, &title, w, cx)
+                                }),
+                            )),
                     )
                 })
-                .child(
-                    div()
-                        .id("session-actions")
-                        .debug_selector(|| "session-actions".into())
-                        .flex()
-                        .items_center()
-                        .invisible()
-                        .group_hover("session-row", |s| s.visible())
-                        .child(crate::assets::edit_button("Rename session").on_click(
-                            cx.listener(move |this, _, w, cx| this.begin(rename.clone(), w, cx)),
-                        ))
-                        .child(control("Delete session", IconName::Delete, false).on_click(
-                            cx.listener(move |this, _, w, cx| {
-                                this.confirm_delete(path.clone(), n, &title, w, cx)
-                            }),
-                        )),
-                )
                 .into_any_element()
         };
         div()
@@ -381,31 +407,16 @@ impl Render for Sessions {
             .flex()
             .flex_col()
             .px(px(10.))
-            .border_r_1()
-            .border_color(rgb(EDGE))
+            .when(!GLASS, |v| v.border_r_1().border_color(edge_color()))
             .child(
                 row(HEADER)
-                    .child(heading().flex_1().min_w_0().truncate().child("Sessions"))
+                    .debug_selector(|| "projects-header".into())
+                    .child(heading().flex_1().min_w_0().truncate().child("Projects"))
                     .child(
-                        control("Hide sessions", IconName::PanelLeft, false)
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(Event::Toggle))),
-                    ),
-            )
-            .child(
-                row(40.)
-                    .px(px(6.))
-                    .text_color(rgb(MUTED))
-                    .child(
-                        control("Add folder", IconName::FolderOpen, false)
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(Event::PickFolder))),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .child("Add folder")
-                            .cursor_pointer()
-                            .id("add-folder")
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(Event::PickFolder))),
+                        div().debug_selector(|| "add-project-folder".into()).child(
+                            control("Add folder", IconName::Plus, false)
+                                .on_click(cx.listener(|_, _, _, cx| cx.emit(Event::PickFolder))),
+                        ),
                     ),
             )
             .child(list)

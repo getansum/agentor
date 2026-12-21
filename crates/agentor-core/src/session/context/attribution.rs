@@ -1,5 +1,5 @@
 //! Attribute the existing required JSON estimate, not the provider's wire format.
-use super::{ContextInputEstimate, Goal, GoalStatus, Message, ModelRequest, last_turn_start};
+use super::{ContextInputEstimate, Goal, GoalStatus, Message, ModelRequest};
 use std::io::{self, Write};
 
 /// UTF-8 offsets recorded as the instruction blocks are appended, never parsed from text.
@@ -53,6 +53,7 @@ impl Layout {
         goal: Option<&Goal>,
         late_team: Option<&str>,
         estimate: ContextInputEstimate,
+        current_len: usize,
     ) -> Option<Parts> {
         let instructions = request.instructions.as_deref().unwrap_or_default();
         // String delimiters belong to the envelope, not to each fragment.
@@ -85,9 +86,8 @@ impl Layout {
             };
             parts.goal = bytes(message)?;
         }
-        // In a live session the final user message starts the current turn. Previous
-        // tool results are already included in selected history or retained context.
-        let current = &request.messages[last_turn_start(&request.messages)..];
+        // A wakeup has no new user message. Use the assembled turn boundary.
+        let current = &request.messages[request.messages.len().checked_sub(current_len)?..];
         for message in current {
             if matches!(message, Message::Tool(_)) {
                 parts.results += bytes(message)?;
@@ -150,7 +150,7 @@ mod tests {
             team_start: 6,
             control_start: 7,
         };
-        let p = layout.measure(&assembled, None, None, estimate).unwrap();
+        let p = layout.measure(&assembled, None, None, estimate, 2).unwrap();
         assert_eq!((p.system, p.project, p.control, p.team), (4, 2, 2, 1));
         assert_eq!((p.descriptions, p.schemas, p.goal), (2, 2, 0));
         assert_eq!(p.results, serde_json::to_vec(&result).unwrap().len() as u64);

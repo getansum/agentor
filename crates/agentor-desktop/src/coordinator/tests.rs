@@ -6,7 +6,7 @@ use gpui_component::Root;
 #[gpui::test]
 fn editor_to_adapter_and_back(cx: &mut TestAppContext) {
     cx.update(gpui_component::init);
-    cx.update(crate::settings::init);
+    cx.update(crate::composer::init);
     let (tx, mut rx) = mpsc::channel(1);
     let mut host = None;
     let state = State {
@@ -20,10 +20,7 @@ fn editor_to_adapter_and_back(cx: &mut TestAppContext) {
         ..State::default()
     };
     let (_, cx) = cx.add_window_view(|w, cx| {
-        let layout = Layout {
-            tabs: vec![1],
-            ..Default::default()
-        };
+        let layout = Layout::default();
         let coordinator = cx.new(|cx| Coordinator::bind("test".into(), layout, tx, w, cx));
         coordinator.update(cx, |host, cx| host.receive(state.clone(), w, cx));
         host = Some(coordinator.clone());
@@ -41,9 +38,6 @@ fn editor_to_adapter_and_back(cx: &mut TestAppContext) {
     } else {
         "ctrl-,"
     });
-    cx.update(|_, cx| assert!(host.read(cx).settings.is_some()));
-    cx.simulate_keystrokes("escape");
-    cx.update(|_, cx| assert!(host.read(cx).settings.is_none()));
     assert!(rx.try_recv().is_err());
     let bytes = vec![137, 80, 78, 71];
     cx.update(|_, cx| {
@@ -68,6 +62,9 @@ fn editor_to_adapter_and_back(cx: &mut TestAppContext) {
     });
     cx.simulate_keystrokes("enter");
     assert!(rx.try_recv().is_err());
+    cx.run_until_parked();
+    let chat = cx.debug_bounds("chat-column").unwrap();
+    let prompt = cx.debug_bounds("prompt").unwrap();
     cx.update(|w, cx| {
         host.update(cx, |host, cx| {
             let mut state = host.state.clone();
@@ -81,19 +78,49 @@ fn editor_to_adapter_and_back(cx: &mut TestAppContext) {
             state.inbox.finished(2, true);
             host.receive(state, w, cx);
             let view = &host.view;
-            assert_eq!(view.read(cx).panel.notification.unwrap().number, 2);
-            view.update(cx, |_, cx| cx.emit(super::workspace::Event::OpenSession(2)));
+            let (banner, title) = view.read(cx).panel.notification.as_ref().unwrap();
+            assert_eq!(banner.number, 2);
+            assert_eq!(title.as_deref(), Some("Background"));
         })
     });
     cx.run_until_parked();
-    assert!(matches!(rx.try_recv(), Ok(Action::Preview(2))));
+    assert_eq!(cx.debug_bounds("chat-column"), Some(chat));
+    assert_eq!(cx.debug_bounds("prompt"), Some(prompt));
+    let dismiss = cx.debug_bounds("dismiss-background-notification").unwrap();
+    cx.simulate_click(dismiss.center(), Default::default());
+    cx.run_until_parked();
+    assert!(matches!(rx.try_recv(), Ok(Action::DismissNotification(2))));
+    assert!(rx.try_recv().is_err());
+    cx.update(|w, cx| {
+        host.update(cx, |host, cx| {
+            let mut state = host.state.clone();
+            state.ack += 1;
+            state.inbox.dismiss(2);
+            host.receive(state, w, cx);
+            assert_eq!(host.state.current, Some(1));
+            assert!(host.view.read(cx).panel.notification.is_none());
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("chat-column"), Some(chat));
+    assert_eq!(cx.debug_bounds("prompt"), Some(prompt));
+    cx.update(|w, cx| {
+        host.update(cx, |host, cx| {
+            let mut state = host.state.clone();
+            state.inbox.finished(2, false);
+            host.receive(state, w, cx);
+        });
+    });
+    cx.run_until_parked();
+    let open = cx.debug_bounds("open-background-notification").unwrap();
+    cx.simulate_click(open.center(), Default::default());
+    cx.run_until_parked();
+    assert!(matches!(rx.try_recv(), Ok(Action::Switch(2))));
 }
 
 #[gpui::test]
-fn saved_preview_survives_updates_and_failed_attach(cx: &mut TestAppContext) {
-    use super::{Origin, workspace::Event};
-    use agentor_runtime::interactive::SavedDialoguePage;
-    use std::sync::Arc;
+fn saved_session_switch_can_retry_after_error(cx: &mut TestAppContext) {
+    use crate::sessions::Event;
 
     cx.update(gpui_component::init);
     let dir = tempfile::tempdir().unwrap();
@@ -114,43 +141,28 @@ fn saved_preview_survives_updates_and_failed_attach(cx: &mut TestAppContext) {
                 ..State::default()
             };
             host.receive(state.clone(), w, cx);
-            host.navigate(crate::sessions::Event::Switch(2), w, cx);
-            assert!(matches!(rx.try_recv(), Ok(Action::Preview(2))));
+            host.navigate(Event::Switch(2), w, cx);
+            assert!(matches!(rx.try_recv(), Ok(Action::Switch(2))));
+            assert!(host.delivery.pending());
             state.ack = 1;
-            state.preview = Some((
-                2,
-                Arc::new(SavedDialoguePage {
-                    messages: vec![agentor_protocol::DialogueMessage::User("Saved".into())],
-                    older: None,
-                    total: 1,
-                }),
-            ));
+            state.error = Some("Cannot open session".into());
             host.receive(state.clone(), w, cx);
-            let page = host.view.read(cx).preview.clone().unwrap();
-            assert_eq!(page.0, 2);
             assert_eq!(host.state.current, Some(1));
-            host.dispatch(
-                Action::Send("must not reach another session".into(), vec![]),
-                Origin::Submit,
-                w,
-                cx,
+            assert!(!host.delivery.pending());
+            assert_eq!(
+                host.view.read(cx).panel.error.as_deref(),
+                state.error.as_deref()
             );
-            assert!(rx.try_recv().is_err());
-            host.shell(&Event::ContinueSession(2), w, cx);
+
+            host.navigate(Event::Switch(2), w, cx);
             assert!(matches!(rx.try_recv(), Ok(Action::Switch(2))));
             state.ack = 2;
-            state.error = Some("Cannot attach".into());
-            host.receive(state.clone(), w, cx);
-            assert_eq!(host.view.read(cx).preview, Some(page));
-            assert!(!host.view.read(cx).preview_pending);
-            host.shell(&Event::ContinueSession(2), w, cx);
-            assert!(matches!(rx.try_recv(), Ok(Action::Switch(2))));
-            state.ack = 3;
-            state.preview = None;
             state.error = None;
             state.current = Some(2);
             host.receive(state, w, cx);
-            assert!(host.view.read(cx).preview.is_none());
+            assert_eq!(host.state.current, Some(2));
+            assert!(host.view.read(cx).panel.show_dialog);
+            assert!(rx.try_recv().is_err());
         });
         Root::new(host, w, cx)
     });
@@ -162,9 +174,9 @@ fn composer_fits_between_visible_panels(cx: &mut TestAppContext) {
     use gpui::{px, size};
     cx.update(gpui_component::init);
     let (tx, _rx) = mpsc::channel(1);
+    let mut workspace_host = None;
     let (_, cx) = cx.add_window_view(|w, cx| {
         let layout = Layout {
-            tabs: vec![1],
             activity: Some(true),
             ..Default::default()
         };
@@ -189,8 +201,48 @@ fn composer_fits_between_visible_panels(cx: &mut TestAppContext) {
                 cx,
             )
         });
+        workspace_host = Some(host.clone());
         Root::new(host, w, cx)
     });
+    let host = workspace_host.unwrap();
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    cx.run_until_parked();
+    let projects = cx.debug_bounds("projects-header").unwrap();
+    let chat = cx.debug_bounds("chat-column").unwrap();
+    let add_folder = cx.debug_bounds("add-project-folder").unwrap();
+    let toggle_projects = cx.debug_bounds("toggle-projects").unwrap();
+    let toggle_activity = cx.debug_bounds("toggle-activity").unwrap();
+    assert!(projects.left() < px(20.), "{projects:?}");
+    assert!(add_folder.right() <= projects.right() && add_folder.top() >= projects.top());
+    assert!(toggle_projects.right() <= toggle_activity.left());
+    assert!(toggle_projects.bottom() <= projects.top());
+
+    cx.simulate_click(toggle_projects.center(), Default::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let panel = &host.read(cx).view.read(cx).panel;
+        assert!(!panel.layout.sidebar);
+        assert_eq!(panel.layout.activity, Some(true));
+    });
+    assert!(cx.debug_bounds("chat-column").unwrap().left() < chat.left());
+    cx.simulate_click(toggle_activity.center(), Default::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert_eq!(
+            host.read(cx).view.read(cx).panel.layout.activity,
+            Some(false)
+        );
+    });
+    assert!(cx.debug_bounds("chat-column").unwrap().right() > chat.right());
+    cx.simulate_click(toggle_projects.center(), Default::default());
+    cx.simulate_click(toggle_activity.center(), Default::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let panel = &host.read(cx).view.read(cx).panel;
+        assert!(panel.layout.sidebar);
+        assert_eq!(panel.layout.activity, Some(true));
+    });
+
     for (width, height) in [(1440., 900.), (780., 480.), (960., 600.)] {
         cx.simulate_resize(size(px(width), px(height)));
         cx.run_until_parked();
@@ -220,4 +272,147 @@ fn composer_fits_between_visible_panels(cx: &mut TestAppContext) {
             "{width}: {chat:?} {prompt:?} {model:?} {profile:?} {submit:?}"
         );
     }
+}
+
+#[gpui::test]
+fn busy_worker_draft_survives_failure_and_parent_navigation(cx: &mut TestAppContext) {
+    use crate::{agent_chat::Key, session::AgentChatState, workspace};
+    use agentor_desktop_model::activity::{QueueId, QueuedMessage};
+    use agentor_protocol::{SessionInstanceId, SessionPhase, SessionSnapshot};
+    use gpui::{px, size};
+
+    cx.update(gpui_component::init);
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::channel(1);
+    let key = Key {
+        owner: 1,
+        id: "worker".into(),
+    };
+    let instance = SessionInstanceId(42);
+    let mut state = State {
+        current: Some(1),
+        entries: vec![Entry {
+            number: 1,
+            title: "Parent".into(),
+            busy: false,
+            waiting: false,
+        }],
+        ..Default::default()
+    };
+    let mut worker = AgentChatState {
+        available: true,
+        snapshot: Some(SessionSnapshot {
+            instance_id: instance,
+            agent_id: Some(key.id.clone()),
+            session_id: None,
+            active_command: None,
+            queued_commands: vec![],
+            tasks: vec![],
+            revision: 1,
+            phase: SessionPhase::Running,
+            messages: Default::default(),
+            partial_answer: "Working…".into(),
+            active_tool: None,
+        }),
+        ..Default::default()
+    };
+    let mut coordinator = None;
+    let (_, cx) = cx.add_window_view(|w, cx| {
+        let host = cx.new(|cx| Coordinator::bind(dir.path().into(), Layout::default(), tx, w, cx));
+        host.update(cx, |host, cx| {
+            host.receive(state.clone(), w, cx);
+        });
+        coordinator = Some(host.clone());
+        Root::new(host, w, cx)
+    });
+    let host = coordinator.unwrap();
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("main-chat-tab").is_none());
+    cx.update(|w, cx| host.update(cx, |host, cx| host.open_agent(key.id.clone(), w, cx)));
+    assert!(matches!(rx.try_recv(), Ok(Action::WatchAgent(k, true)) if k == key));
+    state.ack = 1;
+    state.agent_chats.insert(key.clone(), worker.clone());
+    cx.update(|w, cx| host.update(cx, |host, cx| host.receive(state.clone(), w, cx)));
+    cx.simulate_resize(size(px(1400.), px(900.)));
+    cx.run_until_parked();
+    state.entries.push(Entry {
+        number: 2,
+        title: "Other".into(),
+        busy: false,
+        waiting: false,
+    });
+    state.current = Some(2);
+    cx.update(|w, cx| host.update(cx, |host, cx| host.receive(state.clone(), w, cx)));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let view = host.read(cx).view.read(cx);
+        assert!(view.active_agent.is_none());
+    });
+    state.current = Some(1);
+    cx.update(|w, cx| host.update(cx, |host, cx| host.receive(state.clone(), w, cx)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("worker-tab-1-worker").is_some());
+    assert!(rx.try_recv().is_err());
+    cx.update(|w, cx| host.update(cx, |host, cx| host.open_agent(key.id.clone(), w, cx)));
+    cx.run_until_parked();
+    let header = cx.debug_bounds("worker-header").unwrap();
+    assert!(cx.debug_bounds("worker-tab-1-worker").unwrap().bottom() <= header.top());
+    cx.update(|w, cx| {
+        let chat = host.read(cx).view.read(cx).agent_tabs[0].1.clone();
+        chat.update(cx, |chat, cx| chat.focus(w, cx));
+    });
+    cx.simulate_keystrokes("a enter");
+    assert!(
+        matches!(rx.try_recv(), Ok(Action::SendAgent(k, i, text)) if k == key && i == instance && text == "a")
+    );
+    state.ack = 2;
+    state.agent_ack_error = Some("Queue unavailable".into());
+    cx.update(|w, cx| {
+        host.update(cx, |host, cx| {
+            host.receive(state.clone(), w, cx);
+            assert!(host.view.read(cx).panel.error.is_none());
+        })
+    });
+    cx.run_until_parked();
+    let main = cx.debug_bounds("main-chat-tab").unwrap();
+    let subagent = cx.debug_bounds("worker-tab-1-worker").unwrap();
+    assert_eq!(main.top(), subagent.top());
+    cx.simulate_click(main.center(), Default::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| assert!(host.read(cx).view.read(cx).active_agent.is_none()));
+    assert!(rx.try_recv().is_err());
+    cx.update(|w, cx| {
+        host.update(cx, |host, cx| {
+            host.shell(&workspace::Event::SelectAgent(key.clone()), w, cx)
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|w, cx| {
+        let chat = host.read(cx).view.read(cx).agent_tabs[0].1.clone();
+        chat.update(cx, |chat, cx| chat.focus(w, cx));
+    });
+    cx.simulate_keystrokes("enter");
+    assert!(
+        matches!(rx.try_recv(), Ok(Action::SendAgent(k, i, text)) if k == key && i == instance && text == "a")
+    );
+    state.ack = 3;
+    state.agent_ack_error = None;
+    worker.activity.queued.push(QueuedMessage {
+        id: QueueId::FollowUp(7),
+        text: "a".into(),
+        images: 0,
+    });
+    state.agent_chats.insert(key.clone(), worker);
+    cx.update(|w, cx| host.update(cx, |host, cx| host.receive(state, w, cx)));
+    cx.simulate_keystrokes("enter");
+    assert!(rx.try_recv().is_err());
+    cx.update(|w, cx| {
+        host.update(cx, |host, cx| {
+            host.shell(&workspace::Event::CloseAgent(key.clone()), w, cx);
+            let view = host.view.read(cx);
+            assert!(view.agent_tabs.is_empty() && view.active_agent.is_none());
+        })
+    });
+    assert!(matches!(rx.try_recv(), Ok(Action::WatchAgent(k, false)) if k == key));
+    assert!(rx.try_recv().is_err());
 }

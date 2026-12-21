@@ -10,6 +10,7 @@ pub enum TaskType {
     Compaction,
     Turn,
     Agent,
+    Wakeup,
 }
 
 /// Process-local identity of a background task, stable across client reconnects.

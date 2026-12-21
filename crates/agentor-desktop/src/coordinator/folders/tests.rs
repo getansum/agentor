@@ -2,6 +2,66 @@ use super::{Action, Coordinator, Folders, Layout};
 use gpui::AppContext;
 
 #[gpui::test]
+fn selecting_session_focuses_its_message_input(cx: &mut gpui::TestAppContext) {
+    use agentor_desktop_model::contracts::Entry;
+    use gpui_component::Root;
+
+    cx.update(gpui_component::init);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+    let state = super::State {
+        current: Some(1),
+        entries: (1..=2)
+            .map(|number| Entry {
+                number,
+                title: format!("Session {number}"),
+                busy: false,
+                waiting: false,
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let mut handles = None;
+    let (_, cx) = cx.add_window_view(|w, cx| {
+        let folders = cx.new(|cx| Folders::empty(None, w, cx));
+        let host = cx.new(|cx| Coordinator::bind("first".into(), Layout::default(), tx, w, cx));
+        folders.update(cx, |folders, cx| {
+            Folders::subscribe(&host, w, cx);
+            folders.hosts.push(host.clone());
+            folders.show(0, cx);
+        });
+        host.update(cx, |host, cx| host.receive(state.clone(), w, cx));
+        handles = Some(host);
+        Root::new(folders, w, cx)
+    });
+    let host = handles.unwrap();
+    cx.run_until_parked();
+    let session = cx.debug_bounds("session-title-2").unwrap().center();
+    cx.simulate_click(session, Default::default());
+    assert!(matches!(rx.try_recv(), Ok(Action::Switch(2))));
+    let state = super::State {
+        ack: 1,
+        current: Some(2),
+        ..state
+    };
+    cx.update(|w, cx| host.update(cx, |host, cx| host.receive(state.clone(), w, cx)));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("a enter");
+    assert!(matches!(rx.try_recv(), Ok(Action::Send(text, _)) if text == "a"));
+
+    cx.update(|w, cx| {
+        host.update(cx, |host, cx| {
+            host.receive(super::State { ack: 2, ..state }, w, cx)
+        })
+    });
+    cx.run_until_parked();
+    let session = cx.debug_bounds("session-title-2").unwrap().center();
+    cx.simulate_click(session, Default::default());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("b enter");
+    assert!(matches!(rx.try_recv(), Ok(Action::Send(text, _)) if text == "b"));
+}
+
+#[gpui::test]
 fn registered_folders_restore_without_opening_a_project(cx: &mut gpui::TestAppContext) {
     cx.update(gpui_component::init);
     let temp = tempfile::tempdir().unwrap();
@@ -26,7 +86,6 @@ fn registered_folders_restore_without_opening_a_project(cx: &mut gpui::TestAppCo
         assert!(folders.active.is_none());
         let host = folders.active_host().read(cx);
         assert!(host.state.current.is_none());
-        assert!(host.state.preview.is_none());
         assert_eq!(folders.saved.len(), 2);
         assert_eq!(folders.saved[0].directory, root);
         assert!(folders.saved[0].entries.is_empty());
@@ -184,7 +243,7 @@ fn session_number_is_local_to_folder(cx: &mut gpui::TestAppContext) {
     });
     cx.run_until_parked();
     assert!(receivers[0].try_recv().is_err());
-    assert!(matches!(receivers[1].try_recv(), Ok(Action::Preview(1))));
+    assert!(matches!(receivers[1].try_recv(), Ok(Action::Switch(1))));
     cx.update(|w, cx| {
         folders.update(cx, |folders, cx| {
             folders.open_saved("first".into(), 1, w, cx);
@@ -193,7 +252,7 @@ fn session_number_is_local_to_folder(cx: &mut gpui::TestAppContext) {
         });
     });
     cx.run_until_parked();
-    assert!(matches!(receivers[0].try_recv(), Ok(Action::Preview(1))));
+    assert!(matches!(receivers[0].try_recv(), Ok(Action::Switch(1))));
     cx.update(|w, cx| {
         folders.update(cx, |folders, cx| {
             let target = folders.hosts[1].clone();

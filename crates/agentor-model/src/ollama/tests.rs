@@ -50,9 +50,54 @@ fn request() -> ModelRequest {
         generation: GenerationOptions {
             max_output_tokens: Some(10),
             temperature: Some(0.5),
-            top_p: None,
+            ..GenerationOptions::default()
         },
     }
+}
+
+#[tokio::test]
+async fn effort_uses_native_think_field_and_rejects_gpt_oss_off() {
+    let endpoint = serve(Router::new().route(
+        "/api/chat",
+        post(|Json(body): Json<Value>| async move {
+            match body["model"].as_str().unwrap() {
+                "family/model:small" => assert!(body.get("think").is_none()),
+                "qwen3" => assert_eq!(body["think"], false),
+                "gpt-oss:20b" => assert_eq!(body["think"], "high"),
+                _ => panic!("unexpected model"),
+            }
+            "{\"message\":{\"content\":\"ok\"},\"done\":true,\"done_reason\":\"stop\"}\n"
+        }),
+    ))
+    .await;
+    let provider = Ollama::new(&endpoint, None).unwrap();
+    for (model, effort) in [
+        ("family/model:small", None),
+        ("qwen3", Some(ReasoningEffort::None)),
+        ("gpt-oss:20b", Some(ReasoningEffort::High)),
+    ] {
+        let mut req = request();
+        req.model = model.into();
+        req.generation.reasoning_effort = effort;
+        let events: Vec<_> = provider
+            .stream(req, CancellationToken::new())
+            .collect()
+            .await;
+        assert!(matches!(events.last(), Some(Ok(ModelEvent::Completed(_)))));
+    }
+    let mut req = request();
+    req.model = "gpt-oss:20b".into();
+    req.generation.reasoning_effort = Some(ReasoningEffort::None);
+    let events: Vec<_> = provider
+        .stream(req, CancellationToken::new())
+        .collect()
+        .await;
+    assert!(matches!(
+        events.as_slice(),
+        [Err(ModelError::ReasoningEffortUnsupported(
+            ReasoningEffort::None
+        ))]
+    ));
 }
 
 #[tokio::test]

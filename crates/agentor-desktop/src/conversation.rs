@@ -1,8 +1,16 @@
 //! Conversation view. Queue actions go through the coordinator.
+mod changes;
+mod images;
 mod queue;
+mod sources;
+mod syntax;
+mod terminal;
 mod tool_detail;
+mod tool_row;
 pub use queue::QueueAction;
+mod markdown;
 mod model;
+mod reveal;
 #[cfg(test)]
 mod tests;
 
@@ -10,9 +18,10 @@ use crate::{
     theme::{ACCENT, AMBER, EDGE, MUTED, RAISED, SELECTED, TEXT, row},
     ui::{control, icon},
 };
+use agentor_desktop_model::conversation::RecoveryNotice;
 use agentor_protocol::SessionSnapshot;
 use gpui::{prelude::*, *};
-use gpui_component::{IconName, text::TextView};
+use gpui_component::IconName;
 use model::{Role, Row, ViewModel};
 
 const PAGE_MESSAGES: usize = 256;
@@ -20,13 +29,18 @@ const PAGE_MESSAGES: usize = 256;
 pub struct Conversation {
     vm: ViewModel,
     history: Option<SessionSnapshot>,
+    recovery: RecoveryNotice,
+    pub(crate) media_root: Option<std::path::PathBuf>,
     activity: agentor_desktop_model::activity::Activity,
     message_start: usize,
     has_loaded_older: bool,
     scroll: ListState,
     editing: Option<queue::Editor>,
+    worker_controls: Option<bool>,
     expanded_tools: std::collections::HashSet<usize>,
+    expanded_reads: std::collections::HashSet<usize>,
     pub(crate) live_tools: std::collections::HashMap<String, [String; 2]>,
+    reveal: reveal::Reveal,
     #[cfg(test)]
     rendered_rows: usize,
 }
@@ -36,12 +50,17 @@ impl Default for Conversation {
         Self {
             vm: ViewModel::default(),
             history: None,
+            recovery: RecoveryNotice::default(),
+            reveal: Default::default(),
+            media_root: None,
             activity: Default::default(),
             message_start: 0,
             has_loaded_older: false,
             scroll: ListState::new(0, ListAlignment::Bottom, px(240.)),
             editing: None,
+            worker_controls: None,
             expanded_tools: Default::default(),
+            expanded_reads: Default::default(),
             live_tools: Default::default(),
             #[cfg(test)]
             rendered_rows: 0,
@@ -50,8 +69,20 @@ impl Default for Conversation {
 }
 
 impl Conversation {
+    pub fn set_worker_controls(&mut self, enabled: bool) {
+        self.worker_controls = Some(enabled);
+        if !enabled {
+            self.editing = None;
+        }
+    }
+
     pub fn activity(&mut self, data: agentor_desktop_model::activity::Activity) {
         self.activity = data;
+    }
+
+    /// Set the saved-session notice before syncing the matching transcript.
+    pub fn set_recovery(&mut self, recovery: RecoveryNotice) {
+        self.recovery = recovery;
     }
 
     /// Replace the transcript. Set `submitted` on acknowledgement of a local submission.
@@ -69,7 +100,9 @@ impl Conversation {
             .as_ref()
             .map_or(0, |snapshot| snapshot.messages.len());
         if switched {
+            self.editing = None;
             self.expanded_tools.clear();
+            self.expanded_reads.clear();
             self.has_loaded_older = false;
             self.message_start = message_count.saturating_sub(PAGE_MESSAGES);
         } else {
@@ -77,7 +110,10 @@ impl Conversation {
                 .message_start
                 .min(message_count.saturating_sub(PAGE_MESSAGES));
         }
+        self.reveal
+            .receive(self.history.as_ref(), snapshot.as_ref(), switched);
         self.history = snapshot;
+        self.schedule_reveal(cx);
         self.reconcile_editor(session);
         self.sync_rows(session, submitted, switched, None, cx);
     }
@@ -100,10 +136,9 @@ impl Conversation {
     }
 
     fn message_row(&self, index: usize) -> Option<usize> {
-        self.vm
-            .rows
-            .iter()
-            .position(|row| matches!(row, Row::Message(n, _, _) if *n == index))
+        self.vm.rows.iter().position(
+            |row| matches!(row, Row::Message(n, _, _) | Row::Media(n, _, _) if *n == index),
+        )
     }
 
     fn sync_rows(
@@ -121,7 +156,7 @@ impl Conversation {
         self.vm.activity = self.activity.clone();
         let follow = self.vm.sync_window(
             session,
-            self.history.clone(),
+            self.reveal.visible(self.history.clone()),
             submitted,
             distance.into(),
             self.message_start,
@@ -158,15 +193,55 @@ impl Conversation {
 
     fn render_row(&self, row: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let body = match &self.vm.rows[row] {
-            Row::Message(index, role, text) => {
-                message(*index, role, text.clone().into(), window, cx).into_any_element()
+            Row::Message(index, role, text) => message(
+                *index,
+                role,
+                text.clone().into(),
+                None,
+                self.worker_controls.is_none(),
+                window,
+                cx,
+            )
+            .into_any_element(),
+            Row::Media(index, text, refs) => {
+                let previews = images::previews(self.media_root.as_deref(), refs, window, cx);
+                div()
+                    .id(("media-message", *index))
+                    .child(message(
+                        *index,
+                        &Role::User,
+                        text.clone().into(),
+                        Some(previews),
+                        self.worker_controls.is_none(),
+                        window,
+                        cx,
+                    ))
+                    .into_any_element()
             }
             Row::Queued(position, item) => self.queue_card(*position, item, cx).into_any_element(),
-            Row::Progress(status, label) | Row::Tool(status, label, _) => {
-                let tool = match &self.vm.rows[row] {
-                    Row::Tool(_, _, tool) => Some(tool),
-                    _ => None,
-                };
+            Row::Subagent(status, id, label) => {
+                let id = id.clone();
+                crate::theme::row(28.)
+                    .id(("subagent", row))
+                    .text_color(rgb(MUTED))
+                    .text_size(px(13.))
+                    .when(
+                        *status == agentor_desktop_model::activity::Status::Running,
+                        |s| s.child(crate::spinner::running(ACCENT)),
+                    )
+                    .child(div().min_w_0().truncate().child(label.clone()))
+                    .child(crate::assets::chat_button().on_click(cx.listener(
+                        move |_, _, _, cx| {
+                            cx.emit(OpenSubagent(id.clone()));
+                        },
+                    )))
+                    .into_any_element()
+            }
+            Row::Reads(group) => self.read_group(group, window, cx).into_any_element(),
+            Row::Tool(status, _, tool) => {
+                self.tool_row(tool, *status, window, cx).into_any_element()
+            }
+            Row::Progress(status, label) => {
                 use agentor_desktop_model::activity::Status;
                 let (mark, color) = match status {
                     Status::Running => (None, ACCENT),
@@ -176,9 +251,9 @@ impl Conversation {
                     Status::Info => (Some("·"), MUTED),
                     Status::Queued => (Some("Queued"), ACCENT),
                 };
-                let header = div()
+                div()
                     .flex()
-                    .items_start()
+                    .items_center()
                     .gap_2()
                     .py_1()
                     .px_2()
@@ -198,30 +273,8 @@ impl Conversation {
                                 None => s.child(crate::spinner::running(color)),
                             }),
                     )
-                    .child(div().min_w_0().child(label.clone()));
-                if let Some(tool) = tool {
-                    let key = tool.key;
-                    let expanded = self.expanded_tools.contains(&key);
-                    div()
-                        .child(
-                            header
-                                .id(("tool-toggle", key))
-                                .debug_selector(|| format!("tool-toggle-{key}"))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(rgb(RAISED)))
-                                .child(if expanded { "▾" } else { "▸" })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if !this.expanded_tools.remove(&key) {
-                                        this.expanded_tools.insert(key);
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                        .when(expanded, |s| s.child(self.tool_detail(tool)))
-                        .into_any_element()
-                } else {
-                    header.into_any_element()
-                }
+                    .child(div().min_w_0().child(label.clone()))
+                    .into_any_element()
             }
             Row::OptionLabel(label) => div()
                 .pl(px(30.))
@@ -237,6 +290,9 @@ impl Conversation {
             .line_height(px(22.))
             .child(body)
             .into_any_element()
+    }
+    fn recovery_summary(&self) -> Option<String> {
+        self.history.as_ref().and_then(|_| self.recovery.summary())
     }
 }
 
@@ -265,12 +321,34 @@ impl Render for Conversation {
             }
             this.render_row(row, window, cx)
         });
+        let recovery = self.recovery_summary();
         div()
             .id(("conversation", self.vm.session.unwrap_or_default() as usize))
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
+            .when_some(recovery, |panel, summary| {
+                panel.child(
+                    div()
+                        .debug_selector(|| "session-recovery".into())
+                        .mx(px(16.))
+                        .my_1()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(5.))
+                        .bg(rgb(RAISED))
+                        .text_size(px(13.))
+                        .child(div().text_color(rgb(AMBER)).child(summary))
+                        .child(
+                            div()
+                                .text_color(rgb(MUTED))
+                                .child(
+                                    "Nothing was replayed automatically. Check what already happened before retrying.",
+                                ),
+                        ),
+                )
+            })
             .when(self.message_start > 0 || self.has_loaded_older, |panel| {
                 panel.child(
                     div()
@@ -310,83 +388,91 @@ pub struct Fork {
 }
 impl gpui::EventEmitter<Fork> for Conversation {}
 
+pub struct OpenSubagent(pub String);
+impl EventEmitter<OpenSubagent> for Conversation {}
+
 fn message(
     index: usize,
     role: &Role,
     source: SharedString,
+    previews: Option<Div>,
+    allow_fork: bool,
     window: &mut Window,
     cx: &mut Context<Conversation>,
 ) -> impl IntoElement {
     let (name, glyph) = model::author(role);
-    let (background, foreground) = match role {
-        Role::User => (RAISED, TEXT),
-        Role::Agent => (SELECTED, ACCENT),
-        Role::Question => (RAISED, AMBER),
+    let user = matches!(role, Role::User);
+    let accent = match role {
+        Role::User => MUTED,
+        Role::Agent => ACCENT,
+        Role::Question => AMBER,
     };
-    let body = TextView::markdown(("body", index), model::markdown(&source), window, cx)
-        // TextView defaults to size_full. The transcript has no fixed row height:
-        // measure the wrapped content at the column width instead of inheriting 100%.
-        .w_full()
-        .h_auto()
-        .selectable(true)
-        .code_block_actions(|block, _, _| copy_button("Copy code", block.code()));
+    let has_text = !source.is_empty();
+    let body = markdown::render(index, &source, window, cx);
+    let actions = div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .opacity(0.)
+        .group_hover("chat-message", |s| s.opacity(1.))
+        .when(allow_fork, |row| {
+            row.child(
+                div()
+                    .id("fork")
+                    .cursor_pointer()
+                    .text_color(rgb(MUTED))
+                    .hover(|s| s.text_color(rgb(ACCENT)))
+                    .px(px(5.))
+                    .child("⑂")
+                    .tooltip(|w, cx| {
+                        gpui_component::tooltip::Tooltip::new("Fork from this message").build(w, cx)
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(session) = this.vm.session {
+                            cx.emit(Fork { session, index });
+                        }
+                    })),
+            )
+        })
+        .when(has_text, |s| s.child(copy_button("Copy message", source)));
+    let header = row(22.)
+        .text_size(px(13.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(div().flex().text_color(rgb(accent)).child(icon(glyph)))
+        .child(div().text_color(rgb(accent)).child(name))
+        .child(div().flex_1())
+        .child(actions);
+    // Keep Markdown paint local to the message even while the list reflows.
+    let content = div()
+        .min_w_0()
+        .overflow_hidden()
+        .when(user, |s| {
+            s.bg(rgba(0xffffff10))
+                .rounded(px(14.))
+                .rounded_tr(px(5.))
+                .px(px(15.))
+                .py(px(10.))
+        })
+        .when(has_text, |s| s.child(body))
+        .children(previews);
     div()
         .id(("message", index))
+        .group("chat-message")
         .w_full()
         .min_w_0()
         .flex_shrink_0()
-        .pt(px(10.))
+        .flex()
+        .flex_col()
+        .pt(px(if user { 22. } else { 16. }))
         .pb(px(12.))
-        .border_b_1()
-        .border_color(rgb(EDGE))
+        .when(user, |s| s.items_end())
         .child(
-            row(24.)
-                .mb(px(7.))
-                .text_size(px(13.))
-                .line_height(px(18.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(
-                    div()
-                        .size(px(24.))
-                        .rounded(px(5.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(rgb(background))
-                        .text_color(rgb(foreground))
-                        .child(icon(glyph)),
-                )
-                .child(
-                    div()
-                        .text_color(rgb(if matches!(role, Role::Question) {
-                            AMBER
-                        } else {
-                            TEXT
-                        }))
-                        .child(name),
-                )
-                .child(div().flex_1())
-                .child(
-                    div()
-                        .id("fork")
-                        .cursor_pointer()
-                        .text_color(rgb(MUTED))
-                        .hover(|s| s.text_color(rgb(ACCENT)))
-                        .px(px(5.))
-                        .child("⑂")
-                        .tooltip(|w, cx| {
-                            gpui_component::tooltip::Tooltip::new("Fork from this message")
-                                .build(w, cx)
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(session) = this.vm.session {
-                                cx.emit(Fork { session, index });
-                            }
-                        })),
-                )
-                .child(copy_button("Copy message", source)),
+            div()
+                .min_w_0()
+                .debug_selector(|| format!("chat-block-{index}"))
+                .when(user, |s| s.max_w(relative(0.86)).min_w(px(128.)))
+                .when(!user, |s| s.w_full())
+                .child(header.mb(px(5.)))
+                .child(content),
         )
-        // Keep Markdown paint (including offscreen quotes and code) local to
-        // this body even during a reflow, never over the next message's header.
-        .child(div().w_full().min_w_0().overflow_hidden().child(body))
 }

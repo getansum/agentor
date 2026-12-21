@@ -3,6 +3,7 @@
 mod permission;
 mod progress;
 mod question;
+mod reasoning;
 mod session;
 mod task;
 
@@ -14,6 +15,7 @@ pub use progress::{Progress, ToolSummary};
 pub use question::{
     AnswerQuestion, InvalidAnswer, Question, QuestionAnswer, QuestionId, QuestionOption,
 };
+pub use reasoning::ReasoningEffort;
 pub use session::ImageRef;
 pub use session::{
     ActiveTool, CommandId, CommandResult, DialogueMessage, FinishReason, QueryResult,

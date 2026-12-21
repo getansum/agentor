@@ -17,7 +17,9 @@ use crate::{
     saved_sessions::SessionReadError,
 };
 
+mod desktop_queue;
 pub use crate::journal::SavedDialoguePage;
+pub use desktop_queue::{DesktopFollowUp, TurnChoices};
 
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "PermissionMode", rename_all = "kebab-case")]
@@ -35,6 +37,8 @@ struct Choices {
     mode_tag: Option<String>,
     model: Option<String>,
     profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<agentor_protocol::ReasoningEffort>,
 }
 
 impl Choices {
@@ -77,6 +81,7 @@ impl Choices {
         {
             agentor_diagnostics::warn!(event = "saved_model_unavailable");
             choices.model = None;
+            choices.reasoning_effort = None;
         }
         Ok(choices)
     }
@@ -95,6 +100,7 @@ struct Catalog {
 
 impl Catalog {
     fn new_choices(&self, config: &Config, mut fallback: Choices) -> Result<Choices> {
+        fallback.reasoning_effort = None;
         let (model, mode) = self.store.session_preferences(&self.key)?;
         if let Some(model) = model {
             fallback.model = config.model(&model).map(|_| model);
@@ -115,6 +121,7 @@ impl Catalog {
                     mode_tag: None,
                     model: None,
                     profile: None,
+                    reasoning_effort: None,
                 }
                 .encode(self.mode_key.as_ref(), "")
             })
@@ -176,6 +183,11 @@ pub enum LaunchSession {
     Default,
     New(String),
     Resume(i64),
+    /// Restore the same saved session, rejecting a number that has been reused.
+    Restore {
+        number: i64,
+        id: String,
+    },
     Last,
     Fork {
         number: i64,
@@ -299,6 +311,19 @@ impl InteractiveSessions {
                 .find(|entry| entry.number == number)
                 .ok_or_else(|| format!("Unknown session #{number}. Run 'agentor sessions'.").into())
         };
+        // Desktop focus knows both the display number and the persisted journal ID.
+        let restore = |number: i64, id: String| -> Result<SessionEntry> {
+            if !id.is_empty() {
+                let entry = catalog
+                    .store
+                    .catalog(&catalog.key)?
+                    .into_iter()
+                    .find(|entry| entry.id.as_str() == id && entry.number == number)
+                    .ok_or_else(|| format!("Saved session #{number} no longer matches {id}."))?;
+                return Ok(entry);
+            }
+            lookup(number)
+        };
         let (entry, title) = match selection {
             LaunchSession::Default => (
                 Some(catalog.store.register_session(&catalog.key, id.as_ref())?),
@@ -317,6 +342,7 @@ impl InteractiveSessions {
                 None,
             ),
             LaunchSession::Resume(number) => (Some(lookup(number)?), None),
+            LaunchSession::Restore { number, id } => (Some(restore(number, id)?), None),
             LaunchSession::Fork { number, title } => (Some(lookup(number)?), Some(title)),
         };
         let models = crate::model_catalog::Catalog::open(config, options.home);
@@ -328,6 +354,7 @@ impl InteractiveSessions {
                 mode_tag: None,
                 profile: None,
                 model: None,
+                reasoning_effort: None,
             },
         };
         if entry.is_none() {
@@ -339,10 +366,20 @@ impl InteractiveSessions {
         }
         if let Some(name) = options.profile {
             choices.profile = Some(name.into());
-            choices.model = None;
+            if config
+                .agent_profile(name)
+                .is_none_or(|profile| profile.model().is_some())
+            {
+                choices.model = None;
+                choices.reasoning_effort = None;
+            }
         }
-        if choices.model.is_none() && choices.profile.is_none() && config.default_model().is_none()
-        {
+        let needs_model = choices.profile.as_deref().is_none_or(|name| {
+            config
+                .agent_profile(name)
+                .is_some_and(|profile| profile.model().is_none())
+        });
+        if choices.model.is_none() && needs_model && config.default_model().is_none() {
             let recent = catalog
                 .store
                 .catalog(&catalog.key)?
@@ -464,7 +501,17 @@ impl InteractiveSessions {
         }
         .with_mode(choices.mode);
         let profile = choices.profile.as_deref();
-        if choices.model.is_none() && profile.is_none() && self.config.default_model().is_none() {
+        let agent = profile.and_then(|name| self.config.agent_profile(name));
+        if choices.model.is_none() && agent.is_some_and(|profile| profile.model().is_none()) {
+            choices.model = self
+                .open
+                .get(&number)
+                .and_then(|(_, cache)| cache.choices.model.clone());
+        }
+        if choices.model.is_none()
+            && agent.and_then(|profile| profile.model()).is_none()
+            && self.config.default_model().is_none()
+        {
             choices.model = self.choices.model.clone().or_else(|| {
                 self.config
                     .models()
@@ -483,15 +530,22 @@ impl InteractiveSessions {
         )?;
         setup.skill_directory = Some(self.launch_directory.clone());
         if choices.model.is_none() {
-            let model = profile
-                .and_then(|name| self.config.agent_profile(name))
-                .map(|p| p.model())
-                .or_else(|| self.config.default_model())
+            let model = agent
+                .and_then(|profile| profile.model())
+                .or_else(|| {
+                    self.config
+                        .default_or_single_model()
+                        .map(|(model, _)| model)
+                })
                 .ok_or("No default model")?;
             choices.model = Some(format!("{}/{}", model.provider_name, model.alias));
         }
         let model = choices.model.as_ref().ok_or("No selected model")?;
         let (selected, format) = self.config.model(model).ok_or("Unknown selected model")?;
+        if let Some(effort) = choices.reasoning_effort {
+            crate::model_catalog::check_reasoning_effort(&self.config, selected, effort)?;
+            setup.session.set_reasoning_effort(Some(effort));
+        }
         let model_info = format!(
             "{}\nEdit format: {format:?}",
             self.models
@@ -529,9 +583,6 @@ impl InteractiveSessions {
         // Keep the provider id inside the session; show the user's configuration
         // key instead of a canonical `gpt://...` URI in the client status line.
         view.model = model.clone();
-        view.session
-            .pending_input()
-            .restore(&self.catalog.database, entry.id.clone())?;
         Ok(Prepared {
             entry,
             choices,
@@ -612,6 +663,50 @@ impl InteractiveSessions {
     pub fn model(&self) -> Option<&str> {
         self.choices.model.as_deref()
     }
+    /// The session override, distinct from the configured model default.
+    pub fn reasoning_effort(&self) -> Option<agentor_protocol::ReasoningEffort> {
+        self.choices.reasoning_effort
+    }
+
+    pub fn reasoning_efforts(&self, key: &str) -> Vec<agentor_protocol::ReasoningEffort> {
+        self.config.model(key).map_or_else(Vec::new, |(model, _)| {
+            crate::model_catalog::reasoning_efforts(&self.config, model)
+        })
+    }
+
+    pub fn configured_reasoning_effort(
+        &self,
+        key: &str,
+    ) -> Option<agentor_protocol::ReasoningEffort> {
+        self.config.model(key)?.0.reasoning_effort
+    }
+
+    pub fn current_reasoning_effort(&self) -> Option<agentor_protocol::ReasoningEffort> {
+        self.reasoning_effort()
+            .or_else(|| self.configured_reasoning_effort(self.model()?))
+    }
+
+    pub fn current_reasoning_efforts(&self) -> Vec<agentor_protocol::ReasoningEffort> {
+        self.model()
+            .map_or_else(Vec::new, |key| self.reasoning_efforts(key))
+    }
+
+    pub async fn change_reasoning_effort(
+        &mut self,
+        reasoning_effort: Option<agentor_protocol::ReasoningEffort>,
+    ) -> Result<ConfiguredSession> {
+        let number = self.current.number;
+        let (view, cache) = self.open.get(&number).ok_or(crate::RuntimeError::Closed)?;
+        if cache.choices.reasoning_effort == reasoning_effort {
+            return Ok(view.clone());
+        }
+        let choices = Choices {
+            reasoning_effort,
+            ..cache.choices.clone()
+        };
+        self.reconfigure(number, choices).await
+    }
+
     pub fn models(&self) -> impl Iterator<Item = &str> {
         self.models.base.models().chain(
             self.config
@@ -639,6 +734,10 @@ impl InteractiveSessions {
         if let Ok((Some(window), _)) = view.session.context_status() {
             info.push_str(&format!("\nActive window: {window}"));
         }
+        let effort = self
+            .current_reasoning_effort()
+            .map_or("provider default", |e| e.as_str());
+        info.push_str(&format!("\nReasoning effort: {effort}"));
         Some(info)
     }
     pub fn update_models(&mut self, force: bool) -> &[String] {
@@ -687,12 +786,15 @@ impl InteractiveSessions {
         let profile = profile
             .map(|name| self.config.agent_profile(name).ok_or("Unknown profile"))
             .transpose()?;
-        let key = match model {
+        let inherited =
+            fallback.filter(|_| profile.is_some_and(|profile| profile.model().is_none()));
+        let key = match model.or(inherited) {
             Some(key) => key.to_owned(),
-            None => match profile
-                .map(|p| p.model())
-                .or_else(|| self.config.default_model())
-            {
+            None => match profile.and_then(|profile| profile.model()).or_else(|| {
+                self.config
+                    .default_or_single_model()
+                    .map(|(model, _)| model)
+            }) {
                 Some(model) => format!("{}/{}", model.provider_name, model.alias),
                 None => fallback.ok_or("No default model")?.to_owned(),
             },
@@ -702,22 +804,26 @@ impl InteractiveSessions {
         Ok(key)
     }
 
-    /// Apply the captured model and profile together at an idle turn boundary.
-    pub async fn change_turn_configuration(
+    /// Apply captured settings together at an idle turn boundary. An absent
+    /// override restores the configured model default (or the provider default).
+    pub async fn change_turn_configuration_with_effort(
         &mut self,
         number: i64,
         model: &str,
         profile: Option<&str>,
+        reasoning_effort: Option<agentor_protocol::ReasoningEffort>,
     ) -> Result<crate::SessionHandle> {
         let (view, cache) = self.open.get(&number).ok_or(crate::RuntimeError::Closed)?;
         if cache.choices.model.as_deref() == Some(model)
             && cache.choices.profile.as_deref() == profile
+            && cache.choices.reasoning_effort == reasoning_effort
         {
             return Ok(view.session.clone());
         }
         let choices = Choices {
             model: Some(self.resolve_turn_model(Some(model), profile, None)?),
             profile: profile.map(str::to_owned),
+            reasoning_effort,
             ..cache.choices.clone()
         };
         Ok(self.reconfigure(number, choices).await?.session)
@@ -793,6 +899,10 @@ impl InteractiveSessions {
                 self.current.number,
                 Choices {
                     model: model.map(str::to_owned),
+                    reasoning_effort: self
+                        .choices
+                        .reasoning_effort
+                        .filter(|_| self.model() == model),
                     ..self.choices.clone()
                 },
             )
@@ -806,6 +916,7 @@ impl InteractiveSessions {
             Choices {
                 profile: profile.map(str::to_owned),
                 model: None,
+                reasoning_effort: None,
                 ..self.choices.clone()
             },
         )
@@ -894,6 +1005,32 @@ impl InteractiveSessions {
         + Send
         + 'static,
     ) -> Result<crate::RunningTurn> {
+        self.submit_for_session_inner(number, command, mode, false, progress)
+    }
+
+    /// Desktop submission that can be resumed at a saved model boundary.
+    pub fn submit_recoverable_for_session(
+        &self,
+        number: i64,
+        command: agentor_protocol::SessionCommand,
+        mode: Option<PermissionMode>,
+        progress: impl for<'a> FnMut(agentor_protocol::Progress<'a>) -> std::io::Result<()>
+        + Send
+        + 'static,
+    ) -> Result<crate::RunningTurn> {
+        self.submit_for_session_inner(number, command, mode, true, progress)
+    }
+
+    fn submit_for_session_inner(
+        &self,
+        number: i64,
+        command: agentor_protocol::SessionCommand,
+        mode: Option<PermissionMode>,
+        recoverable: bool,
+        progress: impl for<'a> FnMut(agentor_protocol::Progress<'a>) -> std::io::Result<()>
+        + Send
+        + 'static,
+    ) -> Result<crate::RunningTurn> {
         let (view, cache) = self.open.get(&number).ok_or(crate::RuntimeError::Closed)?;
         let session = &view.session;
         let mode = mode
@@ -939,7 +1076,7 @@ impl InteractiveSessions {
                 ))
             })
             .transpose()?;
-        Ok(session.submit_with_mode_and_progress(command, mode, progress)?)
+        Ok(session.submit_mode(command, mode, recoverable, progress)?)
     }
 
     /// Update the active tool policy and saved setting under the same session lock.

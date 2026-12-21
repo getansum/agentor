@@ -46,6 +46,8 @@ pub enum WorkflowProfilesError {
         .0.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
     )]
     MissingProfiles(Vec<MissingStepProfile>),
+    #[error("workflow profile {0:?} uses current; configure defaults.model or a single model")]
+    ModelRequired(String),
 }
 
 /// Loads the explicit workflow and config, then checks every step's exact profile
@@ -73,7 +75,10 @@ pub fn validate(
             Some(profile) => resolved.push(ResolvedStepProfile {
                 step_id: step.id.clone(),
                 profile: step.agent.clone(),
-                model_id: profile.model().id.clone(),
+                model_id: super::workflow_model(&config, profile)
+                    .ok_or_else(|| WorkflowProfilesError::ModelRequired(step.agent.clone()))?
+                    .id
+                    .clone(),
             }),
             None => missing.push(MissingStepProfile {
                 step_id: step.id.clone(),

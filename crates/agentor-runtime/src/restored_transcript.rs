@@ -24,6 +24,7 @@ pub struct RestoredToolDetails {
     pub id: String,
     pub arguments: String,
     pub result: Option<String>,
+    pub images: Vec<agentor_protocol::ImageRef>,
 }
 
 fn payload_preview(text: &str) -> String {
@@ -96,7 +97,7 @@ impl RestoredTranscript {
             let results: HashMap<_, _> = history[index + 1..]
                 .iter()
                 .map_while(|next| match next {
-                    Message::Tool(result) => Some((&result.tool_call_id, &result.content)),
+                    Message::Tool(result) => Some((&result.tool_call_id, result)),
                     _ => None,
                 })
                 .collect();
@@ -112,13 +113,16 @@ impl RestoredTranscript {
                         ),
                         result: results
                             .get(&call.id)
-                            .map(|content| payload_preview(content)),
+                            .map(|result| payload_preview(&result.content)),
+                        images: results
+                            .get(&call.id)
+                            .map_or_else(Vec::new, |result| result.images.clone()),
                     }),
                 };
-                if let Some(content) = results.get(&call.id) {
+                if let Some(result) = results.get(&call.id) {
                     recorded_result(
                         call,
-                        content,
+                        &result.content,
                         outcomes.get(&call.id).copied().flatten(),
                         |event| match event {
                             Progress::ToolFinished { ok, .. } => tool.outcome = Some(ok),

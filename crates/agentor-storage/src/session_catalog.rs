@@ -93,6 +93,42 @@ impl SessionStore {
             ON CONFLICT(id) DO UPDATE SET payload=excluded.payload", params![id.as_str(), next, prior])? == 1)
     }
 
+    /// Desktop follow-ups have their own payload so older clients can update
+    /// `session_input` without dropping messages they do not understand.
+    pub fn init_desktop_queue(&self) -> Result<(), StorageError> {
+        self.connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS desktop_queue (
+             id TEXT PRIMARY KEY NOT NULL, payload BLOB NOT NULL) STRICT;
+             CREATE TRIGGER IF NOT EXISTS delete_desktop_queue AFTER DELETE ON session_catalog
+             BEGIN DELETE FROM desktop_queue WHERE id=OLD.id; END;",
+        )?;
+        Ok(())
+    }
+
+    pub fn desktop_queue(&self, id: &SessionId) -> Result<Option<Vec<u8>>, StorageError> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT payload FROM desktop_queue WHERE id=?",
+                [id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Claim and edit operations use CAS; a stale client cannot submit or
+    /// modify an already changed row, or resurrect a deleted session.
+    pub fn replace_desktop_queue(
+        &self,
+        id: &SessionId,
+        prior: Option<&[u8]>,
+        next: &[u8],
+    ) -> Result<bool, StorageError> {
+        Ok(self.connection.execute("INSERT INTO desktop_queue(id,payload)
+            SELECT id,?2 FROM session_catalog WHERE id=?1 AND ?3 IS (SELECT payload FROM desktop_queue WHERE id=?1)
+            ON CONFLICT(id) DO UPDATE SET payload=excluded.payload", params![id.as_str(), next, prior])? == 1)
+    }
+
     /// A change stamp comparable only on this open store. External commits
     /// change SQLite's data version; writes on this connection change its
     /// total change count. Unrelated writes can also invalidate the stamp.

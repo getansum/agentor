@@ -18,9 +18,9 @@ use crate::{
 
 mod rename;
 mod streamed;
-#[cfg(feature = "builtin")]
-pub(crate) use streamed::EditFileVersion;
 pub use streamed::{EditFile, EditPage, EditViewLine, LineEdit, PlannedEdit, StreamEdit};
+#[cfg(feature = "builtin")]
+pub(crate) use streamed::{EditFileVersion, OutsideSnapshot};
 
 // Координирует проверку и публикацию даже для независимо созданных Workspace.
 static COMMIT: Mutex<()> = Mutex::new(());

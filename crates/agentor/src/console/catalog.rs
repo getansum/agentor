@@ -1,9 +1,12 @@
 //! Slash command grammar shared by interactive completion and compact help.
+use agentor_protocol::ReasoningEffort;
+
 #[derive(Clone, Copy)]
 pub(super) enum Source {
     Text,
     Choices(&'static [Spec]),
     Models,
+    Efforts,
     Profiles,
     Sessions,
     Queue,
@@ -28,7 +31,11 @@ impl Spec {
     pub fn during_turn(&self, argument: &str) -> Availability {
         use Availability::*;
         match self.name {
-            "/model" | "/profile" | "/goal" | "/mode" | "/trust" if argument.is_empty() => Now,
+            "/model" | "/effort" | "/profile" | "/goal" | "/mode" | "/trust"
+                if argument.is_empty() =>
+            {
+                Now
+            }
             "/trust" if argument == "status" => Now,
             "/session"
                 if matches!(
@@ -41,7 +48,7 @@ impl Spec {
             "/new" | "/resume" | "/session" | "/sessions" | "/question" | "/queue" | "/next"
             | "/cancel" | "/now" | "/help" | "/context" | "/tasks" | "/agents" | "/turn"
             | "/stop" | "/exit" => Now,
-            "/model" | "/profile" | "/goal" => Choose,
+            "/model" | "/effort" | "/profile" | "/goal" => Choose,
             _ => Idle,
         }
     }
@@ -56,6 +63,7 @@ pub(super) enum Availability {
 
 pub(super) enum Change {
     Model(String),
+    Effort(Option<ReasoningEffort>),
     Profile(String),
     Goal(String),
 }
@@ -65,31 +73,73 @@ impl Change {
         command: &str,
         value: &str,
         sessions: Option<&agentor_runtime::interactive::InteractiveSessions>,
-    ) -> Option<Self> {
+    ) -> Result<Self, String> {
         match command {
             "/model"
                 if sessions
                     .is_some_and(|s| value == "default" || s.models().any(|m| m == value)) =>
             {
-                Some(Self::Model(value.into()))
+                Ok(Self::Model(value.into()))
             }
             "/profile"
                 if sessions
                     .is_some_and(|s| value == "default" || s.profiles().any(|p| p == value)) =>
             {
-                Some(Self::Profile(value.into()))
+                Ok(Self::Profile(value.into()))
             }
-            "/goal" => Some(Self::Goal(value.into())),
-            _ => None,
+            "/effort" => {
+                let manager = sessions.ok_or("Reasoning effort requires a configured session.")?;
+                Ok(Self::Effort(parse_effort(
+                    value,
+                    &manager.current_reasoning_efforts(),
+                )?))
+            }
+            "/goal" => Ok(Self::Goal(value.into())),
+            _ => Err("Unknown selection. Choose a configured value.".into()),
         }
     }
     pub fn line(&self) -> String {
         match self {
             Self::Model(v) => format!("/model {v}"),
+            Self::Effort(v) => format!("/effort {}", effort_name(*v)),
             Self::Profile(v) => format!("/profile {v}"),
             Self::Goal(v) => format!("/goal {v}"),
         }
     }
+}
+
+pub(super) fn effort_name(effort: Option<ReasoningEffort>) -> &'static str {
+    effort.map_or("default", ReasoningEffort::as_str)
+}
+
+pub(super) fn format_efforts(supported: &[ReasoningEffort]) -> String {
+    std::iter::once("default")
+        .chain(supported.iter().copied().map(ReasoningEffort::as_str))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub(super) fn parse_effort(
+    value: &str,
+    supported: &[ReasoningEffort],
+) -> Result<Option<ReasoningEffort>, String> {
+    if value == "default" {
+        return Ok(None);
+    }
+    let available = || format_efforts(supported);
+    let effort = value.parse::<ReasoningEffort>().map_err(|_| {
+        format!(
+            "Unknown reasoning effort '{value}'. Available: {}",
+            available()
+        )
+    })?;
+    if !supported.contains(&effort) {
+        return Err(format!(
+            "Reasoning effort '{effort}' is not supported by this model. Available: {}",
+            available()
+        ));
+    }
+    Ok(Some(effort))
 }
 
 pub(super) fn is_command(line: &str) -> bool {
@@ -165,6 +215,12 @@ pub(super) static COMMANDS: &[Spec] = &[
         "[provider/id|default|info|refresh]",
         "Show or change the model",
         Models,
+    ),
+    spec(
+        "/effort",
+        "[level|default]",
+        "Show or change reasoning effort for this model",
+        Efforts,
     ),
     spec(
         "/mode",
@@ -287,7 +343,12 @@ pub(super) static COMMANDS: &[Spec] = &[
         ]),
     ),
     spec("/wait", "<id>", "Wait for a task", Tasks),
-    spec("/stop", "<id>", "Stop a running task", Tasks),
+    spec(
+        "/stop",
+        "<id>|wake",
+        "Stop a task or cancel automatic continuation",
+        Tasks,
+    ),
     spec("/wait-any", "<id> [id ...]", "Wait for any task", Tasks),
     spec("/wait-all", "<id> [id ...]", "Wait for all tasks", Tasks),
     action("/goal-complete", "Mark the goal complete"),

@@ -96,6 +96,11 @@ impl View {
                 {
                     attempt.finish_turn(status);
                 }
+                if key.task_type() == crate::tasks::TaskType::Wakeup
+                    && snapshot.status == TaskStatus::Cancelling
+                {
+                    view.wakes.cancel_key(key);
+                }
                 view.observe_task(key, snapshot.status, snapshot.started_at.is_some());
             }
         });

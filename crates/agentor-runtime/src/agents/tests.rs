@@ -453,7 +453,8 @@ async fn managed_named_memory_reopens_and_uses_only_the_exact_identity_scope() {
     fs::write(&config_path, format!(
         "[defaults]\nmodel = 'fixture/default'\n[providers.fixture]\ntype = 'openai-compatible'\n\
          base_url = 'http://{address}/v1'\ndiscovery=false\napi_key = 'fixture'\n[providers.fixture.models.default]\nid = 'test'\n\
-         [providers.fixture.models.alternate]\nid = 'alternate'\n[agents.default]\nmodel = 'fixture/alternate'\ninstructions = 'Check changes.'\n"
+         [providers.fixture.models.alternate]\nid = 'alternate'\n[agents.default]\nmodel = 'fixture/alternate'\ninstructions = 'Check changes.'\n\
+         [agents.researcher]\nmodel = 'current'\ninstructions = 'Trace the Rust source.'\n"
     )).unwrap();
     let shared = path.join(".agentor/memory");
     fs::create_dir_all(&shared).unwrap();
@@ -551,6 +552,8 @@ async fn managed_named_memory_reopens_and_uses_only_the_exact_identity_scope() {
         }
         let (stream, request) = next();
         let messages = request["messages"].to_string();
+        assert_eq!(request["model"], "test");
+        assert!(messages.contains("Check changes."));
         assert!(messages.contains("shared-note"));
         assert!(!messages.contains("-private"));
         model_reply(
@@ -573,6 +576,25 @@ async fn managed_named_memory_reopens_and_uses_only_the_exact_identity_scope() {
                 .contains("\"name\":\"memory_add\"")
         );
         model_reply(stream, stop());
+        for (model, instructions) in [
+            ("alternate", "Check changes."),
+            ("test", "Trace the Rust source."),
+        ] {
+            let (stream, request) = next();
+            assert_eq!(request["model"], model);
+            assert!(
+                request["messages"][0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains(instructions)
+            );
+            assert!(
+                !request["tools"]
+                    .to_string()
+                    .contains("\"name\":\"agent_start\"")
+            );
+            model_reply(stream, stop());
+        }
     });
 
     let journal_path = path.join("sessions.sqlite");
@@ -636,7 +658,7 @@ async fn managed_named_memory_reopens_and_uses_only_the_exact_identity_scope() {
         project_journal: false,
         config: Arc::new(agentor_config::Config::load(config_path).unwrap()),
         instructions: Arc::default(),
-        profile: None,
+        profile: Some("default".into()),
         model: "fixture/default".into(),
     });
     let result = delegate.start(
@@ -655,7 +677,7 @@ async fn managed_named_memory_reopens_and_uses_only_the_exact_identity_scope() {
     );
     assert!(matches!(
         result,
-        Err(crate::coordination::CoordinationError::ProfileOverride)
+        Err(crate::coordination::CoordinationError::UnknownWorkerProfile(name)) if name == "other"
     ));
     delegate
         .start(
@@ -678,6 +700,29 @@ async fn managed_named_memory_reopens_and_uses_only_the_exact_identity_scope() {
         .unwrap()
         .unwrap();
     assert!(status.member.identity_id.is_none());
+    for (worker, profile) in [("explicit", "default"), ("dynamic", "researcher")] {
+        delegate
+            .start(
+                &agentor_tools::Workspace::new(path).unwrap(),
+                read_only_policy(),
+                agentor_tools::builtin::delegation::Start {
+                    include_images: false,
+                    images: vec![],
+                    id: worker.into(),
+                    prompt: "needle".into(),
+                    profile: Some(profile.into()),
+                    item: None,
+                    paths: vec![],
+                },
+                None,
+            )
+            .unwrap();
+        let status = tokio::time::timeout(TIMEOUT, coord.wait(&id(worker)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.member.profile_id.0, profile);
+    }
     server.join().unwrap();
 }
 

@@ -13,7 +13,7 @@ pub use prefix::PrefixTracker;
 #[cfg(test)]
 mod tests;
 
-pub use agentor_protocol::ImageRef;
+pub use agentor_protocol::{ImageRef, ReasoningEffort};
 pub use contract::{
     AssistantMessage, FinishReason, GenerationOptions, Message, ModelError, ModelEvent,
     ModelProvider, ModelRequest, ModelResponse, ModelStream, TokenUsage, ToolCall, ToolCallDelta,

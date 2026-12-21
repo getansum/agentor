@@ -110,6 +110,7 @@ pub struct RunningTurn {
     queue: Queue,
     view: View,
     worker: tokio::task::JoinHandle<Result<CommandResult, RuntimeError>>,
+    suspend: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl RunningTurn {
@@ -123,6 +124,13 @@ impl RunningTurn {
 
     pub fn cancel(&self) {
         self.queue.cancel(self.id, &self.view);
+    }
+
+    /// Cancel live work while preserving a safe Desktop recovery point, if one exists.
+    pub fn suspend_for_reopen(&self) {
+        self.suspend
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.cancel();
     }
 
     pub fn is_finished(&self) -> bool {
@@ -162,8 +170,22 @@ impl SessionHandle {
         mode: Option<(PermissionMode, SaveMode)>,
         progress: impl for<'a> FnMut(Progress<'a>) -> io::Result<()> + Send + 'static,
     ) -> Result<RunningTurn, RuntimeError> {
+        self.submit_mode(command, mode, false, progress)
+    }
+
+    pub(crate) fn submit_mode(
+        &self,
+        command: SessionCommand,
+        mode: Option<(PermissionMode, SaveMode)>,
+        recoverable: bool,
+        progress: impl for<'a> FnMut(Progress<'a>) -> io::Result<()> + Send + 'static,
+    ) -> Result<RunningTurn, RuntimeError> {
         self.enqueue(
-            command,
+            if recoverable {
+                TurnCommand::Recoverable(command)
+            } else {
+                TurnCommand::Client(command)
+            },
             true,
             CancelRecovery::KeepCheckpoint,
             (None, mode),
@@ -174,7 +196,7 @@ impl SessionHandle {
     /// Start immediately, returning `RuntimeError::Busy` instead of queuing.
     pub fn try_submit(&self, command: SessionCommand) -> Result<RunningTurn, RuntimeError> {
         self.enqueue(
-            command,
+            TurnCommand::Client(command),
             false,
             CancelRecovery::KeepCheckpoint,
             (None, None),
@@ -192,7 +214,7 @@ impl SessionHandle {
         + 'static,
     ) -> Result<RunningTurn, RuntimeError> {
         self.enqueue(
-            command,
+            TurnCommand::Client(command),
             false,
             CancelRecovery::Abort,
             (None, None),
@@ -223,8 +245,16 @@ impl SessionHandle {
         let message = queue
             .begin_submission(id)
             .map_err(|error| RuntimeError::Persistence(error.to_string()))?;
+        let command = if message.images.is_empty() {
+            SessionCommand::Send(message.text)
+        } else {
+            SessionCommand::SendImages {
+                text: message.text,
+                images: message.images,
+            }
+        };
         let result = self.enqueue(
-            SessionCommand::Send(message),
+            TurnCommand::Client(command),
             false,
             cancellation,
             (Some(id), None),
@@ -281,7 +311,7 @@ impl SessionHandle {
 
     pub(super) fn reserve(
         &self,
-        command: &SessionCommand,
+        command: &TurnCommand,
         token: &CancellationToken,
         queue_if_busy: bool,
     ) -> Result<(CommandId, oneshot::Receiver<Slot>), RuntimeError> {
@@ -305,7 +335,11 @@ impl SessionHandle {
             admission.waiting.push_back(Waiting {
                 editable: matches!(
                     command,
-                    SessionCommand::Send(_) | SessionCommand::SendImages { .. }
+                    TurnCommand::Client(
+                        SessionCommand::Send(_) | SessionCommand::SendImages { .. }
+                    ) | TurnCommand::Recoverable(
+                        SessionCommand::Send(_) | SessionCommand::SendImages { .. }
+                    )
                 ),
                 edited_text: None,
                 id,
@@ -317,10 +351,11 @@ impl SessionHandle {
             let guard = Arc::clone(&self.inner.state)
                 .try_lock_owned()
                 .map_err(|_| RuntimeError::Busy)?;
-            guard
-                .as_ref()
-                .ok_or(RuntimeError::Closed)?
-                .validate(command)?;
+            let state = guard.as_ref().ok_or(RuntimeError::Closed)?;
+            state.validate(command)?;
+            if let TurnCommand::Wake(wake) = command {
+                view.wakes.claim(wake, &state.session, &view.input)?;
+            }
             admission.active = Some((id, token.clone()));
             let _ = ready.send(Slot {
                 edited_text: None,
@@ -335,9 +370,9 @@ impl SessionHandle {
         Ok((id, receiver))
     }
 
-    fn enqueue(
+    pub(super) fn enqueue(
         &self,
-        command: SessionCommand,
+        command: TurnCommand,
         queue_if_busy: bool,
         cancellation: CancelRecovery,
         (handoff, mode): (Option<u64>, Option<(PermissionMode, SaveMode)>),
@@ -359,75 +394,92 @@ impl SessionHandle {
             save,
             coordination: self.coordination(),
         });
+        let suspend = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let suspend_worker = suspend.clone();
         let worker = executor.spawn(
             async move {
                 let result = {
                     let mut entered_runtime = false;
-                    let execution = async {
-                        let mut slot = receiver.await.map_err(|_| RuntimeError::Cancelled)?;
-                        let mut command = command;
-                        if let Some(value) = slot.edited_text.take()
-                            && let SessionCommand::Send(text)
-                            | SessionCommand::SendImages { text, .. } = &mut command
-                        {
-                            *text = value;
-                        }
-                        let attempt = slot.attempt.take();
-                        let state = slot.state()?;
-                        if token.is_cancelled() || !task.start() {
-                            if let Some(attempt) = attempt {
-                                attempt.finish_turn(ExternalActionStatus::Cancelled);
+                    let execution =
+                        async {
+                            let mut slot = receiver.await.map_err(|_| RuntimeError::Cancelled)?;
+                            let mut command = command;
+                            if let Some(value) = slot.edited_text.take()
+                                && let TurnCommand::Client(
+                                    SessionCommand::Send(text)
+                                    | SessionCommand::SendImages { text, .. },
+                                )
+                                | TurnCommand::Recoverable(
+                                    SessionCommand::Send(text)
+                                    | SessionCommand::SendImages { text, .. },
+                                ) = &mut command
+                            {
+                                *text = value;
                             }
-                            view.publish(SessionEventKind::Cancelled, |_| {});
-                            return Err(RuntimeError::Cancelled);
-                        }
-                        if let Err(error) = state.validate(&command) {
-                            if let Some(attempt) = attempt {
-                                attempt.finish_turn(ExternalActionStatus::Failed);
+                            let attempt = slot.attempt.take();
+                            let state = slot.state()?;
+                            if token.is_cancelled() || !task.start() {
+                                if matches!(command, TurnCommand::Recover)
+                                    && !suspend_worker.load(std::sync::atomic::Ordering::Acquire)
+                                {
+                                    state.checkpoints.set_recovery_marker(None).map_err(
+                                        |error| RuntimeError::Persistence(error.to_string()),
+                                    )?;
+                                }
+                                if let Some(attempt) = attempt {
+                                    attempt.finish_turn(ExternalActionStatus::Cancelled);
+                                }
+                                view.publish(SessionEventKind::Cancelled, |_| {});
+                                return Err(RuntimeError::Cancelled);
                             }
-                            view.publish(SessionEventKind::Failed, |_| {});
-                            return Err(error);
-                        }
-                        entered_runtime = true;
-                        let mut turn = ScopedTurn {
-                            state,
-                            view: &view,
-                            finished: false,
+                            if let Err(error) = state.validate(&command) {
+                                if let Some(attempt) = attempt {
+                                    attempt.finish_turn(ExternalActionStatus::Failed);
+                                }
+                                view.publish(SessionEventKind::Failed, |_| {});
+                                return Err(error);
+                            }
+                            entered_runtime = true;
+                            let mut turn = ScopedTurn {
+                                state,
+                                view: &view,
+                                finished: false,
+                            };
+                            let result = turn
+                                .state
+                                .run(
+                                    command,
+                                    &view,
+                                    &token,
+                                    cancellation,
+                                    super::RunOptions {
+                                        admission: attempt.as_ref().map(ExternalActionAttempt::id),
+                                        handoff,
+                                        mode,
+                                        suspend: Some(&suspend_worker),
+                                        reconfigure: &reconfigure,
+                                    },
+                                    progress,
+                                )
+                                .await;
+                            turn.finished = true;
+                            if let Some(attempt) = attempt {
+                                match &result {
+                                    Ok(CommandResult::Completed { .. }) => {
+                                        attempt.finish_turn(ExternalActionStatus::Completed)
+                                    }
+                                    Ok(CommandResult::WaitingForAnswer(_)) => {
+                                        attempt.finish_turn(ExternalActionStatus::NeedsInput)
+                                    }
+                                    Err(RuntimeError::Cancelled) => {
+                                        attempt.finish_turn(ExternalActionStatus::Cancelled)
+                                    }
+                                    Err(RuntimeError::Persistence(_)) => (),
+                                    Err(_) => attempt.finish_turn(ExternalActionStatus::Failed),
+                                }
+                            }
+                            result
                         };
-                        let result = turn
-                            .state
-                            .run(
-                                command,
-                                &view,
-                                &token,
-                                cancellation,
-                                super::RunOptions {
-                                    admission: attempt.as_ref().map(ExternalActionAttempt::id),
-                                    handoff,
-                                    mode,
-                                    reconfigure: &reconfigure,
-                                },
-                                progress,
-                            )
-                            .await;
-                        turn.finished = true;
-                        if let Some(attempt) = attempt {
-                            match &result {
-                                Ok(CommandResult::Completed { .. }) => {
-                                    attempt.finish_turn(ExternalActionStatus::Completed)
-                                }
-                                Ok(CommandResult::WaitingForAnswer(_)) => {
-                                    attempt.finish_turn(ExternalActionStatus::NeedsInput)
-                                }
-                                Err(RuntimeError::Cancelled) => {
-                                    attempt.finish_turn(ExternalActionStatus::Cancelled)
-                                }
-                                Err(RuntimeError::Persistence(_)) => (),
-                                Err(_) => attempt.finish_turn(ExternalActionStatus::Failed),
-                            }
-                        }
-                        result
-                    };
                     let result = {
                         tokio::pin!(execution);
                         tokio::select! {
@@ -463,6 +515,7 @@ impl SessionHandle {
             queue: self.inner.queue.clone(),
             view: self.inner.view.clone(),
             worker,
+            suspend,
         })
     }
 

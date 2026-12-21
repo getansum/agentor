@@ -1,0 +1,120 @@
+use super::*;
+use crate::conversation::QueueAction;
+
+#[tokio::test]
+async fn desktop_follow_up_queue_survives_restart_with_stored_image() -> Result<()> {
+    let project = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let config = home.path().join(".config/agentor");
+    let home = Some(home.path());
+    std::fs::create_dir_all(&config)?;
+    std::fs::write(
+        config.join("config.toml"),
+        "[defaults]\nmodel='fixture/default'\n[providers.fixture]\ntype='openai-compatible'\nbase_url='http://127.0.0.1:1/v1'\ndiscovery=false\napi_key='fixture'\n[providers.fixture.models.default]\nid='local'\nreasoning_efforts=['high']\nvision=true\n[agents.reviewer]\ninstructions='Review changes'\nmodel='fixture/default'",
+    )?;
+    let mut desktop = Project::open(project.path(), home)?;
+    let number = desktop.sessions.current().number;
+    let mut choices = desktop.applied_choices()?;
+    choices.mode = agentor_runtime::PermissionMode::ReadWrite;
+    choices.profile = Some("reviewer".into());
+    choices.effort = Some(ReasoningEffort::High);
+    desktop.selected.insert(number, choices.clone());
+    // Simulate the adapter holding a live receipt, so Send must enter the FIFO.
+    let (stop, _stopped) = oneshot::channel();
+    desktop.turns.entry(number).or_default().insert(
+        CommandId(1),
+        Receipt {
+            stop: Some(stop),
+            preview: "active turn".into(),
+            choices: choices.clone(),
+        },
+    );
+    let (tx, _rx) = mpsc::channel(1);
+    let gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff\x21\xf9\x04\x01\x00\x00\x00\x00\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00\x3b";
+    desktop
+        .handle(
+            Action::Send(
+                "with image".into(),
+                vec![Attachment::Clipboard(Arc::from(gif.as_slice()))],
+            ),
+            &tx,
+        )
+        .await?;
+    desktop
+        .handle(Action::Send("second".into(), vec![]), &tx)
+        .await?;
+    let queued = desktop.sessions.desktop_follow_ups(number)?;
+    let first = queued[0].id;
+    let second = queued[1].id;
+    let SessionCommand::SendImages { images, .. } = &queued[0].request else {
+        panic!("image lost on enqueue")
+    };
+    let image = images[0].clone();
+    desktop
+        .handle(
+            Action::Queue(QueueAction::Edit(
+                number,
+                QueueId::FollowUp(first),
+                "edited".into(),
+            )),
+            &tx,
+        )
+        .await?;
+    drop(desktop);
+
+    let mut desktop = Project::launch(project.path(), home, LaunchSession::Resume(number))?;
+    let (updates, state) = watch::channel(State::default());
+    desktop.publish(&updates);
+    assert!(!state.borrow().busy);
+    assert_eq!(
+        state
+            .borrow()
+            .activity
+            .queued
+            .iter()
+            .map(|item| (item.id, item.text.as_str(), item.images))
+            .collect::<Vec<_>>(),
+        [
+            (QueueId::FollowUp(first), "edited", 1),
+            (QueueId::FollowUp(second), "second", 0)
+        ]
+    );
+    assert!(
+        state
+            .borrow()
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("/continue"))
+    );
+    assert!(desktop.current.snapshot().messages.is_empty());
+    assert_eq!(desktop.media.load(&image)?, gif);
+    let restored = desktop.sessions.next_desktop_follow_up(number)?.unwrap();
+    assert_eq!(
+        restored.request,
+        SessionCommand::SendImages {
+            text: "edited".into(),
+            images: vec![image]
+        }
+    );
+    assert_eq!(restored.choices, choices);
+    desktop
+        .handle(
+            Action::Queue(QueueAction::Remove(number, QueueId::FollowUp(second))),
+            &tx,
+        )
+        .await?;
+    desktop
+        .sessions
+        .claim_desktop_follow_up(number, &restored)?;
+    assert!(
+        desktop
+            .sessions
+            .claim_desktop_follow_up(number, &restored)
+            .is_err()
+    );
+    drop(desktop);
+
+    let desktop = Project::launch(project.path(), home, LaunchSession::Resume(number))?;
+    assert!(desktop.sessions.desktop_follow_ups(number)?.is_empty());
+    Ok(())
+}

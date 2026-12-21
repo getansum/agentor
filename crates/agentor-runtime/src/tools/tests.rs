@@ -92,6 +92,79 @@ fn team_snapshot_reads_once_per_step_and_keeps_distinct_revision_filters() {
 }
 
 #[tokio::test]
+async fn session_yield_requires_opt_in_and_only_arms_a_live_local_process()
+-> Result<(), Box<dyn Error>> {
+    use agentor_tasks::{TaskInfo, TaskKind, TaskOutcome, TaskOwner};
+    let directory = tempfile::tempdir()?;
+    let workspace = Workspace::new(directory.path())?;
+    let mut dispatcher = Dispatcher::new(&workspace, policy(PermissionMode::Bypass));
+    let (send, recv) = tokio::sync::oneshot::channel();
+    let task = dispatcher.process_registry().spawn(
+        TaskInfo {
+            initiator: "shell".into(),
+            owner: TaskOwner::Session("model".into()),
+            parent: None,
+            workspace: directory.path().to_owned(),
+            kind: TaskKind::Process,
+        },
+        |_| async move {
+            let _ = recv.await;
+            TaskOutcome::Failed(json!({"exit_code":7,"stderr":"private"}))
+        },
+    );
+    let id = task.id().0;
+    let name = "session_yield";
+    let args = json!({"process_id":id,"reason":"Review build"});
+    let published = |d: &Dispatcher| {
+        session_definitions(d.policy, EditFormat::Exact, &d.extensions())
+            .unwrap()
+            .iter()
+            .any(|tool| tool.name == name)
+    };
+    dispatcher.set_yield_allowed(true);
+    assert!(!published(&dispatcher));
+    assert!(invoke(&mut dispatcher, name, args.clone()).await.is_err());
+    let mut session = Session::new("test".into(), String::new(), vec![]);
+    dispatcher.enable_yield(&mut session)?;
+    assert!(published(&dispatcher));
+    dispatcher.set_yield_allowed(false);
+    assert!(invoke(&mut dispatcher, name, args.clone()).await.is_err());
+    dispatcher.set_yield_allowed(true);
+    for invalid in [
+        json!({"process_id":id+1,"reason":"missing"}),
+        json!({"seconds":0,"reason":"zero"}),
+        json!({"seconds":86401,"reason":"too long"}),
+        json!({"process_id":id,"seconds":1,"reason":"mixed"}),
+        json!({"agent_id":"unknown","reason":"no delegation"}),
+        json!({"process_id":id,"reason":" "}),
+    ] {
+        assert!(invoke(&mut dispatcher, name, invalid).await.is_err());
+    }
+    assert!(!dispatcher.yield_pending());
+    let armed = invoke(&mut dispatcher, name, args.clone()).await?;
+    assert_eq!(armed["status"], "armed");
+    assert_eq!(armed["wake_id"], id);
+    assert!(invoke(&mut dispatcher, name, args.clone()).await.is_err());
+    dispatcher.reset_turn();
+    assert!(!dispatcher.yield_pending());
+    dispatcher.set_yield_allowed(true);
+    invoke(&mut dispatcher, name, args.clone()).await?;
+    send.send(()).unwrap();
+    task.wait().await;
+    let Some((WakeTrigger::Process(handle), _)) = dispatcher.take_yield() else {
+        panic!("expected process subscription");
+    };
+    assert_eq!(handle.id(), task.id());
+    assert!(handle.snapshot().outcome.is_some());
+    let ready = invoke(&mut dispatcher, name, args).await?;
+    assert_eq!(ready["status"], "ready");
+    assert_eq!(ready["process"]["exit_code"], 7);
+    assert!(!ready.to_string().contains("private"));
+    assert!(!dispatcher.yield_pending());
+    Ok(())
+}
+
+#[tokio::test]
 async fn wait_any_observes_first_ready_process_without_cancelling_the_other() {
     use agentor_tasks::{TaskInfo, TaskKind, TaskOutcome, TaskOwner};
     let directory = tempfile::tempdir().unwrap();
@@ -637,14 +710,18 @@ async fn patch_combines_repeated_file_entries_without_weakening_validation() {
 }
 
 #[test]
-fn automatic_delegation_catalog_does_not_offer_profile_override() {
-    for automatic in [false, true] {
+fn automatic_delegation_catalog_lists_only_configured_profiles() {
+    for names in [
+        vec![],
+        vec!["reviewer".to_owned(), "implementer".to_owned()],
+    ] {
         let definitions = session_definitions(
             read_only_policy(),
             EditFormat::Exact,
-            Extensions {
+            &Extensions {
                 delegation: true,
-                automatic_delegation: automatic,
+                automatic_delegation: true,
+                worker_profiles: names.clone(),
                 ..Extensions::default()
             },
         )
@@ -653,13 +730,13 @@ fn automatic_delegation_catalog_does_not_offer_profile_override() {
             .iter()
             .find(|tool| tool.name == "agent_start")
             .unwrap();
-        assert_eq!(
-            tool.parameters["properties"].get("profile").is_some(),
-            !automatic
-        );
-        if automatic {
-            assert!(tool.description.as_deref().unwrap().contains("inherit"));
+        let profile = tool.parameters["properties"].get("profile");
+        if names.is_empty() {
+            assert!(profile.is_none());
+        } else {
+            assert_eq!(profile.unwrap()["enum"], json!(names));
         }
+        assert!(tool.description.as_deref().unwrap().contains("inherit"));
     }
 }
 
@@ -1006,7 +1083,7 @@ fn catalog_excludes_unauthorized_coding_followups() {
     ] {
         let policy = PermissionPolicy::new(mode, DeletionPolicy::Deny, trust);
         let tools =
-            super::catalog::session_definitions(policy, EditFormat::Exact, extensions).unwrap();
+            super::catalog::session_definitions(policy, EditFormat::Exact, &extensions).unwrap();
         assert!(tools.iter().any(|tool| tool.name == "agent_status"));
         for name in [
             "agent_diff",
@@ -1234,6 +1311,67 @@ async fn read_only_hides_and_rejects_file_mutations() {
 }
 
 #[tokio::test]
+async fn command_discovery_respects_worker_role_and_permissions() {
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = Workspace::new(directory.path()).unwrap();
+    let writable = policy(PermissionMode::ReadWrite);
+    let mut worker = Dispatcher::new(&workspace, writable)
+        .for_coding_worker(directory.path())
+        .local_only();
+    for dispatcher in [&mut worker, &mut Dispatcher::new(&workspace, writable)] {
+        let coding = dispatcher.coding_project.is_some();
+        let mut extensions = dispatcher.extensions();
+        extensions.mailbox = true;
+        let tools = session_definitions(writable, EditFormat::Exact, &extensions).unwrap();
+        assert_eq!(tools.iter().any(|tool| tool.name == "team_claim"), !coding);
+        for name in ["shell", "exec"] {
+            let tool = tools.iter().find(|tool| tool.name == name).unwrap();
+            for option in ["background", "pty"] {
+                assert_eq!(tool.parameters["properties"].get(option).is_none(), coding);
+            }
+            assert_eq!(
+                tool.description.as_ref().unwrap().contains("Foreground"),
+                coding
+            );
+        }
+        assert_eq!(
+            tools.iter().any(|tool| tool.name == "process_wait"),
+            !coding
+        );
+    }
+    let data = invoke(
+        &mut worker,
+        "tool_search",
+        json!({"names":["process_wait", "exec", "web_search", "typo"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        data["unavailable"],
+        json!(["process_wait", "web_search", "typo"])
+    );
+    let details = &data["unavailable_details"];
+    assert_eq!(details[0]["code"], "role_restricted");
+    assert_eq!(details[1]["code"], "role_restricted");
+    assert_eq!(details[2]["code"], "unknown_tool");
+    assert_eq!(worker.take_selected_tools().unwrap(), ["exec"]);
+
+    let mut reader = Dispatcher::new(&workspace, read_only_policy());
+    let data = invoke(
+        &mut reader,
+        "tool_search",
+        json!({"names":["shell", "edit", "memory_search"]}),
+    )
+    .await
+    .unwrap();
+    let details = &data["unavailable_details"];
+    assert_eq!(details[0]["code"], "read_only");
+    assert_eq!(details[1]["code"], "read_only");
+    assert_eq!(details[2]["code"], "not_enabled");
+    assert!(reader.take_selected_tools().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn local_only_hides_and_rejects_all_external_web_tools() {
     let web_tools = [
         "web_search",
@@ -1246,10 +1384,14 @@ async fn local_only_hides_and_rejects_all_external_web_tools() {
     let mut ordinary = Dispatcher::new(&workspace, read_only_policy());
     let mut local = Dispatcher::new(&workspace, read_only_policy()).local_only();
 
-    let all_tools =
-        session_definitions(read_only_policy(), EditFormat::Exact, ordinary.extensions()).unwrap();
+    let all_tools = session_definitions(
+        read_only_policy(),
+        EditFormat::Exact,
+        &ordinary.extensions(),
+    )
+    .unwrap();
     let local_tools =
-        session_definitions(read_only_policy(), EditFormat::Exact, local.extensions()).unwrap();
+        session_definitions(read_only_policy(), EditFormat::Exact, &local.extensions()).unwrap();
     assert_eq!(
         local_tools
             .iter()
@@ -1662,7 +1804,9 @@ async fn batch_uses_read_limits_for_each_path_and_rejects_edit_options() {
     .await
     .unwrap();
     let row = json!({"path":path, "result":single});
-    assert_eq!(batch, json!({"results":[row, row]}));
+    assert_eq!(batch["partial"], false);
+    assert_eq!(batch["failed"], 0);
+    assert_eq!(batch["results"], json!([row, row]));
 
     for args in [
         json!({"paths":[]}),

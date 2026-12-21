@@ -65,14 +65,19 @@ fn render_history<'a>(
         match entry {
             RestoredEntry::Message(message) => {
                 let (label, text) = match message {
-                    DialogueMessage::User(text) => ("You", text),
+                    DialogueMessage::User(text) | DialogueMessage::UserMedia { text, .. } => {
+                        ("You", text)
+                    }
                     DialogueMessage::Agent(text) => ("Agentor", text),
                 };
                 if text.trim().is_empty() {
                     continue;
                 }
                 match (status, message) {
-                    (Some(screen), DialogueMessage::User(_)) => {
+                    (
+                        Some(screen),
+                        DialogueMessage::User(_) | DialogueMessage::UserMedia { .. },
+                    ) => {
                         screen.restore_prompt(&super::pending_input::display_text(text))?;
                     }
                     (Some(screen), DialogueMessage::Agent(_)) => screen.restore_response(text)?,

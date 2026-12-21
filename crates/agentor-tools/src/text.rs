@@ -47,6 +47,15 @@ pub struct ReadResult {
 impl Workspace {
     /// Читает диапазон строк обычного UTF-8 файла. CRLF и LF не входят в текст строки.
     pub fn read(&self, path: impl AsRef<Path>, options: ReadOptions) -> io::Result<ReadResult> {
+        self.read_from(path.as_ref(), options, 0)
+    }
+
+    pub(crate) fn read_from(
+        &self,
+        path: &Path,
+        options: ReadOptions,
+        offset: usize,
+    ) -> io::Result<ReadResult> {
         let start = options.start_line.unwrap_or(1);
         let end = options.end_line.unwrap_or(usize::MAX);
         if start == 0 || end < start {
@@ -56,10 +65,19 @@ impl Workspace {
             ));
         }
 
-        let mut reader = self.open_file(path.as_ref())?;
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid start_byte within start_line",
+            )
+        };
+        let mut reader = self.open_file(path)?;
         let mut lines = Vec::new();
         for _ in 1..start {
             if reader.skip_until(b'\n')? == 0 {
+                if offset != 0 {
+                    return Err(invalid());
+                }
                 return Ok(ReadResult {
                     lines,
                     next_line: None,
@@ -67,10 +85,28 @@ impl Workspace {
             }
         }
 
+        if offset != 0 {
+            let mut left = offset;
+            let mut scan = Utf8Scan::default();
+            while left > 0 {
+                let chunk = reader.fill_buf()?;
+                let n = left.min(chunk.len());
+                let prefix = &chunk[..n];
+                if n == 0 || prefix.contains(&b'\n') || prefix.contains(&0) {
+                    return Err(invalid());
+                }
+                scan.push(prefix).map_err(|_| invalid())?;
+                reader.consume(n);
+                left -= n;
+            }
+            if scan.incomplete().is_some() || reader.fill_buf()?.is_empty() {
+                return Err(invalid());
+            }
+        }
         let mut number = start;
         let mut remaining_bytes = options.limits.max_bytes;
         while number <= end && lines.len() < options.limits.max_items {
-            let Some(line) = read_bounded_line(&mut reader, number, remaining_bytes)? else {
+            let Some(mut line) = read_bounded_line(&mut reader, number, remaining_bytes)? else {
                 break;
             };
             if remaining_bytes == 0 && line.truncated {
@@ -78,6 +114,9 @@ impl Workspace {
                     lines,
                     next_line: Some(number),
                 });
+            }
+            if number == start {
+                line.byte_offset = offset;
             }
             remaining_bytes -= line.text.len();
             let truncated = line.truncated;

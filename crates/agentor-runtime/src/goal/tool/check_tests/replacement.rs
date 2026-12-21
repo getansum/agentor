@@ -63,6 +63,16 @@ fn fresh_rerun_replaces_unknown_evidence_without_rewriting_the_journal()
     assert!(call(verify(unrelated_id, passed_id))["error"].is_string());
     let verified = call(verify(unknown_id, passed_id));
     assert!(verified["error"].is_null(), "{verified}");
+    assert_eq!(
+        verified["verification_readiness"]["ready_to_complete"],
+        false
+    );
+    assert!(
+        verified["verification_readiness"]["blocker"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("dependent operation {unrelated_id}"))
+    );
     let complete = call(json!({"action":"complete","id":1,"revision":1}));
     assert!(complete["error"].is_null(), "{complete}");
     let verified_goal = session.goal().unwrap().snapshot();

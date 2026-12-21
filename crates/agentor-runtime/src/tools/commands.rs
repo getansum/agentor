@@ -4,7 +4,7 @@ use std::{
     ffi::OsString,
     io,
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::{Arc, LazyLock, OnceLock, Weak},
 };
 
 use agentor_core::{PermissionDecision, PermissionPolicy};
@@ -14,6 +14,7 @@ use agentor_protocol::CommandExecution;
 use agentor_tasks::{TaskId, TaskInfo, TaskKind, TaskOutcome, TaskOwner, TaskRegistry};
 use agentor_tools::builtin::commands::{Command, Process, default_shell_name};
 use serde_json::{Value, json};
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::{
     journal::{ExternalActionAttempt, ExternalActionStatus, ExternalActions},
@@ -34,12 +35,23 @@ pub(super) fn available(policy: PermissionPolicy) -> bool {
 
 const BACKGROUND_HINT: &str = "Background completions appear in turn context. Continue independent work; do not poll. When blocked, use process_wait with id and optionally also:[other pending ids]. On review_progress, inspect process_output and decide whether to wait, diagnose or stop.";
 
+const MAX_BACKGROUND_COMMANDS: usize = 4;
+static BACKGROUND_SLOTS: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(MAX_BACKGROUND_COMMANDS)));
+const MAX_TERMINALS: usize = 4;
+static TERMINAL_SLOTS: Semaphore = Semaphore::const_new(MAX_TERMINALS);
+
+struct LiveTerminal {
+    terminal: Terminal,
+    _slot: SemaphorePermit<'static>,
+}
+
 pub(super) struct Processes {
     pub(super) supervisor: crate::supervisor::Supervisor,
     output: BTreeMap<usize, crate::process::watchdog::Output>,
     pub(super) tasks: ProcessRegistry,
     pub(super) registered: Option<Box<dyn Fn(ProcessTask, String) + Send + Sync>>,
-    terminals: BTreeMap<usize, Arc<Terminal>>,
+    terminals: BTreeMap<usize, Weak<LiveTerminal>>,
     live_outputs: LiveOutputs,
     live_attempts: BTreeMap<usize, Arc<OnceLock<i64>>>,
     external_actions: Option<ExternalActions>,
@@ -51,9 +63,9 @@ impl Default for Processes {
             registered: None,
             supervisor: Default::default(),
             output: BTreeMap::new(),
-            tasks: Arc::new(TaskRegistry::new([(
+            tasks: Arc::new(TaskRegistry::with_shared_limits([(
                 TaskKind::Process,
-                const { std::num::NonZeroU16::new(4).unwrap() },
+                Arc::clone(&BACKGROUND_SLOTS),
             )])),
             terminals: BTreeMap::new(),
             live_outputs: LiveOutputs::default(),
@@ -64,6 +76,10 @@ impl Default for Processes {
 }
 
 impl Processes {
+    pub(super) fn live_output(&self, id: usize) -> Option<&crate::process::watchdog::Output> {
+        self.output.get(&id)
+    }
+
     pub(super) fn set_external_actions(&mut self, scope: Option<ExternalActions>) {
         if !self
             .external_actions
@@ -107,11 +123,15 @@ impl Processes {
     pub(super) async fn query(&self, request: Process) -> Result<Value, Box<dyn Error>> {
         let id = match &request {
             Process::Input(input) => {
-                self.live_terminal(input.id)?.write(&input.text).await?;
+                self.live_terminal(input.id)?
+                    .terminal
+                    .write(&input.text)
+                    .await?;
                 return Ok(json!({"status":"sent"}));
             }
             Process::Resize(size) => {
                 self.live_terminal(size.id)?
+                    .terminal
                     .resize(size.rows, size.columns)?;
                 return Ok(json!({"status":"resized"}));
             }
@@ -160,7 +180,7 @@ impl Processes {
                 .and_then(|attempt| attempt.get())
             {
                 output["attempt_id"] = json!(attempt_id);
-                if !status_only {
+                if !status_only && !self.terminals.contains_key(&id) {
                     output["diagnostics"] = json!({"attempt_id": attempt_id});
                 }
             }
@@ -181,8 +201,8 @@ impl Processes {
                 }
             }
             None => {
-                if let Some(terminal) = self.terminals.get(&id) {
-                    output["terminal"] = terminal_output(terminal)?;
+                if let Some(terminal) = self.terminals.get(&id).and_then(Weak::upgrade) {
+                    output["terminal"] = terminal_output(&terminal.terminal)?;
                 }
             }
             _ => {}
@@ -190,13 +210,13 @@ impl Processes {
         Ok(output)
     }
 
-    fn live_terminal(&self, id: usize) -> io::Result<&Terminal> {
+    fn live_terminal(&self, id: usize) -> io::Result<Arc<LiveTerminal>> {
         if let Some(task) = self.tasks.get(TaskId(id))
             && matches!(
                 task.snapshot().status,
                 agentor_tasks::TaskStatus::Queued | agentor_tasks::TaskStatus::Running
             )
-            && let Some(terminal) = self.terminals.get(&id)
+            && let Some(terminal) = self.terminals.get(&id).and_then(Weak::upgrade)
         {
             return Ok(terminal);
         }
@@ -266,6 +286,7 @@ impl Processes {
         } else {
             CommandExecution::Foreground
         };
+        let shell = matches!(&parsed, Command::Shell(_));
         let test = crate::process::watchdog::is_test(&parsed);
         let output = command.monitor(test);
         let kind = command.action_kind();
@@ -290,7 +311,7 @@ impl Processes {
             let display_id = call.id.clone();
             let supervisor = self.supervisor.clone();
             let label = process_label(call);
-            let mut info = TaskInfo {
+            let info = TaskInfo {
                 initiator: label.clone(),
                 owner: TaskOwner::Session("model".into()),
                 parent: None,
@@ -298,71 +319,110 @@ impl Processes {
                 kind: TaskKind::Process,
             };
             if pty {
-                // Drain an opened PTY immediately, independently of queued pipes.
-                info.kind = TaskKind::Tool;
+                // A PTY needs an ID for input and cancellation. Never queue
+                // it behind running terminals or behind ordinary commands.
+                let slot = TERMINAL_SLOTS.try_acquire().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "terminal busy: all PTY slots are in use",
+                    )
+                })?;
                 let attempt = begin()?;
+                let attempt_id = attempt.as_ref().map(ExternalActionAttempt::id);
                 let terminal = match command
                     .open_terminal()
                     .await
                     .map_err(|error| io::Error::other(error.to_string()))
                 {
-                    Ok(terminal) => Arc::new(terminal),
+                    Ok(terminal) => Arc::new(LiveTerminal {
+                        terminal,
+                        _slot: slot,
+                    }),
                     Err(error) => {
                         finish(attempt, ExternalActionStatus::Failed, None).await?;
                         return Err(error.into());
                     }
                 };
-                let running = Arc::clone(&terminal);
-                let (monitoring, started) = tokio::sync::oneshot::channel();
-                let task = self.tasks.spawn(info, move |token| async move {
-                    // Publish the ID only after the task reaches Running. A
-                    // queued cancellation would skip the terminal cleanup.
-                    let _ = monitoring.send(());
-                    let op = supervisor.start("terminal",None,attempt.as_ref().map(ExternalActionAttempt::id));
+                self.terminals
+                    .retain(|_, terminal| terminal.strong_count() != 0);
+                let live = Arc::downgrade(&terminal);
+                let execution = self.tasks.register(info);
+                let task = execution.handle().clone();
+                let control = task.clone();
+                // There is no queue: publish Running before registering the
+                // task with external observers that can request cancellation.
+                let _ = execution.start();
+                drop(tokio::spawn(async move {
+                    let op = supervisor.start(
+                        "terminal",
+                        None,
+                        attempt.as_ref().map(ExternalActionAttempt::id),
+                    );
                     op.attach(display_id, monitor.clone());
-                    let stop = token.child_token();
-                    let run = running.run_observed(stop.clone(), |bytes| monitor.observe(0, bytes));
-                    tokio::pin!(run);
-                    let outcome = tokio::select! {
-                        biased;
-                        result = &mut run => result,
-                        () = token.cancelled() => run.await,
-                        _ = monitor.deadline(), if test => {
-                            stop.cancel();
-                            run.await.map(|(reason,code)| (if reason == ExecTermination::Cancelled {ExecTermination::TimedOut} else {reason},code))
+                    let outcome = {
+                        let stop = CancellationToken::new();
+                        let run = terminal
+                            .terminal
+                            .run_observed(stop.clone(), |bytes| monitor.observe(0, bytes));
+                        tokio::pin!(run);
+                        tokio::select! {
+                            biased;
+                            result = &mut run => result,
+                            () = control.cancellation_requested() => {
+                                stop.cancel();
+                                run.await
+                            }
+                            _ = monitor.deadline(), if test => {
+                                stop.cancel();
+                                run.await.map(|(reason, code)| (if reason == ExecTermination::Cancelled {ExecTermination::TimedOut} else {reason}, code))
+                            }
                         }
                     };
-                    let status = outcome.as_ref().map_or(ExternalActionStatus::Failed, |&(termination, code)| {
-                        ExternalActionStatus::from_termination(termination, code.map(i64::from), code == Some(0))
-                    });
-                    if let Err(error) = finish(attempt, status, monitor.reason()).await {
-                        return failed(error);
-                    }
-                    match outcome {
-                        Ok((termination, code)) => match terminal_output(&running) {
-                            Ok(output) => finished(monitor.annotate(json!({"status":termination_name(termination),"exit_code":code,"success":termination == ExecTermination::Exited && code == Some(0),"terminal":output}))),
-                            Err(error) => failed(error),
+                    let status = outcome.as_ref().map_or(
+                        ExternalActionStatus::Failed,
+                        |&(termination, code)| {
+                            ExternalActionStatus::from_termination(
+                                termination,
+                                code.map(i64::from),
+                                code == Some(0),
+                            )
                         },
-                        Err(error) => failed(error),
+                    );
+                    let mut data = match outcome {
+                        Ok((termination, code)) => match terminal_output(&terminal.terminal) {
+                            Ok(output) => {
+                                json!({"status":termination_name(termination),"exit_code":code,"success":termination == ExecTermination::Exited && code == Some(0),"terminal":output})
+                            }
+                            Err(error) => failure_data(error),
+                        },
+                        Err(error) => failure_data(error),
+                    };
+                    if let Some(id) = attempt_id {
+                        data["attempt_id"] = json!(id);
                     }
-                });
+                    // Final output is copied, so release the backend (and its
+                    // slot) before touching the journal or publishing the outcome.
+                    drop(terminal);
+                    let result = match finish(attempt, status, monitor.reason()).await {
+                        Ok(()) => finished(monitor.annotate(data)),
+                        Err(error) => failed(error),
+                    };
+                    execution.finish(result);
+                }));
                 if let Some(register) = &self.registered {
                     register(task.clone(), label);
                 }
-                started.await.map_err(|_| {
-                    io::Error::other("terminal monitor was interrupted; outcome unknown")
-                })?;
-                self.terminals.retain(|id, _| {
-                    self.tasks
-                        .get(TaskId(*id))
-                        .is_some_and(|task| task.snapshot().outcome.is_none())
-                });
-                self.terminals.insert(task.id().0, terminal);
+                self.terminals.insert(task.id().0, live);
                 output.bind(task.id().0);
                 self.output.insert(task.id().0, output);
-                return Ok(
-                    json!({"status":"running","id":task.id().0,"pty":true,"next":BACKGROUND_HINT}),
-                );
+                let mut result =
+                    json!({"status":"running","id":task.id().0,"pty":true,"next":BACKGROUND_HINT});
+                if let Some(id) = attempt_id {
+                    self.live_attempts
+                        .insert(task.id().0, Arc::new(OnceLock::from(id)));
+                    result["attempt_id"] = json!(id);
+                }
+                return Ok(result);
             }
             // A queued task has not journaled an attempt: only the running
             // body can publish its ID, without launching on queued cancellation.
@@ -388,7 +448,8 @@ impl Processes {
                     run_authorized_retained(command, token, attempt, Some(live)).await;
                 match outcome {
                     Ok(outcome) => finished(
-                        monitor.annotate(with_diagnostics(outcome_data(&outcome), diagnostics)),
+                        monitor
+                            .annotate(with_diagnostics(outcome_data(&outcome, shell), diagnostics)),
                     ),
                     Err(error) => TaskOutcome::Failed(with_diagnostics(
                         json!({"status":"failed","success":false,"error":error.to_string()}),
@@ -417,7 +478,10 @@ impl Processes {
         };
         let (outcome, diagnostics) =
             run_authorized_retained(command, cancellation, attempt, Some(live)).await;
-        Ok(output.annotate(with_diagnostics(outcome_data(&outcome?), diagnostics)))
+        Ok(output.annotate(with_diagnostics(
+            outcome_data(&outcome?, shell),
+            diagnostics,
+        )))
     }
 }
 
@@ -432,6 +496,7 @@ pub(super) fn with_diagnostics(
             }
             Err(error) => json!({"error": error}),
         };
+        output["attempt_id"] = json!(diagnostics.attempt_id);
         output["diagnostics"] = json!({"attempt_id": diagnostics.attempt_id, "stdout": stream(diagnostics.stdout), "stderr": stream(diagnostics.stderr)});
     }
     output
@@ -475,7 +540,11 @@ fn process_label(call: &ToolCall) -> String {
 }
 
 fn failed(error: impl std::fmt::Display) -> TaskOutcome<Value, Value> {
-    TaskOutcome::Failed(json!({"status":"failed","success":false,"error":error.to_string()}))
+    TaskOutcome::Failed(failure_data(error))
+}
+
+fn failure_data(error: impl std::fmt::Display) -> Value {
+    json!({"status":"failed","success":false,"error":error.to_string()})
 }
 
 fn finished(data: Value) -> TaskOutcome<Value, Value> {
@@ -524,14 +593,21 @@ fn default_shell() -> io::Result<PathBuf> {
     }
 }
 
-fn outcome_data(outcome: &ExecOutcome) -> Value {
-    json!({
+fn outcome_data(outcome: &ExecOutcome, shell: bool) -> Value {
+    let mut data = json!({
         "status":termination_name(outcome.termination), "exit_code":outcome.status.and_then(|status|status.code()),
         "success":outcome.termination == ExecTermination::Exited && outcome.status.is_some_and(|status|status.success()),
         "elapsed_ms":outcome.elapsed.as_millis().min(u64::MAX as u128) as u64,
         "stdout":{"text":String::from_utf8_lossy(&outcome.stdout.bytes), "truncated":outcome.stdout.truncated,"reached_eof":outcome.stdout.reached_eof},
         "stderr":{"text":String::from_utf8_lossy(&outcome.stderr.bytes), "truncated":outcome.stderr.truncated,"reached_eof":outcome.stderr.reached_eof}
-    })
+    });
+    // A script or child can also return 127 explicitly; treat it as a lead, not proof.
+    if cfg!(unix) && shell && data["status"] == "exited" && data["exit_code"] == 127 {
+        data["hint"] = json!(
+            "Exit 127 can mean a command was not found. Check stderr. If missing, verify the executable in the same shell with command -v or confirm an absolute path. Do not rerun the unchanged script while the command is missing; use an available check or report the blocker. Earlier script steps may already have run."
+        );
+    }
+    data
 }
 
 fn termination_name(termination: ExecTermination) -> &'static str {
@@ -585,6 +661,56 @@ async fn process_background_status_output_and_wait_agree() {
     assert_eq!(waited["id"], id);
     assert_eq!(waited["stderr"], "details");
     assert_eq!(waited, processes.query(Process::Output(id)).await.unwrap());
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn shell_exit_127_guides_recovery_without_retry() -> Result<(), Box<dyn Error>> {
+    use agentor_core::{DeletionPolicy, PermissionMode, WorkspaceTrust};
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let permissions = PermissionRequests::default();
+    let policy = PermissionPolicy::new(
+        PermissionMode::Bypass,
+        DeletionPolicy::Deny,
+        WorkspaceTrust::Undecided,
+    );
+    let mut processes = Processes::default();
+    for background in [false, true] {
+        let count = if background {
+            "background"
+        } else {
+            "foreground"
+        };
+        let script = format!("printf x >> {count}; ./nonexistent-test-command");
+        let result = processes
+            .invoke(
+                &ToolCall {
+                    id: count.into(),
+                    name: "shell".into(),
+                    arguments: serde_json::from_value(
+                        json!({"script":script,"background":background}),
+                    )?,
+                },
+                &root,
+                policy,
+                &permissions,
+                CancellationToken::new(),
+            )
+            .await?;
+        let result = if background {
+            let id = result["id"].as_u64().unwrap() as usize;
+            processes.query(Process::Wait(id, vec![])).await?
+        } else {
+            result
+        };
+        assert_eq!(result["exit_code"], 127);
+        assert_eq!(result["success"], false);
+        assert!(result["hint"].as_str().unwrap().contains("Do not rerun"));
+        assert_eq!(std::fs::read(root.join(count))?, b"x");
+    }
+    Ok(())
 }
 
 #[cfg(all(test, unix))]
@@ -670,6 +796,15 @@ async fn process_background_diagnostic_cursor_survives_failure_and_cancellation(
         )
         .await??;
         assert_eq!(finished["diagnostics"]["attempt_id"], attempt);
+        assert_eq!(finished["attempt_id"], attempt);
+        assert_eq!(
+            processes.query(Process::Status(id)).await?["attempt_id"],
+            attempt
+        );
+        assert_eq!(
+            processes.query(Process::Output(id)).await?["attempt_id"],
+            attempt
+        );
         assert!(
             processes
                 .diagnostic_page(attempt, "stdout", offset, 64)?
@@ -691,6 +826,144 @@ async fn process_background_diagnostic_cursor_survives_failure_and_cancellation(
                 Some((b"err".to_vec(), 3, true))
             );
         }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn background_queue_is_shared_by_separate_dispatchers() -> Result<(), Box<dyn Error>> {
+    let deadline = std::time::Duration::from_secs(8);
+    let first = Processes::default();
+    let second = Processes::default();
+    let slots = tokio::time::timeout(
+        deadline,
+        BACKGROUND_SLOTS
+            .clone()
+            .acquire_many_owned(MAX_BACKGROUND_COMMANDS as u32),
+    )
+    .await??;
+    for processes in [&first, &second] {
+        let task = processes.tasks.spawn(
+            TaskInfo {
+                initiator: "test".into(),
+                owner: TaskOwner::Session("model".into()),
+                parent: None,
+                workspace: Default::default(),
+                kind: TaskKind::Process,
+            },
+            |_| async { panic!("queued command started before admission") },
+        );
+        tokio::task::yield_now().await;
+        assert_eq!(task.snapshot().status, agentor_tasks::TaskStatus::Queued);
+        assert!(task.cancel());
+        assert!(matches!(
+            tokio::time::timeout(deadline, task.wait()).await?.as_ref(),
+            TaskOutcome::Cancelled
+        ));
+    }
+    drop(slots);
+    Ok(())
+}
+
+#[cfg(all(test, unix, not(all(target_os = "linux", target_env = "musl"))))]
+#[tokio::test]
+async fn terminal_slots_are_shared_and_release_without_another_launch() -> Result<(), Box<dyn Error>>
+{
+    use agentor_core::{DeletionPolicy, PermissionMode, WorkspaceTrust};
+    use std::time::Duration;
+
+    let launch = |script| ToolCall {
+        id: "pty".into(),
+        name: "shell".into(),
+        arguments: serde_json::from_value(json!({"script":script,"pty":true})).unwrap(),
+    };
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let policy = PermissionPolicy::new(
+        PermissionMode::Bypass,
+        DeletionPolicy::Deny,
+        WorkspaceTrust::Undecided,
+    );
+    let permissions = PermissionRequests::default();
+    let cancel = CancellationToken::new();
+    let deadline = Duration::from_secs(8);
+    let mut first = Processes::default();
+    let mut second = Processes::default();
+    let mut ids = vec![];
+    for _ in 0..MAX_TERMINALS {
+        let started = tokio::time::timeout(
+            deadline,
+            first.invoke(
+                &launch("read line; printf 'finished:%s' \"$line\""),
+                &root,
+                policy,
+                &permissions,
+                cancel.clone(),
+            ),
+        )
+        .await??;
+        ids.push(started["id"].as_u64().unwrap() as usize);
+    }
+    let busy = tokio::time::timeout(
+        deadline,
+        second.invoke(
+            &launch("exit 19"),
+            &root,
+            policy,
+            &permissions,
+            cancel.clone(),
+        ),
+    )
+    .await?
+    .unwrap_err();
+    assert_eq!(
+        busy.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert!(second.tasks.list().is_empty());
+
+    let id = ids.pop().unwrap();
+    assert_eq!(
+        first
+            .query(Process::Input(agentor_tools::builtin::commands::Input {
+                id,
+                text: "hello\n".into(),
+            }))
+            .await?["status"],
+        "sent"
+    );
+    let completed =
+        tokio::time::timeout(deadline, first.query(Process::Wait(id, vec![]))).await??;
+    assert_eq!(completed["success"], true);
+    assert!(
+        completed["terminal"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("finished:hello")
+    );
+    assert!(
+        first.terminals[&id].upgrade().is_none(),
+        "the session still owns the backend"
+    );
+    assert_eq!(first.query(Process::Output(id)).await?, completed);
+
+    let restarted = tokio::time::timeout(
+        deadline,
+        second.invoke(&launch("exit 19"), &root, policy, &permissions, cancel),
+    )
+    .await??;
+    let restarted = restarted["id"].as_u64().unwrap() as usize;
+    let result =
+        tokio::time::timeout(deadline, second.query(Process::Wait(restarted, vec![]))).await??;
+    assert_eq!(result["exit_code"], 19);
+
+    for id in ids {
+        assert_eq!(first.query(Process::Stop(id)).await?["requested"], true);
+        let result =
+            tokio::time::timeout(deadline, first.query(Process::Wait(id, vec![]))).await??;
+        assert_eq!(result["status"], "cancelled");
+        assert!(first.terminals[&id].upgrade().is_none());
     }
     Ok(())
 }

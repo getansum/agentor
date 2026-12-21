@@ -321,6 +321,8 @@ struct ModelInput {
     id: String,
     context_window: Option<NonZeroU32>,
     vision: Option<bool>,
+    reasoning_effort: Option<agentor_protocol::ReasoningEffort>,
+    reasoning_efforts: Option<Vec<agentor_protocol::ReasoningEffort>>,
     #[serde(default)]
     deepseek_thinking: bool,
     #[serde(default)]
@@ -453,13 +455,17 @@ impl AgentInput {
                 message,
             )
         };
-        let (provider_name, alias) = split_model_reference(&self.model).map_err(model_error)?;
-        let provider = providers
-            .get(provider_name)
-            .ok_or_else(|| model_error("the referenced provider is not configured"))?;
-        let model = models
-            .entry(self.model.clone())
-            .or_insert_with(|| provider.select_model(provider_name, alias));
+        let model = if self.model == "current" {
+            None
+        } else {
+            let (provider_name, alias) = split_model_reference(&self.model).map_err(model_error)?;
+            let provider = providers
+                .get(provider_name)
+                .ok_or_else(|| model_error("the referenced provider is not configured"))?;
+            Some(Arc::clone(models.entry(self.model.clone()).or_insert_with(
+                || provider.select_model(provider_name, alias),
+            )))
+        };
         if self.instructions.trim().is_empty() {
             return Err(field_error(
                 sources.path(&["agents", name, "instructions"]),
@@ -467,7 +473,7 @@ impl AgentInput {
                 "expected non-blank instruction text",
             ));
         }
-        Ok(AgentProfile::new(Arc::clone(model), self.instructions))
+        Ok(AgentProfile::new(model, self.instructions))
     }
 }
 
@@ -619,6 +625,29 @@ impl ProviderInput {
                     "requires OpenAI-compatible Responses",
                 ));
             }
+            if let Some(levels) = &model.reasoning_efforts {
+                if levels
+                    .iter()
+                    .enumerate()
+                    .any(|(i, level)| levels[..i].contains(level))
+                {
+                    return Err(field_error(
+                        path,
+                        format!("providers.{name}.models.{alias}.reasoning_efforts"),
+                        "expected distinct effort levels",
+                    ));
+                }
+                if model
+                    .reasoning_effort
+                    .is_some_and(|effort| !levels.contains(&effort))
+                {
+                    return Err(field_error(
+                        path,
+                        format!("providers.{name}.models.{alias}.reasoning_effort"),
+                        "expected a level from reasoning_efforts",
+                    ));
+                }
+            }
             if !valid_alias(alias) {
                 return Err(provider_error(".models", "invalid model alias"));
             }
@@ -658,6 +687,8 @@ impl ValidatedProvider {
         Arc::new(ModelEntry {
             model: ModelConfig {
                 vision: model.and_then(|m| m.vision),
+                reasoning_effort: model.and_then(|m| m.reasoning_effort),
+                reasoning_efforts: model.and_then(|m| m.reasoning_efforts.clone()),
                 deepseek_thinking: model.is_some_and(|m| m.deepseek_thinking),
                 require_responses_state: model.is_some_and(|m| m.require_responses_state),
                 provider_name: name.to_owned(),

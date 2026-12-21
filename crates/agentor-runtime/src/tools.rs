@@ -9,7 +9,9 @@ mod memory;
 pub(crate) mod session_actions;
 mod skills;
 mod wait;
+mod yielding;
 use mcp_results::McpResults;
+pub(crate) use yielding::WakeTrigger;
 
 #[cfg(test)]
 mod skill_tests;
@@ -122,6 +124,7 @@ pub fn read_only_policy() -> PermissionPolicy {
 /// Per-turn dispatcher. Snapshot IDs are valid only in this instance.
 pub struct Dispatcher {
     observation: wait::Observation,
+    yielding: yielding::YieldState,
     pub(crate) supervisor: crate::supervisor::Supervisor,
     local_only: bool,
     coding_project: Option<std::path::PathBuf>,
@@ -318,6 +321,7 @@ impl Dispatcher {
         Self {
             local_only: false,
             observation: Default::default(),
+            yielding: Default::default(),
             supervisor: Default::default(),
             coding_project: None,
             workspace: workspace.clone(),
@@ -647,6 +651,12 @@ impl Dispatcher {
                 mailbox: true,
                 delegation: true,
                 automatic_delegation: delegation.is_automatic(),
+                worker_profiles: delegation
+                    .profiles()
+                    .into_iter()
+                    .flatten()
+                    .map(str::to_owned)
+                    .collect(),
                 project_journal: delegation.project_journal(),
                 ..self.extensions()
             },
@@ -725,8 +735,17 @@ impl Dispatcher {
                 .delegation
                 .as_ref()
                 .is_some_and(crate::coordination::ModelDelegation::is_automatic),
+            worker_profiles: self
+                .delegation
+                .as_ref()
+                .and_then(|delegation| delegation.profiles())
+                .into_iter()
+                .flatten()
+                .map(str::to_owned)
+                .collect(),
             embeddings: self.embeddings.is_some(),
             history: self.history_enabled,
+            yield_enabled: self.yielding.enabled,
         }
     }
 
@@ -765,6 +784,8 @@ impl Dispatcher {
     pub(crate) fn reset_turn(&mut self) {
         self.builtins.reset_turn();
         self.skills.reset();
+        self.take_yield();
+        self.set_yield_allowed(false);
     }
 
     pub(crate) fn attach_permissions(&mut self, permissions: PermissionRequests) {
@@ -1018,6 +1039,10 @@ impl Dispatcher {
             .map_err(io::Error::other)?;
             return Ok(Dispatched::Output(ToolOutput::Data(data)));
         }
+        if call.name == "session_yield" {
+            let data = self.session_yield(call)?;
+            return Ok(Dispatched::Output(ToolOutput::Data(data)));
+        }
         if builtin::commands::Process::handles(&call.name) {
             if !commands::available(self.policy) {
                 return Err(io::Error::new(
@@ -1146,18 +1171,25 @@ impl Dispatcher {
             .await?;
             return Ok(Dispatched::Output(ToolOutput::Data(data)));
         }
-        if self.coding_project.is_some()
-            && matches!(
-                call.name.as_str(),
-                "team_claim" | "team_finish" | "team_submit"
-            )
-        {
-            return Err(
-                io::Error::other("only the coordinator can accept implementation work").into(),
-            );
+        if self.coding_project.is_some() && catalog::research_submission(&call.name) {
+            return Err(io::Error::other(catalog::IMPLEMENTATION_HINT).into());
         }
         if let Some(mailbox) = &self.mailbox
-            && let Some(mut data) = mailbox.invoke_tool(call)?
+            && let Some(mut data) = match mailbox.invoke_tool(call) {
+                Ok(data) => data,
+                Err(error) => {
+                    let Some(mut data) = error.diagnostic() else {
+                        return Err(error.into());
+                    };
+                    if call.name == "team_send"
+                        && let Some(recipients) = mailbox.recipients()
+                    {
+                        data["coordinator"] = recipients["coordinator"].clone();
+                        data["available"] = recipients["available"].clone();
+                    }
+                    return Ok(Dispatched::Output(ToolOutput::Data(data)));
+                }
+            }
         {
             if call.name == "team_board"
                 && !self.local_only
@@ -1324,10 +1356,13 @@ impl Dispatcher {
                 Value::Object(call.arguments.clone()),
                 editing,
                 allows(policy, PermissionAction::WriteProject),
-                || session_definitions(policy, editing.format, extensions),
+                || session_definitions(policy, editing.format, &extensions),
             )
             .await?;
         let mut outcome = outcome;
+        if let Outcome::SelectedTools { data, .. } = &mut outcome {
+            extensions.explain_unavailable(policy, data);
+        }
         if let Outcome::SelectedTools { data, names } = &mut outcome
             && let Some(query) = call.arguments.get("query").and_then(Value::as_str)
             && mcp_available(policy)
@@ -1389,9 +1424,8 @@ pub(crate) fn result_effect(call: &ToolCall) -> ResultEffect {
         name if git::handles(name) => Preserves,
         "file_history" | "symbols" | "project_map" | "semantic_search" | "memory_search"
         | "agent_status" | "agent_wait" | "agent_diff" | "agent_accept" | "team_board"
-        | "team_members" | "process_status" | "process_output" | "process_wait" | "mcp_servers" => {
-            Preserves
-        }
+        | "team_members" | "process_status" | "process_output" | "process_wait" | "mcp_servers"
+        | "session_yield" => Preserves,
         _ => MayChange,
     }
 }

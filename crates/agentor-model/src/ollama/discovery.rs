@@ -110,6 +110,26 @@ fn metadata(row: &Value) -> ModelMetadata {
         .or_else(|| nonzero(&row["details"]["context_length"]))
         .filter(|max| window.is_none_or(|window| *max >= window));
     let chat = has("completion");
+    let reasoning = has("thinking");
+    let reasoning_efforts = row["thinking"]["values"]
+        .as_array()
+        .map(|values| {
+            let mut efforts = Vec::new();
+            for value in values {
+                let effort = if value == false && values.iter().any(|v| v != false) {
+                    Some(crate::ReasoningEffort::None)
+                } else {
+                    value.as_str().and_then(|s| s.parse().ok())
+                };
+                if let Some(effort) = effort
+                    && !efforts.contains(&effort)
+                {
+                    efforts.push(effort);
+                }
+            }
+            efforts
+        })
+        .or_else(|| (reasoning == Some(false)).then(Vec::new));
     ModelMetadata {
         window,
         max_window,
@@ -118,7 +138,8 @@ fn metadata(row: &Value) -> ModelMetadata {
         responses: Some(false),
         tools: has("tools"),
         vision: has("vision"),
-        reasoning: has("thinking"),
+        reasoning,
+        reasoning_efforts,
         ..Default::default()
     }
 }

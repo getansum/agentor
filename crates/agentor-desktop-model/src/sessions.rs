@@ -1,5 +1,4 @@
-//! Session navigation state. The host supplies snapshots and acknowledges requests;
-//! streaming snapshots alone never commit an in-flight close.
+//! Sidebar selection follows the host snapshot, not the lifetime of a view.
 use crate::contracts::Entry;
 use std::path::PathBuf;
 
@@ -16,8 +15,6 @@ pub struct Props {
     pub groups: Vec<Group>,
     pub entries: Vec<Entry>,
     pub current: Option<i64>,
-    /// Initial layout only. After construction Sessions owns the open tabs.
-    pub tabs: Vec<i64>,
     /// A host command is in flight, possibly from a different component.
     pub pending: bool,
 }
@@ -44,10 +41,11 @@ pub enum Event {
     OpenSaved(PathBuf, i64),
     Rename(PathBuf, i64, String),
     Delete(PathBuf, i64),
-    Toggle,
     PickFolder,
     RemoveFolder(PathBuf),
-    /// Local change to the editor or tab strip; no acknowledgement needed.
+    /// Return from a subagent to the current conversation without switching sessions.
+    ShowMain,
+    /// Local change to the editor; no acknowledgement needed.
     Changed,
 }
 
@@ -59,52 +57,21 @@ pub enum Edit {
 pub struct ViewModel {
     pub props: Props,
     pub edit: Option<Edit>,
-    closing: Option<i64>,
 }
 
 impl ViewModel {
     pub fn new(props: Props) -> Self {
-        let mut vm = Self {
-            props,
-            edit: None,
-            closing: None,
-        };
-        vm.reconcile(true);
-        vm
+        Self { props, edit: None }
     }
 
-    pub fn sync(&mut self, mut props: Props, ack: Option<bool>) {
+    pub fn sync(&mut self, props: Props, ack: Option<bool>) {
         let changed = self.props.current != props.current;
-        props.tabs = std::mem::take(&mut self.props.tabs);
         self.props = props;
-        if let Some(success) = ack {
-            let closing = self.closing.take();
-            if success {
-                if let Some(n) = closing
-                    && self.props.current.is_some()
-                    && self.props.current != Some(n)
-                {
-                    self.props.tabs.retain(|&m| m != n);
-                }
-                self.edit = None;
-            }
-        }
-        if changed || self.edit.as_ref().is_some_and(|edit| !self.allowed(edit)) {
+        if changed
+            || ack == Some(true)
+            || self.edit.as_ref().is_some_and(|edit| !self.allowed(edit))
+        {
             self.edit = None;
-        }
-        self.reconcile(changed);
-    }
-
-    fn reconcile(&mut self, open_current: bool) {
-        // Preserve the restored tab order while waiting for the initial snapshot.
-        let Some(current) = self.props.current else {
-            return;
-        };
-        self.props
-            .tabs
-            .retain(|n| self.props.entries.iter().any(|e| e.number == *n));
-        if open_current && !self.props.tabs.contains(&current) {
-            self.props.tabs.push(current);
         }
     }
 
@@ -167,23 +134,6 @@ impl ViewModel {
         if self.props.current != Some(n) {
             return Some(Event::Switch(n));
         }
-        if !self.props.tabs.contains(&n) {
-            self.props.tabs.push(n);
-        }
-        Some(Event::Changed)
-    }
-
-    pub fn close(&mut self, n: i64) -> Option<Event> {
-        if self.props.pending || !self.props.tabs.contains(&n) {
-            return None;
-        }
-        if self.props.current == Some(n)
-            && let Some(next) = self.props.tabs.iter().copied().find(|&m| m != n)
-        {
-            self.closing = Some(n);
-            return self.select(next);
-        }
-        self.props.tabs.retain(|&m| m != n);
-        Some(Event::Changed)
+        Some(Event::ShowMain)
     }
 }

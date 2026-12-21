@@ -1,7 +1,7 @@
 //! Yandex AI Studio inference, catalog and subscription discovery.
 use crate::{
     CancellationToken, ModelError, ModelList, ModelProvider, ModelRequest, ModelStream,
-    OpenAiCompatible, OpenAiConfigError, catalog::ModelMetadata,
+    OpenAiCompatible, OpenAiConfigError, ReasoningEffort, catalog::ModelMetadata,
 };
 use agentor_auth::Account;
 use reqwest::{
@@ -65,6 +65,12 @@ impl YandexAiStudio {
         self
     }
 
+    /// AI Studio advertises the Chat Completions efforts in its model catalog.
+    /// Effort control on its experimental Responses endpoint is not assumed.
+    pub fn accepts_reasoning_effort(responses: bool, _effort: ReasoningEffort) -> bool {
+        !responses
+    }
+
     /// Read the Codex-shaped catalog for this connection's folder.
     pub async fn list_models(&self) -> Option<ModelList> {
         let mut headers = HeaderMap::new();
@@ -79,6 +85,10 @@ impl YandexAiStudio {
 }
 
 impl ModelProvider for YandexAiStudio {
+    fn supports_reasoning_effort(&self, _model: &str, effort: ReasoningEffort) -> bool {
+        Self::accepts_reasoning_effort(self.transport.supports_late_system_messages(), effort)
+    }
+
     fn stream(&self, request: ModelRequest, cancellation: CancellationToken) -> ModelStream {
         let model = request.model.trim();
         if model
@@ -89,6 +99,9 @@ impl ModelProvider for YandexAiStudio {
             return Box::pin(futures_util::stream::once(async {
                 Err(ModelError::InvalidRequest)
             }));
+        }
+        if let Err(error) = request.validate_reasoning_effort(self) {
+            return Box::pin(futures_util::stream::once(async move { Err(error) }));
         }
         self.transport.stream(request, cancellation)
     }
@@ -209,7 +222,10 @@ mod tests {
         let model = &models["gpt://b1gfixture/deepseek-v4.1-flash/latest"];
         assert_eq!(model.window.map(|n| n.get()), Some(1048576));
         assert_eq!(model.vision, Some(true));
-        assert_eq!(model.efforts, ["low", "high"]);
+        assert_eq!(
+            model.reasoning_efforts.as_deref(),
+            Some(&[crate::ReasoningEffort::Low, crate::ReasoningEffort::High][..])
+        );
     }
 
     #[test]
@@ -335,14 +351,15 @@ mod tests {
         use crate::{
             CancellationToken, GenerationOptions, ModelEvent, ModelProvider, ModelRequest,
         };
-        use axum::{Router, http::HeaderMap, routing::post};
+        use axum::{Json, Router, http::HeaderMap, routing::post};
         use futures_util::StreamExt;
         use tokio::net::TcpListener;
 
         let app = Router::new().route(
             "/v1/chat/completions",
-            post(|headers: HeaderMap| async move {
+            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
                 assert_eq!(headers["OpenAI-Project"], "b1gfixture");
+                assert_eq!(body["reasoning_effort"], "high");
                 assert_eq!(headers["authorization"], "Bearer token");
                 (
                     [("content-type", "text/event-stream")],
@@ -363,7 +380,10 @@ mod tests {
             instructions: None,
             messages: Vec::new(),
             tools: Vec::new(),
-            generation: GenerationOptions::default(),
+            generation: GenerationOptions {
+                reasoning_effort: Some(ReasoningEffort::High),
+                ..GenerationOptions::default()
+            },
         };
         let events: Vec<_> = provider
             .stream(request, CancellationToken::new())

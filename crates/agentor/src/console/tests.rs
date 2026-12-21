@@ -24,6 +24,34 @@ use crate::{journal::Journal, tools};
 pub(super) struct NoModel;
 
 #[tokio::test]
+async fn idle_wakeup_prefers_buffered_input_over_automatic_continuation() {
+    struct Keys(Option<PromptLine>);
+    impl PromptInput for Keys {
+        fn read_prompt(&mut self, _: &mut impl Write, _: &str, _: bool) -> io::Result<PromptLine> {
+            panic!("idle wakeup must not block")
+        }
+
+        fn poll_chat_prompt(
+            &mut self,
+            _: &mut impl Write,
+            _: &str,
+        ) -> io::Result<Option<PromptLine>> {
+            Ok(self.0.take())
+        }
+    }
+    let mut keys = Keys(None);
+    let line = poll_until_wakeup(&mut keys, &mut io::sink(), "> ", async {})
+        .await
+        .unwrap();
+    assert!(line.is_none());
+    keys.0 = Some(PromptLine::Submitted("/stop wake".into()));
+    let line = poll_until_wakeup(&mut keys, &mut io::sink(), "> ", async {})
+        .await
+        .unwrap();
+    assert!(matches!(line, Some(PromptLine::Submitted(text)) if text == "/stop wake"));
+}
+
+#[tokio::test]
 async fn busy_input_steers_after_tools_then_runs_independent_work() {
     use agentor_tui::TurnAction;
     struct Provider {

@@ -126,6 +126,13 @@ impl Terminal {
                 .drain_output(DRAIN_DEADLINE, |chunk| self.append(chunk)),
         )
         .await;
+        #[cfg(windows)]
+        // ConPTY teardown may block; stitch-pty drains and closes it on
+        // the blocking pool rather than on the async runtime thread.
+        self.session
+            .close()
+            .await
+            .map_err(|_| TerminalError::Backend)?;
         // A PTY combines stdout and stderr; retain only the existing bounded tail.
         agentor_diagnostics::capture(agentor_diagnostics::ArtifactKind::Stdout, || {
             self.output().map(|tail| tail.bytes).unwrap_or_default()

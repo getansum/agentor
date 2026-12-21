@@ -14,8 +14,8 @@ use tokio::net::TcpListener;
 
 use crate::{
     CancellationToken, FinishReason, GenerationOptions, Message, ModelError, ModelEvent,
-    ModelProvider, ModelRequest, ModelResponse, OpenAiCompatible, StreamExt, TokenUsage,
-    ToolDefinition, ToolResult,
+    ModelProvider, ModelRequest, ModelResponse, OpenAiCompatible, ReasoningEffort, StreamExt,
+    TokenUsage, ToolDefinition, ToolResult,
 };
 
 const KEY: &str = "fixture-private-key";
@@ -26,7 +26,7 @@ async fn opencodex_windows_do_not_change_availability_or_output() {
         assert_eq!(headers[header::AUTHORIZATION],format!("Bearer {KEY}"));
         let body = if let Some(query)=uri.query(){
             assert!(query.starts_with("client_version="));
-            json!({"models":[{"slug":"sol","context_window":500000,"max_context_window":872000},{"slug":"hidden","context_window":10}]})
+            json!({"models":[{"slug":"sol","context_window":500000,"max_context_window":872000,"supported_reasoning_levels":[{"effort":"low"},{"effort":"high"}]},{"slug":"hidden","context_window":10}]})
         }else{
             json!({"data":[
                 {"id":"sol","owned_by":"openai","context_window":872000,"max_output_tokens":128000},
@@ -47,6 +47,10 @@ async fn opencodex_windows_do_not_change_availability_or_output() {
     for id in ["sol", "sol--fast"] {
         assert_eq!(models[id].window.unwrap().get(), 500000);
         assert_eq!(models[id].max_window.unwrap().get(), 872000);
+        assert_eq!(
+            models[id].reasoning_efforts.as_deref(),
+            Some(&[ReasoningEffort::Low, ReasoningEffort::High][..])
+        );
     }
     assert_eq!(models["astra"].window.unwrap().get(), 272000);
     assert_eq!(models["vendor/model"].window.unwrap().get(), 1000000);
@@ -71,7 +75,10 @@ async fn models_use_connection_auth_and_keep_partial_metadata() {
         (m.tools, m.vision, m.stream),
         (Some(true), Some(true), None)
     );
-    assert_eq!(m.efforts, ["high"]);
+    assert_eq!(
+        m.reasoning_efforts.as_deref(),
+        Some(&[ReasoningEffort::High][..])
+    );
     assert_eq!(models["minimal"], crate::ModelMetadata::default());
 }
 
@@ -372,8 +379,7 @@ fn request() -> ModelRequest {
         }],
         generation: GenerationOptions {
             max_output_tokens: Some(64),
-            temperature: None,
-            top_p: None,
+            ..GenerationOptions::default()
         },
     }
 }
@@ -407,6 +413,93 @@ fn completed(event: Option<Result<ModelEvent, ModelError>>) -> ModelResponse {
         panic!("expected a completed response")
     };
     response
+}
+
+#[tokio::test]
+async fn reasoning_effort_is_omitted_by_default_and_encoded_per_openai_protocol() {
+    let url = serve(
+        Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(|Json(body): Json<Value>| async move {
+                    assert!(body.get("reasoning").is_none());
+                    match body["model"].as_str().unwrap() {
+                        "default" => assert!(body.get("reasoning_effort").is_none()),
+                        "off" => assert_eq!(body["reasoning_effort"], "none"),
+                        _ => assert_eq!(body["reasoning_effort"], "xhigh"),
+                    }
+                    StatusCode::BAD_REQUEST
+                }),
+            )
+            .route(
+                "/v1/responses",
+                post(|Json(body): Json<Value>| async move {
+                    assert!(body.get("reasoning_effort").is_none());
+                    match body["model"].as_str().unwrap() {
+                        "default" => assert!(body.get("reasoning").is_none()),
+                        "off" => assert_eq!(body["reasoning"], json!({"effort":"none"})),
+                        _ => assert_eq!(body["reasoning"], json!({"effort":"xhigh"})),
+                    }
+                    StatusCode::BAD_REQUEST
+                }),
+            ),
+    )
+    .await;
+    let chat = OpenAiCompatible::new(&url, None).unwrap();
+    for provider in [chat.clone(), chat.responses()] {
+        for (model, effort) in [
+            ("default", None),
+            ("off", Some(ReasoningEffort::None)),
+            ("set", Some(ReasoningEffort::Xhigh)),
+        ] {
+            let mut req = request();
+            req.model = model.into();
+            req.generation.reasoning_effort = effort;
+            assert!(matches!(
+                collect(&provider, req).await.as_slice(),
+                [Err(ModelError::InvalidRequest)]
+            ));
+        }
+    }
+}
+
+#[tokio::test]
+async fn deepseek_effort_can_disable_thinking_and_rejects_unavailable_levels() {
+    let url = serve(Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            if body["model"] == "off" {
+                assert_eq!(body["thinking"], json!({"type":"disabled"}));
+                assert!(body.get("reasoning_effort").is_none());
+            } else {
+                assert_eq!(body["thinking"], json!({"type":"enabled"}));
+                assert_eq!(body["reasoning_effort"], "max");
+            }
+            assert_eq!(body["max_tokens"], 64);
+            StatusCode::BAD_REQUEST
+        }),
+    ))
+    .await;
+    let provider = OpenAiCompatible::new(&url, None)
+        .unwrap()
+        .deepseek_thinking();
+    for (model, effort) in [
+        ("off", ReasoningEffort::None),
+        ("set", ReasoningEffort::Max),
+        ("unsupported", ReasoningEffort::Xhigh),
+    ] {
+        let mut req = request();
+        req.model = model.into();
+        req.generation.reasoning_effort = Some(effort);
+        let expected = if model == "unsupported" {
+            ModelError::ReasoningEffortUnsupported(effort)
+        } else {
+            ModelError::InvalidRequest
+        };
+        assert!(
+            matches!(collect(&provider, req).await.as_slice(), [Err(error)] if *error == expected)
+        );
+    }
 }
 
 #[tokio::test]

@@ -148,14 +148,14 @@ impl Activity {
                         Ok(event) if event.revision > revision => {
                             revision = event.revision;
                             let SessionEventKind::TaskUpdated(task) = event.kind else { continue };
-                            messages.extend(tasks.observe(task).map(|line| with_process_label(&session, task.id, line)));
+                            messages.extend(tasks.observe(task).map(|line| with_task_label(&session, task.id, line)));
                         }
                         Ok(_) => continue,
                         Err(broadcast::error::RecvError::Lagged(_)) => {
                             let snapshot = session.snapshot();
                             revision = snapshot.revision;
                             for task in snapshot.tasks {
-                                messages.extend(tasks.observe(task).map(|line| with_process_label(&session, task.id, line)));
+                                messages.extend(tasks.observe(task).map(|line| with_task_label(&session, task.id, line)));
                             }
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
@@ -165,7 +165,7 @@ impl Activity {
                 rows.extend(
                     tasks
                         .rows()
-                        .map(|(id, row)| with_process_label(&session, id, row)),
+                        .map(|(id, row)| with_task_label(&session, id, row)),
                 );
                 for (number, owner, tracked) in &mut others {
                     let prefix = format!("session #{number} · ");
@@ -173,12 +173,12 @@ impl Activity {
                         if let Some(message) = tracked.observe(task) {
                             messages.push(format!(
                                 "{prefix}{}",
-                                with_process_label(owner, task.id, message)
+                                with_task_label(owner, task.id, message)
                             ));
                         }
                     }
                     rows.extend(tracked.rows().map(|(id, row)| {
-                        let row = with_process_label(owner, id, row);
+                        let row = with_task_label(owner, id, row);
                         let (marker, label) =
                             row.trim_start().split_once(' ').unwrap_or(("•", &row));
                         format!("  {marker} {prefix}{label}")
@@ -307,19 +307,27 @@ impl Tasks {
     }
 }
 
-fn with_process_label(session: &SessionHandle, id: TaskIdentity, line: String) -> String {
-    if id.task_type == TaskType::Process
-        && let Some(command) = session.process_label(id)
-    {
-        // Put the command before the state, so it remains identifiable in narrow terminals.
-        return line.replacen(" · ", &format!(" · {command} · "), 1);
+fn with_task_label(session: &SessionHandle, id: TaskIdentity, line: String) -> String {
+    let detail = match id.task_type {
+        TaskType::Process => session.process_label(id),
+        TaskType::Wakeup => session
+            .tasks_by_type(TaskType::Wakeup)
+            .ok()
+            .and_then(|tasks| tasks.into_iter().find(|task| task.key.identity() == id))
+            .map(|task| task.info.initiator.escape_debug().to_string()),
+        _ => None,
+    };
+    // Put the detail before the state so it remains identifiable in narrow terminals.
+    match detail {
+        Some(detail) => line.replacen(" · ", &format!(" · {detail} · "), 1),
+        None => line,
     }
-    line
 }
 
 fn label(id: TaskIdentity) -> String {
     let category = match id.task_type {
         TaskType::Process => "Process",
+        TaskType::Wakeup => "Wakeup",
         TaskType::Prompt => "Background prompt",
         TaskType::WorkflowCheck => "Workflow check",
         TaskType::Compaction => "Compaction",

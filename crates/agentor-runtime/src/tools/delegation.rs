@@ -126,7 +126,34 @@ pub(super) async fn invoke(
         Request::Rework { item, id } => {
             let team = delegation.coordination()?.team().shared_team()?;
             let item = WorkItemId(item);
-            if team.work_item(&item)?.requirement == WorkRequirement::Research {
+            use crate::team::WorkStatus;
+            let work = team.work_item(&item)?;
+            match &work.status {
+                WorkStatus::Open => {
+                    return Err(
+                        "item is already open; check dependencies via team_board before assignment"
+                            .into(),
+                    );
+                }
+                WorkStatus::Completed(_) => {
+                    return Err(
+                        "completed items cannot be returned; use team_add for follow-up work"
+                            .into(),
+                    );
+                }
+                WorkStatus::Assigned(owner)
+                | WorkStatus::Submitted(owner)
+                | WorkStatus::Failed(owner) => {
+                    if owner.0 != id {
+                        return Err(format!(
+                            "team_rework requires the exact assignee: id={:?}; check team_board",
+                            owner.0
+                        )
+                        .into());
+                    }
+                }
+            }
+            if work.requirement == WorkRequirement::Research {
                 team.unassign_expected(team.coordinator(), &item, &AgentInstanceId(id))?;
                 return Ok(json!({"status":"ready", "item":item.0}));
             }
@@ -194,9 +221,9 @@ fn worker_output(
 ) -> Result<Value, Box<dyn Error>> {
     let live = match status {
         Ok(status) => Some(status_output(&id.0, status.snapshot)),
-        Err(crate::coordination::CoordinationError::Worker(error)) if journal.is_some() => {
-            Some(json!({"id":id.0, "phase":"stopped", "worker_error":error.to_string()}))
-        }
+        Err(crate::coordination::CoordinationError::Worker(error)) => Some(
+            json!({"id":id.0, "phase":"stopped", "status":"blocked", "blocker":format!("{error}; inspect session_actions and team_board before retrying")}),
+        ),
         Err(crate::coordination::CoordinationError::Agent(
             crate::agents::AgentError::UnknownAgent(_),
         )) if journal.is_some() => None,
@@ -271,6 +298,27 @@ pub(super) fn result_output(
     };
     let stale = attempt.goal != scope.goal_reference();
     let mut output = live.unwrap_or_else(|| json!({"id": id, "phase": "saved"}));
+    use crate::journal::ExternalActionStatus;
+    let blocker = match attempt.status {
+        ExternalActionStatus::NeedsInput | ExternalActionStatus::EffectsUnconfirmed => {
+            Some(attempt.reconciliation_hint())
+        }
+        ExternalActionStatus::OutcomeUnknown if output["phase"] == "saved" => {
+            Some(attempt.reconciliation_hint())
+        }
+        ExternalActionStatus::Failed
+        | ExternalActionStatus::Cancelled
+        | ExternalActionStatus::TimedOut => Some(
+            "Worker stopped without normal completion. Inspect session_actions and team_board; for unpublished implementation review partial changes with agent_diff before team_rework.",
+        ),
+        _ => None,
+    };
+    if let Some(reason) = blocker
+        && output["blocker"].is_null()
+    {
+        output["status"] = json!("blocked");
+        output["blocker"] = json!(reason);
+    }
     output["goal"] = json!(attempt.goal);
     output["stale"] = json!(stale);
     if attempt
@@ -337,6 +385,14 @@ mod tests {
         let _interrupted = reopened.begin_agent("reader", None)?;
         let output = result_output("reader", None, Some((&reopened, "call")))?;
         assert_eq!(output["attempt"]["status"], "outcome_unknown");
+        assert_eq!(output["status"], "blocked");
+        assert!(output["blocker"].is_string());
+        let running = result_output(
+            "reader",
+            Some(json!({"phase":"running"})),
+            Some((&reopened, "call")),
+        )?;
+        assert!(running["blocker"].is_null());
         assert!(output["reply"].is_null());
         assert!(output["historical_reply"].is_null());
         Ok(())

@@ -257,7 +257,29 @@ impl OpenAiCompatible {
         .ok()
     }
 
+    /// Wire support, independent of credentials and model catalog availability.
+    pub fn accepts_reasoning_effort(
+        _base_url: &Url,
+        responses: bool,
+        deepseek_thinking: bool,
+        effort: crate::ReasoningEffort,
+    ) -> bool {
+        use crate::ReasoningEffort::*;
+        if !responses && deepseek_thinking {
+            matches!(effort, None | Low | High | Max)
+        } else {
+            true
+        }
+    }
+
+    fn thinking_for(&self, request: &ModelRequest) -> Option<&thinking::State> {
+        self.thinking
+            .as_ref()
+            .filter(|_| request.generation.reasoning_effort != Some(crate::ReasoningEffort::None))
+    }
+
     fn prepare(&self, request: &ModelRequest) -> Result<reqwest::RequestBuilder, ModelError> {
+        request.validate_reasoning_effort(self)?;
         agentor_diagnostics::info!(
             event = "model_http_started",
             model = request.model,
@@ -298,13 +320,15 @@ impl OpenAiCompatible {
                     Some(state) => serde_json::to_vec(&state.body(request)?),
                     None => {
                         let reasoning = self
-                            .thinking
-                            .as_ref()
+                            .thinking_for(request)
                             .map(|s| s.resolve(request))
                             .transpose()?;
                         serde_json::to_vec(&wire::Request::chat(
                             request,
                             self.llama_cpp,
+                            self.thinking.is_none()
+                                && self.base.host_str() == Some("openrouter.ai"),
+                            self.thinking.is_some(),
                             reasoning.as_deref(),
                         ))
                     }
@@ -351,6 +375,19 @@ fn bearer_header(api_key: &str) -> Result<HeaderValue, OpenAiConfigError> {
 }
 
 impl ModelProvider for OpenAiCompatible {
+    fn supports_reasoning_effort(&self, _model: &str, effort: crate::ReasoningEffort) -> bool {
+        if self.llama_cpp {
+            crate::LlamaCpp::accepts_reasoning_effort(effort)
+        } else {
+            Self::accepts_reasoning_effort(
+                &self.base,
+                self.responses.is_some(),
+                self.thinking.is_some(),
+                effort,
+            )
+        }
+    }
+
     fn supports_late_system_messages(&self) -> bool {
         // Responses supports ordered system items. Chat templates may require
         // a single leading system message (including on local servers).

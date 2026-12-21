@@ -50,6 +50,11 @@ pub enum SetupError {
     UnknownModel(String),
     #[error("Choose defaults.model or an agent profile. Available models: {0}")]
     ModelRequired(String),
+    #[error("model {model} does not support reasoning effort {effort}")]
+    ModelEffort {
+        model: String,
+        effort: agentor_protocol::ReasoningEffort,
+    },
     #[error(transparent)]
     Provider(#[from] provider_setup::ProviderSetupError),
     #[error(transparent)]
@@ -187,22 +192,12 @@ fn select_model<'a>(
         (Some(key), _) => config
             .model(key)
             .ok_or_else(|| SetupError::UnknownModel(key.into())),
-        (_, Some(profile)) => Ok((profile.model(), profile.edit_format())),
-        (_, None) => {
-            if let Some(model) = config.default_model() {
-                return Ok((model, config.edit_format()));
-            }
-            let mut models = config.models();
-            if let Some(key) = models.next()
-                && models.next().is_none()
-                && let Some(model) = config.model(key)
-            {
-                return Ok(model);
-            }
-            Err(SetupError::ModelRequired(
-                config.models().collect::<Vec<_>>().join(", "),
-            ))
-        }
+        (None, profile) => profile
+            .and_then(AgentProfile::model_entry)
+            .or_else(|| config.default_or_single_model())
+            .ok_or_else(|| {
+                SetupError::ModelRequired(config.models().collect::<Vec<_>>().join(", "))
+            }),
     }
 }
 
@@ -239,6 +234,9 @@ fn prepare(
     let provider = provider_setup::connect(config, model).inspect_err(
         |error| agentor_diagnostics::warn!(event = "setup_failed", stage = "provider", error = %error),
     )?;
+    if let Some(effort) = model.reasoning_effort {
+        crate::model_catalog::check_reasoning_effort(config, model, effort)?;
+    }
     let root = WorkspaceRoot::new(directory).inspect_err(
         |error| agentor_diagnostics::warn!(event = "setup_failed", stage = "workspace_root", error = %error),
     )?;
@@ -255,6 +253,7 @@ fn prepare(
     let mut session = Session::new(model.id.clone(), system, Vec::new())
         .with_project_instruction_start(project_start)
         .with_model_limits(model.context_window, model.max_output_tokens);
+    session.set_reasoning_effort(model.reasoning_effort);
     tools::configure_catalog(&mut session, policy, editing.format)?;
     agentor_diagnostics::info!(event = "setup_finished", workspace = %root.as_path().display(), model = model.id, context_window = ?model.context_window, max_output_tokens = ?model.max_output_tokens, edit_format = ?editing.format, edit_conflicts = ?editing.conflicts);
     Ok(Setup {

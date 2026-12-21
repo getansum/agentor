@@ -1,5 +1,6 @@
 /target/
-/.agentor/
+/.agentor/*
+!/.agentor/config.toml
 /.opencode/
 __pycache__/
 *.pyc

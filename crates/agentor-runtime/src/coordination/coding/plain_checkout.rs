@@ -31,11 +31,12 @@ impl PlainCheckout {
         root: &WorkspaceRoot,
         selected: &[SnapshotPath],
         directories: &std::collections::BTreeSet<SnapshotPath>,
+        storage: &Path,
     ) -> Result<OwnedCheckout> {
         let plan = SnapshotPlan::capture(root, selected.iter().cloned(), MAX_BYTES)?;
         let directory = tempfile::Builder::new()
             .prefix(PREFIX)
-            .tempdir_in(root.as_path().parent().ok_or("workspace has no parent")?)?;
+            .tempdir_in(storage)?;
         for dir in directories {
             std::fs::create_dir_all(directory.path().join(dir.as_path()))?;
         }
@@ -57,23 +58,26 @@ impl PlainCheckout {
             checkout,
             git: None,
             plain: Some(plain),
+            storage: Some(storage.to_owned()),
         })
     }
 
-    pub(super) fn remove(&self, root: &WorkspaceRoot, checkout: &Path) -> Result<()> {
-        let parent = root.as_path().parent().ok_or("workspace has no parent")?;
+    pub(super) fn inspect(&self, parent: &Path, checkout: &Path, remove: bool) -> Result<()> {
         let name = checkout
             .file_name()
             .and_then(|name| name.to_str())
             .filter(|name| name.starts_with(PREFIX))
             .ok_or("invalid plain checkout name")?;
         if checkout.parent() != Some(parent) || parent.canonicalize()? != parent {
-            return Err("plain checkout is not beside its source workspace".into());
+            return Err("plain checkout storage path changed".into());
         }
         let parent = Dir::open_ambient_dir(parent, ambient_authority())?;
         let dir = parent.open_dir_nofollow(name)?;
         let mut remaining = MAX_BYTES;
         self.verify(&dir, &mut remaining)?;
+        if !remove {
+            return Ok(());
+        }
         // Never recursively delete the tree. An unexpected arrival is not in the
         // manifest and will prevent removal of its containing directory.
         remaining = MAX_BYTES;
@@ -226,10 +230,12 @@ mod tests {
         fs::create_dir_all(source.join("nested"))?;
         fs::write(source.join("nested/file"), "source")?;
         let root = WorkspaceRoot::new(&source)?;
+        let storage = temp.path().canonicalize()?;
         let owned = PlainCheckout::prepare(
             &root,
             &[SnapshotPath::new("nested/file")?],
             &Default::default(),
+            &storage,
         )?;
         let baseline = owned.plain.ok_or("missing cleanup baseline")?;
 
@@ -239,13 +245,13 @@ mod tests {
             let nested = owned.checkout.join("nested");
             fs::rename(&nested, &restored)?;
             std::os::unix::fs::symlink(source.join("nested"), &nested)?;
-            assert!(baseline.remove(&root, &owned.checkout).is_err());
+            assert!(baseline.inspect(&storage, &owned.checkout, true).is_err());
             assert_eq!(fs::read_to_string(restored.join("file"))?, "source");
             fs::remove_file(&nested)?;
             fs::rename(restored, nested)?;
         }
 
-        baseline.remove(&root, &owned.checkout)?;
+        baseline.inspect(&storage, &owned.checkout, true)?;
         assert!(!owned.checkout.exists());
         assert_eq!(fs::read_to_string(source.join("nested/file"))?, "source");
         Ok(())

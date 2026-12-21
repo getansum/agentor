@@ -60,7 +60,7 @@ pub(super) async fn answer(
                             .as_u64()
                             .and_then(|v| v.try_into().ok()),
                         temperature: request["temperature"].as_f64().map(|v| v as f32),
-                        top_p: None,
+                        ..GenerationOptions::default()
                     },
                     max_response_bytes: usize::MAX,
                 };

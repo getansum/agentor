@@ -43,6 +43,7 @@ enum Interrupt {
 enum Submission {
     Direct(SessionCommand),
     Pending(u64),
+    Wakeup,
 }
 
 impl Live {
@@ -60,6 +61,10 @@ impl Live {
         Self::submit(session, Submission::Pending(id))
     }
 
+    pub fn start_wakeup(session: &SessionHandle) -> Result<Self, RuntimeError> {
+        Self::submit(session, Submission::Wakeup)
+    }
+
     fn submit(session: &SessionHandle, submission: Submission) -> Result<Self, RuntimeError> {
         let (tx, updates) = mpsc::unbounded_channel();
         let progress = move |event: agentor_protocol::Progress<'_>| {
@@ -71,6 +76,7 @@ impl Live {
         let receipt = match submission {
             Submission::Direct(command) => session.try_submit_with_progress(command, progress),
             Submission::Pending(id) => session.try_submit_pending_with_progress(id, progress),
+            Submission::Wakeup => session.try_submit_wakeup_with_progress(progress),
         }?;
         Ok(Self {
             receipt,

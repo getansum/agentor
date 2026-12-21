@@ -99,7 +99,10 @@ fn arguments(call: &ToolCall, tool: Option<Tool>) -> Option<Vec<&Path>> {
             .into_iter()
             .flatten()
             .collect(),
-        Some(Tool::Glob | Tool::Grep) => one("directory").into_iter().collect(),
+        Some(Tool::Glob | Tool::Grep) => one("path")
+            .or_else(|| one("directory"))
+            .into_iter()
+            .collect(),
         Some(Tool::WebDownload) => one("path").into_iter().collect(),
         Some(Tool::ReadBatch) => array("paths")
             .filter_map(Value::as_str)

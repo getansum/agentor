@@ -377,6 +377,44 @@ fn adds_detached_worktree_at_exact_commit_without_changing_source() {
 }
 
 #[test]
+fn clean_checkout_removal_preserves_ignored_content_and_locked_trees()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (temp, source) = add_worktree_fixture("--object-format=sha1");
+    write(source.root(), ".gitignore", "ignored.txt\n");
+    git(source.root(), &["add", ".gitignore"]);
+    git(source.root(), &["commit", "-qm", "ignore fixture"]);
+    let commit = commit_oid(&source, "HEAD");
+    let checkout = source.add_detached_worktree(&commit, temp.path().join("employee"))?;
+    let linked = discover(&checkout);
+    let git_dir = linked.git_dir();
+
+    write(&checkout, "ignored.txt", "preserve me");
+    assert!(
+        source
+            .remove_clean_detached(&commit, &checkout, git_dir)
+            .is_err()
+    );
+    assert_eq!(fs::read(checkout.join("ignored.txt"))?, b"preserve me");
+    fs::remove_file(checkout.join("ignored.txt"))?;
+
+    let argument = checkout.to_str().ok_or("non UTF-8 test path")?;
+    git(source.root(), &["worktree", "lock", argument]);
+    assert!(
+        source
+            .remove_clean_detached(&commit, &checkout, git_dir)
+            .is_err()
+    );
+    assert!(checkout.exists());
+    git(source.root(), &["worktree", "unlock", argument]);
+
+    source.remove_clean_detached(&commit, &checkout, git_dir)?;
+    assert!(!checkout.exists());
+    assert_eq!(source.worktrees()?.len(), 1);
+    assert_eq!(fs::read(source.root().join("content.txt"))?, b"committed\n");
+    Ok(())
+}
+
+#[test]
 fn adds_worktree_from_linked_source_in_sha256_repository() {
     let (temp, main) = add_worktree_fixture("--object-format=sha256");
     let commit = commit_oid(&main, "HEAD");
@@ -490,6 +528,12 @@ fn rejects_unregistered_main_branch_wrong_head_and_nonroot_destinations() {
         Err(CheckWorktreeError::NotLinked { .. })
     ));
     git(target.root(), &["switch", "-qc", "active"]);
+    assert_eq!(
+        main.check_linked_worktree(&checkout).ok(),
+        Some(canonical(&checkout))
+    );
+    assert!(main.check_linked_worktree(checkout.join("nested")).is_err());
+    assert!(main.check_linked_worktree(canonical(other.path())).is_err());
     assert!(matches!(
         main.check_detached_worktree(&commit, &checkout),
         Err(CheckWorktreeError::NotDetached { .. })
@@ -522,6 +566,7 @@ fn rejects_unregistered_main_branch_wrong_head_and_nonroot_destinations() {
     fs::copy(second.join(".git"), checkout.join(".git"))
         .unwrap_or_else(|error| panic!("could not replace gitfile: {error}"));
     let target_head = commit_oid(&target, "HEAD");
+    assert!(main.check_linked_worktree(&checkout).is_err());
     assert!(matches!(
         main.check_detached_worktree(&target_head, &checkout),
         Err(CheckWorktreeError::NotLinked { .. })

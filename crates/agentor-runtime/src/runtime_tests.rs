@@ -11,6 +11,185 @@ use super::*;
 
 struct Script(Mutex<VecDeque<ModelResponse>>);
 
+#[tokio::test]
+async fn wakeup_after_background_process_is_once_and_preserves_assignment()
+-> Result<(), Box<dyn std::error::Error>> {
+    use serde_json::json;
+    let dir = tempfile::tempdir()?;
+    let root = WorkspaceRoot::new(dir.path())?;
+    let script = if cfg!(windows) {
+        "while (!(Test-Path release)) { Start-Sleep -Milliseconds 20 }; exit 7"
+    } else {
+        "while [ ! -f release ]; do sleep 0.02; done; exit 7"
+    };
+    let provider = Arc::new(Script(Mutex::new(VecDeque::from([
+        goal_call("start", json!({"action":"start","outcome":"Build"})),
+        model_tool("build", "shell", json!({"script":script,"background":true})),
+        model_tool(
+            "yield",
+            "session_yield",
+            json!({"process_id":0,"reason":"Review build"}),
+        ),
+        goal_call(
+            "blocked",
+            json!({"action":"blocked","id":1,"revision":1,"evidence":"Build failed; user input needed"}),
+        ),
+        reply(),
+    ]))));
+    let session = open_with_provider(&root, provider.clone(), None);
+    session.set_permission_mode(agentor_core::PermissionMode::Bypass)?;
+    session.enable_wakeup()?;
+    session.send_message("Build".into())?.wait().await?;
+    assert_eq!(session.phase(), SessionPhase::Idle);
+    assert_eq!(session.pending_wakeup(), Some(0));
+    assert_eq!(provider.0.lock().unwrap().len(), 2);
+    assert!(matches!(
+        session.try_submit_wakeup(),
+        Err(RuntimeError::Busy)
+    ));
+    std::fs::write(dir.path().join("release"), "")?;
+    tokio::time::timeout(Duration::from_secs(10), session.wait_wakeup()).await?;
+    // The resumed model reports a blocker. The original gate must still
+    // intercept its final response, rather than declare the assignment done.
+    assert!(matches!(
+        session.try_submit_wakeup()?.wait().await,
+        Err(RuntimeError::Session(SessionError::IncompleteAssignment(_)))
+    ));
+    assert!(session.try_submit_wakeup().is_err());
+    assert!(provider.0.lock().unwrap().is_empty());
+    let goal = session.goal()?.unwrap();
+    assert_eq!(goal.status, goal::GoalStatus::Active);
+    assert!(goal.assignment.is_some());
+    assert_eq!(
+        session
+            .snapshot()
+            .messages
+            .iter()
+            .filter(|m| matches!(m, DialogueMessage::User(_)))
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn wakeup_monitor_before_exit() -> Result<(), Box<dyn std::error::Error>> {
+    use serde_json::json;
+    let dir = tempfile::tempdir()?;
+    let root = WorkspaceRoot::new(dir.path())?;
+    let script = "while [ ! -f release ]; do sleep 0.02; done; printf 'Listening' >&2; sleep 0.05; printf ' now' >&2; exec sleep 30";
+    let session = open_with_provider(
+        &root,
+        Arc::new(Script(Mutex::new(VecDeque::from([
+            model_tool("run", "shell", json!({"script":script,"background":true})),
+            model_tool(
+                "watch",
+                "session_yield",
+                json!({"process_id":0,"monitor":"Listening now","reason":"Check server"}),
+            ),
+            reply(),
+        ])))),
+        None,
+    );
+    session.set_permission_mode(agentor_core::PermissionMode::Bypass)?;
+    session.enable_wakeup()?;
+    session.send_message("Serve".into())?.wait().await?;
+    let tasks = session.list_tasks()?;
+    let monitor = tasks
+        .iter()
+        .find(|t| t.key.task_type() == TaskType::Wakeup)
+        .unwrap();
+    assert!(monitor.info.initiator.contains("Monitor"));
+    let process = tasks
+        .iter()
+        .find(|t| t.key.task_type() == TaskType::Process)
+        .unwrap();
+    std::fs::write(dir.path().join("release"), "")?;
+    tokio::time::timeout(Duration::from_secs(5), session.wait_wakeup()).await?;
+    session.try_submit_wakeup()?.wait().await?;
+    assert!(session.try_submit_wakeup().is_err());
+    let tasks = session.list_tasks()?;
+    session.cancel_task(process.key)?;
+    assert!(
+        tasks
+            .iter()
+            .any(|t| t.key == process.key && t.status == agentor_tasks::TaskStatus::Running)
+    );
+    assert!(
+        tasks
+            .iter()
+            .any(|t| t.key == monitor.key && t.status == agentor_tasks::TaskStatus::Completed)
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn wakeup_timer_is_one_shot_and_cancellable() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let root = WorkspaceRoot::new(dir.path())?;
+    let timer = |id| {
+        model_tool(
+            id,
+            "session_yield",
+            serde_json::json!({"seconds":60,"reason":"Check CI"}),
+        )
+    };
+    let session = open_with_provider(
+        &root,
+        Arc::new(Script(Mutex::new(VecDeque::from([
+            timer("first"),
+            reply(),
+            timer("second"),
+        ])))),
+        None,
+    );
+    session.enable_wakeup()?;
+    session.send_message("Watch CI".into())?.wait().await?;
+    let first = session.pending_wakeup().unwrap();
+    assert_eq!(session.phase(), SessionPhase::Idle);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(20), session.wait_wakeup())
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        session.try_submit_wakeup(),
+        Err(RuntimeError::Busy)
+    ));
+    tokio::time::timeout(Duration::from_secs(41), session.wait_wakeup()).await?;
+    session.try_submit_wakeup()?.wait().await?;
+    assert!(session.try_submit_wakeup().is_err());
+    session.send_message("Watch again".into())?.wait().await?;
+    assert_ne!(session.pending_wakeup().unwrap(), first);
+    let timer = session
+        .list_tasks()?
+        .into_iter()
+        .find(|t| {
+            t.key.task_type() == TaskType::Wakeup && t.status == agentor_tasks::TaskStatus::Running
+        })
+        .unwrap();
+    assert!(timer.info.initiator.contains("Check CI"));
+    assert_eq!(
+        session.process_label(timer.key.identity()),
+        Some(timer.info.initiator.clone())
+    );
+    session.cancel_task(timer.key)?;
+    assert!(session.pending_wakeup().is_none());
+    assert_eq!(
+        session
+            .list_tasks()?
+            .iter()
+            .find(|task| task.key == timer.key)
+            .unwrap()
+            .status,
+        agentor_tasks::TaskStatus::Cancelled
+    );
+    tokio::time::advance(Duration::from_secs(61)).await;
+    assert!(session.try_submit_wakeup().is_err());
+    Ok(())
+}
+
 #[test]
 fn text_delta_snapshots_share_committed_dialogue() {
     let messages = Arc::new(vec![DialogueMessage::User("long history".into()); 10_000]);
@@ -2012,6 +2191,62 @@ impl ModelProvider for Stalled {
     fn stream(&self, _: ModelRequest, _: CancellationToken) -> ModelStream {
         self.0.lock().unwrap().take().unwrap().send(()).unwrap();
         Box::pin(futures_util::stream::pending())
+    }
+}
+
+#[tokio::test]
+async fn desktop_recovery_resumes_suspended_model_but_not_explicit_stop() {
+    for suspend in [true, false] {
+        let directory = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot::new(directory.path()).unwrap();
+        let database = directory.path().join("sessions.db");
+        let (ready, start) = tokio::sync::oneshot::channel();
+        let first = open_with_provider(
+            &root,
+            Arc::new(Stalled(Mutex::new(Some(ready)))),
+            Some(&database),
+        );
+        let turn = first
+            .submit_mode(
+                SessionCommand::Send("Continue this".into()),
+                None,
+                true,
+                |_| Ok(()),
+            )
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), start)
+            .await
+            .unwrap()
+            .unwrap();
+        if suspend {
+            turn.suspend_for_reopen();
+        } else {
+            turn.cancel();
+        }
+        assert!(matches!(turn.wait().await, Err(RuntimeError::Cancelled)));
+        drop(first);
+
+        let reopened = open_with_provider(
+            &root,
+            Arc::new(Script(Mutex::new([reply()].into()))),
+            Some(&database),
+        );
+        let resumed = reopened
+            .try_resume_interrupted_with_progress(|_| Ok(()))
+            .unwrap();
+        if suspend {
+            assert!(matches!(
+                resumed.unwrap().wait().await.unwrap(),
+                CommandResult::Completed { .. }
+            ));
+            assert_eq!(
+                reopened.snapshot().messages.len(),
+                2,
+                "do not duplicate the prompt"
+            );
+        } else {
+            assert!(resumed.is_none());
+        }
     }
 }
 

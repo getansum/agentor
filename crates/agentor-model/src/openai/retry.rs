@@ -102,7 +102,7 @@ pub(super) fn stream(
             let response=rejection.send(&adapter,&prepared);
             let mut events = match &adapter.responses {
                 Some(state)=>super::responses::read(response,state,&request.model,token.clone()),
-                None=>super::stream::read(response, token.clone(), adapter.llama_cpp, adapter.thinking.as_ref().map(|s| (s, request.model.as_str()))),
+                None=>super::stream::read(response, token.clone(), adapter.llama_cpp, adapter.thinking_for(&request).map(|s| (s, request.model.as_str()))),
             };
             let mut offset = 0;
             let mut output = false;

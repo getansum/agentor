@@ -19,6 +19,84 @@ fn snapshot(messages: Vec<DialogueMessage>) -> SessionSnapshot {
 }
 
 #[test]
+fn recovery_summary_separates_interrupted_turns_and_unknown_outcomes() {
+    assert_eq!(RecoveryNotice::default().summary(), None);
+    let summary = |interrupted_turns, unknown_actions| {
+        RecoveryNotice {
+            interrupted_turns,
+            unknown_actions,
+        }
+        .summary()
+    };
+    assert_eq!(summary(1, 0).as_deref(), Some("1 interrupted turn"));
+    assert_eq!(
+        summary(0, 1).as_deref(),
+        Some("1 action with an unknown outcome")
+    );
+    assert_eq!(
+        summary(2, 3).as_deref(),
+        Some("2 interrupted turns · 3 actions with unknown outcomes")
+    );
+}
+
+#[test]
+fn reads_group_only_adjacent_successes_and_keep_individual_keys() {
+    let mut vm = ViewModel::default();
+    let mut cursor = Cursor::default();
+    for (id, ok) in [
+        ("a", Some(true)),
+        ("b", Some(true)),
+        ("c", Some(false)),
+        ("d", Some(true)),
+        ("e", None),
+    ] {
+        cursor.record_at(
+            &mut vm.activity,
+            Progress::ToolStarted {
+                id,
+                name: "read",
+                arguments_json: "{}",
+            },
+            0,
+            |_, _| id.into(),
+        );
+        if let Some(ok) = ok {
+            cursor.record_at(
+                &mut vm.activity,
+                Progress::ToolFinished {
+                    id,
+                    name: "read",
+                    ok,
+                },
+                0,
+                |_, _| unreachable!(),
+            );
+        }
+    }
+    vm.sync(Some(1), Some(snapshot(vec![])), false, 0.);
+    assert!(
+        matches!(&vm.rows[..], [Row::Reads(group), Row::Tool(Status::Failed, ..), Row::Tool(Status::Done, ..), Row::Tool(Status::Running, ..), Row::Progress(Status::Running, _)] if group.iter().map(|tool| tool.key).collect::<Vec<_>>() == [0, 1]),
+        "{:?}",
+        vm.rows
+    );
+}
+
+#[test]
+fn live_subagent_row_keeps_the_id_separate_from_its_label() {
+    let mut vm = ViewModel::default();
+    vm.activity.agents.agents.push(crate::agents::Agent {
+        id: "review".into(),
+        profile: "reviewer".into(),
+        phase: SessionPhase::Running,
+        inspection: None,
+    });
+    vm.sync(Some(1), Some(snapshot(vec![])), false, 0.);
+    assert!(vm.rows.iter().any(|row| matches!(row,
+        Row::Subagent(Status::Running, id, label) if id == "review" && label.contains("reviewer")
+    )));
+}
+
+#[test]
 fn text_deltas_retain_long_committed_prefix_and_reproject_live_rows() {
     let mut snapshot = snapshot(vec![DialogueMessage::User("committed".into()); 10_000]);
     let mut activity = Activity::default();
@@ -88,6 +166,55 @@ fn text_deltas_retain_long_committed_prefix_and_reproject_live_rows() {
             )
         );
     }
+}
+
+#[test]
+fn streaming_resumes_after_guidance_without_moving_prior_steps() {
+    let mut snapshot = snapshot(vec![DialogueMessage::User("start".into())]);
+    let mut activity = Activity::default();
+    let mut cursor = Cursor::default();
+    let mut record = |activity: &mut Activity, base, event| {
+        cursor.record(activity, event, || base, |_, _| unreachable!());
+    };
+    for event in [
+        Progress::TextDelta("До"),
+        Progress::ModelStepEnded,
+        Progress::McpProgress("first tool"),
+    ] {
+        record(&mut activity, 1, event);
+    }
+    Arc::make_mut(&mut snapshot.messages).extend([
+        DialogueMessage::Agent("До".into()),
+        DialogueMessage::User("guidance".into()),
+    ]);
+    for event in [
+        Progress::Steering("guidance"),
+        Progress::TextDelta("После"),
+        Progress::ModelStepEnded,
+        Progress::McpProgress("second tool"),
+        Progress::TextDelta("Final"),
+    ] {
+        record(&mut activity, 3, event);
+    }
+    snapshot.partial_answer = "ПослеFinal".into();
+    let mut vm = ViewModel {
+        activity,
+        ..ViewModel::default()
+    };
+    vm.sync(Some(1), Some(snapshot), false, 0.);
+    assert_eq!(
+        vm.rows,
+        [
+            Row::Message(0, Role::User, "start".into()),
+            Row::Message(1, Role::Agent, "До".into()),
+            Row::Progress(Status::Info, "first tool".into()),
+            Row::Message(2, Role::User, "guidance".into()),
+            Row::Message(3, Role::Agent, "После".into()),
+            Row::Progress(Status::Info, "second tool".into()),
+            Row::Message(4, Role::Agent, "Final".into()),
+            Row::Progress(Status::Running, "Agentor is working…".into()),
+        ]
+    );
 }
 
 #[test]
@@ -185,14 +312,10 @@ fn committed_process_row_tracks_task_updates_and_suppresses_duplicate_tool() {
     };
     vm.sync(Some(1), Some(snapshot.clone()), false, 0.);
     assert_eq!(vm.rows.len(), 3);
-    assert!(
-        matches!(&vm.rows[0], Row::Tool(Status::Running, label, _) if label == "shell · Process #7")
-    );
+    assert!(matches!(&vm.rows[0], Row::Tool(Status::Running, label, _) if label == "shell"));
     snapshot.tasks[0].status = TaskState::Completed;
     vm.activity = activity;
     vm.sync(Some(1), Some(snapshot), false, 0.);
     assert_eq!(vm.rows.len(), 3);
-    assert!(
-        matches!(&vm.rows[0], Row::Tool(Status::Done, label, _) if label == "shell · Process #7")
-    );
+    assert!(matches!(&vm.rows[0], Row::Tool(Status::Done, label, _) if label == "shell"));
 }

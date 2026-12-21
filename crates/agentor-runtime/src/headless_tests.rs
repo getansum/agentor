@@ -413,6 +413,44 @@ fn assert_prompt_saved(previous: Option<&SessionPayload>, saved: &SessionPayload
 }
 
 #[tokio::test]
+async fn tool_batch_is_saved_before_a_failing_next_model_request() {
+    let mut fixture = ResumeFixture::new();
+    let provider = FakeModel::new(vec![
+        vec![Ok(response(
+            "",
+            FinishReason::ToolCalls,
+            vec![
+                call("first", "read", json!({"path":"notes.txt"})),
+                call("second", "glob", json!({"pattern":"*.txt"})),
+            ],
+        ))],
+        vec![Err(ModelError::Network)],
+    ]);
+    let outcome = execute_with_journal(
+        &fixture.workspace,
+        &mut fixture.journal,
+        &provider,
+        "Inspect",
+    )
+    .await;
+    assert!(matches!(
+        outcome,
+        Outcome::Failed {
+            error: FailureCode::Model,
+            ..
+        }
+    ));
+    assert_eq!(provider.requests.lock().unwrap().len(), 2);
+
+    let mut restored = fixture_session();
+    assert!(fixture.journal.restore(&mut restored).unwrap().is_none());
+    assert!(matches!(restored.history().unwrap(), [
+        Message::User { content }, Message::Assistant(call), Message::Tool(first), Message::Tool(second),
+    ] if content == "Inspect" && call.tool_calls.len() == 2
+        && first.tool_call_id == "first" && second.tool_call_id == "second"));
+}
+
+#[tokio::test]
 async fn progress_failure_preserves_only_the_prompt() {
     let mut fixture = ResumeFixture::new();
     let provider = FakeModel::new(vec![vec![
@@ -553,7 +591,7 @@ async fn reports_progress_and_reuses_the_read_only_dispatcher() {
     assert_eq!(shell.tool_call_id, "s");
     assert_eq!(
         serde_json::from_str::<Value>(&shell.content).unwrap(),
-        json!({"error":"unknown tool"})
+        json!({"error":"unknown tool", "code":"invalid_input", "category":"arguments", "retry":"correct_arguments"})
     );
 }
 

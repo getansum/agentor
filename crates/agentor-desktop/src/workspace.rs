@@ -1,5 +1,6 @@
 //! Window layout only. The coordinator wires typed events to the application.
 use crate::{
+    agent_chat::{Chat, Key},
     chrome,
     composer::Composer,
     conversation::Conversation,
@@ -12,18 +13,18 @@ use crate::{
 
 use gpui::{prelude::*, *};
 use gpui_component::{
-    Disableable, IconName,
+    IconName,
     resizable::{ResizableState, h_resizable, resizable_panel},
 };
 
 pub enum Event {
-    PickProject,
+    ShowMainChat,
+    ReviewAgent(Key),
     SelectAgent(crate::agent_chat::Key),
     CloseAgent(crate::agent_chat::Key),
-    MainChat,
     ToggleSidebar,
     OpenSession(i64),
-    ContinueSession(i64),
+    DismissNotification(i64),
     Activity(bool),
     Resize {
         left: Option<f32>,
@@ -32,8 +33,9 @@ pub enum Event {
 }
 pub struct Panel {
     pub project: String,
+    pub attention: Vec<agentor_desktop_model::notifications::Attention>,
     pub layout: Layout,
-    pub notification: Option<agentor_desktop_model::notifications::Banner>,
+    pub notification: Option<(agentor_desktop_model::notifications::Banner, Option<String>)>,
     pub error: Option<String>,
     pub notice: Option<String>,
     pub show_dialog: bool,
@@ -44,14 +46,21 @@ pub struct Workspace {
     pub composer: Entity<Composer>,
     pub conversation: Entity<Conversation>,
     pub inspector: Entity<Inspector>,
-    pub preview: Option<(i64, Entity<crate::saved_history::SavedHistory>)>,
-    pub preview_pending: bool,
     pub agent_tabs: Vec<(crate::agent_chat::Key, Entity<crate::agent_chat::Chat>)>,
     pub active_agent: Option<crate::agent_chat::Key>,
 }
 impl EventEmitter<Event> for Workspace {}
 impl Workspace {
-    fn center(&self, cx: &Context<Self>) -> Div {
+    pub(crate) fn center(&self, cx: &Context<Self>) -> Div {
+        let current = self.sessions.read(cx).current();
+        let list: Vec<_> = self
+            .agent_tabs
+            .iter()
+            .filter(|(key, _)| Some(key.owner) == current)
+            .cloned()
+            .collect();
+        let active = self.active_agent.clone();
+        let tabs_host = cx.weak_entity();
         let mut center = div()
             .debug_selector(|| "chat-column".into())
             .size_full()
@@ -59,58 +68,126 @@ impl Workspace {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .bg(rgb(CANVAS))
-            .child(Sessions::tabs(&self.sessions, cx));
-        if !self.agent_tabs.is_empty() {
+            .bg(canvas_bg())
+            .when(!list.is_empty(), |center| {
+                center.child(Sessions::agent_tabs(
+                    &self.sessions,
+                    cx,
+                    list.len(),
+                    Some(main_chat_tab(active.is_none(), &tabs_host)),
+                    move |i, cx| match list.get(i) {
+                        Some((key, chat)) => {
+                            agent_tab(key, chat.read(cx), active.as_ref() == Some(key), &tabs_host)
+                        }
+                        None => div().into_any_element(),
+                    },
+                ))
+            });
+        if let Some((key, chat)) = self
+            .agent_tabs
+            .iter()
+            .find(|(key, _)| self.active_agent.as_ref() == Some(key))
+        {
+            let owner = key.owner;
+            let title = self.sessions.read(cx).title(owner);
+            let parent = title.map_or_else(
+                || format!("Parent session #{owner}"),
+                |title| format!("Parent session #{owner} · {title}"),
+            );
+            let status = chat.read(cx).status();
+            let color = chat.read(cx).status_color();
+            return center
+                .child(
+                    div()
+                        .debug_selector(|| "worker-header".into())
+                        .p_2()
+                        .bg(rgb(PANEL))
+                        .border_b_1()
+                        .border_color(rgb(EDGE))
+                        .child(
+                            row(24.)
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(format!("Subagent · {}", key.id)),
+                                )
+                                .child(div().flex_shrink_0().text_color(rgb(color)).child(status)),
+                        )
+                        .child(
+                            div()
+                                .id("parent-session")
+                                .debug_selector(|| "worker-parent".into())
+                                .truncate()
+                                .text_color(rgb(MUTED))
+                                .when(title.is_some(), |s| {
+                                    s.cursor_pointer().text_color(rgb(ACCENT)).on_click(
+                                        cx.listener(move |_, _, _, cx| {
+                                            cx.emit(Event::OpenSession(owner))
+                                        }),
+                                    )
+                                })
+                                .child(parent),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .justify_center()
+                        .child(chat.clone()),
+                );
+        }
+
+        let pending = self
+            .panel
+            .attention
+            .iter()
+            .filter(|r| Some(r.owner) == current);
+        if pending.clone().next().is_some() {
             center = center.child(
-                row(TAB)
-                    .id("agent-tabs")
-                    .overflow_x_scroll()
-                    .child(
-                        div()
-                            .id("main-chat")
+                div()
+                    .id("agent-requests")
+                    .max_h(px(112.))
+                    .overflow_y_scroll()
+                    .px_2()
+                    .children(pending.enumerate().map(|(i, r)| {
+                        let key = Key {
+                            owner: r.owner,
+                            id: r.agent.clone(),
+                        };
+                        row(34.)
+                            .id(("review-agent", i))
                             .cursor_pointer()
                             .px_2()
-                            .child("Main chat")
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(Event::MainChat))),
-                    )
-                    .children(self.agent_tabs.iter().map(|(key, _)| {
-                        let select = key.clone();
-                        let close = key.clone();
-                        row(TAB)
-                            .id(SharedString::from(format!(
-                                "agent-{}-{}",
-                                key.owner, key.id
+                            .rounded(px(6.))
+                            .bg(rgba(0xffbe4412))
+                            .hover(|s| s.bg(rgba(0xffbe4422)))
+                            .text_color(rgb(AMBER))
+                            .child(icon(IconName::TriangleAlert))
+                            .child(div().max_w(relative(0.4)).truncate().child(format!(
+                                "{} · {}",
+                                r.agent,
+                                if r.permission { "Approval" } else { "Question" }
                             )))
-                            .w(px(190.))
-                            .flex_shrink_0()
-                            .px_2()
-                            .when(self.active_agent.as_ref() == Some(key), |s| {
-                                s.bg(rgb(SELECTED))
-                            })
                             .child(
                                 div()
-                                    .id("select")
-                                    .cursor_pointer()
-                                    .flex_1()
                                     .min_w_0()
+                                    .flex_1()
                                     .truncate()
-                                    .child(key.id.clone())
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.emit(Event::SelectAgent(select.clone()))
-                                    })),
+                                    .text_color(rgb(TEXT))
+                                    .child(r.text.clone()),
                             )
-                            .child(
-                                control("Close agent tab", IconName::Close, false)
-                                    .flex_shrink_0()
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.emit(Event::CloseAgent(close.clone()))
-                                    })),
-                            )
+                            .child(icon(IconName::ChevronRight))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(Event::ReviewAgent(key.clone()))
+                            }))
                     })),
             );
         }
-
         if let Some(notice) = &self.panel.notice {
             center = center.child(
                 div()
@@ -131,36 +208,6 @@ impl Workspace {
                     .text_color(rgb(AMBER))
                     .child(error.clone()),
             );
-        }
-        if let Some((_, chat)) = self
-            .agent_tabs
-            .iter()
-            .find(|(key, _)| self.active_agent.as_ref() == Some(key))
-        {
-            return center.child(chat.clone());
-        }
-        if let Some((number, history)) = &self.preview {
-            let number = *number;
-            return center
-                .child(
-                    row(38.)
-                        .px_3()
-                        .justify_between()
-                        .child(format!("Saved history #{number} · messages only"))
-                        .child(
-                            gpui_component::button::Button::new("continue-session")
-                                .label(if self.preview_pending {
-                                    "Opening…"
-                                } else {
-                                    "Continue session"
-                                })
-                                .disabled(self.preview_pending)
-                                .on_click(cx.listener(move |_, _, _, cx| {
-                                    cx.emit(Event::ContinueSession(number))
-                                })),
-                        ),
-                )
-                .child(div().flex_1().min_h_0().child(history.clone()));
         }
         if !self.panel.show_dialog {
             return center
@@ -189,61 +236,150 @@ impl Workspace {
         )
     }
 }
+
+fn tab(selected: bool) -> Div {
+    row(TAB)
+        .px(px(8.))
+        .rounded(px(7.))
+        .text_size(px(12.))
+        .text_color(rgb(MUTED))
+        .when(selected, |s| {
+            s.bg(rgba(0x4baaff22))
+                .text_color(rgb(ACCENT))
+                .font_weight(FontWeight::SEMIBOLD)
+        })
+        .when(!selected, |s| {
+            s.hover(|s| s.bg(rgba(0xffffff0c)).text_color(rgb(TEXT)))
+        })
+}
+fn worker_icon(chat: &Chat) -> Div {
+    let slot = div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(15.))
+        .text_color(rgb(chat.status_color()));
+    if chat.needs_attention() {
+        slot.text_color(rgb(AMBER))
+            .child(icon(IconName::TriangleAlert))
+    } else if chat.busy() {
+        slot.child(crate::spinner::running(ACCENT))
+    } else {
+        slot.child(icon(IconName::Bot))
+    }
+}
+fn main_chat_tab(selected: bool, host: &WeakEntity<Workspace>) -> AnyElement {
+    let click_host = host.clone();
+    let key_host = host.clone();
+    tab(selected)
+        .id("main-chat-tab")
+        .debug_selector(|| "main-chat-tab".into())
+        .w(px(110.))
+        .flex_shrink_0()
+        .child(icon(IconName::Bot))
+        .child(
+            div()
+                .id("select")
+                .focusable()
+                .tab_index(0)
+                .cursor_pointer()
+                .flex_1()
+                .border_1()
+                .border_color(transparent_black())
+                .focus(|s| s.border_color(rgb(ACCENT)))
+                .child("Main chat")
+                .on_click(move |_, _, cx| {
+                    let _ = click_host.update(cx, |_, cx| cx.emit(Event::ShowMainChat));
+                })
+                .on_key_down(move |key, _, cx| {
+                    if key.keystroke.key == "enter" {
+                        let _ = key_host.update(cx, |_, cx| cx.emit(Event::ShowMainChat));
+                        cx.stop_propagation();
+                    }
+                }),
+        )
+        .into_any_element()
+}
+
+fn agent_tab(key: &Key, chat: &Chat, selected: bool, host: &WeakEntity<Workspace>) -> AnyElement {
+    let select = key.clone();
+    let on_key = key.clone();
+    let close = key.clone();
+    let (click_host, key_host, close_host) = (host.clone(), host.clone(), host.clone());
+    tab(selected)
+        .w_full()
+        .id(SharedString::from(format!(
+            "agent-{}-{}",
+            key.owner, key.id
+        )))
+        .debug_selector(|| format!("worker-tab-{}-{}", key.owner, key.id))
+        .child(worker_icon(chat))
+        .child(
+            div()
+                .id("select")
+                .focusable()
+                .tab_index(0)
+                .cursor_pointer()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .border_1()
+                .border_color(transparent_black())
+                .focus(|s| s.border_color(rgb(ACCENT)))
+                .child(key.id.clone())
+                .on_key_down(move |key, _, cx| {
+                    if key.keystroke.key == "enter" {
+                        let _ = key_host
+                            .update(cx, |_, cx| cx.emit(Event::SelectAgent(on_key.clone())));
+                        cx.stop_propagation();
+                    }
+                })
+                .on_click(move |_, _, cx| {
+                    let _ =
+                        click_host.update(cx, |_, cx| cx.emit(Event::SelectAgent(select.clone())));
+                }),
+        )
+        .child(
+            control("Close tab (subagent keeps running)", IconName::Close, false).on_click(
+                move |_, _, cx| {
+                    let _ =
+                        close_host.update(cx, |_, cx| cx.emit(Event::CloseAgent(close.clone())));
+                },
+            ),
+        )
+        .into_any_element()
+}
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let layout = &self.panel.layout;
-        let right = self.preview.is_none()
-            && layout
-                .activity
-                .unwrap_or(window.viewport_size().width >= px(1160.));
-        let widths = layout.fit(f32::from(window.viewport_size().width) - RAIL, right);
-        let rail = div()
-            .w(px(RAIL))
-            .flex_shrink_0()
-            .pt(px(10.))
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(8.))
-            .border_r_1()
-            .border_color(rgb(EDGE))
-            .child(
-                control("Toggle sessions", IconName::FolderOpen, layout.sidebar)
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(Event::ToggleSidebar))),
-            )
-            .child(
-                control("Open project", IconName::Plus, false)
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(Event::PickProject))),
-            )
-            .child(div().flex_1())
-            .pb_2()
-            .child(
-                control("Settings", IconName::Settings, false).on_click(|_, w, cx| {
-                    w.dispatch_action(Box::new(crate::settings::ShowSettings), cx)
-                }),
+        let right = layout
+            .activity
+            .unwrap_or(window.viewport_size().width >= px(1160.));
+        let available = window.viewport_size().width;
+        let widths = layout.fit(f32::from(available), right);
+        let inspector = self
+            .agent_tabs
+            .iter()
+            .find(|(key, _)| self.active_agent.as_ref() == Some(key))
+            .map_or_else(
+                || self.inspector.clone(),
+                |(_, chat)| chat.read(cx).inspector(),
             );
         let activity = div()
+            .debug_selector(|| "activity-panel".into())
             .size_full()
-            .border_l_1()
-            .border_color(rgb(EDGE))
+            .when(!GLASS, |v| v.border_l_1().border_color(edge_color()))
             .child(
-                row(TAB)
+                row(HEADER)
                     .px(px(10.))
-                    .border_b_1()
-                    .border_color(rgb(EDGE))
                     .child(icon(IconName::SquareTerminal))
-                    .child("Activity")
-                    .child(div().flex_1())
-                    .child(
-                        control("Close activity", IconName::Close, false)
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(Event::Activity(false)))),
-                    ),
+                    .child(heading().child("Activity")),
             )
             .flex()
             .flex_col()
-            .child(self.inspector.clone());
+            .child(inspector);
         // GPUI keeps panel sizes across frames, including after a window resize.
-        let available = window.viewport_size().width - px(RAIL);
         let left_min = if layout.sidebar { 160. } else { 0. };
         let right_min = if right { 210. } else { 0. };
         let chat_min = px(crate::layout::MIN_CHAT);
@@ -286,30 +422,35 @@ impl Render for Workspace {
             );
         div()
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .font_family("IBM Plex Sans")
             .text_size(px(12.))
             .line_height(px(16.))
             .text_color(rgb(TEXT))
-            .bg(rgb(PANEL))
             .child(chrome::title(
+                layout.sidebar,
                 right,
+                cx.listener(|_, _, _, cx| cx.emit(Event::ToggleSidebar)),
                 cx.listener(move |_, _, _, cx| cx.emit(Event::Activity(!right))),
             ))
-            .child(
+            .child(div().min_w_0().min_h_0().flex_1().child(panels))
+            .children(self.panel.notification.as_ref().map(|(banner, title)| {
+                let number = banner.number;
+                // Keep the toast out of panel layout and away from the composer.
                 div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(rail)
-                    .child(div().min_w_0().flex_1().child(panels)),
-            )
-            .children(self.panel.notification.map(|banner| {
-                crate::notification::bar(
-                    banner,
-                    cx.listener(move |_, _, _, cx| cx.emit(Event::OpenSession(banner.number))),
-                )
+                    .absolute()
+                    .top(px(HEADER + 12.))
+                    .right(px(12.))
+                    .w(px(420.))
+                    .max_w((window.viewport_size().width - px(24.)).max(px(0.)))
+                    .child(crate::notification::card(
+                        *banner,
+                        title.as_deref(),
+                        cx.listener(move |_, _, _, cx| cx.emit(Event::OpenSession(number))),
+                        cx.listener(move |_, _, _, cx| cx.emit(Event::DismissNotification(number))),
+                    ))
             }))
     }
 }

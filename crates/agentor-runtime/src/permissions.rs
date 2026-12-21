@@ -27,17 +27,35 @@ pub struct PermissionRequests(Arc<Queue>, Option<(SessionInstanceId, CommandId)>
 
 /// Observation of pending decisions. Each read returns an owned snapshot so a
 /// client can resolve a request while still displaying the snapshot.
-pub struct PermissionSubscription(watch::Receiver<Vec<PermissionRequest>>);
+pub struct PermissionSubscription(
+    watch::Receiver<Vec<PermissionRequest>>,
+    Option<SessionInstanceId>,
+);
+
+fn belongs_to(request: &PermissionRequest, instance: SessionInstanceId) -> bool {
+    request.owner.is_some_and(|(owner, _)| owner == instance)
+}
 
 impl PermissionSubscription {
     pub fn snapshot(&self) -> Vec<PermissionRequest> {
-        self.0.borrow().clone()
+        Self::visible(&self.0.borrow(), self.1)
     }
 
     /// Returns the latest set after a change, or `None` when the queue closes.
     pub async fn changed(&mut self) -> Option<Vec<PermissionRequest>> {
         self.0.changed().await.ok()?;
-        Some(self.0.borrow_and_update().clone())
+        Some(Self::visible(&self.0.borrow_and_update(), self.1))
+    }
+
+    fn visible(
+        requests: &[PermissionRequest],
+        instance: Option<SessionInstanceId>,
+    ) -> Vec<PermissionRequest> {
+        requests
+            .iter()
+            .filter(|request| instance.is_none_or(|id| belongs_to(request, id)))
+            .cloned()
+            .collect()
     }
 }
 
@@ -92,7 +110,25 @@ impl PermissionRequests {
 
     /// Subscribe to the complete pending set; late receivers see current requests.
     pub fn subscribe(&self) -> PermissionSubscription {
-        PermissionSubscription(self.0.updates.subscribe())
+        PermissionSubscription(self.0.updates.subscribe(), None)
+    }
+
+    /// Observe only requests owned by turns in this session.
+    pub fn subscribe_for_session(&self, instance: SessionInstanceId) -> PermissionSubscription {
+        PermissionSubscription(self.0.updates.subscribe(), Some(instance))
+    }
+
+    /// Resolve a request only if the displayed session owns it.
+    pub fn resolve_for_session(
+        &self,
+        instance: SessionInstanceId,
+        id: PermissionRequestId,
+        response: PermissionResponse,
+    ) -> Result<(), PermissionError> {
+        self.take_matching(id, |request| belongs_to(request, instance))?
+            .answer
+            .send(response)
+            .map_err(|_| PermissionError::NotPending)
     }
 
     pub fn resolve(
@@ -213,11 +249,22 @@ impl PermissionRequests {
     }
 
     fn take(&self, id: PermissionRequestId) -> Result<Pending, PermissionError> {
+        self.take_matching(id, |_| true)
+    }
+
+    fn take_matching(
+        &self,
+        id: PermissionRequestId,
+        matches: impl FnOnce(&PermissionRequest) -> bool,
+    ) -> Result<Pending, PermissionError> {
         let mut pending = self
             .0
             .pending
             .lock()
             .map_err(|_| PermissionError::Unavailable)?;
+        if !pending.get(&id).is_some_and(|item| matches(&item.request)) {
+            return Err(PermissionError::NotPending);
+        }
         let request = pending.remove(&id).ok_or(PermissionError::NotPending)?;
         self.publish(&pending);
         Ok(request)
@@ -402,7 +449,22 @@ mod tests {
             matches!(&requests[0].operation, PermissionOperation::LocalCommand { program, args, .. } if program == &PathBuf::from("first") && args == &["literal argument"])
         );
 
-        queue.resolve(first_id, PermissionResponse::Deny).unwrap();
+        let mut first_view = queue.subscribe_for_session(first_owner.0);
+        let mut second_view = queue.subscribe_for_session(second_owner.0);
+        assert_eq!(first_view.snapshot(), vec![requests[0].clone()]);
+        assert_eq!(second_view.snapshot(), vec![requests[1].clone()]);
+        assert!(matches!(
+            queue.resolve_for_session(second_owner.0, first_id, PermissionResponse::Approve),
+            Err(PermissionError::NotPending)
+        ));
+        queue
+            .resolve_for_session(first_owner.0, first_id, PermissionResponse::Deny)
+            .unwrap();
+        assert!(first_view.changed().await.unwrap().is_empty());
+        assert_eq!(
+            second_view.changed().await.unwrap(),
+            vec![requests[1].clone()]
+        );
         assert!(matches!(
             queue.resolve(first_id, PermissionResponse::Approve),
             Err(PermissionError::NotPending)

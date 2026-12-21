@@ -284,16 +284,19 @@ instructions = "Make a plan."
     assert_eq!(model.vision, Some(true));
     assert!(std::ptr::eq(config.default_model().unwrap(), model));
     assert!(std::ptr::eq(
-        config.agent_profile("review").unwrap().model(),
+        config.agent_profile("review").unwrap().model().unwrap(),
         model
     ));
     let other = config.model("yandex/other").unwrap().0;
     assert_eq!(other.id, "gpt://b1gfixture/other/latest");
     assert!(std::ptr::eq(
-        config.agent_profile("plan").unwrap().model(),
+        config.agent_profile("plan").unwrap().model().unwrap(),
         other
     ));
-    assert_eq!(base.agent_profile("plan").unwrap().model().id, "other");
+    assert_eq!(
+        base.agent_profile("plan").unwrap().model().unwrap().id,
+        "other"
+    );
 }
 
 #[test]
@@ -316,7 +319,7 @@ instructions = "Review the changes."
     let model = config.default_model().unwrap();
     assert_eq!(model.id, "primary");
     assert!(std::ptr::eq(
-        config.agent_profile("review").unwrap().model(),
+        config.agent_profile("review").unwrap().model().unwrap(),
         model
     ));
 }
@@ -385,7 +388,7 @@ instructions = "prompts/nonexistent.md"
     let config = Config::load(path).unwrap();
 
     let reviewer = config.agent_profile("reviewer").unwrap();
-    let model = reviewer.model();
+    let (model, format) = reviewer.model_entry().unwrap();
     assert_eq!(model.provider_name, "other");
     assert_eq!(model.alias, "primary");
     assert_eq!(model.id, "vendor/other-model");
@@ -394,20 +397,21 @@ instructions = "prompts/nonexistent.md"
     assert!(matches!(&provider.api_key, ApiKeySource::Env(name) if name == "OTHER_KEY"));
     assert_eq!(model.context_window.map(NonZeroU32::get), Some(32_000));
     assert_eq!(model.max_output_tokens.map(NonZeroU32::get), Some(4_000));
-    assert_eq!(reviewer.edit_format(), EditFormat::Hashline);
+    assert_eq!(format, EditFormat::Hashline);
     assert_eq!(
         reviewer.instructions(),
         "  Проверь регрессии.\nСохрани формат.  \n"
     );
 
     let explorer = config.agent_profile("explorer").unwrap();
-    assert_eq!(explorer.model().id, "example-fast");
-    assert_eq!(explorer.edit_format(), EditFormat::Exact);
+    let (model, format) = explorer.model_entry().unwrap();
+    assert_eq!(model.id, "example-fast");
+    assert_eq!(format, EditFormat::Exact);
     assert_eq!(explorer.instructions(), "prompts/nonexistent.md");
     assert!(config.agent_profile("Reviewer").is_none());
     let profiles: Vec<_> = config
         .agent_profiles()
-        .map(|(name, profile)| (name, profile.model().id.as_str()))
+        .map(|(name, profile)| (name, profile.model().unwrap().id.as_str()))
         .collect();
     assert_eq!(
         profiles,
@@ -848,9 +852,11 @@ fn discovers_and_merges_configs_using_the_prompt_origin() {
         EditConflictStrategy::AutoMerge
     );
     let profile = config.agent_profile("check").unwrap();
-    assert_eq!(profile.model().alias, "fast");
+    assert_eq!(profile.model().unwrap().alias, "fast");
     assert_eq!(profile.instructions(), "Local instructions");
-    let provider = config.provider(&profile.model().provider_name).unwrap();
+    let provider = config
+        .provider(&profile.model().unwrap().provider_name)
+        .unwrap();
     assert_eq!(provider.base_url.as_str(), "http://localhost:8000/v1");
     assert!(
         matches!(&provider.api_key, ApiKeySource::Inline(key) if key.as_ref() == "layer-fixture-key")
@@ -858,6 +864,34 @@ fn discovers_and_merges_configs_using_the_prompt_origin() {
     assert!(
         matches!(config.prompt_override(), Some(PromptOverride::Coding(text)) if text == "Project prompt")
     );
+}
+
+#[test]
+fn project_roles_use_current_without_pinning_a_provider_and_can_be_overridden() {
+    let f = LayerFixture::new();
+    fs::write(&f.user, CONFIG.replace("opencodex", "custom")).unwrap();
+    fs::write(&f.project, include_str!("../../../.agentor/config.toml")).unwrap();
+    let config = f.load().unwrap().with_catalog([], |_| {});
+    let roles: Vec<_> = config.agent_profiles().collect();
+    assert_eq!(roles.len(), 3);
+    assert!(
+        roles
+            .iter()
+            .all(|(_, role)| role.model().is_none() && !role.instructions().is_empty())
+    );
+    let instructions = config
+        .agent_profile("agentor-reviewer")
+        .unwrap()
+        .instructions();
+    fs::write(
+        &f.local,
+        "[agents.agentor-reviewer]\nmodel = 'custom/fast'\n",
+    )
+    .unwrap();
+    let overridden = f.load().unwrap();
+    let reviewer = overridden.agent_profile("agentor-reviewer").unwrap();
+    assert_eq!(reviewer.model().unwrap().id, "example-fast");
+    assert_eq!(reviewer.instructions(), instructions);
 }
 
 #[test]
