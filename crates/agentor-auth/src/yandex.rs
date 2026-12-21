@@ -61,7 +61,26 @@ impl Refresh {
             return Ok(None);
         };
         let next = token(Some(profile), false).await?;
-        self.expires = now().saturating_add(TOKEN_TTL_SECONDS);
+        self.accept_token(access, rejected, next, now())
+    }
+
+    fn accept_token(
+        &mut self,
+        access: &str,
+        rejected: Option<&str>,
+        next: String,
+        now: u64,
+    ) -> Result<Option<String>> {
+        // The CLI may return a cached token. Its original expiry must not be
+        // extended, and a token rejected by the server must not be retried.
+        if next == access {
+            return if rejected == Some(access) || self.expires <= now {
+                Err(AuthError::YandexExpired)
+            } else {
+                Ok(None)
+            };
+        }
+        self.expires = now.saturating_add(TOKEN_TTL_SECONDS);
         Ok(Some(next))
     }
 }
@@ -271,6 +290,31 @@ mod tests {
             Refresh::new(None, 101).profile_to_refresh("cached", None, 100)?,
             None
         );
+        Ok(())
+    }
+
+    #[test]
+    fn cached_cli_token_does_not_extend_expiry_or_retry_rejected_token() -> Result<()> {
+        let mut refresh = Refresh::new(Some("work".into()), 200);
+        assert_eq!(
+            refresh.accept_token("cached", None, "cached".into(), 150)?,
+            None
+        );
+        assert_eq!(refresh.expires, 200);
+        assert!(matches!(
+            refresh.accept_token("cached", Some("cached"), "cached".into(), 150),
+            Err(AuthError::YandexExpired)
+        ));
+        assert!(matches!(
+            refresh.accept_token("cached", None, "cached".into(), 200),
+            Err(AuthError::YandexExpired)
+        ));
+        assert_eq!(refresh.expires, 200);
+        assert_eq!(
+            refresh.accept_token("cached", Some("cached"), "new".into(), 150)?,
+            Some("new".into())
+        );
+        assert_eq!(refresh.expires, 150 + TOKEN_TTL_SECONDS);
         Ok(())
     }
 

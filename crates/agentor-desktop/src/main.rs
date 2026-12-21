@@ -21,6 +21,7 @@ mod questions;
 mod session;
 mod sessions;
 mod setup;
+mod shell_environment;
 mod spinner;
 mod startup;
 mod tasks;
@@ -70,6 +71,9 @@ fn main() -> std::io::Result<()> {
         return Ok(());
     }
     let gallery = arg.as_deref() == Some(std::ffi::OsStr::new("--gallery"));
+    if !gallery {
+        shell_environment::initialize();
+    }
     let rows = if gallery {
         args.next()
             .map(|arg| {
