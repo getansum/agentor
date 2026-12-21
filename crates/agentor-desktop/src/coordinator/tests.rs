@@ -149,8 +149,9 @@ fn saved_session_switch_can_retry_after_error(cx: &mut TestAppContext) {
             host.receive(state.clone(), w, cx);
             assert_eq!(host.state.current, Some(1));
             assert!(!host.delivery.pending());
+            assert!(host.view.read(cx).panel.error.is_none());
             assert_eq!(
-                host.view.read(cx).panel.error.as_deref(),
+                host.view.read(cx).conversation.read(cx).current_error(),
                 state.error.as_deref()
             );
 
@@ -162,6 +163,10 @@ fn saved_session_switch_can_retry_after_error(cx: &mut TestAppContext) {
             host.receive(state, w, cx);
             assert_eq!(host.state.current, Some(2));
             assert!(host.view.read(cx).panel.show_dialog);
+            assert_eq!(
+                host.view.read(cx).conversation.read(cx).current_error(),
+                None
+            );
             assert!(rx.try_recv().is_err());
         });
         Root::new(host, w, cx)
@@ -209,6 +214,10 @@ fn composer_fits_between_visible_panels(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let projects = cx.debug_bounds("projects-header").unwrap();
     let chat = cx.debug_bounds("chat-column").unwrap();
+    let error = cx.debug_bounds("conversation-error").unwrap();
+    let prompt = cx.debug_bounds("prompt").unwrap();
+    assert!(error.top() >= chat.top() && error.bottom() <= prompt.top());
+    assert!(error.size.height <= px(180.));
     let add_folder = cx.debug_bounds("add-project-folder").unwrap();
     let toggle_projects = cx.debug_bounds("toggle-projects").unwrap();
     let toggle_activity = cx.debug_bounds("toggle-activity").unwrap();

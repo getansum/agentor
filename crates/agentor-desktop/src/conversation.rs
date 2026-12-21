@@ -30,6 +30,7 @@ pub struct Conversation {
     vm: ViewModel,
     history: Option<SessionSnapshot>,
     recovery: RecoveryNotice,
+    error: Option<String>,
     pub(crate) media_root: Option<std::path::PathBuf>,
     activity: agentor_desktop_model::activity::Activity,
     message_start: usize,
@@ -51,6 +52,7 @@ impl Default for Conversation {
             vm: ViewModel::default(),
             history: None,
             recovery: RecoveryNotice::default(),
+            error: None,
             reveal: Default::default(),
             media_root: None,
             activity: Default::default(),
@@ -83,6 +85,16 @@ impl Conversation {
     /// Set the saved-session notice before syncing the matching transcript.
     pub fn set_recovery(&mut self, recovery: RecoveryNotice) {
         self.recovery = recovery;
+    }
+
+    /// Set the current transient error before syncing the matching session.
+    pub fn set_error(&mut self, error: Option<String>) {
+        self.error = error;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn current_error(&self) -> Option<&str> {
+        self.error.as_deref()
     }
 
     /// Replace the transcript. Set `submitted` on acknowledgement of a local submission.
@@ -328,27 +340,6 @@ impl Render for Conversation {
             .min_h_0()
             .flex()
             .flex_col()
-            .when_some(recovery, |panel, summary| {
-                panel.child(
-                    div()
-                        .debug_selector(|| "session-recovery".into())
-                        .mx(px(16.))
-                        .my_1()
-                        .px_3()
-                        .py_2()
-                        .rounded(px(5.))
-                        .bg(rgb(RAISED))
-                        .text_size(px(13.))
-                        .child(div().text_color(rgb(AMBER)).child(summary))
-                        .child(
-                            div()
-                                .text_color(rgb(MUTED))
-                                .child(
-                                    "Nothing was replayed automatically. Check what already happened before retrying.",
-                                ),
-                        ),
-                )
-            })
             .when(self.message_start > 0 || self.has_loaded_older, |panel| {
                 panel.child(
                     div()
@@ -373,6 +364,33 @@ impl Render for Conversation {
                     .min_h_0()
                     .px(px(16.)),
             )
+            .when(self.error.is_some() || recovery.is_some(), |panel| {
+                let error = self.error.clone();
+                panel.child(
+                    div()
+                        .id("conversation-error")
+                        .debug_selector(|| "conversation-error".into())
+                        .mx(px(16.))
+                        .my_2()
+                        .max_h(px(180.))
+                        .overflow_y_scroll()
+                        .p_3()
+                        .rounded(px(6.))
+                        .bg(rgb(RAISED))
+                        .border_1()
+                        .border_color(rgb(AMBER))
+                        .text_size(px(13.))
+                        .line_height(px(19.))
+                        .when_some(error, |card, error| {
+                            card.child(div().font_weight(FontWeight::SEMIBOLD).text_color(rgb(AMBER)).child("Session error"))
+                                .child(div().mt_1().text_color(rgb(TEXT)).child(error))
+                        })
+                        .when_some(recovery, |card, summary| {
+                            card.child(div().mt_1().text_color(rgb(AMBER)).child(summary))
+                                .child(div().text_color(rgb(MUTED)).child("Nothing was replayed automatically. Check what already happened before retrying."))
+                        }),
+                )
+            })
     }
 }
 

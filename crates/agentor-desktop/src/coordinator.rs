@@ -478,6 +478,7 @@ impl Coordinator {
             state.activity.agents = state.agents.clone();
             view.activity(std::mem::take(&mut state.activity));
             view.set_recovery(state.recovery);
+            view.set_error(state.error.clone());
             view.live_tools = std::mem::take(&mut state.live_tools);
             view.sync(state.current, state.snapshot.take(), follow, cx)
         });
@@ -560,7 +561,13 @@ impl Coordinator {
                 (banner, title)
             });
             panel.notice.clone_from(&state.notice);
-            panel.error = self.notice.clone().or_else(|| state.error.clone());
+            panel.error = self.notice.clone().or_else(|| {
+                state
+                    .current
+                    .is_none()
+                    .then(|| state.error.clone())
+                    .flatten()
+            });
             panel.show_dialog = state.current.is_some();
 
             cx.notify();

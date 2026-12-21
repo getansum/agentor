@@ -106,7 +106,7 @@ impl Composer {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("Attach images".into()),
+            prompt: Some("Attach files".into()),
         });
         cx.spawn(async move |view, cx| {
             let result = paths.await;
@@ -187,7 +187,7 @@ impl Render for Composer {
             .capture_action(cx.listener(Self::paste))
             .child(Input::new(&self.input).appearance(false).w_full());
         let attach = (!self.vm.props.attachments_blocked).then(|| {
-            control("Attach images", IconName::Plus, false)
+            control("Attach files", IconName::Plus, false)
                 .on_click(cx.listener(Self::choose_images))
         });
         let queue = (busy

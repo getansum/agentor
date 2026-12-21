@@ -40,9 +40,18 @@ async fn desktop_follow_up_queue_survives_restart_with_stored_image() -> Result<
             &tx,
         )
         .await?;
+    let file = project.path().join("document.txt");
+    std::fs::write(&file, "private file content")?;
     desktop
-        .handle(Action::Send("second".into(), vec![]), &tx)
+        .handle(
+            Action::Send("second".into(), vec![Attachment::File(file.clone())]),
+            &tx,
+        )
         .await?;
+    let second_text = format!(
+        "second\n\nAttached file (read using available tools): {}",
+        serde_json::to_string(file.canonicalize()?.to_str().unwrap())?
+    );
     let queued = desktop.sessions.desktop_follow_ups(number)?;
     let first = queued[0].id;
     let second = queued[1].id;
@@ -76,7 +85,7 @@ async fn desktop_follow_up_queue_survives_restart_with_stored_image() -> Result<
             .collect::<Vec<_>>(),
         [
             (QueueId::FollowUp(first), "edited", 1),
-            (QueueId::FollowUp(second), "second", 0)
+            (QueueId::FollowUp(second), second_text.as_str(), 0)
         ]
     );
     assert!(

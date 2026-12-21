@@ -138,6 +138,7 @@ impl Gallery {
             view.media_root.clone_from(&media_root);
             view.activity(crate::activity::example());
             if rows.is_none() {
+                view.set_error(Some("model provider quota exhausted; check the provider's billing and usage limits".into()));
                 view.set_recovery(agentor_desktop_model::conversation::RecoveryNotice {
                     interrupted_turns: 1,
                     unknown_actions: 2,

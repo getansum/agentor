@@ -203,9 +203,13 @@ pub enum ModelError {
     Cancelled,
     #[error("model connection failed")]
     Network,
-    #[error("model rate limit exceeded")]
+    #[error("model provider rate limit reached; wait before trying again")]
     RateLimited,
-    #[error("model provider quota exhausted")]
+    #[error(
+        "model provider subscription usage limit reached; wait for the limit to reset or use another connection"
+    )]
+    SubscriptionLimitReached,
+    #[error("model provider quota exhausted; check the provider's billing and usage limits")]
     QuotaExceeded,
     #[error("model context window exceeded")]
     ContextLengthExceeded,

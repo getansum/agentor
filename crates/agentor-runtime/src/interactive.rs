@@ -449,17 +449,14 @@ impl InteractiveSessions {
                 return Err(error);
             }
         };
-        sessions.save_preferences(picked, mode);
+        sessions.save_preferences(if picked { sessions.model() } else { None }, mode);
         Ok((sessions, view))
     }
 
-    // The foreground change has already committed. Never discard a live replacement
-    // if saving a default for future sessions fails.
-    fn save_preferences(&self, picked: bool, mode: Option<PermissionMode>) {
-        if (picked || mode.is_some())
-            && let Err(error) = self
-                .catalog
-                .remember(if picked { self.model() } else { None }, mode)
+    // An accepted selection stays in effect even if saving the default fails.
+    fn save_preferences(&self, model: Option<&str>, mode: Option<PermissionMode>) {
+        if (model.is_some() || mode.is_some())
+            && let Err(error) = self.catalog.remember(model, mode)
         {
             agentor_diagnostics::warn!(event = "session_preferences_not_saved", %error);
         }
@@ -907,9 +904,18 @@ impl InteractiveSessions {
                 },
             )
             .await?;
-        self.save_preferences(true, None);
+        if let Some(model) = self.model() {
+            self.remember_model_selection(model);
+        }
         Ok(view)
     }
+
+    /// Remember an explicit, already validated model choice for new sessions in
+    /// this catalog without changing any live or saved conversation settings.
+    pub fn remember_model_selection(&self, model: &str) {
+        self.save_preferences(Some(model), None);
+    }
+
     pub async fn change_profile(&mut self, profile: Option<&str>) -> Result<ConfiguredSession> {
         self.reconfigure(
             self.current.number,
@@ -1093,7 +1099,7 @@ impl InteractiveSessions {
             self.remember_mode(mode)
                 .map_err(|error| crate::RuntimeError::Persistence(error.to_string()))
         })?;
-        self.save_preferences(false, Some(mode));
+        self.save_preferences(None, Some(mode));
         Ok(())
     }
 

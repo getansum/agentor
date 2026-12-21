@@ -827,6 +827,11 @@ async fn classifies_errors_without_exposing_provider_details() {
             ModelError::QuotaExceeded,
         ),
         (
+            StatusCode::TOO_MANY_REQUESTS,
+            "subscription_sharing_usage_limit_exceeded",
+            ModelError::SubscriptionLimitReached,
+        ),
+        (
             StatusCode::BAD_REQUEST,
             "context_length_exceeded",
             ModelError::ContextLengthExceeded,
@@ -857,5 +862,76 @@ async fn classifies_errors_without_exposing_provider_details() {
         assert!(!diagnostic.contains(KEY));
         assert!(!diagnostic.contains(&url));
         assert!(std::error::Error::source(error).is_none());
+    }
+}
+
+#[tokio::test]
+async fn responses_stream_reports_subscription_limit_without_retrying() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let count = attempts.clone();
+    let url = serve(Router::new().route(
+        "/v1/responses",
+        post(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            async move {
+                let error = json!({"type":"error", "error": {
+                    "message": format!("Bearer {KEY}"),
+                    "type":"invalid_request_error",
+                    "code":"subscription_sharing_usage_limit_exceeded"
+                }});
+                sse(Body::from(format!(
+                    "data: {{\"type\":\"response.created\"}}\n\ndata: {error}\n\n"
+                )))
+            }
+        }),
+    ))
+    .await;
+    let provider = OpenAiCompatible::new(&url, Some(KEY)).unwrap().responses();
+    let events = collect(&provider, request()).await;
+    assert!(matches!(
+        events.as_slice(),
+        [Err(ModelError::SubscriptionLimitReached)]
+    ));
+    assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    let message = ModelError::SubscriptionLimitReached.to_string();
+    assert!(message.contains("subscription usage limit"));
+    assert!(!message.contains(KEY));
+}
+
+#[tokio::test(start_paused = true)]
+async fn exhausted_rate_limit_retries_preserve_the_reason() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    for (retry_after, expected_attempts) in [("1", 4), ("3600", 1)] {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let count = attempts.clone();
+        let url = serve(Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                count.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [(header::RETRY_AFTER, retry_after)],
+                        Json(json!({"error":{"type":"rate_limit_exceeded", "message": KEY}})),
+                    )
+                }
+            }),
+        ))
+        .await;
+        let provider = OpenAiCompatible::new(&url, None).unwrap();
+        let events: Vec<_> = provider
+            .stream(request(), CancellationToken::new())
+            .collect()
+            .await;
+        assert!(matches!(events.last(), Some(Err(ModelError::RateLimited))));
+        assert_eq!(attempts.load(Ordering::Relaxed), expected_attempts);
+        assert!(ModelError::RateLimited.to_string().contains("rate limit"));
     }
 }

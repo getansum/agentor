@@ -643,21 +643,27 @@ fn shows_recovery_only_for_the_focused_saved_session(cx: &mut TestAppContext) {
             interrupted_turns: 1,
             unknown_actions: 2,
         });
+        view.set_error(Some("Connection failed".into()));
         view.sync(Some(1), Some(data.clone()), false, cx);
     });
     let column = cx.new(|_| TranscriptColumn(view.clone()));
     let (_, cx) = cx.add_window_view(|w, cx| Root::new(column, w, cx));
     cx.simulate_resize(gpui::size(gpui::px(640.), gpui::px(480.)));
     cx.run_until_parked();
-    assert!(cx.debug_bounds("session-recovery").is_some());
+    assert!(cx.debug_bounds("conversation-error").is_some());
+    assert!(cx.debug_bounds("session-recovery").is_none());
 
     view.update(cx, |view, cx| {
         view.set_recovery(super::RecoveryNotice::default());
+        view.set_error(None);
         data.instance_id = SessionInstanceId(2);
         view.sync(Some(2), Some(data), false, cx);
     });
     cx.run_until_parked();
-    cx.update(|_, cx| assert!(view.read(cx).recovery_summary().is_none()));
+    cx.update(|_, cx| {
+        assert!(view.read(cx).recovery_summary().is_none());
+        assert!(view.read(cx).current_error().is_none());
+    });
 }
 
 #[gpui::test]

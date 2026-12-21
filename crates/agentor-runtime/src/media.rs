@@ -102,6 +102,26 @@ impl MediaStore {
         }
         Ok(dir)
     }
+    /// Import supported images by their signature; other files remain unmodified.
+    /// Only a small prefix is read when the file is not an image.
+    pub fn import_if_image(&self, path: &Path) -> io::Result<Option<ImageRef>> {
+        use std::io::Read;
+        let mut file = fs::File::open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other("Expected a file"));
+        }
+        let mut prefix = [0u8; 32];
+        let count = file.read(&mut prefix)?;
+        if matches!(
+            image::guess_format(&prefix[..count]),
+            Ok(ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::WebP)
+        ) {
+            self.import(path).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
     pub fn import(&self, path: &Path) -> io::Result<ImageRef> {
         if !path.is_file() {
             return Err(io::Error::other("Expected an image file"));

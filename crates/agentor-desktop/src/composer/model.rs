@@ -5,11 +5,7 @@ pub(super) use agentor_desktop_model::composer::{Mode, ViewModel};
 
 pub(super) fn attachment_label(file: &Attachment) -> String {
     match file {
-        Attachment::File(path) => path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned(),
+        Attachment::File(path) => path.to_string_lossy().into_owned(),
         Attachment::Clipboard(_) => "Clipboard image".to_owned(),
     }
 }

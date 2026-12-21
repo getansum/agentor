@@ -395,6 +395,9 @@ impl ProviderError {
                         .map_or(ModelError::ContextLengthExceeded, ModelError::ContextWindow);
                 }
                 "rate_limit_exceeded" => return ModelError::RateLimited,
+                "subscription_sharing_usage_limit_exceeded" => {
+                    return ModelError::SubscriptionLimitReached;
+                }
                 "insufficient_quota" | "billing_hard_limit_reached" => {
                     return ModelError::QuotaExceeded;
                 }

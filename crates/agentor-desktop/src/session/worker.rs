@@ -277,18 +277,8 @@ impl Project {
             }
             Action::SendAgentImages(key, instance, text, attachments) => {
                 let (coordination, id) = self.worker_target(&key, instance)?;
-                let images = attachments
-                    .iter()
-                    .map(|attachment| match attachment {
-                        Attachment::File(path) => self.media.import(path),
-                        Attachment::Clipboard(bytes) => self.media.store(bytes),
-                    })
-                    .collect::<std::io::Result<Vec<_>>>()?;
-                coordination.send_agent(
-                    &id,
-                    instance,
-                    SessionCommand::SendImages { text, images },
-                )?;
+                let request = attachment_command(&self.media, text, &attachments)?;
+                coordination.send_agent(&id, instance, request)?;
             }
             Action::AnswerAgent(key, instance, answer) => {
                 let (coordination, id) = self.worker_target(&key, instance)?;

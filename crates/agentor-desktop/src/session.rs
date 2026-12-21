@@ -31,6 +31,91 @@ use agentor_protocol::{PermissionRequestId, PermissionResponse, SessionInstanceI
 mod worker;
 pub use worker::AgentChatState;
 
+/// Keep file references as paths; agents access their contents through normal tools and permissions.
+fn attachment_command(
+    media: &agentor_runtime::media::MediaStore,
+    mut text: String,
+    attachments: &[Attachment],
+) -> std::io::Result<SessionCommand> {
+    let mut images = Vec::new();
+    for attachment in attachments {
+        match attachment {
+            Attachment::Clipboard(bytes) => images.push(media.store(bytes)?),
+            Attachment::File(path) => {
+                let path = std::fs::canonicalize(path)?;
+                if let Some(image) = media.import_if_image(&path)? {
+                    images.push(image);
+                } else {
+                    let path = path
+                        .to_str()
+                        .ok_or_else(|| std::io::Error::other("File path is not valid UTF-8"))?;
+                    text.push_str("\n\nAttached file (read using available tools): ");
+                    text.push_str(&serde_json::to_string(path)?);
+                }
+            }
+        }
+    }
+    if images.is_empty() {
+        Ok(SessionCommand::Send(text))
+    } else {
+        Ok(SessionCommand::SendImages { text, images })
+    }
+}
+
+#[cfg(test)]
+mod attachment_tests {
+    use super::*;
+
+    #[test]
+    fn paths_and_images_are_identified_by_content() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let media = agentor_runtime::media::MediaStore::new(&root);
+        let file = dir.path().join("document.png");
+        let image = dir.path().join("image.txt");
+        let gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff\x21\xf9\x04\x01\x00\x00\x00\x00\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00\x3b";
+        std::fs::write(&file, b"private contents")?;
+        std::fs::write(&image, gif)?;
+        let command =
+            attachment_command(&media, "hello".into(), &[Attachment::File(file.clone())])?;
+        let SessionCommand::Send(text) = command else {
+            panic!("expected path")
+        };
+        assert!(text.contains(&serde_json::to_string(
+            file.canonicalize()?.to_str().unwrap()
+        )?));
+        assert!(!text.contains("private contents"));
+        assert!(!dir.path().join(".agentor").exists());
+        let command = attachment_command(
+            &media,
+            "hello".into(),
+            &[Attachment::File(file), Attachment::File(image)],
+        )?;
+        let SessionCommand::SendImages { text, images } = command else {
+            panic!("expected image")
+        };
+        assert!(text.contains("document.png"));
+        assert_eq!(media.load(&images[0])?, gif);
+        assert!(
+            attachment_command(
+                &media,
+                String::new(),
+                &[Attachment::File(dir.path().to_owned())]
+            )
+            .is_err()
+        );
+        assert!(
+            attachment_command(
+                &media,
+                String::new(),
+                &[Attachment::File(dir.path().join("missing"))]
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+}
+
 pub enum Action {
     Agent(agentor_desktop_model::agents::Event),
     WatchAgent(crate::agent_chat::Key, bool),
@@ -583,6 +668,7 @@ impl Project {
                         format!("{model} does not support reasoning effort '{effort}'.").into(),
                     );
                 }
+                self.sessions.remember_model_selection(&model);
                 choices.model = model;
                 choices.effort = effort;
                 self.selected.insert(number, choices);
@@ -690,14 +776,7 @@ impl Project {
                             if matches!(phase, SessionPhase::WaitingForAnswer(_)) {
                                 return Err("Answer the question without attachments".into());
                             }
-                            let images = attachments
-                                .iter()
-                                .map(|attachment| match attachment {
-                                    Attachment::File(path) => self.media.import(path),
-                                    Attachment::Clipboard(bytes) => self.media.store(bytes),
-                                })
-                                .collect::<std::io::Result<Vec<_>>>()?;
-                            SessionCommand::SendImages { text, images }
+                            attachment_command(&self.media, text, &attachments)?
                         }
                     }
                     _ => unreachable!(),
@@ -1233,7 +1312,7 @@ mod tests {
         std::fs::create_dir_all(&config)?;
         std::fs::write(
             config.join("config.toml"),
-            "[defaults]\nmodel='fixture/default'\n[providers.fixture]\ntype='openai-compatible'\nbase_url='http://127.0.0.1:1/v1'\ndiscovery=false\napi_key='fixture'\n[providers.fixture.models.default]\nid='local'",
+            "[defaults]\nmodel='fixture/default'\n[providers.fixture]\ntype='openai-compatible'\nbase_url='http://127.0.0.1:1/v1'\ndiscovery=false\napi_key='fixture'\n[providers.fixture.models.default]\nid='local'\n[providers.fixture.models.other]\nid='other'",
         )?;
         Project::launch(project, Some(home), LaunchSession::New(String::new()))
     }
@@ -1265,6 +1344,40 @@ mod tests {
                 .all(|entry| entry.title == "Untitled")
         );
         assert!(desktop.current.snapshot().messages.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn new_sessions_remember_the_last_model_pick_without_sending_a_message() -> Result<()> {
+        let project = tempfile::tempdir()?;
+        let home = tempfile::tempdir()?;
+        let mut desktop = fixture(project.path(), home.path())?;
+        let original = desktop.sessions.current().number;
+        let (tx, _rx) = mpsc::channel(1);
+        desktop.handle(Action::Create(String::new()), &tx).await?;
+        desktop
+            .handle(
+                Action::Model(ModelSelection {
+                    model: Some("fixture/other".into()),
+                    effort: None,
+                }),
+                &tx,
+            )
+            .await?;
+        assert_eq!(desktop.selected_choices()?.model, "fixture/other");
+        assert_eq!(desktop.applied_choices()?.model, "fixture/default");
+        desktop.handle(Action::Switch(original), &tx).await?;
+        assert_eq!(desktop.selected_choices()?.model, "fixture/default");
+        desktop.handle(Action::Create(String::new()), &tx).await?;
+        assert_eq!(desktop.applied_choices()?.model, "fixture/other");
+        drop(desktop);
+
+        let reopened = Project::launch(
+            project.path(),
+            Some(home.path()),
+            LaunchSession::New(String::new()),
+        )?;
+        assert_eq!(reopened.applied_choices()?.model, "fixture/other");
         Ok(())
     }
 
