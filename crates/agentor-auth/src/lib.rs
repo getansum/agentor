@@ -4,6 +4,8 @@ mod chatgpt;
 mod error;
 mod vault;
 pub mod yandex;
+pub mod zai;
+mod zai_pat;
 
 pub use account::{Account, Credential};
 pub use chatgpt::{RESOURCE, login, login_with_url};

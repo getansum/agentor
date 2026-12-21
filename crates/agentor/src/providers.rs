@@ -16,6 +16,8 @@ enum Provider {
     OpenAi,
     #[value(name = "openai-compatible")]
     Compatible,
+    #[value(name = "zai", alias = "z-ai")]
+    Zai,
     #[value(name = "yandex")]
     Yandex,
     Ollama,
@@ -28,6 +30,7 @@ impl Provider {
             Self::OpenAi => Kind::OpenAi,
             Self::Opencodex => Kind::Opencodex,
             Self::Compatible => Kind::Compatible,
+            Self::Zai => Kind::Zai,
             Self::Yandex => Kind::Yandex,
             Self::Ollama => Kind::Ollama,
             Self::LlamaCpp => Kind::LlamaCpp,
@@ -38,6 +41,7 @@ impl Provider {
 enum Auth {
     Key,
     Chatgpt,
+    Zai,
     Yandex,
     Env,
     None,
@@ -185,6 +189,7 @@ pub(crate) async fn connect(
             Kind::OpenAi,
             Kind::Opencodex,
             Kind::Compatible,
+            Kind::Zai,
             Kind::Yandex,
             Kind::Ollama,
             Kind::LlamaCpp,
@@ -196,6 +201,7 @@ pub(crate) async fn connect(
                 "OpenAI · ChatGPT subscription or API key",
                 "opencodex · your server",
                 "OpenAI-compatible · custom endpoint",
+                "z.ai · GLM Coding Plan",
                 "Yandex AI Studio · subscription via yc",
                 "Ollama · running server",
                 "llama.cpp · running llama-server",
@@ -211,6 +217,7 @@ pub(crate) async fn connect(
         None if local_url.is_some() => kind.name().into(),
         None if kind == Kind::OpenAi => "openai".into(),
         None if kind == Kind::Yandex => "yandex".into(),
+        None if kind == Kind::Zai => "zai".into(),
         None => ask(
             input,
             output,
@@ -222,6 +229,7 @@ pub(crate) async fn connect(
         (Kind::OpenAi, Some(_), _) => return Err("OpenAI uses a fixed endpoint".into()),
         (Kind::OpenAi, None, _) => String::new(),
         (Kind::Yandex, None, _) => "https://apps.ai.api.cloud.yandex.net/v1".into(),
+        (Kind::Zai, None, _) => Kind::ZAI_CODING_URL.into(),
         (_, Some(s), _) => s,
         (_, None, Some(default)) if args.provider.is_none() => ask(
             input,
@@ -242,6 +250,16 @@ pub(crate) async fn connect(
             &["Sign in with ChatGPT", "API key"],
         )?],
         None if kind == Kind::Yandex => Auth::Yandex,
+        None if kind == Kind::Zai => [Auth::Zai, Auth::Key, Auth::Env][choose(
+            input,
+            output,
+            "Sign in > ",
+            &[
+                "Sign in with z.ai in browser",
+                "API key",
+                "Environment variable",
+            ],
+        )?],
         None if kind == Kind::Opencodex => Auth::Key,
         None if local_url.is_some() && args.provider.is_some() => Auth::None,
         None if local_url.is_some() => [Auth::None, Auth::Key, Auth::Env][choose(
@@ -282,6 +300,16 @@ pub(crate) async fn connect(
                 "Complete sign-in in your browser. Ctrl+C to cancel."
             )?;
             Method::ChatGpt
+        }
+        Auth::Zai => {
+            if kind != Kind::Zai {
+                return Err("z.ai sign-in requires provider zai".into());
+            }
+            writeln!(
+                output,
+                "Complete sign-in in your browser. Ctrl+C to cancel."
+            )?;
+            Method::Zai
         }
         Auth::Yandex => {
             if kind != Kind::Yandex {

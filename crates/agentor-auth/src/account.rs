@@ -1,5 +1,5 @@
 //! Provider-neutral account storage and credential lifecycle dispatch.
-use crate::{AuthError, StorageError, Vault, chatgpt, yandex};
+use crate::{AuthError, StorageError, Vault, chatgpt, yandex, zai_pat};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -12,6 +12,8 @@ pub struct Credential {
     oauth: Option<chatgpt::Refresh>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     yandex: Option<yandex::Refresh>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    zai: Option<String>,
 }
 
 impl Credential {
@@ -20,6 +22,7 @@ impl Credential {
             access,
             oauth: None,
             yandex: None,
+            zai: None,
         }
     }
 
@@ -35,6 +38,20 @@ impl Credential {
             yandex: Some(yandex::Refresh::new(profile, expires)),
             ..Self::key(access)
         }
+    }
+
+    /// A z.ai business login token, kept separately from short-lived inference tokens.
+    pub fn zai(business: String) -> Self {
+        Self {
+            zai: Some(business),
+            ..Self::key(String::new())
+        }
+    }
+
+    /// Validate z.ai subscription and obtain an ephemeral token without persisting it.
+    pub async fn zai_token(&self) -> Result<String> {
+        let business = self.zai.as_deref().ok_or(AuthError::Invalid)?;
+        Ok(zai_pat::issue(business).await?.token)
     }
 
     pub fn access(&self) -> &str {
@@ -54,6 +71,7 @@ impl Credential {
 enum Kind {
     ChatGpt,
     Yandex,
+    Zai,
     Key,
 }
 
@@ -62,6 +80,7 @@ pub struct Account {
     kind: Kind,
     vault: Vault,
     resource: String,
+    zai_cache: std::sync::Arc<tokio::sync::Mutex<Option<zai_pat::Issued>>>,
 }
 
 impl Account {
@@ -82,6 +101,8 @@ impl Account {
             Kind::ChatGpt
         } else if id.starts_with("yandex:") {
             Kind::Yandex
+        } else if id.starts_with("zai:") {
+            Kind::Zai
         } else {
             Kind::Key
         };
@@ -89,6 +110,7 @@ impl Account {
             kind,
             vault: Vault::new("agentor.models.v1", &format!("models:{id}"), resource)?,
             resource: resource.into(),
+            zai_cache: Default::default(),
         })
     }
 
@@ -104,12 +126,21 @@ impl Account {
         match self.kind {
             Kind::ChatGpt => chatgpt::validate_resource(&self.resource),
             Kind::Yandex => yandex::validate_managed_url(&self.resource),
+            Kind::Zai
+                if self.resource.trim_end_matches('/') == "https://api.z.ai/api/coding/paas/v4" =>
+            {
+                Ok(())
+            }
+            Kind::Zai => Err(AuthError::Invalid),
             Kind::Key => Ok(()),
         }
     }
 
     fn validate_credential(&self, value: &Credential) -> Result<()> {
-        if self.subscription() != value.subscription() || self.yandex() != value.yandex() {
+        if self.subscription() != value.subscription()
+            || self.yandex() != value.yandex()
+            || (self.kind == Kind::Zai) != value.zai.is_some()
+        {
             return Err(AuthError::Invalid);
         }
         Ok(())
@@ -153,6 +184,23 @@ impl Account {
         }
         let mut record = self.vault.read::<Credential>().await?;
         self.validate_credential(&record)?;
+        if let Some(business) = record.zai.as_deref() {
+            let mut cache = self.zai_cache.lock().await;
+            if let Some(issued) = cache.as_ref()
+                && issued.expires_at > now().saturating_add(120)
+                && rejected != Some(issued.token.as_str())
+            {
+                return Ok(issued.token.clone());
+            }
+            let issued = zai_pat::issue(business).await?;
+            if rejected == Some(issued.token.as_str()) {
+                *cache = None;
+                return Err(AuthError::Expired);
+            }
+            let token = issued.token.clone();
+            *cache = Some(issued);
+            return Ok(token);
+        }
         if let Some(refresh) = record.yandex.as_mut() {
             if let Some(next) = refresh.rotate_if_needed(&record.access, rejected).await? {
                 record.access = next;
@@ -185,7 +233,7 @@ impl Account {
     /// Always remove local access. False indicates remote revocation could not be confirmed.
     pub async fn logout(self) -> Result<bool> {
         let guard = self.locked().await?;
-        let mut revoked = true;
+        let mut revoked = self.kind != Kind::Zai;
         if self.exists()?
             && let Some(oauth) = self.vault.read::<Credential>().await?.oauth
         {
@@ -233,6 +281,17 @@ mod tests {
             assert_eq!(credential.yandex(), yandex);
             assert_eq!(serde_json::to_string(&credential)?, fixture);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn zai_account_is_bound_to_official_endpoint() -> Result<()> {
+        let account = Account::new("zai:test", "https://example.com/v1")?;
+        assert!(matches!(
+            account.save(Credential::zai("secret".into())).await,
+            Err(AuthError::Invalid)
+        ));
+        assert!(matches!(account.token(None).await, Err(AuthError::Invalid)));
         Ok(())
     }
 

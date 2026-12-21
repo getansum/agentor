@@ -6,6 +6,33 @@ use std::{
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+#[test]
+fn zai_login_uses_compatible_catalog_and_saves_connection() -> Result<()> {
+    let (home, root) = catalog_fixture(
+        "GET /api/coding/paas/v4/models ",
+        true,
+        r#"{"data":[{"id":"glm-5.4"}]}"#,
+    )?;
+    let url = format!("{root}/api/coding/paas/v4");
+    cli(
+        &home,
+        &[
+            "auth",
+            "login",
+            "zai",
+            "--url",
+            &url,
+            "--env",
+            "TEST_AUTH_KEY",
+        ],
+    )?;
+    let config = fs::read_to_string(home.path().join(".config/agentor/config.toml"))?;
+    assert!(config.contains("[providers.zai]"));
+    assert!(config.contains("openai-compatible"));
+    assert!(cli(&home, &["models", "list", "--json"])?.contains("glm-5.4"));
+    Ok(())
+}
+
 fn fixture() -> Result<(tempfile::TempDir, String)> {
     let (home, root) = catalog_fixture(
         "GET /v1/models ",

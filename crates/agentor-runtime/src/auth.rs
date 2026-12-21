@@ -103,6 +103,7 @@ pub enum Kind {
     OpenAi,
     Opencodex,
     Compatible,
+    Zai,
     Yandex,
     Ollama,
     LlamaCpp,
@@ -112,7 +113,7 @@ impl Kind {
         use agentor_config::ProviderKind;
         match self {
             Self::OpenAi => ProviderKind::OpenAi,
-            Self::Opencodex | Self::Compatible => ProviderKind::OpenAiCompatible,
+            Self::Opencodex | Self::Compatible | Self::Zai => ProviderKind::OpenAiCompatible,
             Self::Yandex => ProviderKind::YandexAiStudio,
             Self::Ollama => ProviderKind::Ollama,
             Self::LlamaCpp => ProviderKind::LlamaCpp,
@@ -123,12 +124,15 @@ impl Kind {
         match self {
             Self::OpenAi => "openai",
             Self::Opencodex => "opencodex",
-            Self::Compatible => "openai-compatible",
+            Self::Compatible | Self::Zai => "openai-compatible",
             Self::Yandex => "yandex-ai-studio",
             Self::Ollama => "ollama",
             Self::LlamaCpp => "llama-cpp",
         }
     }
+
+    /// Official GLM Coding Plan Chat Completions endpoint.
+    pub const ZAI_CODING_URL: &'static str = "https://api.z.ai/api/coding/paas/v4";
 
     fn login_protocol(self, responses: bool) -> Result<&'static str> {
         use agentor_config::Protocol;
@@ -142,6 +146,7 @@ impl Kind {
 }
 pub enum Method {
     ChatGpt,
+    Zai,
     Key(String),
     Environment(String),
     Anonymous,
@@ -253,15 +258,21 @@ async fn login_inner(
     };
     let mut doc = Document::open()?;
     let oauth = matches!(method, Method::ChatGpt);
+    let zai_oauth = matches!(method, Method::Zai);
     if matches!(&method,Method::Key(s) if s.trim().is_empty()) {
         return Err("API key is empty".into());
     }
     if oauth && kind != Kind::OpenAi {
         return Err("ChatGPT requires the native OpenAI connection".into());
     }
+    if zai_oauth && (kind != Kind::Zai || url != Kind::ZAI_CODING_URL || responses) {
+        return Err(
+            "z.ai sign-in requires the official Coding Plan endpoint and Chat Completions".into(),
+        );
+    }
     let managed = matches!(
         method,
-        Method::ChatGpt | Method::Key(_) | Method::Yandex { .. }
+        Method::ChatGpt | Method::Zai | Method::Key(_) | Method::Yandex { .. }
     );
     let mut previous = None;
     let mut existing = None;
@@ -318,6 +329,15 @@ async fn login_inner(
     p["base_url"] = value(url);
     setup.apply(p);
     p["protocol"] = value(protocol);
+    if zai_oauth && p.get("models").is_none() {
+        let mut models = Table::new();
+        for id in ["glm-5.4", "glm-5.3", "glm-5.3-flash"] {
+            let mut model = Table::new();
+            model["id"] = value(id);
+            models[id] = Item::Table(model);
+        }
+        p["models"] = Item::Table(models);
+    }
     match &method {
         Method::Anonymous => p["auth"] = value("none"),
         Method::Environment(var) => p["api_key_env"] = value(var),
@@ -325,9 +345,13 @@ async fn login_inner(
             p,
             account,
             &Account::new_id(),
-            setup
-                .account_namespace()
-                .unwrap_or(if oauth { "chatgpt" } else { "key" }),
+            setup.account_namespace().unwrap_or(if oauth {
+                "chatgpt"
+            } else if zai_oauth {
+                "zai"
+            } else {
+                "key"
+            }),
         ),
     }
     let config = doc.config()?;
@@ -339,14 +363,40 @@ async fn login_inner(
         } else {
             agentor_auth::login(&host_id()?).await?
         }),
+        Method::Zai => {
+            let business = if let Some(ready) = ready {
+                agentor_auth::zai::login_with_url(ready).await?
+            } else {
+                agentor_auth::zai::login().await?
+            };
+            Some(Credential::zai(business))
+        }
         Method::Yandex { .. } => setup.into_credential(),
         Method::Environment(var) if std::env::var(&var).unwrap_or_default().is_empty() => {
             return Err("The selected environment variable is empty".into());
         }
         _ => None,
     };
-    let client = provider_setup::connection(p, credential.as_ref().map(Credential::access))?;
-    let models = if oauth {
+    let ephemeral = if zai_oauth {
+        Some(
+            credential
+                .as_ref()
+                .ok_or("Missing z.ai credentials")?
+                .zai_token()
+                .await?,
+        )
+    } else {
+        None
+    };
+    let client = provider_setup::connection(
+        p,
+        ephemeral
+            .as_deref()
+            .or_else(|| credential.as_ref().map(Credential::access)),
+    )?;
+    let models = if zai_oauth {
+        client.list_models().await
+    } else if oauth {
         None
     } else {
         Some(client.list_models().await.ok_or(
@@ -373,6 +423,7 @@ async fn login_inner(
     }
     let models = match models {
         Some(models) => models,
+        None if zai_oauth => return Ok(None),
         None => match client.list_models().await {
             Some(models) => models,
             None => return Ok(None),
@@ -525,6 +576,8 @@ pub async fn list(check: bool) -> Result<Vec<Status>> {
                             key,
                             if id.starts_with("chatgpt:") {
                                 "ChatGPT"
+                            } else if id.starts_with("zai:") {
+                                "z.ai Coding Plan"
                             } else if id.starts_with("yandex:") {
                                 "Yandex AI Studio"
                             } else {

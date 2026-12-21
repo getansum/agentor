@@ -15,15 +15,19 @@ pub enum Provider {
     ChatGpt,
     OpenAi,
     Compatible,
+    Zai,
+    ZaiBrowser,
     Ollama,
     LlamaCpp,
 }
 
 impl Provider {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 7] = [
         Self::ChatGpt,
         Self::OpenAi,
         Self::Compatible,
+        Self::ZaiBrowser,
+        Self::Zai,
         Self::Ollama,
         Self::LlamaCpp,
     ];
@@ -36,6 +40,13 @@ impl Provider {
                 "Compatible API",
                 "Custom endpoint",
                 IconName::Globe,
+                0x8cbffa,
+            ),
+            Self::Zai => ("z.ai", "Coding Plan API key", IconName::Globe, 0x8cbffa),
+            Self::ZaiBrowser => (
+                "z.ai",
+                "Coding Plan browser sign-in",
+                IconName::Bot,
                 0x8cbffa,
             ),
             Self::Ollama => (
@@ -58,6 +69,8 @@ impl Provider {
             Self::ChatGpt => "Continue in your browser. No API key needed.",
             Self::OpenAi => "Use a key from your OpenAI API account.",
             Self::Compatible => "Enter the provider's API base URL and key.",
+            Self::Zai => "Use your GLM Coding Plan API key.",
+            Self::ZaiBrowser => "Sign in to your z.ai Coding Plan in your browser.",
             Self::Ollama | Self::LlamaCpp => {
                 "Start your local server and load a model before connecting."
             }
@@ -67,6 +80,7 @@ impl Provider {
     fn url(self) -> Option<&'static str> {
         match self {
             Self::Compatible => Some("https://example.com/v1"),
+            Self::Zai | Self::ZaiBrowser => Some("https://api.z.ai/api/coding/paas/v4"),
             Self::Ollama => Some("http://127.0.0.1:11434"),
             Self::LlamaCpp => Some("http://127.0.0.1:8080"),
             _ => None,
@@ -74,7 +88,7 @@ impl Provider {
     }
 
     fn needs_key(self) -> bool {
-        matches!(self, Self::OpenAi | Self::Compatible)
+        matches!(self, Self::OpenAi | Self::Compatible | Self::Zai)
     }
 }
 
@@ -129,7 +143,7 @@ impl Wizard {
 
     pub fn auth_preview(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut wizard = Self::new(window, cx, true);
-        wizard.provider = Some(Provider::ChatGpt);
+        wizard.provider = Some(Provider::ZaiBrowser);
         wizard.state.busy = true;
         wizard.status = "Finish signing in in your browser, then return here…";
         wizard.auth_url = Some("https://example.com/sign-in".into());
@@ -405,7 +419,7 @@ impl Render for Wizard {
                 .when(provider.url().is_some(), |el| el.child(div().child("Server address").child(Input::new(&self.url).disabled(busy))))
                 .when(provider.needs_key(), |el| el.child(div().child("API key").child(Input::new(&self.key).disabled(busy))))
                 .when(self.cancel.is_none(), |el| el.child(Button::new("check-provider").primary().disabled(busy || self.preview)
-                    .label(if provider == Provider::ChatGpt { "Open browser to sign in" } else { "Check connection" })
+                    .label(if matches!(provider, Provider::ChatGpt | Provider::ZaiBrowser) { "Open browser to sign in" } else { "Check connection" })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let url = this.url.read(cx).value().trim().to_owned();
                         if provider == Provider::Compatible && url.is_empty() {
@@ -421,7 +435,7 @@ impl Render for Wizard {
             .when(busy && self.cancel.is_none(), |el| el.child(div().text_color(rgb(MUTED)).child(self.status)))
             .when(self.cancel.is_some(), |el| el.child(
                 div().flex().flex_col().gap_3().p_4().rounded_lg().border_1().border_color(rgb(EDGE)).bg(rgb(CANVAS))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Waiting for ChatGPT sign-in"))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Waiting for browser sign-in"))
                     .child(div().text_color(rgb(MUTED)).child("Open the link in your browser or copy it into an incognito window. Return here after signing in."))
                     .when_some(self.auth_url.clone(), |el, url| {
                         let open_url = url.clone();

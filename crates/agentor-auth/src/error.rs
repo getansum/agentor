@@ -21,8 +21,12 @@ pub enum AuthError {
     MissingClient,
     #[error("OpenAI identity verification failed. Sign-in was not saved.")]
     Identity,
-    #[error("Invalid credential or OpenAI authorization response")]
+    #[error("Invalid credential or authorization response")]
     Invalid,
+    #[error(
+        "z.ai sign-in failed during {0}; credentials were not saved. Retry or use a Coding Plan API key."
+    )]
+    ZaiStage(&'static str),
     #[error("Sign-in expired or revoked; run agentor auth login again")]
     Expired,
     #[error("Could not reach the authorization service")]

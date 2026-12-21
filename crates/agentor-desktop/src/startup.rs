@@ -56,7 +56,10 @@ fn provider_view(
                 setup::Event::Refresh => ("Reloading the model list…", Job::Refresh),
                 setup::Event::Open(key) => ("Saving your default model…", Job::Save(key.clone())),
                 setup::Event::Connect { provider, url } => {
-                    let status = if *provider == setup::Provider::ChatGpt {
+                    let status = if matches!(
+                        provider,
+                        setup::Provider::ChatGpt | setup::Provider::ZaiBrowser
+                    ) {
                         "Finish signing in in your browser, then return here…"
                     } else {
                         "Checking the provider and loading models…"
@@ -65,7 +68,10 @@ fn provider_view(
                         return;
                     }
                     let key = view.take_key(w, cx);
-                    if *provider == setup::Provider::ChatGpt {
+                    if matches!(
+                        provider,
+                        setup::Provider::ChatGpt | setup::Provider::ZaiBrowser
+                    ) {
                         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
                         let (url_tx, url_rx) = tokio::sync::oneshot::channel();
                         let generation = view.begin_auth(cancel_tx);
@@ -195,6 +201,8 @@ impl Job {
                     ChatGpt => ("chatgpt", Kind::OpenAi, Method::ChatGpt),
                     OpenAi => ("openai", Kind::OpenAi, Method::Key(key)),
                     Compatible => ("compatible", Kind::Compatible, Method::Key(key)),
+                    Zai => ("zai", Kind::Zai, Method::Key(key)),
+                    ZaiBrowser => ("zai", Kind::Zai, Method::Zai),
                     Ollama => ("ollama", Kind::Ollama, Method::Anonymous),
                     LlamaCpp => ("llama-cpp", Kind::LlamaCpp, Method::Anonymous),
                 };
@@ -218,9 +226,9 @@ impl Job {
                 };
                 if result.is_err() {
                     return Err(match provider {
-                        ChatGpt => "Sign-in was not completed. Retry in your browser and check that Agentor can save credentials on this device.",
+                        ChatGpt | ZaiBrowser => "Sign-in was not completed. Retry in your browser and check that Agentor can save credentials on this device.",
                         OpenAi => "Could not save the connection. Check your API key and credential storage, then try again.",
-                        Compatible => "Could not save the connection. Check the server address, API key, and credential storage.",
+                        Compatible | Zai => "Could not save the connection. Check the server address, API key, and credential storage.",
                         Ollama | LlamaCpp => "Could not connect. Check that the server is running and that its address is correct.",
                     }.into());
                 }
