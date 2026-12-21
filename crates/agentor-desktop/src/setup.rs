@@ -81,6 +81,7 @@ impl Provider {
 pub enum Event {
     Connect { provider: Provider, url: String },
     Refresh,
+    Cancel,
     Open(String),
 }
 
@@ -92,6 +93,9 @@ pub struct Wizard {
     select: Entity<SelectState<Vec<String>>>,
     status: &'static str,
     preview: bool,
+    auth_url: Option<String>,
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
+    generation: u64,
 }
 impl EventEmitter<Event> for Wizard {}
 
@@ -117,7 +121,21 @@ impl Wizard {
             select,
             status: "Reading saved settings…",
             preview,
+            auth_url: None,
+            cancel: None,
+            generation: 0,
         }
+    }
+
+    pub fn auth_preview(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut wizard = Self::new(window, cx, true);
+        wizard.provider = Some(Provider::ChatGpt);
+        wizard.state.busy = true;
+        wizard.status = "Finish signing in in your browser, then return here…";
+        wizard.auth_url = Some("https://example.com/sign-in".into());
+        let (cancel, _) = tokio::sync::oneshot::channel();
+        wizard.cancel = Some(cancel);
+        wizard
     }
 
     pub fn start(&mut self, status: &'static str, cx: &mut Context<Self>) -> bool {
@@ -127,6 +145,38 @@ impl Wizard {
         self.status = status;
         cx.notify();
         true
+    }
+
+    pub fn begin_auth(&mut self, cancel: tokio::sync::oneshot::Sender<()>) -> u64 {
+        self.generation += 1;
+        self.cancel = Some(cancel);
+        self.generation
+    }
+
+    pub fn is_generation(&self, generation: u64) -> bool {
+        self.generation == generation
+    }
+
+    pub fn auth_url(&mut self, generation: u64, url: String, cx: &mut Context<Self>) {
+        if self.is_generation(generation) && self.cancel.is_some() {
+            self.auth_url = Some(url);
+            cx.notify();
+        }
+    }
+
+    pub fn cancel_auth(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(());
+        }
+        self.generation += 1;
+        self.auth_url = None;
+        self.state.busy = false;
+        cx.notify();
+    }
+
+    pub fn finish_auth(&mut self) {
+        self.cancel = None;
+        self.auth_url = None;
     }
 
     pub fn catalog(
@@ -351,10 +401,10 @@ impl Render for Wizard {
                 Button::new("another-provider").ghost().label("Choose another connection").disabled(busy)
                     .on_click(cx.listener(|this, _, w, cx| this.choose(Provider::ChatGpt, w, cx)))))
             .when_some(self.provider, |el, provider| el
-                .child(div().text_color(rgb(MUTED)).child(provider.hint()))
+                .when(self.cancel.is_none(), |el| el.child(div().text_color(rgb(MUTED)).child(provider.hint())))
                 .when(provider.url().is_some(), |el| el.child(div().child("Server address").child(Input::new(&self.url).disabled(busy))))
                 .when(provider.needs_key(), |el| el.child(div().child("API key").child(Input::new(&self.key).disabled(busy))))
-                .child(Button::new("check-provider").primary().disabled(busy || self.preview)
+                .when(self.cancel.is_none(), |el| el.child(Button::new("check-provider").primary().disabled(busy || self.preview)
                     .label(if provider == Provider::ChatGpt { "Open browser to sign in" } else { "Check connection" })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let url = this.url.read(cx).value().trim().to_owned();
@@ -365,10 +415,22 @@ impl Render for Wizard {
                         } else if !this.state.busy {
                             cx.emit(Event::Connect { provider, url });
                         }
-                    }))))
+                    })))))
             .when(!self.state.models.is_empty(), |el| el.child(div().child("Default model")
                 .child(Select::new(&self.select).placeholder("Select a model").disabled(busy))))
-            .when(busy, |el| el.child(div().text_color(rgb(MUTED)).child(self.status)))
+            .when(busy && self.cancel.is_none(), |el| el.child(div().text_color(rgb(MUTED)).child(self.status)))
+            .when(self.cancel.is_some(), |el| el.child(
+                div().flex().flex_col().gap_3().p_4().rounded_lg().border_1().border_color(rgb(EDGE)).bg(rgb(CANVAS))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Waiting for ChatGPT sign-in"))
+                    .child(div().text_color(rgb(MUTED)).child("Open the link in your browser or copy it into an incognito window. Return here after signing in."))
+                    .when_some(self.auth_url.clone(), |el, url| {
+                        let open_url = url.clone();
+                        el.child(div().flex().items_center().gap_2()
+                            .child(Button::new("auth-open").primary().label("Open browser").on_click(cx.listener(move |_, _, _, cx| cx.open_url(&open_url))))
+                            .child(Button::new("auth-copy").label("Copy link").on_click(cx.listener(move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(url.clone()))))))
+                    })
+                    .child(div().flex().justify_start().child(Button::new("auth-cancel").ghost().label("Cancel sign-in").on_click(cx.listener(|_, _, _, cx| cx.emit(Event::Cancel)))))
+            ))
             .when_some(self.state.error.clone(), |el, error| el.child(div().text_color(rgb(AMBER)).child(error)))
             .child(div().flex().justify_between().items_center().gap_3().border_t_1().border_color(rgb(EDGE)).pt_3()
                 .child(Button::new("refresh-models").ghost().label("Reload models").disabled(busy || !self.state.connected || self.preview)
@@ -388,6 +450,31 @@ mod tests {
     use super::{Event, Wizard};
     use gpui::TestAppContext;
     use std::{cell::RefCell, rc::Rc};
+
+    #[gpui::test]
+    fn cancelled_sign_in_ignores_stale_url_and_allows_retry(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let (view, cx) = cx.add_window_view(|window, cx| Wizard::new(window, cx, false));
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                assert!(view.start("Signing in", cx));
+                let (sender, mut receiver) = tokio::sync::oneshot::channel();
+                let first = view.begin_auth(sender);
+                view.auth_url(first, "https://example.com/first".into(), cx);
+                view.cancel_auth(cx);
+                assert!(receiver.try_recv().is_ok());
+                assert!(!view.state.busy);
+                view.auth_url(first, "https://example.com/stale".into(), cx);
+                assert!(view.auth_url.is_none());
+                assert!(view.start("Retry", cx));
+                let (sender, _receiver) = tokio::sync::oneshot::channel();
+                let second = view.begin_auth(sender);
+                assert!(!view.is_generation(first));
+                view.auth_url(second, "https://example.com/second".into(), cx);
+                assert_eq!(view.auth_url.as_deref(), Some("https://example.com/second"));
+            })
+        });
+    }
 
     #[gpui::test]
     fn open_requires_an_available_model(cx: &mut TestAppContext) {

@@ -44,6 +44,7 @@ struct Gallery {
     worker_workspace: Entity<crate::workspace::Workspace>,
     diagnostics: Entity<crate::diagnostic_choice::Choice>,
     provider_setup: Entity<crate::setup::Wizard>,
+    auth_setup: Entity<crate::setup::Wizard>,
     sessions: Entity<Sessions>,
     conversation: Entity<Conversation>,
     editor: Entity<Composer>,
@@ -343,6 +344,7 @@ impl Gallery {
             running,
             diagnostics: cx.new(|_| crate::diagnostic_choice::Choice::default()),
             provider_setup: cx.new(|cx| crate::setup::Wizard::new(w, cx, true)),
+            auth_setup: cx.new(|cx| crate::setup::Wizard::auth_preview(w, cx)),
             inspector: cx.new(|cx| Inspector::example(w, cx)),
             feedback: "Offline · no project connected".into(),
         }
@@ -372,6 +374,8 @@ impl Render for Gallery {
             )
             .child(div().h(px(480.)).child(self.diagnostics.clone()))
             .child(div().h(px(600.)).child(self.provider_setup.clone()))
+            .child(heading().child("ChatGPT sign-in · waiting for browser"))
+            .child(div().h(px(700.)).child(self.auth_setup.clone()))
             .child(heading().child("Background notifications"))
             .child(div().flex().flex_col().gap_2().py_2().children({
                 use agentor_desktop_model::notifications::{Banner, Outcome::*};

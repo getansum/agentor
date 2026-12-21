@@ -215,6 +215,23 @@ pub(crate) fn now() -> u64 {
 /// A verified OAuth grant survives a catalog outage. For static credentials
 /// the catalog request itself verifies the login before publication.
 pub async fn login(options: Login<'_>) -> Result<Option<usize>> {
+    login_inner(options, None).await
+}
+
+/// Runs login and supplies the ChatGPT authorization URL to the caller.
+pub async fn login_with_url(
+    options: Login<'_>,
+    ready: impl FnOnce(&str) + 'static,
+) -> Result<Option<usize>> {
+    login_inner(options, Some(Box::new(ready))).await
+}
+
+type AuthorizationUrlHandler = Box<dyn FnOnce(&str)>;
+
+async fn login_inner(
+    options: Login<'_>,
+    ready: Option<AuthorizationUrlHandler>,
+) -> Result<Option<usize>> {
     let Login {
         name,
         kind,
@@ -317,7 +334,11 @@ pub async fn login(options: Login<'_>) -> Result<Option<usize>> {
     let p = &config.providers()[name];
     let credential = match method {
         Method::Key(key) => Some(Credential::key(key)),
-        Method::ChatGpt => Some(agentor_auth::login(&host_id()?).await?),
+        Method::ChatGpt => Some(if let Some(ready) = ready {
+            agentor_auth::login_with_url(&host_id()?, ready).await?
+        } else {
+            agentor_auth::login(&host_id()?).await?
+        }),
         Method::Yandex { .. } => setup.into_credential(),
         Method::Environment(var) if std::env::var(&var).unwrap_or_default().is_empty() => {
             return Err("The selected environment variable is empty".into());

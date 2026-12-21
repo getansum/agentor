@@ -210,6 +210,14 @@ fn callback_requires_matching_unique_state_and_issued_client()
 
 /// Starts only on explicit operator request. Dropping the future closes the listener.
 pub async fn login(host: &str) -> Result<Credential> {
+    login_with_url(host, |url| {
+        let _ = webbrowser::open(url);
+    })
+    .await
+}
+
+/// Provides the authorization URL while its local callback listener is active.
+pub async fn login_with_url(host: &str, ready: impl FnOnce(&str)) -> Result<Credential> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|_| AuthError::Browser)?;
@@ -253,7 +261,7 @@ pub async fn login(host: &str) -> Result<Credential> {
             }
         }),
     );
-    webbrowser::open(url.as_str()).map_err(|_| AuthError::Browser)?;
+    ready(url.as_str());
     let (code, id) = tokio::select! {
         _=axum::serve(listener,app)=>return Err(AuthError::Browser),
         result=rx.recv()=>result.ok_or(AuthError::Browser)??,

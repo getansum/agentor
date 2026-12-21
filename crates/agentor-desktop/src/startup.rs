@@ -49,6 +49,10 @@ fn provider_view(
     w.subscribe(&view, cx, move |view, event: &setup::Event, w, cx| {
         view.update(cx, |view, cx| {
             let (status, job) = match event {
+                setup::Event::Cancel => {
+                    view.cancel_auth(cx);
+                    return;
+                }
                 setup::Event::Refresh => ("Reloading the model list…", Job::Refresh),
                 setup::Event::Open(key) => ("Saving your default model…", Job::Save(key.clone())),
                 setup::Event::Connect { provider, url } => {
@@ -61,12 +65,35 @@ fn provider_view(
                         return;
                     }
                     let key = view.take_key(w, cx);
-                    run(
-                        Job::Connect(*provider, url.clone(), key),
-                        target.clone(),
-                        w,
-                        cx,
-                    );
+                    if *provider == setup::Provider::ChatGpt {
+                        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+                        let (url_tx, url_rx) = tokio::sync::oneshot::channel();
+                        let generation = view.begin_auth(cancel_tx);
+                        cx.spawn_in(w, async move |view, cx| {
+                            if let Ok(url) = url_rx.await {
+                                let _ = view.update_in(cx, |view, _, cx| {
+                                    view.auth_url(generation, url, cx)
+                                });
+                            }
+                        })
+                        .detach();
+                        run_auth(
+                            Job::Connect(*provider, url.clone(), key),
+                            target.clone(),
+                            cancel_rx,
+                            url_tx,
+                            generation,
+                            w,
+                            cx,
+                        );
+                    } else {
+                        run(
+                            Job::Connect(*provider, url.clone(), key),
+                            target.clone(),
+                            w,
+                            cx,
+                        );
+                    }
                     return;
                 }
             };
@@ -99,7 +126,7 @@ fn run(job: Job, directory: Option<PathBuf>, w: &mut Window, cx: &mut Context<se
             .map_err(|_| {
                 "Could not start provider setup. Restart Agentor and try again.".to_owned()
             })?;
-        rt.block_on(job.execute())
+        rt.block_on(job.execute(None))
     });
     cx.spawn_in(w, async move |view, cx| {
         let result = task.await;
@@ -112,8 +139,51 @@ fn run(job: Job, directory: Option<PathBuf>, w: &mut Window, cx: &mut Context<se
     .detach();
 }
 
+fn run_auth(
+    job: Job,
+    directory: Option<PathBuf>,
+    cancel: tokio::sync::oneshot::Receiver<()>,
+    url: tokio::sync::oneshot::Sender<String>,
+    generation: u64,
+    w: &mut Window,
+    cx: &mut Context<setup::Wizard>,
+) {
+    let task = cx.background_spawn(async move {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| {
+                "Could not start provider setup. Restart Agentor and try again.".to_owned()
+            })?;
+        rt.block_on(async move {
+            tokio::select! {
+                result = job.execute(Some(url)) => result,
+                _ = cancel => Err("Sign-in cancelled.".to_owned()),
+            }
+        })
+    });
+    cx.spawn_in(w, async move |view, cx| {
+        let result = task.await;
+        let _ = view.update_in(cx, |view, w, cx| {
+            if !view.is_generation(generation) {
+                return;
+            }
+            view.finish_auth();
+            match result {
+                Ok(None) => workspace(directory, w, cx),
+                Ok(Some(state)) => view.catalog(state.connected, state.models, w, cx),
+                Err(message) => view.fail(message, cx),
+            }
+        });
+    })
+    .detach();
+}
+
 impl Job {
-    async fn execute(self) -> Result<Option<auth::Setup>, String> {
+    async fn execute(
+        self,
+        url_sender: Option<tokio::sync::oneshot::Sender<String>>,
+    ) -> Result<Option<auth::Setup>, String> {
         match self {
             Self::Read => {
                 let state = auth::setup(false).await.map_err(|_| "Could not read the global Agentor configuration. Check ~/.config/agentor/config.toml and restart Agentor.".to_owned())?;
@@ -129,7 +199,7 @@ impl Job {
                     LlamaCpp => ("llama-cpp", Kind::LlamaCpp, Method::Anonymous),
                 };
                 // Don't surface raw backend errors here: a URL or credential may appear in them.
-                let result = auth::login(auth::Login {
+                let options = auth::Login {
                     name,
                     kind,
                     url: &url,
@@ -137,8 +207,15 @@ impl Job {
                     method,
                     responses: false,
                     folder: None,
-                })
-                .await;
+                };
+                let result = if let Some(sender) = url_sender {
+                    auth::login_with_url(options, move |url| {
+                        let _ = sender.send(url.to_owned());
+                    })
+                    .await
+                } else {
+                    auth::login(options).await
+                };
                 if result.is_err() {
                     return Err(match provider {
                         ChatGpt => "Sign-in was not completed. Retry in your browser and check that Agentor can save credentials on this device.",
