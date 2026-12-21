@@ -260,7 +260,7 @@ pub(super) fn shorten(call: &ToolCall, original: &str, shown: &str) -> Option<St
             "Repeat this language-server query if needed; source and diagnostics may have changed."
         }
         _ => {
-            "Repeat this read with the original arguments to recover the omitted page if still available."
+            "Earlier output omitted under context pressure. Use the remaining context and inspect only a specific missing detail if needed; repeated unchanged reads may pause the turn."
         }
     };
     let mut omitted = Map::new();

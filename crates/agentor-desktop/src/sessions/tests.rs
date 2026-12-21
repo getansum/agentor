@@ -172,6 +172,65 @@ fn remove_folder_button_appears_on_hover_and_confirms_without_opening_the_folder
 }
 
 #[gpui::test]
+fn projects_header_buttons_pick_folder_and_create_session_in_current_project(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{Modifiers, MouseButton, px, size};
+
+    cx.update(gpui_component::init);
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let mut sessions = None;
+    let (_, window) = cx.add_window_view(|w, cx| {
+        let view = cx.new(|cx| Sessions::new(fixture(), w, cx));
+        let log = events.clone();
+        cx.subscribe(&view, move |_, _, event: &Event, _| {
+            log.borrow_mut().push(event.clone())
+        })
+        .detach();
+        sessions = Some(view.clone());
+        Root::new(view, w, cx)
+    });
+    let view = sessions.unwrap();
+    window.simulate_resize(size(px(300.), px(440.)));
+    window.run_until_parked();
+    for selector in ["add-project-folder", "new-project-session"] {
+        let target = window.debug_bounds(selector).unwrap().center();
+        let mods = Modifiers::default();
+        window.simulate_mouse_move(target, None, mods);
+        window.simulate_mouse_down(target, MouseButton::Left, mods);
+        window.simulate_mouse_up(target, MouseButton::Left, mods);
+        window.run_until_parked();
+    }
+    assert_eq!(
+        *events.borrow(),
+        [Event::PickFolder, Event::NewSession("example".into())]
+    );
+    window.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.sync(
+                Props {
+                    directory: "other".into(),
+                    ..fixture()
+                },
+                None,
+                cx,
+            )
+        });
+    });
+    window.run_until_parked();
+    let target = window.debug_bounds("new-project-session").unwrap().center();
+    let mods = Modifiers::default();
+    window.simulate_mouse_move(target, None, mods);
+    window.simulate_mouse_down(target, MouseButton::Left, mods);
+    window.simulate_mouse_up(target, MouseButton::Left, mods);
+    window.run_until_parked();
+    assert_eq!(
+        events.borrow().last(),
+        Some(&Event::NewSession("other".into()))
+    );
+}
+
+#[gpui::test]
 fn folder_heading_and_hover_plus_open_new_sessions_without_editing(cx: &mut TestAppContext) {
     use gpui::{Modifiers, MouseButton, px, size};
 

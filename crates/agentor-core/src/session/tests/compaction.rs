@@ -465,18 +465,18 @@ async fn an_oversized_saved_summary_restores_and_can_be_replaced_before_retrying
 
 #[tokio::test]
 async fn installation_checks_required_context_without_promising_room_for_the_next_turn() {
-    let mut session = Session::new("model".into(), "i".repeat(130), Vec::new())
+    let mut session = Session::new("model".into(), " instruction".repeat(130), Vec::new())
         .with_model_limits(NonZeroU32::new(1024), NonZeroU32::new(64));
     let history = vec![user("old"), user(&"recent".repeat(1000))];
     session.restore_history(history.clone()).unwrap();
-    session.set_goal(Goal::new(GoalId(42), goal(&"g".repeat(130))));
+    session.set_goal(Goal::new(GoalId(42), goal(&" goal".repeat(130))));
     session
         .install_compaction(session.prepare_compaction(1).unwrap(), "short".into())
         .unwrap();
     let installed = session.compaction_snapshot();
     let retry = session.prepare_compaction(1).unwrap();
-    let summary = "s".repeat(260);
-    let current = "c".repeat(130);
+    let summary = " summary".repeat(260);
+    let current = " detail".repeat(300);
     session.start_turn(current.clone()).unwrap();
 
     let Err(SessionError::CompactionSummaryTooLarge {

@@ -673,10 +673,13 @@ mod tests {
             );
             vec!["large option".repeat(100), "small option".into()]
         };
-        let (required, report) = build_request(&full, Some(&goal), None, None, None).unwrap();
-        let required_json_bytes = report.estimate.unwrap().required_json_bytes;
+        let (required, _) = build_request(&full, Some(&goal), None, None, None).unwrap();
+        let mut envelope = required.clone();
+        let current = envelope.messages.split_off(envelope.messages.len() - 1);
         let mut budget = ContextBudget {
-            window: required_json_bytes,
+            window: Counter::new(&required.model)
+                .required(&envelope, &current)
+                .unwrap(),
             response_reserve: 0,
             protocol_reserve: 0,
         };
@@ -713,8 +716,25 @@ mod tests {
         };
         let mut standalone = full.clone();
 
-        // The 1479 JSON bytes plus response and protocol reserves exactly fill 1641 tokens.
-        for (window, fits) in [(1640, false), (1641, true)] {
+        let mut envelope = full.clone();
+        let current = std::mem::take(&mut envelope.messages);
+        let input = Counter::new(&full.model)
+            .required(&envelope, &current)
+            .unwrap();
+        let boundary = (1..u32::MAX)
+            .find(|&window| {
+                let budget = model_budget(
+                    NonZeroU32::new(window).unwrap(),
+                    full.generation.max_output_tokens,
+                );
+                budget
+                    .window
+                    .saturating_sub(budget.response_reserve)
+                    .saturating_sub(budget.protocol_reserve)
+                    >= input
+            })
+            .unwrap();
+        for (window, fits) in [(boundary - 1, false), (boundary, true)] {
             let window = NonZeroU32::new(window).unwrap();
             let budget = model_budget(window, full.generation.max_output_tokens);
             assert_eq!(
@@ -737,7 +757,7 @@ mod tests {
             instructions: Some("Keep these instructions".into()),
             messages: vec![
                 Message::User {
-                    content: "a".repeat(1000),
+                    content: "a".repeat(5000),
                 },
                 Message::Assistant(AssistantMessage {
                     content: Some("old".into()),

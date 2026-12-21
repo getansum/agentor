@@ -24,7 +24,7 @@ async fn mid_turn_displacement_preserves_questions_even_when_summary_fails() {
             Message::Tool(tool_result("r")),
             Message::Tool(answer),
             Message::Assistant(AssistantMessage {
-                content: Some("x".repeat(1800)),
+                content: Some(" archived".repeat(1800)),
                 tool_calls: vec![],
             }),
         ];
@@ -50,7 +50,7 @@ async fn mid_turn_displacement_preserves_questions_even_when_summary_fails() {
             .submit_result(ToolResult {
                 images: vec![],
                 tool_call_id: "new".into(),
-                content: "y".repeat(1100),
+                content: " result".repeat(1100),
             })
             .unwrap();
         session
@@ -135,7 +135,7 @@ async fn unknown_window_is_learned_and_large_output_cap_shrinks_without_losing_h
     let provider = Limited(Mutex::default());
     let mut session = Session::new("model".into(), String::new(), vec![])
         .with_model_limits(None, NonZeroU32::new(24000));
-    for text in ["hello".into(), "x".repeat(18000)] {
+    for text in ["hello".into(), " detail".repeat(18000)] {
         session.start_turn(text).unwrap();
         session
             .step(&provider, CancellationToken::new(), |_| Ok(()))
@@ -249,7 +249,7 @@ async fn deferred_schemas_yield_to_the_required_context_budget() {
         .replace_tool_catalog(
             Vec::new(),
             vec![
-                definition("large", "x".repeat(2048)),
+                definition("large", " detail".repeat(2048)),
                 definition("small", "Small.".into()),
             ],
         )
@@ -638,7 +638,7 @@ async fn refuses_to_send_a_request_when_the_active_goal_cannot_fit() {
     session.set_goal(Goal::new(
         GoalId(42),
         GoalSpec {
-            outcome: "a".repeat(1000),
+            outcome: " goal".repeat(1000),
             constraints: Vec::new(),
         },
     ));

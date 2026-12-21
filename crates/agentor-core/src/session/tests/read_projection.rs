@@ -464,6 +464,11 @@ async fn pressure_keeps_paging_handles_and_originals_for_audited_readers() {
         let result = projected_observation(name, args, &value, NonZeroU32::new(4096)).await;
         let shortened: serde_json::Value = serde_json::from_str(&result).unwrap();
         assert_eq!(shortened["output_omitted"], true, "{name}");
+        if name == "read_batch" {
+            let note = shortened["projection_note"].as_str().unwrap();
+            assert!(note.contains("repeated unchanged reads may pause"));
+            assert!(!note.contains("Repeat this read"));
+        }
         for (path, expected) in metadata {
             assert_eq!(shortened.pointer(path), Some(&expected), "{name}: {path}");
         }

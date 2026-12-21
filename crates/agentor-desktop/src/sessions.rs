@@ -414,10 +414,17 @@ impl Render for Sessions {
                     .child(heading().flex_1().min_w_0().truncate().child("Projects"))
                     .child(
                         div().debug_selector(|| "add-project-folder".into()).child(
-                            control("Add folder", IconName::Plus, false)
+                            control("Add folder", IconName::Folder, false)
                                 .on_click(cx.listener(|_, _, _, cx| cx.emit(Event::PickFolder))),
                         ),
-                    ),
+                    )
+                    .child(div().debug_selector(|| "new-project-session".into()).child(
+                        control("New session", IconName::Plus, false).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                cx.emit(Event::NewSession(this.vm.props.directory.clone()))
+                            },
+                        )),
+                    )),
             )
             .child(list)
     }

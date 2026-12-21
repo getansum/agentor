@@ -10,23 +10,58 @@ mod reads;
 
 pub(super) mod presentation;
 
-pub(super) struct Counter(Option<&'static tiktoken_rs::CoreBPE>);
+#[cfg(test)]
+mod counter_tests {
+    use super::Counter;
+
+    #[test]
+    fn fallback_uses_o200k_without_margin() {
+        for value in [
+            "a",
+            "hello world",
+            "Привет, 世界!",
+            "a long example with punctuation.",
+        ] {
+            let json = serde_json::to_string(value).unwrap();
+            let tokens = tiktoken_rs::o200k_base_singleton().count_ordinary(&json) as u64;
+            assert_eq!(
+                Counter::new("provider/unknown-family")
+                    .count(value)
+                    .unwrap(),
+                tokens
+            );
+            assert_eq!(
+                Counter::new("provider/gpt-6-future").count(value).unwrap(),
+                tokens
+            );
+        }
+    }
+
+    #[test]
+    fn known_model_uses_its_tokenizer_without_margin() {
+        let value = "Hello, 世界!";
+        let json = serde_json::to_string(value).unwrap();
+        let tokens = tiktoken_rs::bpe_for_model("gpt-4")
+            .unwrap()
+            .count_ordinary(&json) as u64;
+        assert_eq!(Counter::new("provider/gpt-4").count(value).unwrap(), tokens);
+    }
+}
+
+pub(super) struct Counter(&'static tiktoken_rs::CoreBPE);
 
 impl Counter {
     pub(super) fn new(model: &str) -> Self {
         let model = model.rsplit('/').next().unwrap_or(model);
-        // New GPT aliases may precede the tokenizer's model table. Do not
-        // silently apply the OpenAI vocabulary to unrelated providers.
-        Self(tiktoken_rs::bpe_for_model(model).ok().or_else(|| {
-            model
-                .starts_with("gpt-6")
-                .then(tiktoken_rs::o200k_base_singleton)
-        }))
+        Self(
+            tiktoken_rs::bpe_for_model(model)
+                .unwrap_or_else(|_| tiktoken_rs::o200k_base_singleton()),
+        )
     }
 
     pub(super) fn count(&self, value: &(impl Serialize + ?Sized)) -> serde_json::Result<u64> {
         let json = serde_json::to_string(value)?;
-        Ok(self.0.map_or(json.len(), |bpe| bpe.count_ordinary(&json)) as u64)
+        Ok(self.0.count_ordinary(&json) as u64)
     }
 
     pub(super) fn messages(&self, messages: &[Message]) -> serde_json::Result<u64> {
