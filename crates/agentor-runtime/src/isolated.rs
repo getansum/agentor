@@ -111,6 +111,7 @@ async fn run_checkout(
             id: options.session_id,
             journal_path: None,
             history: None,
+            environment: None,
         })
         .map_err(|error| IsolatedTurnError::Runtime(worker_error(&error)))?;
     let mut permissions = runtime.permissions().subscribe();

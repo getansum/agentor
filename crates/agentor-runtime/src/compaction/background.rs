@@ -140,7 +140,7 @@ impl CompactionTasks {
         &self,
         id: TaskId,
         session: &mut Session,
-    ) -> Result<(), CompactionInstallError> {
+    ) -> Result<agentor_core::CompactionSnapshot, CompactionInstallError> {
         let task = self
             .current()
             .filter(|task| task.id() == id)
@@ -153,8 +153,9 @@ impl CompactionTasks {
             return Err(CompactionInstallError::NoSummary(id));
         };
         let (candidate, text) = result.take().ok_or(CompactionInstallError::NoSummary(id))?;
-        session.install_compaction(candidate, text)?;
-        Ok(())
+        session
+            .install_compaction(candidate, text)
+            .map_err(CompactionInstallError::from)
     }
 }
 

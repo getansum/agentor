@@ -237,6 +237,7 @@ impl Runtime {
             dispatcher,
             Some(journal),
             history,
+            None,
         )?;
         if let Some(store) = queue_store {
             session

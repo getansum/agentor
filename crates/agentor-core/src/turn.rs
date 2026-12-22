@@ -7,12 +7,16 @@ use agentor_model::{
 use agentor_protocol::Question;
 
 use crate::{Session, SessionError, SessionProgress};
+use agentor_model::Continuation;
 
 pub(crate) enum ModelStepEvent<'a> {
     Compacting,
     Text(&'a str),
     /// Provider reasoning for display only; never stored in the session.
     Reasoning(&'a str),
+    /// Provider continuation state for the next assistant message; taped
+    /// separately and restored by position.
+    Continuation(&'a Continuation),
     Context(&'a crate::ContextReport),
 }
 
@@ -21,6 +25,11 @@ pub enum TurnEvent<'a> {
     TextDelta(&'a str),
     /// Provider reasoning for display only. Not part of the dialogue or history.
     ReasoningDelta(&'a str),
+    /// Provider continuation state; the tape records it for restore-by-position.
+    Continuation {
+        kind: &'a str,
+        state: &'a serde_json::Value,
+    },
     Compacting,
     ModelStepEnded,
     ToolStarted(&'a ToolCall),
@@ -265,6 +274,10 @@ impl Turn {
                         ModelStepEvent::Compacting => host.event(TurnEvent::Compacting),
                         ModelStepEvent::Text(text) => host.event(TurnEvent::TextDelta(text)),
                         ModelStepEvent::Reasoning(text) => host.event(TurnEvent::ReasoningDelta(text)),
+                        ModelStepEvent::Continuation(continuation) => host.event(TurnEvent::Continuation {
+                            kind: &continuation.kind,
+                            state: &continuation.state,
+                        }),
                         ModelStepEvent::Context(report) => { host.context_report(*report); Ok(()) }
                     }
                 }).instrument(span.clone()) => progress,

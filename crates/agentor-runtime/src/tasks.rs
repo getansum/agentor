@@ -202,16 +202,18 @@ impl TaskService {
     }
 
     /// Installs the current summary only for a key issued by this service.
+    /// Returns the installed snapshot, or `None` when the key is not the
+    /// current compaction task.
     pub(crate) fn install_compaction(
         &self,
         session: &mut Session,
         key: TaskKey,
-    ) -> Result<bool, CompactionInstallError> {
+    ) -> Result<Option<agentor_core::CompactionSnapshot>, CompactionInstallError> {
         let Some(Task::Compaction(task)) = self.lookup(key) else {
-            return Ok(false);
+            return Ok(None);
         };
-        self.compaction.install_local(task.id(), session)?;
-        Ok(true)
+        let snapshot = self.compaction.install_local(task.id(), session)?;
+        Ok(Some(snapshot))
     }
 
     /// Lists prompts, then workflow checks, each in registration order, then the

@@ -1752,6 +1752,7 @@ async fn task_updates_follow_the_bound_mailbox_not_the_session_name() {
         id: SessionId::new("unrelated-session").unwrap(),
         journal_path: None,
         history: None,
+        environment: None,
     };
     let session = runtime
         .open_session_with_mailbox(options, mailbox, || Ok(()))

@@ -181,6 +181,7 @@ struct Host<'a, 'journal, F> {
     context: Option<&'a tokio::sync::watch::Sender<Option<agentor_core::ContextReport>>>,
     goal_observer: Option<&'a GoalObserver>,
     steering_observer: Option<&'a SteeringObserver>,
+    timeline: Option<&'a mut TurnRecorder>,
     gate: &'a mut goal::gate::Gate,
     yield_allowed: bool,
     checkpoints: Option<&'a mut Checkpoints<'journal>>,
@@ -193,6 +194,8 @@ impl<F> Host<'_, '_, F> {
             .set_yield_allowed(self.yield_allowed && self.gate.candidate.is_none());
     }
 }
+
+use crate::runtime::timeline::{TurnRecorder, timeline_event};
 
 impl<F> TurnHost for Host<'_, '_, F>
 where
@@ -291,6 +294,9 @@ where
     }
 
     fn event(&mut self, event: TurnEvent<'_>) -> io::Result<()> {
+        if let Some(tape) = self.timeline.as_deref_mut() {
+            timeline_event(tape, &event);
+        }
         if let Some(scope) = self.dispatcher.external_actions() {
             match &event {
                 TurnEvent::ToolStarted(call) => {
@@ -306,6 +312,8 @@ where
             TurnEvent::TextDelta(text) => Progress::TextDelta(text),
             // Display only: no checkpoint, history or snapshot receives reasoning.
             TurnEvent::ReasoningDelta(text) => Progress::ReasoningDelta(text),
+            // Provider continuation state: taped by the recorder, not shown to clients.
+            TurnEvent::Continuation { .. } => return Ok(()),
             TurnEvent::Compacting => Progress::Compacting,
             TurnEvent::ModelStepEnded => Progress::ModelStepEnded,
             TurnEvent::ToolStarted(call) => {
@@ -758,6 +766,9 @@ where
                 images,
             });
         }
+        if let Some(tape) = self.timeline.as_deref_mut() {
+            tape.tool_result(&call.id, ok, &content, started.elapsed().as_millis() as u64);
+        }
         Ok(ToolOutcome::Result { ok, content })
     }
 }
@@ -985,6 +996,7 @@ async fn steering_at_stall_boundary_reaches_provider_once() {
         yield_allowed: false,
         checkpoints: None,
         reconfigure: None,
+        timeline: None,
     };
     let read = ToolCall {
         id: "read".into(),
@@ -1079,6 +1091,7 @@ fn failed_steering_checkpoint_reopens_as_unconfirmed_without_replay() {
         goal_observer: None,
         steering_observer: None,
         gate: &mut goal::gate::Gate::default(),
+        timeline: None,
         checkpoints: Some(&mut checkpoint),
         yield_allowed: false,
         reconfigure: None,
@@ -1171,6 +1184,7 @@ async fn nonzero_shell_exit_reaches_model_and_progress_as_failure() {
         reconfigure: None,
         gate: &mut goal::gate::Gate::default(),
         yield_allowed: false,
+        timeline: None,
         progress: |event: Progress<'_>| {
             if let Progress::ToolSummary {
                 summary:
@@ -1237,6 +1251,8 @@ fn persist_goal(
 pub(crate) struct TurnStorage<'a, 'journal> {
     pub history: Option<&'a mut FileHistory>,
     pub checkpoints: Option<&'a mut Checkpoints<'journal>>,
+    /// Лента среды: наблюдения хода. Отказ записи не прерывает ход.
+    pub timeline: Option<&'a mut TurnRecorder>,
 }
 
 impl Default for Execution {
@@ -1332,6 +1348,7 @@ impl Execution {
             goal_observer: self.goal_observer.as_deref(),
             steering_observer: self.steering_observer.as_deref(),
             checkpoints: storage.checkpoints,
+            timeline: storage.timeline,
             gate: &mut self.gate,
             yield_allowed: self.yield_allowed,
             reconfigure: self.reconfigure.as_mut(),
@@ -2112,6 +2129,7 @@ pub async fn run_once(
                 TurnStorage {
                     history: None,
                     checkpoints: Some(&mut checkpoints),
+                    timeline: None,
                 },
                 cancellation,
                 |event| {

@@ -16,11 +16,18 @@ use crate::Goal;
 mod checkpoint;
 mod compaction;
 mod context;
+mod projection;
+
+#[cfg(test)]
+mod projection_tests;
 
 pub use compaction::{CompactionCandidate, CompactionClearOutcome, CompactionSnapshot};
 pub use context::{
     ContextInputEstimate, ContextReport, ContextReportBudget, RequestBudgetError,
     validate_request_budget,
+};
+pub use projection::{
+    DialogueProjection, InterruptedTurn, ProjectionError, RestoredHistory, RestoredSession, project,
 };
 
 const MAX_SELECTED_TOOLS: usize = 12;
@@ -633,8 +640,9 @@ impl Session {
                 super::turn::ModelStepEvent::Text(fragment) => text(fragment),
                 super::turn::ModelStepEvent::Context(_)
                 | super::turn::ModelStepEvent::Compacting
-                // This text-only entry point has no reasoning channel.
-                | super::turn::ModelStepEvent::Reasoning(_) => Ok(()),
+                // This text-only entry point has no reasoning or continuation channel.
+                | super::turn::ModelStepEvent::Reasoning(_)
+                | super::turn::ModelStepEvent::Continuation(_) => Ok(()),
             },
         )
         .await
@@ -902,7 +910,8 @@ impl Session {
                     observe(super::turn::ModelStepEvent::Reasoning(&fragment))?
                 }
                 ModelEvent::Continuation(continuation) => {
-                    self.pending_continuation = Some(Arc::new(continuation));
+                    self.pending_continuation = Some(Arc::new(continuation.clone()));
+                    observe(super::turn::ModelStepEvent::Continuation(&continuation))?;
                 }
                 ModelEvent::ToolCallDelta(_) => {}
                 ModelEvent::Waiting { idle } => {

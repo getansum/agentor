@@ -105,6 +105,7 @@ impl TeamHost for RuntimeTeamHost {
             id: session_id,
             journal_path: journal_path.map(|path| directory.join(path)),
             history: None,
+            environment: None,
         };
         let handle = if let Some(identity) = &member.identity_id {
             // An explicit member identity opens its own persistent project-local
@@ -159,7 +160,7 @@ impl TeamHost for RuntimeTeamHost {
                 setup,
                 dispatcher,
                 session_id,
-                (journal_path, None),
+                (journal_path, None, None),
                 Some(mailbox),
                 move || {
                     team.admit_member(member.clone())
@@ -408,7 +409,7 @@ fn open_named(
             setup,
             dispatcher,
             options.id,
-            (journal, options.history),
+            (journal, options.history, None),
             Some(mailbox),
             || {
                 team.admit_member(member)

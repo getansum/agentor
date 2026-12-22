@@ -7,6 +7,13 @@ use tokio::sync::{OwnedMutexGuard, oneshot};
 use super::*;
 use crate::journal::ExternalActionAttempt;
 
+/// Вид записи ленты из фиксированного каталога.
+fn timeline_kind(name: &str) -> agentor_storage::RecordKind {
+    agentor_storage::RecordKind::new(name)
+        .map_err(|error| panic!("fixed timeline kind {name}: {error}"))
+        .unwrap_or_else(|_| unreachable!())
+}
+
 type Guard = OwnedMutexGuard<Option<LiveSession>>;
 
 #[derive(Clone, Default)]
@@ -147,7 +154,33 @@ impl RunningTurn {
     }
 }
 
+/// Проводная команда для записи ленты: Wake и Recover не клиентские команды.
+fn turn_wire_command(command: &TurnCommand) -> Option<agentor_protocol::SessionCommand> {
+    match command {
+        TurnCommand::Client(command) | TurnCommand::Recoverable(command) => Some(command.clone()),
+        TurnCommand::Wake(_) | TurnCommand::Recover => None,
+    }
+}
+
 impl SessionHandle {
+    /// Записывает команду в ленту: command_queued (queued) или
+    /// command_dispatched (начинается сразу) с состоянием очереди.
+    fn record_queued(&self, id: CommandId, command: &TurnCommand, queued: bool) {
+        let Some(timeline) = self.inner.timeline.as_ref() else {
+            return;
+        };
+        let payload = match turn_wire_command(command) {
+            Some(command) if queued => WirePayload::Queue(QueuePayload::Queued(CommandQueued {
+                command_id: id,
+                command,
+            })),
+            Some(_) => WirePayload::Queue(QueuePayload::Dispatched(CommandDispatched {
+                command_id: id,
+            })),
+            None => return,
+        };
+        timeline.put_state("queue", None, None, payload);
+    }
     /// Submit a detached command. Commands behind another turn are validated
     /// against its resulting state when they reach the head of the queue.
     pub fn submit(&self, command: SessionCommand) -> Result<RunningTurn, RuntimeError> {
@@ -270,25 +303,69 @@ impl SessionHandle {
 
     /// Request cancellation without a receipt. Returns false for unknown or finished IDs.
     pub fn cancel_command(&self, id: CommandId) -> bool {
-        self.inner.queue.cancel(id, &self.inner.view)
+        let cancelled = self.inner.queue.cancel(id, &self.inner.view);
+        if cancelled {
+            self.record_queue_change(
+                "command_cancelled",
+                WirePayload::Queue(QueuePayload::Cancelled(CommandCancelled { command_id: id })),
+            );
+        }
+        cancelled
     }
 
     /// Replace text under the same lock that promotes queued turns.
+    ///
+    /// The edit is committed to the tape as `command_edited` with the updated
+    /// queue in the same transaction as the record. The queue stores only the
+    /// edited text; the dispatched turn reads it from the slot, so the tape
+    /// records the edit with the command id and the new text.
     pub fn edit_queued(&self, id: CommandId, text: String) -> bool {
         if text.trim().is_empty() {
             return false;
         }
-        let mut state = self.inner.queue.lock();
-        let Some(entry) = state.waiting.iter_mut().find(|e| e.id == id && e.editable) else {
-            return false;
+        let edited = {
+            let mut state = self.inner.queue.lock();
+            let Some(entry) = state.waiting.iter_mut().find(|e| e.id == id && e.editable) else {
+                return false;
+            };
+            entry.edited_text = Some(text.clone());
+            true
         };
-        entry.edited_text = Some(text);
+        if !edited {
+            return false;
+        }
+        if let Some(timeline) = self.inner.timeline.as_ref() {
+            timeline.put_state(
+                "queue",
+                None,
+                None,
+                WirePayload::Queue(QueuePayload::Edited(CommandEdited {
+                    command_id: id,
+                    command: SessionCommand::Send(text),
+                })),
+            );
+        }
         true
     }
 
     /// Never cancel a turn that has already started.
     pub fn remove_queued(&self, id: CommandId) -> bool {
-        Queue::remove_waiting(&mut self.inner.queue.lock(), id, &self.inner.view)
+        let removed = Queue::remove_waiting(&mut self.inner.queue.lock(), id, &self.inner.view);
+        if removed {
+            self.record_queue_change(
+                "command_removed",
+                WirePayload::Queue(QueuePayload::Removed(CommandRemoved { command_id: id })),
+            );
+        }
+        removed
+    }
+
+    /// Запись изменения очереди в ленту (edited/removed/cancelled).
+    fn record_queue_change(&self, kind: &str, payload: WirePayload) {
+        let Some(timeline) = self.inner.timeline.as_ref() else {
+            return;
+        };
+        timeline.append(timeline_kind(kind), payload);
     }
 
     pub fn query(&self, query: SessionQuery) -> QueryResult {
@@ -383,12 +460,15 @@ impl SessionHandle {
         let executor = Handle::try_current().map_err(|_| RuntimeError::NoExecutor)?;
         let token = CancellationToken::new();
         let (id, receiver) = self.reserve(&command, &token, queue_if_busy)?;
+        // Лента: команда поставлена в очередь или началась сразу.
+        self.record_queued(id, &command, queue_if_busy);
         let reconfigure = self.inner.reconfigure.clone();
         let view = self.inner.view.for_command(id);
         let (key, task) = self.register_turn_task()?;
         let task_handle = task.handle().clone();
         let queue = self.inner.queue.clone();
         let pending = handoff.map(|_| self.pending_input().clone());
+        let timeline = self.inner.timeline.clone();
         let mode = mode.map(|(value, save)| QueuedMode {
             value,
             save,
@@ -445,6 +525,16 @@ impl SessionHandle {
                                 view: &view,
                                 finished: false,
                             };
+                            // Лента хода: записи среды. Отказ ленты не
+                            // меняет исход хода.
+                            let mut tape = timeline.as_ref().map(|timeline| {
+                                let mut recorder = TurnRecorder::new(timeline.clone());
+                                recorder.turn_started(
+                                    attempt.as_ref().map(ExternalActionAttempt::id),
+                                    None,
+                                );
+                                recorder
+                            });
                             let result = turn
                                 .state
                                 .run(
@@ -458,6 +548,7 @@ impl SessionHandle {
                                         mode,
                                         suspend: Some(&suspend_worker),
                                         reconfigure: &reconfigure,
+                                        tape: tape.as_mut(),
                                     },
                                     progress,
                                 )

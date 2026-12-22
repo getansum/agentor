@@ -39,7 +39,7 @@ pub fn install_summary(
     session: &mut Session,
     count: NonZeroUsize,
     summary: String,
-) -> Result<(), SessionError> {
+) -> Result<agentor_core::CompactionSnapshot, SessionError> {
     let candidate = session.prepare_compaction(count.get())?;
     session.install_compaction(candidate, summary)
 }

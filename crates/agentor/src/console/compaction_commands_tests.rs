@@ -94,7 +94,7 @@ async fn wait_displays_completion_and_leaves_summary_available_for_install() {
     let mut restored = Session::new("fixture".into(), String::new(), vec![]);
     assert!(journal.restore(&mut restored).unwrap().is_none());
     assert!(restored.compaction_snapshot().is_none());
-    assert!(session.install_compaction(key).unwrap());
+    assert!(session.install_compaction(key).unwrap().is_some());
     assert!(journal.restore(&mut restored).unwrap().is_none());
     assert_eq!(restored.compaction_snapshot().unwrap().summary, summary);
 }

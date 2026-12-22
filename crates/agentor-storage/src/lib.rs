@@ -28,6 +28,7 @@
 //! ```
 
 mod database;
+mod environment;
 mod history;
 mod history_store;
 mod observation_index;
@@ -51,3 +52,9 @@ pub use version_store::{FileVersionError, FileVersionStore};
 pub use workspace_trust::{WorkspaceTrustDecision, WorkspaceTrustError, WorkspaceTrustStore};
 mod embedding_cache;
 pub use embedding_cache::EmbeddingCache;
+pub use environment::{
+    AttemptId, CommitId, ConversationFilter, ConversationId, ConversationLock, ConversationRecord,
+    ConversationScope, EnvironmentError, EnvironmentRoot, EnvironmentStore, GitContext, GitRef,
+    NewSessionRecord, NewSessionState, ObjectId, ProjectId, ProjectRecord, RecordKind, Seq,
+    SessionRecord, SessionStateEntry, SessionTimeline, StateKind, WorkspaceBinding, WorkspaceId,
+};

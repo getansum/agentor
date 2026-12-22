@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use std::{ffi::OsString, path::PathBuf};
 
 use crate::{CommandId, SessionInstanceId};
@@ -32,7 +33,7 @@ pub struct PathRule {
 }
 
 /// Opaque identity of one pending request, unique during this process.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct PermissionRequestId(pub u64);
 
 #[derive(Clone, Debug, PartialEq, Eq)]

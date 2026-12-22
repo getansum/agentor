@@ -208,7 +208,7 @@ impl SessionHandle {
     /// Reject stale numbers, including replacement between lookup and installation.
     pub fn install_compaction_number(&self, number: usize) -> Result<(), RuntimeError> {
         if let Some(key) = self.task_key(TaskType::Compaction, number)?
-            && self.install_compaction(key)?
+            && self.install_compaction(key)?.is_some()
         {
             return Ok(());
         }

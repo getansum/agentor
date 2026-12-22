@@ -374,10 +374,15 @@ dependencies = [
 name = "agentor-storage"
 version = "0.1.0"
 dependencies = [
+ "agentor-core",
  "agentor-diagnostics",
+ "agentor-model",
+ "agentor-protocol",
  "agentor-workspace",
  "blake3",
  "rusqlite",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
 ]

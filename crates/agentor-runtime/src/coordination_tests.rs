@@ -148,6 +148,7 @@ async fn wakeup_tracks_worker_command_and_ignores_cancellation() {
         dispatcher,
         None,
         None,
+        None,
     )
     .unwrap();
     owner.enable_wakeup().unwrap();

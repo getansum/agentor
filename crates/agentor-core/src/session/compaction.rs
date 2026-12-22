@@ -256,7 +256,7 @@ impl Session {
         &mut self,
         candidate: CompactionCandidate,
         summary: String,
-    ) -> Result<(), SessionError> {
+    ) -> Result<CompactionSnapshot, SessionError> {
         if !Arc::ptr_eq(&self.compaction.revision, &candidate.revision)
             || candidate.goal != self.goal().map(crate::Goal::snapshot)
         {
@@ -295,8 +295,9 @@ impl Session {
                 retained_history,
             )?;
         }
+        let installed = proposed.snapshot.clone();
         self.publish_compaction(proposed);
-        Ok(())
+        Ok(installed)
     }
 
     fn publish_compaction(&mut self, summary: InstalledSummary) {

@@ -33,6 +33,21 @@ pub struct ImageRef {
     pub height: u32,
 }
 
+/// Проводной вид расхода шага модели; крейт `agentor-model` здесь не нужен.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TokenUsageWire {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_microusd: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_tokens: Option<u64>,
+}
+
 impl ImageRef {
     pub fn dimensions(&self) -> (u32, u32) {
         let longest = self.width.max(self.height);

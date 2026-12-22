@@ -37,6 +37,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         id: SessionId::new("example")?,
         journal_path: None,
         history: None,
+        environment: None,
     })?;
     let mut updates = session.updates();
     let result = session.submit(SessionCommand::Send(prompt))?.wait();
