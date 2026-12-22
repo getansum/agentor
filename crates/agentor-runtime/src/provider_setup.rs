@@ -192,6 +192,12 @@ pub(super) fn connection(
             if let Some(account) = account {
                 client = client.with_account(account)?;
             }
+            // Official DeepSeek and Z.ai GLM chat endpoints expect their
+            // reasoning back; the replay is lenient, so portable history
+            // alone still works after restore or compaction.
+            if !responses && (OpenAiCompatible::is_zai(url) || OpenAiCompatible::is_deepseek(url)) {
+                client = client.reasoning_replay();
+            }
             Connection::OpenAi(if responses {
                 client.responses()
             } else {
@@ -298,5 +304,44 @@ mod tests {
                 OpenAiConfigError::InvalidBaseUrl
             ))
         ));
+    }
+
+    /// Official DeepSeek and Z.ai chat endpoints replay reasoning automatically;
+    /// generic gateways keep portable-only history unless the model opts in.
+    #[test]
+    fn official_reasoning_endpoints_replay_automatically_and_generic_ones_do_not() {
+        let provider_for = |url: &str, protocol: Option<&str>| {
+            let text = format!(
+                r#"
+                [providers.fixture]
+                type = 'openai-compatible'
+                base_url = '{url}'
+                api_key = 'fixture-key'
+                {}
+                "#,
+                protocol
+                    .map(|protocol| format!("protocol = '{protocol}'"))
+                    .unwrap_or_default()
+            );
+            Config::validate_text(std::path::Path::new("fixture.toml"), &text)
+                .unwrap()
+                .providers()["fixture"]
+                .clone()
+        };
+        let replays = |provider: &ProviderConfig| match connection(provider, None).unwrap() {
+            Connection::OpenAi(client) => client.replays_reasoning(),
+            _ => panic!("expected an OpenAI-compatible connection"),
+        };
+        assert!(replays(&provider_for("https://api.deepseek.com/v1", None)));
+        assert!(replays(&provider_for(
+            "https://api.z.ai/api/coding/paas/v4",
+            None
+        )));
+        assert!(!replays(&provider_for("http://localhost:8000/v1", None)));
+        // Responses carries its own continuation state instead.
+        assert!(!replays(&provider_for(
+            "https://api.deepseek.com/v1",
+            Some("responses")
+        )));
     }
 }

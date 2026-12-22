@@ -180,6 +180,178 @@ async fn idle_reconnect_ignores_heartbeats_and_reconciles_visible_output() {
     }
 }
 
+/// Reasoning is display only. A connection lost while the model is still
+/// thinking has published no answer, so the request is retried like any failure
+/// before output instead of ending the turn.
+#[tokio::test]
+async fn connection_lost_during_reasoning_is_retried_before_any_answer() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let count = attempts.clone();
+    let url = serve(Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let first = count.fetch_add(1, Ordering::Relaxed) == 0;
+            async move {
+                if first {
+                    // No finish reason and no [DONE]: the stream ends mid-thought.
+                    sse(Body::from(
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Let me \"}}]}\n\n",
+                    ))
+                } else {
+                    fixture_response(concat!(
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"check\"}}]}\n\n",
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                    ))
+                }
+            }
+        }),
+    ))
+    .await;
+    let provider = OpenAiCompatible::new(&url, None).unwrap();
+    let mut events = provider.stream(request(), CancellationToken::new());
+    assert!(
+        matches!(events.next().await, Some(Ok(ModelEvent::ReasoningDelta(text))) if text == "Let me ")
+    );
+    // Only the backoff runs on a paused clock; the requests use real time.
+    tokio::time::pause();
+    assert!(matches!(
+        events.next().await,
+        Some(Ok(ModelEvent::Retrying {
+            error: ModelError::Interrupted,
+            ..
+        }))
+    ));
+    assert!(matches!(
+        events.next().await,
+        Some(Ok(ModelEvent::Waiting {
+            idle: Duration::ZERO
+        }))
+    ));
+    tokio::time::resume();
+    assert!(
+        matches!(events.next().await, Some(Ok(ModelEvent::ReasoningDelta(text))) if text == "check")
+    );
+    assert!(matches!(events.next().await, Some(Ok(ModelEvent::TextDelta(text))) if text == "ok"));
+    assert_eq!(
+        completed(events.next().await).message.content.as_deref(),
+        Some("ok")
+    );
+    assert!(events.next().await.is_none());
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
+}
+
+/// A reconnect regenerates the reasoning ahead of the text it must reconcile
+/// with. Reasoning is published for display and must not report divergence.
+#[tokio::test]
+async fn idle_reconnect_publishes_regenerated_reasoning_and_reconciles_text() {
+    use std::sync::{Arc, Mutex};
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    let url = serve(Router::new().route("/v1/chat/completions", post(move |Json(body): Json<Value>| {
+        let first = {
+            let mut log = seen.lock().unwrap();
+            log.push(body);
+            log.len() == 1
+        };
+        async move {
+            if first {
+                let start = json!({"choices":[{"index":0,"delta":{"content":"Пр"}}]});
+                let body = async_stream::stream! {
+                    yield Ok::<_, Infallible>(Bytes::from(format!("data: {start}\n\n")));
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                        yield Ok(Bytes::from_static(b": heartbeat\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{}}]}\n\n"));
+                    }
+                };
+                sse(Body::from_stream(body))
+            } else {
+                let thought = json!({"choices":[{"index":0,"delta":{"reasoning_content":"Смотрю"}}]});
+                let last = json!({"choices":[{"index":0,"delta":{"content":"Привет"},"finish_reason":"stop"}]});
+                sse(Body::from(format!("data: {thought}\n\ndata: {last}\n\ndata: [DONE]\n\n")))
+            }
+        }
+    }))).await;
+    let provider = OpenAiCompatible::new(&url, None).unwrap();
+    let mut events = provider.stream(request(), CancellationToken::new());
+    assert!(matches!(events.next().await, Some(Ok(ModelEvent::TextDelta(s))) if s == "Пр"));
+    tokio::time::pause();
+    for seconds in [30, 60, 90] {
+        assert!(
+            matches!(events.next().await, Some(Ok(ModelEvent::Waiting { idle })) if idle.as_secs() == seconds)
+        );
+    }
+    assert!(matches!(
+        events.next().await,
+        Some(Ok(ModelEvent::Retrying {
+            error: ModelError::Stalled,
+            ..
+        }))
+    ));
+    assert!(matches!(
+        events.next().await,
+        Some(Ok(ModelEvent::Waiting {
+            idle: Duration::ZERO
+        }))
+    ));
+    tokio::time::resume();
+    assert!(
+        matches!(events.next().await, Some(Ok(ModelEvent::ReasoningDelta(s))) if s == "Смотрю")
+    );
+    assert!(matches!(events.next().await, Some(Ok(ModelEvent::TextDelta(s))) if s == "ивет"));
+    assert_eq!(
+        completed(events.next().await).message.content.as_deref(),
+        Some("Привет")
+    );
+    assert!(events.next().await.is_none());
+    assert_eq!(requests.lock().unwrap().len(), 2);
+}
+
+/// Z.ai ends an abnormal stream with HTTP 200 and names the cause in
+/// `finish_reason`. None of these may pass for a completed answer.
+#[tokio::test]
+async fn abnormal_finish_reasons_never_pass_for_a_completed_answer() {
+    for (reason, expected) in [
+        ("end_turn", Ok(FinishReason::Other)),
+        ("sensitive", Ok(FinishReason::ContentFilter)),
+        (
+            "model_context_window_exceeded",
+            Err(ModelError::ContextLengthExceeded),
+        ),
+        ("network_error", Err(ModelError::Interrupted)),
+    ] {
+        let url = serve(Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let text = json!({"choices":[{"index":0,"delta":{"content":"частичный ответ"}}]});
+                let end = json!({"choices":[{"index":0,"delta":{},"finish_reason":reason}]});
+                async move {
+                    sse(Body::from(format!(
+                        "data: {text}\n\ndata: {end}\n\ndata: [DONE]\n\n"
+                    )))
+                }
+            }),
+        ))
+        .await;
+        let mut events = collect(&OpenAiCompatible::new(&url, None).unwrap(), request()).await;
+        let last = events.pop();
+        assert_eq!(events.len(), 1, "{reason}");
+        assert!(
+            matches!(&events[0], Ok(ModelEvent::TextDelta(text)) if text == "частичный ответ"),
+            "{reason}"
+        );
+        let actual = match last {
+            Some(Ok(ModelEvent::Completed(response))) => Ok(response.finish_reason),
+            Some(Err(error)) => Err(error),
+            _ => panic!("{reason}: the stream ended without a verdict"),
+        };
+        assert_eq!(actual, expected, "{reason}");
+    }
+}
+
 #[tokio::test]
 async fn stalled_tool_arguments_are_never_mixed_with_the_replacement_call() {
     use std::sync::{
@@ -366,6 +538,7 @@ async fn serve(app: Router) -> String {
 
 fn request() -> ModelRequest {
     ModelRequest {
+        continuations: Vec::new(),
         images: Default::default(),
         model: "fixture-model".into(),
         instructions: Some("fixture instructions".into()),
@@ -559,7 +732,8 @@ async fn responses_stream_round_trips_tool_and_encrypted_reasoning() {
             assert_eq!(input[4]["call_id"], "d");
             assert_eq!(input[5],json!({"type":"function_call_output","call_id":"c","output":"ok"}));
             assert_eq!(input[6],json!({"type":"function_call_output","call_id":"d","output":"other"}));
-            fixture_response(concat!("data: {\"type\":\"response.output_text.delta\",\"delta\":\"O\"}\n\n",
+            fixture_response(concat!("data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"Planning\"}\n\n",
+              "data: {\"type\":\"response.output_text.delta\",\"delta\":\"O\"}\n\n",
               "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"content\":[{\"text\":\"OK\"}]}],\"usage\":{\"input_tokens\":25}}}\n\n"))
         }
     }))).await;
@@ -590,7 +764,17 @@ async fn responses_stream_round_trips_tool_and_encrypted_reasoning() {
     ));
     let mut events = collect(&provider.require_responses_state(), req).await;
     let last = completed(events.pop());
+    assert_eq!(events.len(), 3);
+    assert!(matches!(&events[0], Ok(ModelEvent::ReasoningDelta(text)) if text == "Planning"));
+    assert!(matches!(&events[1], Ok(ModelEvent::TextDelta(text)) if text == "O"));
+    // The completed response publishes the unpublished suffix as visible text.
+    assert!(matches!(&events[2], Ok(ModelEvent::TextDelta(text)) if text == "K"));
     assert_eq!(last.message.content.as_deref(), Some("OK"));
+    assert!(
+        !serde_json::to_string(&Message::Assistant(last.message.clone()))
+            .unwrap()
+            .contains("Planning")
+    );
     assert_eq!(last.usage.unwrap().input_tokens, Some(25));
 }
 
@@ -618,20 +802,39 @@ async fn deepseek_thinking_replays_private_fragments_and_rejects_restored_tool_h
         .deepseek_thinking();
     let mut req = request();
     let mut events = collect(&provider, req.clone()).await;
+    assert_eq!(events.len(), 5);
+    assert!(
+        matches!(&events[..3],
+            [Ok(ModelEvent::ReasoningDelta(a)), Ok(ModelEvent::ReasoningDelta(b)), Ok(ModelEvent::ToolCallDelta(delta))]
+            if a == "private-" && b == "fixture" && delta.id.as_deref() == Some("c") && delta.name.as_deref() == Some("lookup")
+        ),
+        "reasoning is published for display and never as text"
+    );
     assert!(
         !events
             .iter()
             .any(|e| matches!(e, Ok(ModelEvent::TextDelta(_))))
     );
-    req.messages
-        .push(Message::Assistant(completed(events.pop()).message));
+    // The adapter returns the reasoning with the response instead of keeping it.
+    let response = completed(events.pop());
+    let Some(Ok(ModelEvent::Continuation(continuation))) = events.pop() else {
+        panic!("expected the continuation of the response")
+    };
+    assert_eq!(continuation.kind, "openai-chat/reasoning/v1");
+    assert_eq!(
+        continuation.state,
+        json!({"model": "fixture-model", "reasoning": "private-fixture"})
+    );
+    req.messages.push(Message::Assistant(response.message));
     req.messages.push(Message::Tool(ToolResult {
         tool_call_id: "c".into(),
         content: "ok".into(),
         images: vec![],
     }));
+    req.continuations = vec![None, Some(std::sync::Arc::new(continuation)), None];
     let portable = serde_json::to_string(&req).unwrap();
     assert!(!portable.contains("private-fixture"));
+    // A request restored from the portable history carries nothing to replay.
     let restored = serde_json::from_str(&portable).unwrap();
     let fresh = OpenAiCompatible::new("http://127.0.0.1:1/v1", None)
         .unwrap()
@@ -647,6 +850,156 @@ async fn deepseek_thinking_replays_private_fragments_and_rejects_restored_tool_h
             .as_deref(),
         Some("OK")
     );
+}
+
+/// Official DeepSeek and Z.ai hosts enable reasoning replay automatically and
+/// leniently: a restored tool chain continues without reasoning instead of
+/// failing, while streamed tool arguments assemble into executable calls.
+#[tokio::test]
+async fn automatic_replay_continues_restored_history_and_assembles_streamed_calls() {
+    let url = serve(Router::new().route("/v1/chat/completions", post(|Json(body): Json<Value>| async move {
+        let messages = body["messages"].as_array().unwrap();
+        if messages.len() == 2 {
+            assert!(!body["thinking"].is_null());
+            fixture_response(concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"type\":\"function\",\"function\":{\"name\":\"patch\",\"arguments\":\"\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"file\\\":\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"main.rs\\\"}\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+            ))
+        } else {
+            // The restored request carries no continuation for the assistant message.
+            assert!(messages[2].get("reasoning_content").is_none());
+            assert_eq!(messages[2]["tool_calls"][0]["id"], "c");
+            fixture_response("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+        }
+    }))).await;
+    let provider = OpenAiCompatible::new(&url, None)
+        .unwrap()
+        .reasoning_replay();
+    assert!(provider.replays_reasoning());
+    let mut req = request();
+    let mut events = collect(&provider, req.clone()).await;
+    let response = completed(events.pop());
+    assert_eq!(response.finish_reason, FinishReason::ToolCalls);
+    assert_eq!(response.message.tool_calls[0].name, "patch");
+    assert_eq!(
+        response.message.tool_calls[0].arguments,
+        serde_json::from_value::<serde_json::Map<String, Value>>(json!({"file": "main.rs"}))
+            .unwrap()
+    );
+    // A tool chain without reasoning completes in lenient mode and publishes
+    // no reasoning for display; the answer is still recorded, as reasoning-less.
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Ok(ModelEvent::ReasoningDelta(_))))
+    );
+    assert!(
+        matches!(events.pop(), Some(Ok(ModelEvent::Continuation(crate::Continuation { state, .. }))) if state["reasoning"] == "")
+    );
+    req.messages.push(Message::Assistant(response.message));
+    req.messages.push(Message::Tool(ToolResult {
+        tool_call_id: "c".into(),
+        content: "ok".into(),
+        images: vec![],
+    }));
+    let portable = serde_json::to_string(&req).unwrap();
+    let restored: ModelRequest = serde_json::from_str(&portable).unwrap();
+    let fresh = OpenAiCompatible::new(&url, None)
+        .unwrap()
+        .reasoning_replay();
+    assert_eq!(
+        completed(collect(&fresh, restored).await.pop())
+            .message
+            .content
+            .as_deref(),
+        Some("OK")
+    );
+}
+
+/// When the conversation holds the reasoning of a tool chain, lenient replay
+/// returns it to the provider with the next request.
+#[tokio::test]
+async fn automatic_replay_returns_observed_reasoning_to_the_provider() {
+    let url = serve(Router::new().route("/v1/chat/completions", post(|Json(body): Json<Value>| async move {
+        let messages = body["messages"].as_array().unwrap();
+        if messages.len() == 2 {
+            fixture_response(concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"planned\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+            ))
+        } else {
+            assert_eq!(body["thinking"], serde_json::json!({"type": "enabled"}));
+            assert_eq!(messages[2]["reasoning_content"], "planned");
+            fixture_response("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+        }
+    }))).await;
+    let provider = OpenAiCompatible::new(&url, None)
+        .unwrap()
+        .reasoning_replay();
+    let mut req = request();
+    let mut events = collect(&provider, req.clone()).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Ok(ModelEvent::ReasoningDelta(text)) if text == "planned"))
+    );
+    let response = completed(events.pop());
+    let Some(Ok(ModelEvent::Continuation(continuation))) = events.pop() else {
+        panic!("expected the continuation of the response")
+    };
+    req.messages.push(Message::Assistant(response.message));
+    req.messages.push(Message::Tool(ToolResult {
+        tool_call_id: "c".into(),
+        content: "ok".into(),
+        images: vec![],
+    }));
+    // A fresh adapter replays it as long as the request carries it.
+    req.continuations = vec![None, Some(std::sync::Arc::new(continuation)), None];
+    assert_eq!(
+        completed(
+            collect(
+                &OpenAiCompatible::new(&url, None)
+                    .unwrap()
+                    .reasoning_replay(),
+                req
+            )
+            .await
+            .pop()
+        )
+        .message
+        .content
+        .as_deref(),
+        Some("OK")
+    );
+}
+
+#[tokio::test]
+async fn reasoning_string_deltas_are_published_for_display_but_never_stored() {
+    // OpenRouter-style `reasoning` strings, interleaved with visible text.
+    let url = serve(Router::new().route("/v1/chat/completions", post(|| async move {
+        fixture_response(concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"Think\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"ing\",\"content\":\"Hello\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\" world\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        ))
+    })))
+    .await;
+    let provider = OpenAiCompatible::new(&url, None).unwrap();
+    let mut events = collect(&provider, request()).await;
+    let response = completed(events.pop());
+    assert_eq!(events.len(), 4);
+    assert!(matches!(&events[0], Ok(ModelEvent::ReasoningDelta(text)) if text == "Think"));
+    // Within one chunk the reasoning fragment precedes the text it accompanies.
+    assert!(matches!(&events[1], Ok(ModelEvent::ReasoningDelta(text)) if text == "ing"));
+    assert!(matches!(&events[2], Ok(ModelEvent::TextDelta(text)) if text == "Hello"));
+    assert!(matches!(&events[3], Ok(ModelEvent::TextDelta(text)) if text == " world"));
+    assert_eq!(response.message.content.as_deref(), Some("Hello world"));
+    let message = Message::Assistant(response.message);
+    assert!(!serde_json::to_string(&message).unwrap().contains("Think"));
 }
 
 #[tokio::test]

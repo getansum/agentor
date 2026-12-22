@@ -526,6 +526,7 @@ fn request_envelope(
         format!("Current user goal:\n{details}")
     });
     let mut request = ModelRequest {
+        continuations: Vec::new(),
         images: Default::default(),
         model: full.model.clone(),
         instructions: full.instructions.clone(),
@@ -568,6 +569,7 @@ mod tests {
     #[test]
     fn changing_status_keeps_completed_history_and_counts_as_required() {
         let full = ModelRequest {
+            continuations: Vec::new(),
             images: Default::default(),
             model: "fixture".into(),
             instructions: Some("Stable rules".into()),
@@ -650,6 +652,7 @@ mod tests {
     #[test]
     fn optional_turn_context_uses_only_space_left_by_the_goal_and_current_turn() {
         let full = ModelRequest {
+            continuations: Vec::new(),
             images: Default::default(),
             model: "fixture".into(),
             instructions: Some("Required instructions".into()),
@@ -702,6 +705,7 @@ mod tests {
     #[test]
     fn standalone_preflight_matches_session_at_the_input_budget_boundary() {
         let full = ModelRequest {
+            continuations: Vec::new(),
             images: Default::default(),
             model: "fixture".into(),
             instructions: Some("test instructions".into()),
@@ -752,6 +756,7 @@ mod tests {
     #[test]
     fn removes_only_old_turns_without_changing_the_full_request() {
         let full = ModelRequest {
+            continuations: Vec::new(),
             images: Default::default(),
             model: "fixture".into(),
             instructions: Some("Keep these instructions".into()),

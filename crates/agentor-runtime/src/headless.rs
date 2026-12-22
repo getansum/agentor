@@ -240,7 +240,11 @@ async fn execute(
             })
             .ok(),
     );
-    let mut dispatcher = tools::Dispatcher::new(workspace, tools::read_only_policy());
+    let mut dispatcher = crate::runtime::session_dispatcher(
+        workspace,
+        tools::read_only_policy(),
+        tools::Editing::default(),
+    );
     dispatcher.set_skill_home(skill_home);
     let result = run_once(
         session,

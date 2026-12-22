@@ -1,5 +1,5 @@
 //! Transcript projection and scroll policy. No window or runtime state.
-use crate::activity::{Activity, Status, Step};
+use crate::activity::{Activity, Reasoning, Status, Step};
 use agentor_protocol::{
     DialogueMessage, SessionInstanceId, SessionPhase, SessionSnapshot, TaskProjection, TaskState,
     TaskType,
@@ -23,6 +23,8 @@ pub enum Row {
     Subagent(Status, String, String),
     Tool(Status, String, Arc<crate::activity::ToolDetail>),
     Reads(Vec<Arc<crate::activity::ToolDetail>>),
+    /// Provider reasoning for the assistant message at the dialogue index `after`.
+    Thinking(Arc<Reasoning>),
 }
 
 /// Saved attempts observed when the session opened, independent of live activity.
@@ -68,6 +70,8 @@ struct Committed {
     tasks: Vec<TaskProjection>,
     row_count: usize,
     step_count: usize,
+    /// Reasoning blocks already projected into the committed rows.
+    reasoning_count: usize,
     running: bool,
     remaining_processes: HashMap<usize, TaskState>,
 }
@@ -133,32 +137,41 @@ impl ViewModel {
         let mut processes = prefix.remaining_processes.clone();
         let mut active = prefix.running;
         let step_count = prefix.step_count;
+        let reasoning_count = prefix.reasoning_count;
         self.committed = Some(prefix);
         let mut steps = log.steps[step_count..]
             .iter()
             .filter(|step| step.after >= message_start)
             .peekable();
+        // Reasoning and steps share one anchor per model step and one arrival
+        // sequence; their merged order is the order the events arrived in.
+        let mut reasoning = log.reasoning[reasoning_count..]
+            .iter()
+            .filter(|block| block.after >= message_start)
+            .peekable();
         let mut next = snapshot.messages.len();
         let mut start = 0;
-        for end in log
-            .boundaries
-            .iter()
-            .copied()
-            .chain([snapshot.partial_answer.len()])
-        {
+        // The trailing element closes the text that is still streaming.
+        let streaming = std::iter::once(snapshot.partial_answer.len());
+        for end in log.boundaries.iter().copied().chain(streaming) {
+            // Blank prose is not a reply: providers sometimes emit an empty agent
+            // message next to tool calls, and a bubble of whitespace is noise.
             if let Some(text) = snapshot.partial_answer.get(start..end)
-                && !text.is_empty()
+                && !text.trim().is_empty()
             {
-                while let Some(step) = steps.next_if(|step| step.after <= next) {
-                    active |= push_step(&mut self.rows, &mut processes, step);
+                // Reasoning and tools of a step are anchored to the message they precede.
+                while let Some(entry) = take_entry(&mut reasoning, &mut steps, next) {
+                    active |= push_entry(&mut self.rows, &mut processes, entry);
                 }
-                self.rows.push(Row::Message(next, Role::Agent, text.into()));
+                self.rows
+                    .push(Row::Message(next, Role::Agent, text.to_owned()));
                 next += 1;
                 start = end;
             }
         }
-        for step in steps {
-            active |= push_step(&mut self.rows, &mut processes, step);
+        // Entries the streamed text has not consumed yet, in arrival order.
+        while let Some(entry) = take_entry(&mut reasoning, &mut steps, usize::MAX) {
+            active |= push_entry(&mut self.rows, &mut processes, entry);
         }
         if !active && let Some(tool) = snapshot.active_tool {
             self.rows.push(Row::Progress(Status::Running, tool.name));
@@ -227,17 +240,23 @@ impl ViewModel {
             .filter(|task| task.id.task_type == TaskType::Process)
             .map(|task| (task.id.local_number, task.status))
             .collect();
-        let mut steps = log.steps.iter().enumerate().peekable();
+        let mut steps = log.steps.iter().peekable();
+        let mut reasoning = log.reasoning.iter().peekable();
         let mut running = false;
         for (index, item) in snapshot.messages.iter().enumerate().skip(message_start) {
-            // Keep event order even if anchors are not monotonic (e.g. replay
-            // near an interrupted turn). Only discard steps outside the window.
-            while let Some((_, step)) =
-                steps.next_if(|(_, step)| step.after <= index || step.after < message_start)
-            {
-                if step.after >= message_start {
-                    running |= push_step(&mut self.rows, &mut processes, step);
+            // Reasoning is display only; it is anchored like steps and never
+            // journaled, so restored sessions simply have none. Entries anchored
+            // inside the window appear above the message they precede; anchors
+            // outside it are consumed silently.
+            while let Some(entry) = take_entry(&mut reasoning, &mut steps, index) {
+                if entry.anchor() >= message_start {
+                    running |= push_entry(&mut self.rows, &mut processes, entry);
                 }
+            }
+            // Committed messages are shown as recorded. A blank agent bubble is
+            // noise, not a reply: providers sometimes emit empty messages.
+            if matches!(item, DialogueMessage::Agent(text) if text.trim().is_empty()) {
+                continue;
             }
             self.rows.push(match item {
                 DialogueMessage::User(text) => Row::Message(index, Role::User, text.clone()),
@@ -252,12 +271,79 @@ impl ViewModel {
             message_start,
             messages: snapshot.messages.clone(),
             steps: log.steps.clone(),
+            reasoning_count: log.reasoning.len() - reasoning.by_ref().count(),
             tasks: snapshot.tasks.clone(),
             row_count: self.rows.len(),
-            step_count: steps.peek().map_or(log.steps.len(), |(index, _)| *index),
+            step_count: log.steps.len() - steps.by_ref().count(),
             running,
             remaining_processes: processes,
         }
+    }
+}
+
+/// One activity entry in merged recording order.
+enum Entry<'a> {
+    Thinking(&'a Reasoning),
+    Step(&'a Step),
+}
+
+impl Entry<'_> {
+    fn anchor(&self) -> usize {
+        match self {
+            Entry::Thinking(block) => block.after,
+            Entry::Step(step) => step.after,
+        }
+    }
+}
+
+/// Pop the next reasoning block or step anchored at or before `limit`. Entries
+/// merge in recording order; the anchor only bounds how far a flush may reach,
+/// so late replays with a lower anchor never jump ahead of earlier events.
+fn take_entry<'a, R, S>(
+    reasoning: &mut std::iter::Peekable<R>,
+    steps: &mut std::iter::Peekable<S>,
+    limit: usize,
+) -> Option<Entry<'a>>
+where
+    R: Iterator<Item = &'a Reasoning>,
+    S: Iterator<Item = &'a Step>,
+{
+    let block = reasoning.peek().map(|block| (block.order, block.after));
+    let step = steps.peek().map(|step| (step.order, step.after));
+    let (_, after) = match (block, step) {
+        (Some(block), Some(step)) => {
+            if block <= step {
+                block
+            } else {
+                step
+            }
+        }
+        (Some(block), None) => block,
+        (None, Some(step)) => step,
+        (None, None) => return None,
+    };
+    if after > limit {
+        return None;
+    }
+    if block.is_some_and(|entry| step.is_none_or(|other| entry <= other)) {
+        Some(Entry::Thinking(reasoning.next()?))
+    } else {
+        Some(Entry::Step(steps.next()?))
+    }
+}
+
+/// Append one entry to the transcript; returns whether a step is still running.
+fn push_entry(
+    rows: &mut Vec<Row>,
+    processes: &mut HashMap<usize, TaskState>,
+    entry: Entry<'_>,
+) -> bool {
+    match entry {
+        Entry::Thinking(block) => {
+            rows.push(Row::Thinking(Arc::new(block.clone())));
+            false
+        }
+        Entry::Step(step) => push_step(rows, processes, step),
     }
 }
 

@@ -123,6 +123,28 @@ pub fn canonical_project(path: &Path) -> std::result::Result<PathBuf, String> {
         .map_err(|error| error.to_string())
 }
 
+/// Resolves a folder added from the desktop as its own project. A folder with no
+/// markers would otherwise join the nearest marked ancestor: after a session ran
+/// in the home directory, `~/.agentor` swallows every new empty folder below it.
+/// Git repositories still group their subfolders, matching CLI project rules.
+pub fn canonical_added(path: &Path) -> std::result::Result<PathBuf, String> {
+    let path = path.canonicalize().map_err(|error| error.to_string())?;
+    if !marker(&path, ".git") && !marker(&path, ".agentor") {
+        let root = agentor_runtime::project_data::project_root(&path)
+            .map_err(|error| error.to_string())?;
+        if !marker(root, ".git") {
+            // The project marker makes the folder its own workspace before the
+            // first session creates it anyway.
+            fs::create_dir_all(path.join(".agentor")).map_err(|error| error.to_string())?;
+        }
+    }
+    canonical_project(&path)
+}
+
+fn marker(directory: &Path, name: &str) -> bool {
+    directory.join(name).symlink_metadata().is_ok()
+}
+
 pub fn group(directory: PathBuf) -> Group {
     let mut label = directory
         .file_name()
@@ -180,6 +202,56 @@ fn decode(bytes: Vec<u8>) -> PathBuf {
         .map(u16::from_le_bytes)
         .collect::<Vec<_>>();
     std::ffi::OsString::from_wide(&wide).into()
+}
+
+#[test]
+fn added_folder_without_git_becomes_its_own_project() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    std::fs::create_dir_all(home.join(".agentor")).unwrap();
+    let folder = home.join("developer/astro-online");
+    std::fs::create_dir_all(&folder).unwrap();
+    let added = canonical_added(&folder).unwrap();
+    assert_eq!(added, folder.canonicalize().unwrap());
+    assert!(folder.join(".agentor").is_dir());
+}
+
+#[test]
+fn added_folder_without_any_markers_keeps_its_own_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("container/project");
+    std::fs::create_dir_all(&folder).unwrap();
+    let added = canonical_added(&folder).unwrap();
+    assert_eq!(added, folder.canonicalize().unwrap());
+    assert!(folder.join(".agentor").is_dir());
+}
+
+#[test]
+fn added_folder_inside_git_repo_joins_the_repo_project() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    let sub = repo.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let added = canonical_added(&sub).unwrap();
+    assert_eq!(added, repo.canonicalize().unwrap());
+    assert!(!sub.join(".agentor").exists());
+}
+
+#[test]
+fn added_folder_with_own_markers_is_not_modified() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    std::fs::create_dir_all(project.join(".git")).unwrap();
+    let added = canonical_added(&project).unwrap();
+    assert_eq!(added, project.canonicalize().unwrap());
+    assert!(!project.join(".agentor").exists());
+}
+
+#[test]
+fn added_missing_folder_reports_an_error() {
+    let temp = tempfile::tempdir().unwrap();
+    assert!(canonical_added(&temp.path().join("missing")).is_err());
 }
 
 #[test]

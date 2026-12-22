@@ -18,7 +18,7 @@ pub use permissions::{
 pub use questions::{PendingQuestions, QuestionResolutionError};
 pub use session::{
     CompactionCandidate, CompactionClearOutcome, CompactionSnapshot, ContextInputEstimate,
-    ContextReport, ContextReportBudget, RequestBudgetError, Session, SessionError, SessionProgress,
-    TeamWorkCounts, validate_request_budget,
+    ContextReport, ContextReportBudget, History, RequestBudgetError, Session, SessionError,
+    SessionProgress, TeamWorkCounts, validate_request_budget,
 };
 pub use turn::{ToolOutcome, Turn, TurnEvent, TurnHost, TurnOutcome};

@@ -144,6 +144,7 @@ pub enum Action {
     Stop,
     CancelTask(TaskIdentity),
     Queue(crate::conversation::QueueAction),
+    DismissRecovery(i64),
     Switch(i64),
     DismissNotification(i64),
     Create(String),
@@ -306,6 +307,8 @@ struct Project {
     selected: HashMap<i64, TurnChoices>,
     // A restored FIFO is visible immediately but not armed for dispatch.
     live_follow_ups: HashSet<i64>,
+    // Notices the operator closed; they stay closed until the session is reopened.
+    dismissed_recovery: HashSet<i64>,
     errors: HashMap<i64, String>,
     state: State,
     catalog_stamp: Option<(i64, u64)>,
@@ -347,6 +350,7 @@ impl Project {
             sleeping: HashMap::new(),
             selected: HashMap::new(),
             live_follow_ups: HashSet::new(),
+            dismissed_recovery: HashSet::new(),
             errors: HashMap::new(),
             state: State {
                 media_root: Some(view.workspace.root().to_owned()),
@@ -609,13 +613,27 @@ impl Project {
         state.tasks = agentor_desktop_model::tasks::Props::from_snapshot(&snapshot, |id| {
             self.current.process_label(id)
         });
-        state.recovery = recovery_notice(
-            self.current.latest_cancelled_turn_at_open(),
-            self.current
-                .unresolved_attempts_at_open()
-                .iter()
-                .map(|attempt| (attempt.kind, attempt.status)),
-        );
+        state.recovery = if self.dismissed_recovery.contains(&current) {
+            RecoveryNotice::default()
+        } else {
+            // A command accepted since opening supersedes the cancelled turn that
+            // was on record at open. Unknown tool outcomes stay until reviewed.
+            let interrupted = !self.current.turn_started_after_open();
+            recovery_notice(
+                interrupted && self.current.latest_cancelled_turn_at_open(),
+                self.current
+                    .unresolved_attempts_at_open()
+                    .iter()
+                    .filter(|attempt| {
+                        interrupted
+                            || !matches!(
+                                attempt.kind,
+                                ExternalActionKind::Turn | ExternalActionKind::ContinueTurn
+                            )
+                    })
+                    .map(|attempt| (attempt.kind, attempt.status)),
+            )
+        };
         state.snapshot = Some(snapshot);
         updates.send_replace(state);
     }
@@ -976,6 +994,9 @@ impl Project {
                 return Ok(());
             }
             Action::DismissNotification(target) => self.state.inbox.dismiss(target),
+            Action::DismissRecovery(target) => {
+                self.dismissed_recovery.insert(target);
+            }
             Action::Switch(target) => self.current = self.sessions.switch(target)?.session,
             Action::Fork(source, index) => {
                 self.current = self.sessions.fork_at(source, index)?.session
@@ -991,6 +1012,7 @@ impl Project {
                 self.sleeping.remove(&target);
                 self.selected.remove(&target);
                 self.live_follow_ups.remove(&target);
+                self.dismissed_recovery.remove(&target);
                 self.activity.remove(&target);
                 self.errors.remove(&target);
             }
@@ -1409,6 +1431,169 @@ mod tests {
         desktop.handle(Action::Stop, &tx).await?;
         desktop.publish(&updates);
         assert!(!state.borrow().busy);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recovery_notice_closes_by_hand_and_after_a_new_command() -> Result<()> {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::time::Duration;
+
+        let server = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let address = server.local_addr()?;
+        let (hold, held) = std::sync::mpsc::channel();
+        let fixture = std::thread::spawn(move || -> std::io::Result<()> {
+            // The first model request stays open until the client cancels the turn and
+            // closes the connection; only then does the second request get a reply.
+            for (index, reply) in ["", "fresh reply"].into_iter().enumerate() {
+                let (mut stream, _) = server.accept()?;
+                let mut reader = BufReader::new(&stream);
+                let mut len = 0;
+                for line in reader.by_ref().lines() {
+                    let line = line?;
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = n.trim().parse().unwrap_or_default();
+                    }
+                }
+                let mut request = vec![0; len];
+                reader.read_exact(&mut request)?;
+                if index == 0 {
+                    hold.send(()).unwrap();
+                    // Block until the cancelled client drops the socket.
+                    let mut scratch = Vec::new();
+                    let _ = reader.read_to_end(&mut scratch);
+                    continue;
+                }
+                assert!(String::from_utf8_lossy(&request).contains("review the diff"));
+                let chunk = serde_json::json!({"choices":[{"index":0,"delta":{"content":reply},"finish_reason":"stop"}]});
+                let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )?;
+            }
+            Ok(())
+        });
+        let project = tempfile::tempdir()?;
+        let home = tempfile::tempdir()?;
+        let config = home.path().join(".config/agentor");
+        std::fs::create_dir_all(&config)?;
+        std::fs::write(
+            config.join("config.toml"),
+            format!(
+                "[defaults]\nmodel='fixture/default'\n[providers.fixture]\ntype='openai-compatible'\nbase_url='http://{address}/v1'\ndiscovery=false\napi_key='fixture'\n[providers.fixture.models.default]\nid='local'"
+            ),
+        )?;
+        let home = Some(home.path());
+        let number = {
+            let desktop = Project::open(project.path(), home)?;
+            let number = desktop.sessions.current().number;
+            let (tx, rx) = mpsc::channel(1);
+            let (updates, state) = watch::channel(State::default());
+            // The client owns the action sender: dropping it closes the channel
+            // and lets `serve` finish once the cancelled turn has settled.
+            let mut watcher = state.clone();
+            let client = async move {
+                tx.send(Action::Send("old request".into(), vec![]))
+                    .await
+                    .unwrap();
+                // Wait for the provider request off the runtime so `serve` keeps running.
+                tokio::task::spawn_blocking(move || {
+                    held.recv_timeout(Duration::from_secs(10)).unwrap()
+                })
+                .await
+                .unwrap();
+                tx.send(Action::Stop).await.unwrap();
+                let settled = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    watcher.wait_for(|s| s.ack == 2 && !s.busy),
+                )
+                .await
+                .map_err(|_| "cancelled turn did not settle")?
+                .map_err(|_| "worker stopped before the turn settled")?;
+                // Stopping a turn reports it as an error in the transcript, as in the app.
+                assert!(
+                    settled
+                        .error
+                        .as_deref()
+                        .is_some_and(|error| error.contains("turn cancelled")),
+                    "{:?}",
+                    settled.error
+                );
+                Ok::<(), String>(())
+            };
+            let (served, client) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(desktop.serve(rx, &updates), client)
+            })
+            .await
+            .map_err(|_| "cancelled turn did not settle")?;
+            served?;
+            client?;
+            number
+        };
+
+        let mut desktop = Project::launch(project.path(), home, LaunchSession::Resume(number))?;
+        let (updates, state) = watch::channel(State::default());
+        desktop.publish(&updates);
+        assert_eq!(state.borrow().recovery.interrupted_turns, 1);
+        assert_eq!(state.borrow().recovery.unknown_actions, 0);
+        let (tx, _rx) = mpsc::channel(1);
+        desktop.handle(Action::DismissRecovery(number), &tx).await?;
+        desktop.publish(&updates);
+        assert_eq!(state.borrow().recovery, RecoveryNotice::default());
+        // Dismissing is per session and survives switching to another chat and back.
+        desktop.handle(Action::Create(String::new()), &tx).await?;
+        desktop.handle(Action::Switch(number), &tx).await?;
+        desktop.publish(&updates);
+        assert_eq!(state.borrow().recovery, RecoveryNotice::default());
+        drop(desktop);
+
+        // Without a manual close, the notice goes away once a new command is running.
+        let mut desktop = Project::launch(project.path(), home, LaunchSession::Resume(number))?;
+        let (updates, state) = watch::channel(State::default());
+        desktop.publish(&updates);
+        assert_eq!(state.borrow().recovery.interrupted_turns, 1);
+        let (tx, rx) = mpsc::channel(1);
+        // The client owns the action sender so `serve` can finish after the turn.
+        let mut watcher = state.clone();
+        let client = async move {
+            tx.send(Action::Send("review the diff".into(), vec![]))
+                .await
+                .unwrap();
+            // The notice clears as soon as the new command is running, not when it ends.
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                watcher
+                    .wait_for(|s| s.ack == 1 && s.busy && s.recovery == RecoveryNotice::default()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                watcher.wait_for(|s| !s.busy && s.error.is_none()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        };
+        let (served, ()) = tokio::join!(desktop.serve(rx, &updates), async move {
+            client.await;
+        });
+        served?;
+        let final_state = state.borrow();
+        assert_eq!(final_state.recovery, RecoveryNotice::default());
+        assert_eq!(
+            final_state.snapshot.as_ref().unwrap().messages.last(),
+            Some(&agentor_protocol::DialogueMessage::Agent(
+                "fresh reply".into()
+            ))
+        );
+        fixture.join().map_err(|_| "local provider failed")??;
         Ok(())
     }
 

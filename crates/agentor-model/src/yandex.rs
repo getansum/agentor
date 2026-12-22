@@ -302,6 +302,7 @@ mod tests {
             .unwrap()
             .responses();
         let request = ModelRequest {
+            continuations: Vec::new(),
             images: Default::default(),
             model: "gpt://another-folder/model/latest".into(),
             instructions: None,
@@ -375,6 +376,7 @@ mod tests {
             YandexAiStudio::new(&format!("http://{address}/v1"), Some("token"), "b1gfixture")
                 .unwrap();
         let request = ModelRequest {
+            continuations: Vec::new(),
             images: Default::default(),
             model: "gpt://b1gfixture/deepseek-v4.1-flash/latest".into(),
             instructions: None,
@@ -427,6 +429,7 @@ mod tests {
                 .unwrap()
                 .responses();
         let request = ModelRequest {
+            continuations: Vec::new(),
             images: Default::default(),
             model: MODEL.into(),
             instructions: None,

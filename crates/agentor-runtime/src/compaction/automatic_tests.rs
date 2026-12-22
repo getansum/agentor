@@ -47,16 +47,18 @@ fn assistant(text: &str) -> AssistantMessage {
     }
 }
 
-fn started_session(window: u32, old_bytes: usize) -> (Session, Vec<Message>) {
+/// Context sizes are estimated with a real tokenizer, where one repeated word
+/// is about one token. The repetitions hold the budget boundaries exactly.
+fn turn_session(window: u32, old_reps: usize, recent_reps: usize) -> (Session, Vec<Message>) {
     let history = vec![
         Message::User {
             content: "original task".into(),
         },
-        Message::Assistant(assistant(&"old ".repeat(old_bytes / 4))),
+        Message::Assistant(assistant(&"old ".repeat(old_reps))),
         Message::User {
             content: "clarification".into(),
         },
-        Message::Assistant(assistant(&"recent ".repeat(230))),
+        Message::Assistant(assistant(&"recent ".repeat(recent_reps))),
     ];
     let mut session = Session::new("fixture".into(), "instructions".into(), vec![])
         .with_model_limits(NonZeroU32::new(window), None);
@@ -66,15 +68,15 @@ fn started_session(window: u32, old_bytes: usize) -> (Session, Vec<Message>) {
 }
 
 fn refresh_session() -> (Session, Vec<Message>, CompactionSnapshot) {
-    let (_, mut history) = started_session(5120, 9000);
+    let (_, mut history) = turn_session(8192, 5800, 5500);
     history.extend([
         Message::User {
-            content: "latest ".repeat(370),
+            content: "latest ".repeat(5500),
         },
         Message::Assistant(assistant("latest reply")),
     ]);
     let mut session = Session::new("fixture".into(), "instructions".into(), vec![])
-        .with_model_limits(NonZeroU32::new(5120), None);
+        .with_model_limits(NonZeroU32::new(8192), None);
     session.restore_history(history.clone()).unwrap();
     let previous = CompactionSnapshot {
         covered_turns: 1,
@@ -88,9 +90,9 @@ fn refresh_session() -> (Session, Vec<Message>, CompactionSnapshot) {
 #[tokio::test]
 async fn runtime_attempts_compaction_before_sending_the_turn()
 -> Result<(), Box<dyn std::error::Error>> {
-    let (_, original) = started_session(5120, 2100);
+    let (_, original) = turn_session(8192, 5800, 230);
     let mut session = Session::new("fixture".into(), "instructions".into(), vec![])
-        .with_model_limits(NonZeroU32::new(5120), None);
+        .with_model_limits(NonZeroU32::new(8192), None);
     session.restore_history(original)?;
     let provider = std::sync::Arc::new(Fixture::new(Ok("summary fixture")));
     let dir = tempfile::tempdir()?;
@@ -120,7 +122,7 @@ async fn runtime_attempts_compaction_before_sending_the_turn()
 
 #[tokio::test]
 async fn summarizes_only_the_omitted_prefix_and_uses_it_in_the_next_request() {
-    let (mut session, original) = started_session(5120, 2100);
+    let (mut session, original) = turn_session(8192, 5800, 230);
     let provider = Fixture::new(Ok("previous work"));
     let token = CancellationToken::new();
     assert!(
@@ -163,14 +165,14 @@ async fn skips_unknown_window_unpressured_cancelled_and_already_summarized_turns
     let provider = Fixture::new(Ok("unexpected"));
     let token = CancellationToken::new();
     for window in [0, 16000] {
-        let (mut session, _) = started_session(window, 2100);
+        let (mut session, _) = turn_session(window, 5800, 230);
         assert!(
             !maybe_generate_and_install(&mut session, &provider, &token)
                 .await
                 .unwrap()
         );
     }
-    let (mut session, _) = started_session(5120, 2100);
+    let (mut session, _) = turn_session(8192, 5800, 230);
     let cancelled = CancellationToken::new();
     cancelled.cancel();
     assert!(
@@ -180,7 +182,7 @@ async fn skips_unknown_window_unpressured_cancelled_and_already_summarized_turns
     );
 
     // The installed summary already covers every turn that would be omitted.
-    let (mut session, _) = started_session(5120, 9000);
+    let (mut session, _) = turn_session(8192, 5800, 230);
     let summary = CompactionSnapshot {
         covered_turns: 1,
         summary: "already installed".into(),
@@ -386,7 +388,7 @@ async fn preflights_the_standalone_request_and_leaves_failed_candidates_uninstal
     let token = CancellationToken::new();
     // This window fits a regular request but not even the summary envelope
     // plus its response reserve. No provider request may escape preflight.
-    let (mut session, _) = started_session(1720, 9000);
+    let (mut session, _) = turn_session(1150, 5800, 230);
     assert!(matches!(
         maybe_generate_and_install(&mut session, &provider, &token).await,
         Err(GenerateCompactionError::Request(
@@ -398,7 +400,7 @@ async fn preflights_the_standalone_request_and_leaves_failed_candidates_uninstal
     assert!(provider.requests.lock().unwrap().is_empty());
     assert!(session.compaction_snapshot().is_none());
 
-    let (mut session, _) = started_session(5120, 2100);
+    let (mut session, _) = turn_session(8192, 5800, 230);
     assert!(
         maybe_generate_and_install(&mut session, &provider, &token)
             .await
@@ -410,7 +412,8 @@ async fn preflights_the_standalone_request_and_leaves_failed_candidates_uninstal
 
 #[tokio::test]
 async fn falls_back_when_acceptable_summary_response_cannot_fit_regular_request() {
-    let (mut session, _) = started_session(5120, 2100);
+    // A refresh: installing must fit alongside the retained latest turn.
+    let (mut session, _, previous) = refresh_session();
     let provider = Fixture {
         requests: Mutex::default(),
         reply: Ok("too long ".repeat(450)),
@@ -423,7 +426,7 @@ async fn falls_back_when_acceptable_summary_response_cannot_fit_regular_request(
         ))
     ));
     assert_eq!(provider.requests.lock().unwrap().len(), 1);
-    assert!(session.compaction_snapshot().is_none());
+    assert_eq!(session.compaction_snapshot(), Some(previous));
     let conversation = Fixture::new(Ok("normal reply"));
     assert_eq!(
         session
@@ -434,6 +437,6 @@ async fn falls_back_when_acceptable_summary_response_cannot_fit_regular_request(
     );
     assert_eq!(
         session.last_context_report().unwrap().omitted_history_turns,
-        1
+        2
     );
 }

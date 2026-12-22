@@ -334,11 +334,12 @@ async fn rejects_an_insufficient_context_window_before_request() -> Result<(), B
     for (system, window) in [
         ("Custom system".to_owned(), 1024),
         ("Custom system".to_owned(), 1050),
-        // Raw input fits even with both reserves; JSON escaping does not.
-        ("\"".repeat(4000), 6250),
-        // The 4209-byte JSON estimate fits after the 1024-token response reserve,
+        // Raw quotes pass the byte pre-check for the step input, but JSON
+        // escaping costs about one token per quote and overflows the window.
+        ("\"".repeat(8000), 6250),
+        // The 4100-token estimate fits after the 1024-token response reserve,
         // but not after the additional 267-token protocol reserve.
-        ("a".repeat(4000), 5300),
+        ("ab ".repeat(4100), 5300),
     ] {
         fs::write(dir.path().join("instructions.txt"), system)?;
         fs::write(&config_path, format!("{CONFIG}context_window = {window}\n"))?;

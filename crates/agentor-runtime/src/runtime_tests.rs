@@ -2,9 +2,10 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use agentor_model::{
-    AssistantMessage, FinishReason, ModelEvent, ModelRequest, ModelResponse, ModelStream, ToolCall,
+    AssistantMessage, FinishReason, Message, ModelEvent, ModelRequest, ModelResponse, ModelStream,
+    ToolCall,
 };
-use agentor_protocol::{QuestionAnswer, QuestionId, TaskProjection, TaskState};
+use agentor_protocol::{DialogueMessage, QuestionAnswer, QuestionId, TaskProjection, TaskState};
 use agentor_workspace::WorkspaceRoot;
 
 use super::*;
@@ -750,7 +751,7 @@ async fn p1_acceptance_retains_constraints_current_file_and_unresolved_check()
     let mut session = Session::new(
         "p1-fixture".into(),
         "Verify every change.".into(),
-        tools::definitions_for(policy, editing.format)?,
+        crate::test_support::definitions_for(policy, editing.format)?,
     )
     .with_model_limits(
         std::num::NonZeroU32::new(16_384),
@@ -935,21 +936,13 @@ async fn completion_gate_rejects_stale_checks_after_workspace_and_artifact_chang
                         json!({"action":"start","outcome":"Keep result.txt ready"}),
                     ),
                     1 => model_tool("old", "write", json!({"path":"result.txt","text":"old"})),
-                    2 => model_tool(
-                        "read-old",
-                        "read",
-                        json!({"path":"result.txt","for_edit":true}),
-                    ),
+                    2 => model_tool("read-old", "read", json!({"path":"result.txt"})),
                     3 => model_tool(
                         "ready",
                         "write",
-                        json!({"path":"result.txt","text":"ready","snapshot_id":tool_result("read-old")["snapshot_id"]}),
+                        json!({"path":"result.txt","text":"ready"}),
                     ),
-                    4 => model_tool(
-                        "snapshot",
-                        "read",
-                        json!({"path":"result.txt","for_edit":true}),
-                    ),
+                    4 => model_tool("snapshot", "read", json!({"path":"result.txt"})),
                     5 => model_tool("history", "file_history", json!({"path":"result.txt"})),
                     6 => {
                         let mut scope = self.journal.lock().unwrap().operation_scope();
@@ -981,7 +974,7 @@ async fn completion_gate_rejects_stale_checks_after_workspace_and_artifact_chang
                         assert!(tool_result("candidate").get("error").is_none());
                         let args = match self.operation {
                             "move" => {
-                                json!({"path":"result.txt","destination":"renamed.txt","snapshot_id":tool_result("snapshot")["snapshot_id"]})
+                                json!({"path":"result.txt","destination":"renamed.txt"})
                             }
                             "mkdir" => json!({"path":"new-dir"}),
                             "file_restore" => {
@@ -1051,7 +1044,7 @@ async fn completion_gate_rejects_stale_checks_after_workspace_and_artifact_chang
             Session::new(
                 "script".into(),
                 String::new(),
-                tools::definitions_for(policy, editing.format).unwrap(),
+                crate::test_support::definitions_for(policy, editing.format).unwrap(),
             ),
             provider.clone(),
             Workspace::new(&root).unwrap(),
@@ -1532,7 +1525,8 @@ async fn reopened_goal_accepts_successful_retry_after_a_failed_ordinary_check()
         arguments,
     };
     provider.0.lock().unwrap().extend([ModelResponse {
-        message: AssistantMessage { content: None, tool_calls: vec![
+        message: AssistantMessage {
+            content: None, tool_calls: vec![
             call("checks", serde_json::from_value(json!({"action":"checks"}))?),
             call("verify", serde_json::from_value(json!({"action":"verify", "id":goal.id, "revision":goal.revision, "passed":true, "evidence":"result.txt contains ready", "check_ids":[passed.id]}))?),
             call("finish", serde_json::from_value(json!({"action":"complete", "id":goal.id, "revision":goal.revision}))?),
@@ -1616,7 +1610,7 @@ fn open_with_provider(
         Session::new(
             "script".into(),
             String::new(),
-            tools::definitions_for(policy, editing.format).unwrap(),
+            crate::test_support::definitions_for(policy, editing.format).unwrap(),
         ),
         provider,
         Workspace::new(root).unwrap(),
@@ -1688,7 +1682,7 @@ async fn changes_model_at_the_next_request_of_an_active_turn()
         Session::new(
             "large".into(),
             String::new(),
-            tools::definitions_for(policy, editing.format)?,
+            crate::test_support::definitions_for(policy, editing.format)?,
         ),
         Arc::new(Second(AtomicUsize::new(0))),
         Workspace::new(&root)?,
@@ -1745,7 +1739,8 @@ async fn task_updates_follow_the_bound_mailbox_not_the_session_name() {
             identity_id: None,
         },
     ));
-    let mailbox = crate::agents::BackgroundAgents::new(runtime.clone(), team).coordinator();
+    let mailbox = crate::agents::BackgroundAgents::new(Arc::new(runtime.team_host.clone()), team)
+        .coordinator();
     let options = SessionOptions {
         bootstrap: BootstrapOptions {
             directory: directory.path(),
@@ -2425,4 +2420,127 @@ async fn restore_question_without_ui_and_reject_a_stale_answer_to_the_next_quest
         handle.answer_question(answer),
         Err(RuntimeError::InvalidAnswer(_))
     ));
+}
+
+/// Reads the JSON body of one HTTP request accepted by a test server.
+fn http_request_json(stream: &mut std::net::TcpStream) -> serde_json::Value {
+    use std::io::{BufRead, BufReader, Read};
+    let mut reader = BufReader::new(stream);
+    let mut length = 0;
+    for line in reader.by_ref().lines() {
+        let line = line.unwrap();
+        if line.is_empty() {
+            break;
+        }
+        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            length = value.trim().parse().unwrap_or(0);
+        }
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+/// Answers a Chat Completions request with reasoning, text and a normal stop.
+fn sse_answer(stream: &mut std::net::TcpStream, reasoning: &str, text: &str) {
+    use std::io::Write;
+    let chunk = |delta: serde_json::Value| {
+        format!(
+            "data: {}\n\n",
+            serde_json::json!({"choices":[{"index":0,"delta":delta}]})
+        )
+    };
+    let mut body = String::new();
+    if !reasoning.is_empty() {
+        body.push_str(&chunk(serde_json::json!({"reasoning_content": reasoning})));
+    }
+    body.push_str(&chunk(serde_json::json!({"content": text})));
+    body.push_str(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+    );
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+}
+
+/// The reasoning a provider requires back is journaled with the conversation, so a
+/// session reopened with a fresh adapter sends it again without any process memory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn provider_reasoning_survives_reopening_the_session()
+-> Result<(), Box<dyn std::error::Error>> {
+    use agentor_model::OpenAiCompatible;
+    async fn say(session: &SessionHandle, text: &str) -> Result<(), Box<dyn std::error::Error>> {
+        // A failed assertion in the fixture leaves the request unanswered.
+        let turn = tokio::time::timeout(
+            Duration::from_secs(30),
+            session.send_message(text.into())?.wait(),
+        )
+        .await?;
+        assert!(matches!(turn?, CommandResult::Completed { .. }));
+        Ok(())
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    let server = std::thread::spawn(move || -> std::io::Result<()> {
+        let assistants = |stream: &mut std::net::TcpStream| {
+            http_request_json(stream)["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|message| message["role"] == "assistant")
+                .map(|message| {
+                    message["reasoning_content"]
+                        .as_str()
+                        .unwrap_or("<absent>")
+                        .to_owned()
+                })
+                .collect::<Vec<_>>()
+        };
+        let (mut stream, _) = listener.accept()?;
+        assert!(assistants(&mut stream).is_empty());
+        sse_answer(&mut stream, "first thoughts", "First answer");
+        let (mut stream, _) = listener.accept()?;
+        assert_eq!(assistants(&mut stream), ["first thoughts"]);
+        sse_answer(&mut stream, "second thoughts", "Second answer");
+        // Reopened from the journal: no adapter memory exists at this point.
+        let (mut stream, _) = listener.accept()?;
+        assert_eq!(
+            assistants(&mut stream),
+            ["first thoughts", "second thoughts"]
+        );
+        sse_answer(&mut stream, "", "Third answer");
+        Ok(())
+    });
+
+    let dir = tempfile::tempdir()?;
+    let root = WorkspaceRoot::new(dir.path())?;
+    let database = dir.path().join("sessions.sqlite");
+    let connect = || {
+        Arc::new(
+            OpenAiCompatible::new(&format!("http://{address}/v1"), None)
+                .unwrap()
+                .reasoning_replay(),
+        )
+    };
+    let first = open_with_provider(&root, connect(), Some(&database));
+    say(&first, "First").await?;
+    say(&first, "Second").await?;
+    drop(first);
+    let reopened = open_with_provider(&root, connect(), Some(&database));
+    say(&reopened, "Third").await?;
+    assert_eq!(
+        reopened
+            .snapshot()
+            .messages
+            .iter()
+            .filter(|message| matches!(message, DialogueMessage::Agent(_)))
+            .count(),
+        3
+    );
+    drop(reopened);
+    server.join().map_err(|_| "fixture server failed")??;
+    Ok(())
 }

@@ -33,6 +33,7 @@ async fn serve(app: Router) -> String {
 
 fn request() -> ModelRequest {
     ModelRequest {
+        continuations: Vec::new(),
         model: "local".into(),
         instructions: Some("Use lookup if necessary.".into()),
         messages: vec![Message::User {

@@ -390,12 +390,12 @@ async fn portable_combined_cli_replay() -> Result<()> {
         visible(terminal, "Answer ›").await;
         assert!(matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
         enter(terminal, MARKER).await?;
-        let req = Request::next(&listener).await?.tool(&mut coordinator, "read", "body", json!({"path":"body.txt","for_edit":true})).await?;
+        let req = Request::next(&listener).await?.tool(&mut coordinator, "read", "body", json!({"path":"body.txt"})).await?;
         assert!(req["messages"].as_array().is_some_and(|messages| messages.iter().any(|m| m["tool_call_id"] == "ask" && m["content"].as_str().is_some_and(|s| s.contains(MARKER)))));
         assert_eq!(content_count(&req, NEXT), 0);
         let req = Request::next(&listener).await?.reply(|request| {
-            let body = result(request, "body");
-            fixture_tool_call("edit", "edit", json!({"path":"body.txt","snapshot_id":body["snapshot_id"],
+            let _body = result(request, "body");
+            fixture_tool_call("edit", "edit", json!({"path":"body.txt",
                 "changes":[{"old":"old marker","new":MARKER}]}))
         }, &mut coordinator).await?;
         assert_eq!(content_count(&req, STEER), 1);

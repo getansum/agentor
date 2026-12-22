@@ -5,6 +5,8 @@ members = [
     "crates/agentor-auth",
     "crates/agentor-config",
     "crates/agentor-diagnostics",
+    "crates/agentor-executor",
+    "crates/agentor-workspace-change",
     "crates/agentor-context",
     "crates/agentor-core",
     "crates/agentor-desktop",
@@ -13,6 +15,7 @@ members = [
     "crates/agentor-git",
     "crates/agentor-hooks",
     "crates/agentor-index",
+    "crates/agentor-journal",
     "crates/agentor-mcp",
     "crates/agentor-memory",
     "crates/agentor-model",
@@ -20,7 +23,9 @@ members = [
     "crates/agentor-protocol",
     "crates/agentor-runtime",
     "crates/agentor-storage",
+    "crates/agentor-tools-host",
     "crates/agentor-tasks",
+    "crates/agentor-team",
     "crates/agentor-tools",
     "crates/agentor-tui",
     "crates/agentor-workflows",
@@ -41,11 +46,16 @@ agentor-config = { path = "crates/agentor-config" }
 agentor-context = { path = "crates/agentor-context" }
 agentor-core = { path = "crates/agentor-core" }
 agentor-index = { path = "crates/agentor-index" }
+agentor-executor = { path = "crates/agentor-executor" }
+agentor-journal = { path = "crates/agentor-journal" }
+agentor-workspace-change = { path = "crates/agentor-workspace-change" }
 agentor-model = { path = "crates/agentor-model" }
 agentor-protocol = { path = "crates/agentor-protocol" }
 agentor-runtime = { path = "crates/agentor-runtime" }
 agentor-storage = { path = "crates/agentor-storage" }
 agentor-tools = { path = "crates/agentor-tools" }
+agentor-tools-host = { path = "crates/agentor-tools-host" }
+agentor-team = { path = "crates/agentor-team" }
 agentor-tui = { path = "crates/agentor-tui" }
 agentor-workspace = { path = "crates/agentor-workspace" }
 agentor-diagnostics = { path = "crates/agentor-diagnostics" }

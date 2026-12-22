@@ -11,16 +11,23 @@ use crate::{Session, SessionError, SessionProgress};
 pub(crate) enum ModelStepEvent<'a> {
     Compacting,
     Text(&'a str),
+    /// Provider reasoning for display only; never stored in the session.
+    Reasoning(&'a str),
     Context(&'a crate::ContextReport),
 }
 
 /// Observations from a running turn, independent of the client's output format.
 pub enum TurnEvent<'a> {
     TextDelta(&'a str),
+    /// Provider reasoning for display only. Not part of the dialogue or history.
+    ReasoningDelta(&'a str),
     Compacting,
     ModelStepEnded,
     ToolStarted(&'a ToolCall),
-    ToolFinished { call: &'a ToolCall, ok: bool },
+    ToolFinished {
+        call: &'a ToolCall,
+        ok: bool,
+    },
 }
 
 pub enum ToolOutcome {
@@ -257,6 +264,7 @@ impl Turn {
                     match event {
                         ModelStepEvent::Compacting => host.event(TurnEvent::Compacting),
                         ModelStepEvent::Text(text) => host.event(TurnEvent::TextDelta(text)),
+                        ModelStepEvent::Reasoning(text) => host.event(TurnEvent::ReasoningDelta(text)),
                         ModelStepEvent::Context(report) => { host.context_report(*report); Ok(()) }
                     }
                 }).instrument(span.clone()) => progress,

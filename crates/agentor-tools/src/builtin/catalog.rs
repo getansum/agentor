@@ -127,10 +127,10 @@ impl Tool {
 pub struct Catalog;
 
 impl Catalog {
-    pub fn inspection(can_edit: bool, format: EditFormat) -> [Value; 4] {
+    pub fn inspection(format: EditFormat) -> [Value; 4] {
         let [glob, grep] = search::definitions();
         [
-            files::read_definition(can_edit, format),
+            files::read_definition(format),
             files::read_batch_definition(),
             glob,
             grep,
@@ -153,15 +153,15 @@ impl Catalog {
     pub fn write(format: EditFormat) -> impl Iterator<Item = Value> {
         files::mutation_definitions(format).into_iter().chain([
             path_definition(Tool::Mkdir.name(), "Create one project directory under an existing parent.", &["path"]),
-            path_definition(Tool::Move.name(), "Move or rename an unchanged UTF-8 file to an unused destination. Obtain snapshot_id with read for_edit.", &["path", "snapshot_id", "destination"]),
+            path_definition(Tool::Move.name(), "Move or rename a UTF-8 file that was read at its current version to an unused destination. The destination is never overwritten.", &["path", "destination"]),
         ])
     }
 
     pub fn delete() -> Value {
         path_definition(
             Tool::Delete.name(),
-            "Delete one unchanged UTF-8 file. Obtain snapshot_id with read for_edit.",
-            &["path", "snapshot_id"],
+            "Delete one UTF-8 file that was read at its current version.",
+            &["path"],
         )
     }
 
@@ -185,7 +185,7 @@ fn every_advertised_builtin_has_one_route_with_the_same_access() {
         let groups = [
             (
                 Access::Read,
-                Catalog::inspection(true, format)
+                Catalog::inspection(format)
                     .into_iter()
                     .chain(Catalog::read_extras(true))
                     .collect::<Vec<_>>(),

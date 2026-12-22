@@ -119,6 +119,79 @@ fn editor_to_adapter_and_back(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn recovery_notice_close_reaches_the_adapter_for_its_session(cx: &mut TestAppContext) {
+    use agentor_desktop_model::conversation::RecoveryNotice;
+    use agentor_protocol::{SessionInstanceId, SessionPhase, SessionSnapshot};
+
+    cx.update(gpui_component::init);
+    let (tx, mut rx) = mpsc::channel(1);
+    let mut host = None;
+    let state = State {
+        current: Some(3),
+        recovery: RecoveryNotice {
+            interrupted_turns: 1,
+            unknown_actions: 0,
+        },
+        snapshot: Some(SessionSnapshot {
+            instance_id: SessionInstanceId(3),
+            session_id: None,
+            agent_id: None,
+            tasks: vec![],
+            active_command: None,
+            queued_commands: vec![],
+            revision: 1,
+            phase: SessionPhase::Idle,
+            messages: Default::default(),
+            partial_answer: String::new(),
+            active_tool: None,
+        }),
+        ..State::default()
+    };
+    let (_, cx) = cx.add_window_view(|w, cx| {
+        let coordinator =
+            cx.new(|cx| Coordinator::bind("test".into(), Layout::default(), tx, w, cx));
+        coordinator.update(cx, |host, cx| host.receive(state.clone(), w, cx));
+        host = Some(coordinator.clone());
+        Root::new(coordinator, w, cx)
+    });
+    let host = host.expect("window created");
+    cx.run_until_parked();
+    let dismiss = cx.debug_bounds("dismiss-recovery").expect("close button");
+    cx.simulate_click(dismiss.center(), Default::default());
+    cx.run_until_parked();
+    assert!(matches!(rx.try_recv(), Ok(Action::DismissRecovery(3))));
+    assert!(rx.try_recv().is_err());
+    // A second click waits for the worker's acknowledgement like any other action.
+    assert!(cx.update(|_, cx| host.read(cx).delivery.pending()));
+    cx.update(|w, cx| {
+        host.update(cx, |host, cx| {
+            let confirmed = State {
+                ack: 1,
+                recovery: RecoveryNotice::default(),
+                ..state.clone()
+            };
+            host.receive(confirmed, w, cx);
+            assert_eq!(host.state.recovery, RecoveryNotice::default());
+        });
+    });
+    // GPUI repaints a dirty window before dispatching the next key event.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    // The rendered frame keeps stale debug selectors, so assert the confirmed
+    // model state instead of the removed element's bounds.
+    assert_eq!(
+        cx.update(|_, cx| host
+            .read(cx)
+            .view
+            .read(cx)
+            .conversation
+            .read(cx)
+            .current_recovery()),
+        agentor_desktop_model::conversation::RecoveryNotice::default()
+    );
+}
+
+#[gpui::test]
 fn saved_session_switch_can_retry_after_error(cx: &mut TestAppContext) {
     use crate::sessions::Event;
 

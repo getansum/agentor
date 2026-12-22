@@ -2,6 +2,79 @@ use super::{Action, Coordinator, Folders, Layout};
 use gpui::AppContext;
 
 #[gpui::test]
+fn first_folder_open_asks_for_trust_and_remembers_it(cx: &mut gpui::TestAppContext) {
+    cx.update(gpui_component::init);
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    let folder = temp.path().join("project");
+    std::fs::create_dir_all(folder.join(".agentor")).unwrap();
+    let (folders, window) = cx.add_window_view(|w, cx| Folders::empty(Some(config.clone()), w, cx));
+    window.update(|w, cx| {
+        folders.update(cx, |folders, cx| folders.new_session(folder.clone(), w, cx));
+    });
+    window.run_until_parked();
+    assert!(window.has_pending_prompt());
+    window.update(|_, cx| assert!(folders.read(cx).hosts.is_empty()));
+    window.simulate_prompt_answer("Trust");
+    window.run_until_parked();
+    let root = crate::projects::canonical_project(&folder).unwrap();
+    let database = config.join("trust.sqlite3");
+    window.run_until_parked();
+    window.update(|_, cx| {
+        assert!(matches!(
+            agentor_runtime::application::workspace_trust(&root, &database),
+            Ok(agentor_runtime::WorkspaceTrust::Trusted)
+        ));
+        assert!(
+            folders
+                .read(cx)
+                .hosts
+                .iter()
+                .any(|host| host.read(cx).directory == root)
+        );
+    });
+}
+
+#[gpui::test]
+fn declining_trust_records_the_refusal_and_skips_later_prompts(cx: &mut gpui::TestAppContext) {
+    cx.update(gpui_component::init);
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    let folder = temp.path().join("project");
+    std::fs::create_dir_all(folder.join(".agentor")).unwrap();
+    let (folders, window) = cx.add_window_view(|w, cx| Folders::empty(Some(config.clone()), w, cx));
+    window.update(|w, cx| {
+        folders.update(cx, |folders, cx| folders.new_session(folder.clone(), w, cx));
+    });
+    window.run_until_parked();
+    assert!(window.has_pending_prompt());
+    window.simulate_prompt_answer("Don't Trust");
+    window.run_until_parked();
+    let root = crate::projects::canonical_project(&folder).unwrap();
+    let database = config.join("trust.sqlite3");
+    assert!(matches!(
+        agentor_runtime::application::workspace_trust(&root, &database),
+        Ok(agentor_runtime::WorkspaceTrust::Untrusted)
+    ));
+    window.update(|w, cx| {
+        folders.update(cx, |folders, cx| folders.new_session(folder.clone(), w, cx));
+    });
+    window.run_until_parked();
+    assert!(!window.has_pending_prompt());
+    window.update(|_, cx| {
+        assert!(
+            folders
+                .read(cx)
+                .hosts
+                .iter()
+                .any(|host| host.read(cx).directory == root)
+        );
+    });
+}
+
+#[gpui::test]
 fn selecting_session_focuses_its_message_input(cx: &mut gpui::TestAppContext) {
     use agentor_desktop_model::contracts::Entry;
     use gpui_component::Root;

@@ -13,19 +13,9 @@ use thiserror::Error;
 
 use crate::{instructions, provider_setup, tools};
 
-/// Inputs for preparing the workspace, provider, and first model session.
-pub struct BootstrapOptions<'a> {
-    /// The caller's existing workspace directory. Discovery requires an absolute path.
-    pub directory: &'a Path,
-    /// Absolute home directory for user config discovery, if available.
-    pub home: Option<&'a Path>,
-    /// Explicit config file; relative paths are resolved from `directory`.
-    pub config_path: Option<&'a Path>,
-    /// Exact, case-sensitive agent profile name; `None` selects the default model.
-    pub profile: Option<&'a str>,
-    /// Permissions used to build the initial tool catalog.
-    pub policy: PermissionPolicy,
-}
+/// Inputs for preparing the workspace, provider, and first model session. The
+/// same description opens a worker in `agentor-team`.
+pub type BootstrapOptions<'a> = agentor_team::WorkerBootstrap<'a>;
 
 /// Runtime services prepared for a client launch.
 pub struct Setup {
@@ -94,14 +84,7 @@ fn prepare_catalog(
     project: &Arc<instructions::WorkspaceInstructions>,
 ) -> Result<Setup, SetupError> {
     let config = catalog.config();
-    let mut setup = prepare(
-        options.directory,
-        &config,
-        options.profile,
-        options.policy,
-        None,
-        project,
-    )?;
+    let mut setup = prepare(options.directory, &config, options.profile, None, project)?;
     let (model, _) = select_model(&config, select_profile(&config, options.profile)?, None)?;
     catalog.observe(&mut setup.session, &model.provider_name);
     if project.enabled()
@@ -210,7 +193,7 @@ pub(crate) fn bootstrap_configured(
     selected: Option<&str>,
     project: &Arc<instructions::WorkspaceInstructions>,
 ) -> Result<Setup, SetupError> {
-    let mut setup = prepare(directory, config, profile, policy, selected, project)?;
+    let mut setup = prepare(directory, config, profile, selected, project)?;
     if project.enabled() && policy.workspace_trust() == agentor_core::WorkspaceTrust::Trusted {
         instructions::attach_scoped(&mut setup.session, &setup.workspace, project, true);
     }
@@ -221,16 +204,12 @@ fn prepare(
     directory: &Path,
     config: &Config,
     profile: Option<&str>,
-    policy: PermissionPolicy,
     selected: Option<&str>,
     project: &instructions::WorkspaceInstructions,
 ) -> Result<Setup, SetupError> {
     let profile = select_profile(config, profile)?;
     let (model, format) = select_model(config, profile, selected)?;
-    let editing = tools::Editing {
-        format,
-        conflicts: config.edit_conflict_strategy(),
-    };
+    let editing = tools::Editing { format };
     let provider = provider_setup::connect(config, model).inspect_err(
         |error| agentor_diagnostics::warn!(event = "setup_failed", stage = "provider", error = %error),
     )?;
@@ -254,8 +233,9 @@ fn prepare(
         .with_project_instruction_start(project_start)
         .with_model_limits(model.context_window, model.max_output_tokens);
     session.set_reasoning_effort(model.reasoning_effort);
-    tools::configure_catalog(&mut session, policy, editing.format)?;
-    agentor_diagnostics::info!(event = "setup_finished", workspace = %root.as_path().display(), model = model.id, context_window = ?model.context_window, max_output_tokens = ?model.max_output_tokens, edit_format = ?editing.format, edit_conflicts = ?editing.conflicts);
+    // The tool catalog is installed by the dispatcher that serves this session,
+    // so host tools such as `session_goal` are part of it from the first turn.
+    agentor_diagnostics::info!(event = "setup_finished", workspace = %root.as_path().display(), model = model.id, context_window = ?model.context_window, max_output_tokens = ?model.max_output_tokens, edit_format = ?editing.format);
     Ok(Setup {
         session,
         provider,

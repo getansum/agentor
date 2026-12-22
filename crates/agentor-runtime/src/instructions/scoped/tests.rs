@@ -153,7 +153,9 @@ claude_md = {enabled}
         let model = Model::default();
         session.start_turn("Inspect modules".into()).unwrap();
         if over_budget {
-            fs::write(root.join("grep/AGENTS.md"), "x".repeat(32_000)).unwrap();
+            // Long single-character runs still cost about one token per eight
+            // bytes; the file must exceed the window after that compression.
+            fs::write(root.join("grep/AGENTS.md"), "x".repeat(250_000)).unwrap();
         }
         let result = Execution::default()
             .advance(

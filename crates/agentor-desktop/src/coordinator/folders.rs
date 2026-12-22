@@ -5,6 +5,7 @@ mod tests;
 use super::*;
 use crate::projects::{self, Registry};
 use agentor_desktop_model::sessions::Group;
+use agentor_runtime::application::{WorkspaceTrustDecision, set_workspace_trust, workspace_trust};
 use agentor_runtime::interactive::LaunchSession;
 
 pub(super) enum Navigation {
@@ -97,16 +98,13 @@ impl Folders {
                             && !folders.registry_write
                             && let Some(focus) = focus
                         {
-                            let (index, _, _) = folders.host(
+                            folders.open_restored(
                                 focus.directory,
-                                LaunchSession::Restore {
-                                    number: focus.number,
-                                    id: focus.session_id,
-                                },
+                                focus.number,
+                                focus.session_id,
                                 w,
                                 cx,
                             );
-                            folders.show(index, cx);
                         }
                     }
                     Err(error) => Self::error(folders.active_host(), error.to_string(), w, cx),
@@ -142,7 +140,7 @@ impl Folders {
             return;
         };
         let register = cx.background_spawn(async move {
-            let path = projects::canonical_project(&path)?;
+            let path = projects::canonical_added(&path)?;
             Registry::open(&dir)
                 .and_then(|db| db.register(&path))
                 .map_err(|error| error.to_string())?;
@@ -348,6 +346,12 @@ impl Folders {
     }
 
     fn new_session(&mut self, path: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
+        self.with_trust(path.clone(), w, cx, move |folders, w, cx| {
+            folders.launch_new_session(path, w, cx)
+        });
+    }
+
+    fn launch_new_session(&mut self, path: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
         // Launch directly into the new session; don't create an implicit default first.
         let (index, host, started) = self.host(path, LaunchSession::New(String::new()), w, cx);
         host.update(cx, |host, cx| {
@@ -361,6 +365,12 @@ impl Folders {
 
     // A session number is only meaningful inside its own directory.
     fn open_saved(&mut self, path: PathBuf, number: i64, w: &mut Window, cx: &mut Context<Self>) {
+        self.with_trust(path.clone(), w, cx, move |folders, w, cx| {
+            folders.launch_saved(path, number, w, cx)
+        });
+    }
+
+    fn launch_saved(&mut self, path: PathBuf, number: i64, w: &mut Window, cx: &mut Context<Self>) {
         let (index, host, started) = self.host(path, LaunchSession::Resume(number), w, cx);
         if !started {
             host.update(cx, |host, cx| {
@@ -374,6 +384,92 @@ impl Folders {
             });
         }
         self.show(index, cx);
+    }
+
+    fn open_restored(
+        &mut self,
+        path: PathBuf,
+        number: i64,
+        id: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_trust(path.clone(), w, cx, move |folders, w, cx| {
+            folders.launch_restored(path, number, id, w, cx)
+        });
+    }
+
+    fn launch_restored(
+        &mut self,
+        path: PathBuf,
+        number: i64,
+        id: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (index, _, _) = self.host(path, LaunchSession::Restore { number, id }, w, cx);
+        self.show(index, cx);
+    }
+
+    /// Asks for workspace trust the first time a folder is opened, records the
+    /// answer in the launcher trust store and then runs `open`. A saved decision
+    /// opens the folder right away; an unreadable store leaves the choice to the
+    /// launch path, which reports its own error.
+    fn with_trust(
+        &mut self,
+        path: PathBuf,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+        open: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let Some(dir) = self.registry_dir.clone() else {
+            open(self, w, cx);
+            return;
+        };
+        let Ok(root) = projects::canonical_project(&path) else {
+            // The launch path reports the same resolution error.
+            open(self, w, cx);
+            return;
+        };
+        let database = dir.join("trust.sqlite3");
+        if !matches!(
+            workspace_trust(&root, &database),
+            Ok(agentor_runtime::WorkspaceTrust::Undecided)
+        ) {
+            open(self, w, cx);
+            return;
+        }
+        let answer = w.prompt(
+            PromptLevel::Warning,
+            "Trust this folder?",
+            Some(&format!(
+                "{}\nGit filters, configured services and coding workers may execute project code here. Desktop remembers the choice for this folder.",
+                root.display()
+            )),
+            &["Don't Trust", "Trust"],
+            cx,
+        );
+        cx.spawn_in(w, async move |folders, cx| {
+            let decision = match answer.await {
+                Ok(1) => WorkspaceTrustDecision::Trusted,
+                Ok(0) => WorkspaceTrustDecision::Untrusted,
+                _ => return,
+            };
+            let _ = folders.update_in(cx, |folders, w, cx| {
+                if let Some(parent) = database.parent().filter(|p| !p.as_os_str().is_empty())
+                    && let Err(error) = std::fs::create_dir_all(parent)
+                {
+                    Self::error(folders.active_host(), error.to_string(), w, cx);
+                    return;
+                }
+                if let Err(error) = set_workspace_trust(&root, &database, decision) {
+                    // The session still opens with the undecided, restricted default.
+                    Self::error(folders.active_host(), error.to_string(), w, cx);
+                }
+                open(folders, w, cx);
+            });
+        })
+        .detach();
     }
 
     fn show(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -424,6 +520,9 @@ impl Folders {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> (usize, Entity<Coordinator>, bool) {
+        // Hosts are keyed by the canonical project root, so a folder reached
+        // through a symlinked or non-canonical path reuses its open host.
+        let path = projects::canonical_project(&path).unwrap_or(path);
         if let Some((index, host)) = self
             .hosts
             .iter()

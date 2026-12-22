@@ -96,6 +96,17 @@ pub fn label(name: &str, arguments: &str) -> String {
 pub fn example() -> Activity {
     let mut data = Activity::default();
     let mut cursor = Cursor::default();
+    // One model response: provider reasoning (collapsed "Thinking"), prose written
+    // alongside the tool call (a regular message), then the call itself. Display only.
+    for fragment in ["The build failed on ", "one unresolved import; "] {
+        cursor.record(&mut data, Progress::ReasoningDelta(fragment), || 101, label);
+    }
+    cursor.record(
+        &mut data,
+        Progress::TextDelta("План ясен: смотрю манифест и источник, затем проверяю сборку."),
+        || 101,
+        label,
+    );
     for event in [
         Progress::ToolStarted {
             id: "a",
@@ -112,6 +123,7 @@ pub fn example() -> Activity {
             name: "read",
             ok: true,
         },
+        Progress::ModelStepEnded,
         Progress::ToolStarted {
             id: "source",
             name: "read",

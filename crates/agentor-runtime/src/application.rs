@@ -11,35 +11,23 @@ use crate::{
     WorkspaceTrust,
     agents::AgentMailbox,
     bootstrap,
-    coordination::{AutomaticDelegation, CoordinationError},
-    file_history::FileHistory,
+    coordination::CoordinationError,
     hooks_check,
     journal::Journal,
     mcp_check,
     memory::{LocalMemory, MemoryScope},
+    runtime::session_dispatcher,
 };
 pub use agentor_config::ConfigError;
 pub use agentor_storage::{HistoryWorkspaceId, WorkspaceTrustDecision};
 use agentor_storage::{WorkspaceTrustError, WorkspaceTrustStore};
 use agentor_workspace::WorkspaceRootError;
+pub use agentor_workspace_change::HistoryOptions;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JournalOptions {
     pub database: PathBuf,
     pub id: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HistoryOptions {
-    pub journal_database: PathBuf,
-    pub version_database: PathBuf,
-    pub workspace: HistoryWorkspaceId,
-}
-
-impl HistoryOptions {
-    pub fn open(self) -> Result<FileHistory, Box<dyn Error>> {
-        FileHistory::open(self.journal_database, self.version_database, self.workspace)
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -120,7 +108,7 @@ impl Runtime {
         policy: crate::PermissionPolicy,
         mut services: SessionServices,
         recall_memory: bool,
-        delegation: Option<AutomaticDelegation>,
+        delegation: Option<Arc<dyn agentor_team::DelegationSettings>>,
     ) -> Result<ConfiguredSession, OpenError> {
         let journal_options = match services.journal.take() {
             Some(options) => options,
@@ -151,8 +139,7 @@ impl Runtime {
             .transpose()?;
         let model = setup.session.model().to_owned();
         let mut state = setup.session;
-        let mut dispatcher =
-            crate::tools::Dispatcher::new(&workspace, policy).with_editing(setup.editing);
+        let mut dispatcher = session_dispatcher(&workspace, policy, setup.editing);
         dispatcher.set_skill_home(setup.skill_home);
         dispatcher.set_skill_directory(setup.skill_directory);
         if let Some((endpoint, model)) = services.embeddings {
@@ -185,7 +172,9 @@ impl Runtime {
                 .attach_mcp(&mut state, mcp_check::check(&path)?.into_config())
                 .map_err(RuntimeError::from)?;
         } else {
-            dispatcher.configure_default_mcp(&mut state, home)?;
+            dispatcher
+                .configure_default_mcp(&mut state, home)
+                .map_err(RuntimeError::from)?;
         }
         if let Some(path) = services.lsp {
             dispatcher
@@ -198,8 +187,9 @@ impl Runtime {
         let runtime = Arc::new(self.clone());
         let coordination = runtime.coordination();
         if recall_memory {
-            journal
-                .bind_team(&coordination.team())
+            coordination
+                .team()
+                .bind_journal(&journal)
                 .map_err(CoordinationError::from)?;
         }
         let agent_id = if let Some(settings) = delegation {
@@ -219,7 +209,7 @@ impl Runtime {
                 .attach_delegation(
                     &mut state,
                     mailbox,
-                    coordination.automatic_delegate(settings),
+                    Arc::new(coordination.automatic_delegate(settings)),
                 )
                 .map_err(RuntimeError::from)?;
             id

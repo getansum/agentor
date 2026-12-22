@@ -9,10 +9,7 @@ use agentor_hooks::{
 };
 
 use crate::tests::workspace;
-use crate::{
-    AutoMergeError, Hashline, HashlineEditError, HashlineEditMode, HashlineError,
-    HashlineReplacement, MergeConflict, MutationError, Replacement, Workspace, WriteMode,
-};
+use crate::{LineEdit, MutationError, Replacement, Workspace, WriteMode};
 
 #[test]
 fn edit_preserves_untouched_bytes_and_uses_one_snapshot() {
@@ -293,206 +290,63 @@ fn strict_mode_rejects_changes_outside_the_match_and_deleted_targets() {
 }
 
 #[test]
-fn hashline_publishes_against_the_requested_version_and_reports_history() {
-    let base = "\u{feff}é\r\nrepeat\r\nanchor\nrepeat\r\nlast";
+fn hashline_replacements_use_labels_of_the_captured_version() {
+    let base = "\u{feff}é\r\nrepeat\r\nanchor\r\nrepeat\r\nlast";
     let (directory, workspace) = workspace(&[("file", base.as_bytes())]);
-    let snapshot = workspace.read_for_edit("file").unwrap();
-    let reference = Hashline::new(snapshot.text())
-        .lines()
-        .nth(1)
-        .unwrap()
-        .reference;
-    let changes = [HashlineReplacement {
-        first: reference,
-        last: reference,
-        new: "updated\r\n",
-    }];
+    let path = Path::new("file");
     let file = directory.path().join("file");
-
-    let (path, before, after) = workspace
-        .edit_hashline_confirmed(&file, &snapshot, &changes, HashlineEditMode::Strict)
-        .unwrap()
-        .into_parts();
-    assert_eq!(path, std::path::Path::new("file"));
-    assert_eq!(before, base);
-    assert_eq!(after, "\u{feff}é\r\nupdated\r\nanchor\nrepeat\r\nlast");
-    assert_eq!(fs::read(&file).unwrap(), after.as_bytes());
-
-    let current = "\u{feff}é\r\nrepeat\r\nanchor\nrepeat\r\nexternal";
-    fs::write(&file, current).unwrap();
-    assert!(matches!(
-        workspace.edit_hashline_confirmed(&file, &snapshot, &changes, HashlineEditMode::Strict),
-        Err(HashlineEditError::Mutation(MutationError::StaleRead))
-    ));
-    assert_eq!(fs::read(&file).unwrap(), current.as_bytes());
-
-    let mode = HashlineEditMode::AutoMerge { max_bytes: 64 };
-    let (_, before, after) = workspace
-        .edit_hashline_confirmed(&file, &snapshot, &changes, mode)
-        .unwrap()
-        .into_parts();
-    assert_eq!(before, current);
-    assert_eq!(after, "\u{feff}é\r\nupdated\r\nanchor\nrepeat\r\nexternal");
-    assert_eq!(fs::read(&file).unwrap(), after.as_bytes());
-
-    let (_, before, after) = workspace
-        .edit_hashline_confirmed(&file, &snapshot, &changes, mode)
-        .unwrap()
-        .into_parts();
-    assert_eq!(before, after);
-    assert_eq!(fs::read(&file).unwrap(), after.as_bytes());
-}
-
-#[test]
-fn hashline_does_not_publish_on_wrong_target_stale_label_or_merge_conflict() {
-    let (directory, local) = workspace(&[("file", b"base\n"), ("other", b"base\n")]);
-    let (foreign_directory, foreign) = workspace(&[("file", b"base\n")]);
-    let snapshot = local.read_for_edit("file").unwrap();
-    let reference = Hashline::new(snapshot.text())
-        .lines()
-        .next()
-        .unwrap()
-        .reference;
-    let changes = [HashlineReplacement {
-        first: reference,
-        last: reference,
-        new: "proposed\n",
-    }];
-
-    for mode in [
-        HashlineEditMode::Strict,
-        HashlineEditMode::AutoMerge { max_bytes: 0 },
-    ] {
-        for (workspace, path) in [(&local, "other"), (&foreign, "file")] {
-            assert!(matches!(
-                workspace.edit_hashline_confirmed(path, &snapshot, &changes, mode),
-                Err(HashlineEditError::Mutation(MutationError::StaleRead))
-            ));
-        }
-    }
-    assert_eq!(fs::read(directory.path().join("other")).unwrap(), b"base\n");
+    let mut captured = workspace.capture_edit_file(path).unwrap();
+    let page = captured.page(1, 5, 0, 10, 4096).unwrap();
+    let second = page.lines[1].label.to_string();
+    let fourth = page.lines[3].label.to_string();
+    let changes = [
+        LineEdit {
+            first: &second,
+            last: &second,
+            new: "updated\r\n",
+        },
+        LineEdit {
+            first: &fourth,
+            last: &fourth,
+            new: "",
+        },
+    ];
+    let edit = workspace
+        .edit_file_lines(path, &mut captured, &changes)
+        .unwrap();
+    assert_eq!(edit.path, Path::new("file"));
     assert_eq!(
-        fs::read(foreign_directory.path().join("file")).unwrap(),
-        b"base\n"
+        fs::read_to_string(&file).unwrap(),
+        "\u{feff}é\r\nupdated\r\nanchor\r\nlast"
     );
 
-    let file = directory.path().join("file");
-    fs::write(&file, b"current\n").unwrap();
-    let current = local.read_for_edit(&file).unwrap();
-    let mode = HashlineEditMode::AutoMerge { max_bytes: 32 };
+    // A label is bound to the version it was issued from.
+    fs::write(&file, base.as_bytes()).unwrap();
+    let mut current = workspace.capture_edit_file(path).unwrap();
     assert!(matches!(
-        local.edit_hashline_confirmed(&file, &current, &changes, mode),
-        Err(HashlineEditError::Hashline(HashlineError::StaleReference {
-            index: 0,
-            line: 1
-        }))
+        workspace.edit_file_lines(path, &mut current, &changes[..1]),
+        Err(MutationError::Io(error)) if error.kind() == io::ErrorKind::InvalidInput
     ));
+    assert_eq!(fs::read_to_string(&file).unwrap(), base);
+
+    // A file changed after the capture is not published.
+    let mut captured = workspace.capture_edit_file(path).unwrap();
+    let page = captured.page(1, 5, 0, 10, 4096).unwrap();
+    let label = page.lines[0].label.to_string();
+    fs::write(&file, b"external\n").unwrap();
     assert!(matches!(
-        local.edit_hashline_confirmed(&file, &snapshot, &changes, mode),
-        Err(HashlineEditError::Conflict(MergeConflict))
-    ));
-    assert_eq!(fs::read(&file).unwrap(), b"current\n");
-}
-
-#[test]
-fn auto_merge_edits_the_base_and_reports_exact_current_and_published_texts() {
-    let base = "\u{feff}é\r\nchange me\r\nshared\nlast";
-    let current = "\u{feff}é\r\nchange me\r\nshared\nchange me";
-    let expected = "\u{feff}é\r\nupdated\r\nshared\nchange me";
-    let (directory, workspace) = workspace(&[("src/file", base.as_bytes())]);
-    let snapshot = workspace.read_for_edit("src/file").unwrap();
-    let file = directory.path().join("src/file");
-    fs::write(&file, current).unwrap();
-
-    let (path, before, after) = workspace
-        .edit_auto_merge_confirmed(
-            &file,
-            &snapshot,
-            &[Replacement {
-                old: "change me",
-                new: "updated",
-            }],
-            current.len(),
-        )
-        .unwrap()
-        .into_parts();
-
-    assert_eq!(path, std::path::Path::new("src").join("file"));
-    assert_eq!(before, current);
-    assert_eq!(after, expected);
-    assert_eq!(fs::read(&file).unwrap(), expected.as_bytes());
-}
-
-#[test]
-fn auto_merge_conflict_does_not_publish() {
-    let (directory, workspace) = workspace(&[("file", b"base\n")]);
-    let snapshot = workspace.read_for_edit("file").unwrap();
-    let file = directory.path().join("file");
-    fs::write(&file, b"current\n").unwrap();
-
-    assert!(matches!(
-        workspace.edit_auto_merge_confirmed(
-            "file",
-            &snapshot,
-            &[Replacement {
-                old: "base",
-                new: "proposed",
-            }],
-            32,
+        workspace.edit_file_lines(
+            path,
+            &mut captured,
+            &[LineEdit {
+                first: &label,
+                last: &label,
+                new: "x\n"
+            }]
         ),
-        Err(AutoMergeError::Conflict(MergeConflict))
+        Err(MutationError::StaleRead)
     ));
-    assert_eq!(fs::read(&file).unwrap(), b"current\n");
-    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
-}
-
-#[test]
-fn auto_merge_checks_snapshot_binding_before_limited_capture() {
-    let (directory, local) = workspace(&[("file", b"base"), ("other", b"too long")]);
-    let (_foreign_directory, foreign) = workspace(&[("file", b"too long")]);
-    let snapshot = local.read_for_edit("file").unwrap();
-    let file = directory.path().join("file");
-    fs::write(&file, b"too long").unwrap();
-
-    for (workspace, path) in [(&local, "other"), (&foreign, "file")] {
-        assert!(matches!(
-            workspace.edit_auto_merge_confirmed(path, &snapshot, &[], 4),
-            Err(AutoMergeError::Mutation(MutationError::StaleRead))
-        ));
-    }
-    assert!(matches!(
-        local.edit_auto_merge_confirmed("file", &snapshot, &[], 4),
-        Err(AutoMergeError::Mutation(MutationError::Io(error)))
-            if error.kind() == io::ErrorKind::InvalidData
-    ));
-    assert_eq!(fs::read(&file).unwrap(), b"too long");
-}
-
-#[test]
-fn auto_merge_confirms_an_already_applied_edit_without_rewriting() {
-    let (directory, workspace) = workspace(&[("file", b"base\n")]);
-    let snapshot = workspace.read_for_edit("file").unwrap();
-    let file = directory.path().join("file");
-    fs::write(&file, b"proposed\n").unwrap();
-    let original_permissions = fs::metadata(&file).unwrap().permissions();
-    let mut readonly = original_permissions.clone();
-    readonly.set_readonly(true);
-    fs::set_permissions(&file, readonly).unwrap();
-
-    let result = workspace.edit_auto_merge_confirmed(
-        "file",
-        &snapshot,
-        &[Replacement {
-            old: "base",
-            new: "proposed",
-        }],
-        32,
-    );
-    fs::set_permissions(&file, original_permissions).unwrap();
-    let (_, before, after) = result.unwrap().into_parts();
-    assert_eq!(before, "proposed\n");
-    assert_eq!(before, after);
-    assert_eq!(fs::read(&file).unwrap(), b"proposed\n");
+    assert_eq!(fs::read(&file).unwrap(), b"external\n");
 }
 
 #[test]

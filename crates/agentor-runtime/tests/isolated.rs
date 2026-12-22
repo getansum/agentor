@@ -6,7 +6,7 @@ use agentor_agents::{
 use agentor_protocol::FinishReason;
 use agentor_runtime::{
     BootstrapOptions, CancellationToken, DeletionPolicy, PermissionMode, PermissionPolicy,
-    RuntimeError, SessionId, SnapshotPath, Workspace, WorkspaceTrust,
+    SessionId, SnapshotPath, Workspace, WorkspaceTrust,
     file_history::{FileHistory, HistoryMutation, Reversal},
     isolated::{
         IsolatedOptions, IsolatedRunError, IsolatedTurnError, IsolatedWorkItemRun,
@@ -17,6 +17,7 @@ use agentor_runtime::{
     },
 };
 use agentor_storage::{HistoryWorkspaceId, SessionEntry, SessionPayload, SessionStore};
+use agentor_team::WorkerError;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -2396,14 +2397,8 @@ async fn retains_agent_edits_without_a_plan_on_question_incomplete_or_permission
                     IsolatedTurnError::Incomplete(FinishReason::Length)
                 )
                 | ("shell", IsolatedTurnError::PermissionRequired)
-                | (
-                    "failure",
-                    IsolatedTurnError::Runtime(RuntimeError::Session(_))
-                )
-                | (
-                    "cancel",
-                    IsolatedTurnError::Runtime(RuntimeError::Cancelled)
-                )
+                | ("failure", IsolatedTurnError::Runtime(WorkerError::Other(_)))
+                | ("cancel", IsolatedTurnError::Runtime(WorkerError::Cancelled))
         ));
         assert_eq!(fs::read_to_string(checkout.join("file"))?, EDITED);
         assert!(!checkout.join("denied-marker").exists());
@@ -2445,7 +2440,7 @@ async fn rejects_missing_trust_and_non_read_write_without_creating_a_checkout()
     token.cancel();
     assert!(matches!(
         run_isolated(fixture.options()?, &token).await,
-        Err(IsolatedRunError::BeforeCheckout(RuntimeError::Cancelled))
+        Err(IsolatedRunError::BeforeCheckout(WorkerError::Cancelled))
     ));
     assert!(!fixture.checkout.exists());
     Ok(())
@@ -2668,23 +2663,31 @@ instructions = 'Use the configured isolated editor profile.'
         old: &str,
         new: &str,
     ) -> io::Result<(TcpStream, Value)> {
-        tool(stream, "read", json!({"path":"file","for_edit":true})).await?;
+        tool(stream, "read", json!({"path":"file"})).await?;
         let (stream, request) = accept(&self.listener).await?;
-        let read = tool_result(&request)?;
-        assert_eq!(
-            read["text"],
-            fs::read_to_string(self.source().join("file"))?
-        );
+        let page = tool_content(&request)?;
+        // The read reaches the model as a rendered page: a `read "file"` header,
+        // optional paging notes, then `N | text` lines. The edit matches the text
+        // the session saw, so the page must carry the whole file.
+        let shown: Vec<&str> = page
+            .lines()
+            .filter_map(|line| line.split_once(" | "))
+            .filter(|(number, _)| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+            .map(|(_, text)| text)
+            .collect();
+        let expected = fs::read_to_string(self.source().join("file"))?;
+        assert_eq!(shown.join("\n"), expected.trim_end(), "{page}");
         tool(
             stream,
             "edit",
             json!({
-                "path":"file", "snapshot_id":read["snapshot_id"],
+                "path":"file",
                 "changes":[{"old":old,"new":new}]
             }),
         )
         .await?;
-        accept(&self.listener).await
+        let (stream, reply) = accept(&self.listener).await?;
+        Ok((stream, reply))
     }
 }
 

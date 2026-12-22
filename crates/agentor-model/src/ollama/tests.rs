@@ -36,6 +36,7 @@ async fn serve(router: Router) -> String {
 
 fn request() -> ModelRequest {
     ModelRequest {
+        continuations: Vec::new(),
         images: Default::default(),
         model: "family/model:small".into(),
         instructions: Some("system".into()),
@@ -101,6 +102,39 @@ async fn effort_uses_native_think_field_and_rejects_gpt_oss_off() {
 }
 
 #[tokio::test]
+async fn thinking_chunks_are_published_for_display_and_not_replayed() {
+    let endpoint = serve(Router::new().route(
+        "/api/chat",
+        post(|| async move {
+            concat!(
+                "{\"message\":{\"role\":\"assistant\",\"thinking\":\"Consider \"},\"done\":false}\n",
+                "{\"message\":{\"role\":\"assistant\",\"thinking\":\"Paris\",\"content\":\"Paris\"},\"done\":false}\n",
+                "{\"done\":true,\"done_reason\":\"stop\"}\n",
+            )
+        }),
+    ))
+    .await;
+    let client = Ollama::new(&endpoint, None).unwrap();
+    let events: Vec<_> = client
+        .stream(request(), CancellationToken::new())
+        .collect()
+        .await;
+    assert_eq!(events.len(), 4);
+    assert!(matches!(&events[0], Ok(ModelEvent::ReasoningDelta(text)) if text == "Consider "));
+    assert!(matches!(&events[1], Ok(ModelEvent::ReasoningDelta(text)) if text == "Paris"));
+    assert!(matches!(&events[2], Ok(ModelEvent::TextDelta(text)) if text == "Paris"));
+    let Some(Ok(ModelEvent::Completed(reply))) = events.last() else {
+        panic!("no completion")
+    };
+    assert_eq!(reply.message.content.as_deref(), Some("Paris"));
+    assert!(
+        !serde_json::to_string(&Message::Assistant(reply.message.clone()))
+            .unwrap()
+            .contains("Consider")
+    );
+}
+
+#[tokio::test]
 async fn split_ndjson_and_replay_parallel_results_from_serialized_history() {
     let endpoint = serve(Router::new().route("/prefix/api/chat", post(|headers: HeaderMap, Json(body): Json<Value>| async move {
         assert_eq!(headers[header::AUTHORIZATION], "Bearer fake-key");
@@ -136,6 +170,10 @@ async fn split_ndjson_and_replay_parallel_results_from_serialized_history() {
         .with_context_window(NonZeroU32::new(4096));
     let mut conversation = request();
     let mut events = client.stream(conversation.clone(), CancellationToken::new());
+    // `thinking` is published for display before the text of the same record.
+    assert!(
+        matches!(events.next().await, Some(Ok(ModelEvent::ReasoningDelta(s))) if s == "not assistant text")
+    );
     assert!(matches!(events.next().await, Some(Ok(ModelEvent::TextDelta(s))) if s == "Привет "));
     assert!(matches!(events.next().await, Some(Ok(ModelEvent::ToolCallDelta(d))) if d.index == 0));
     assert!(matches!(events.next().await, Some(Ok(ModelEvent::TextDelta(s))) if s == "!"));

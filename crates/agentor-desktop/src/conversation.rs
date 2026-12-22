@@ -40,6 +40,8 @@ pub struct Conversation {
     worker_controls: Option<bool>,
     expanded_tools: std::collections::HashSet<usize>,
     expanded_reads: std::collections::HashSet<usize>,
+    /// Reasoning blocks the user opened; collapsed by default.
+    expanded_thinking: std::collections::HashSet<usize>,
     pub(crate) live_tools: std::collections::HashMap<String, [String; 2]>,
     reveal: reveal::Reveal,
     #[cfg(test)]
@@ -63,6 +65,7 @@ impl Default for Conversation {
             worker_controls: None,
             expanded_tools: Default::default(),
             expanded_reads: Default::default(),
+            expanded_thinking: Default::default(),
             live_tools: Default::default(),
             #[cfg(test)]
             rendered_rows: 0,
@@ -97,6 +100,11 @@ impl Conversation {
         self.error.as_deref()
     }
 
+    #[cfg(test)]
+    pub(crate) fn current_recovery(&self) -> RecoveryNotice {
+        self.recovery
+    }
+
     /// Replace the transcript. Set `submitted` on acknowledgement of a local submission.
     pub fn sync(
         &mut self,
@@ -115,6 +123,7 @@ impl Conversation {
             self.editing = None;
             self.expanded_tools.clear();
             self.expanded_reads.clear();
+            self.expanded_thinking.clear();
             self.has_loaded_older = false;
             self.message_start = message_count.saturating_sub(PAGE_MESSAGES);
         } else {
@@ -205,6 +214,7 @@ impl Conversation {
 
     fn render_row(&self, row: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let body = match &self.vm.rows[row] {
+            Row::Thinking(block) => self.thinking_block(block, cx).into_any_element(),
             Row::Message(index, role, text) => message(
                 *index,
                 role,
@@ -386,8 +396,32 @@ impl Render for Conversation {
                                 .child(div().mt_1().text_color(rgb(TEXT)).child(error))
                         })
                         .when_some(recovery, |card, summary| {
-                            card.child(div().mt_1().text_color(rgb(AMBER)).child(summary))
-                                .child(div().text_color(rgb(MUTED)).child("Nothing was replayed automatically. Check what already happened before retrying."))
+                            card.child(
+                                div()
+                                    .debug_selector(|| "conversation-recovery".into())
+                                    .flex()
+                                    .items_start()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(div().text_color(rgb(AMBER)).child(summary))
+                                            .child(div().text_color(rgb(MUTED)).child("Nothing was replayed automatically. Check what already happened before retrying.")),
+                                    )
+                                    .child(
+                                        div()
+                                            .debug_selector(|| "dismiss-recovery".into())
+                                            .flex_shrink_0()
+                                            .child(
+                                                control("Dismiss interrupted turn notice", IconName::Close, false)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        if let Some(session) = this.vm.session {
+                                                            cx.emit(DismissRecovery(session));
+                                                        }
+                                                    })),
+                                            ),
+                                    ),
+                            )
                         }),
                 )
             })
@@ -408,6 +442,10 @@ impl gpui::EventEmitter<Fork> for Conversation {}
 
 pub struct OpenSubagent(pub String);
 impl EventEmitter<OpenSubagent> for Conversation {}
+
+/// The operator closed the saved-session notice; the payload is the session number.
+pub struct DismissRecovery(pub i64);
+impl EventEmitter<DismissRecovery> for Conversation {}
 
 fn message(
     index: usize,

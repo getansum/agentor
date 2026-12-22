@@ -9,6 +9,7 @@ use crate::{GoalError, GoalId, GoalRevision, GoalSpec, GoalStatus};
 use super::*;
 
 mod compaction;
+mod continuations;
 mod read_projection;
 
 #[tokio::test]

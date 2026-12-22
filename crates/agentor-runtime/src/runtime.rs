@@ -80,7 +80,7 @@ impl PendingReconfigure {
 }
 
 use agentor_core::{CompactionClearOutcome, ContextReport, Session, SessionError, TurnOutcome};
-use agentor_model::{Message, ModelError, ModelProvider};
+use agentor_model::{ModelError, ModelProvider};
 use tokio::{
     runtime::Handle,
     sync::{broadcast, watch},
@@ -90,8 +90,8 @@ pub use agentor_core::{DeletionPolicy, PermissionMode, PermissionPolicy, Workspa
 use agentor_diagnostics::Instrument;
 pub use agentor_model::CancellationToken;
 use agentor_protocol::{
-    ActiveTool, AnswerQuestion, DialogueMessage, Progress, SessionEvent, SessionEventKind,
-    SessionPhase, SessionSnapshot,
+    ActiveTool, AnswerQuestion, Progress, SessionEvent, SessionEventKind, SessionPhase,
+    SessionSnapshot,
 };
 pub use agentor_storage::SessionId;
 use agentor_tools::Workspace;
@@ -99,25 +99,23 @@ use agentor_tools::Workspace;
 mod model_switch;
 mod queue;
 mod recovery;
-pub(crate) use recovery::RecoveryMarker;
+pub(crate) use crate::journal::RecoveryMarker;
 mod task_updates;
 mod usage;
 mod wakeup;
-mod worker_view;
 pub use agentor_protocol::{
     CommandId, CommandResult, QueryResult, SessionCommand, SessionInstanceId, SessionQuery,
     SessionUpdate,
 };
+pub use agentor_team::{WorkerActivity, WorkerTool};
 use queue::Queue;
 pub use queue::{RunningTurn, SessionSubscription};
 use wakeup::TurnCommand;
-pub use worker_view::{WorkerActivity, WorkerTool};
 
-#[cfg(any(test, feature = "test-support"))]
 use crate::tools::Editing;
 use crate::{
     BootstrapOptions, SetupError,
-    agents::{AgentError, AgentMailbox},
+    agents::AgentMailbox,
     background::{PromptTaskHandle, WorkflowTaskHandle},
     bootstrap,
     compaction::{self, CompactionTaskHandle},
@@ -131,25 +129,50 @@ use crate::{
         ExternalActionKind, ExternalActionStatus, ExternalActions, Journal, QuestionCheckpoint,
     },
     tasks::{CancelOutcome, TaskKey, TaskOwner, TaskService, TaskSummary, TaskType},
-    tools::{self, Dispatcher},
+    tools::{self, Dispatcher, ToolHostError},
 };
 
 /// An in-process application. Each opened session has one writer; independent
 /// sessions can run concurrently. Dropping an event receiver does not stop work.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Runtime {
-    pub(crate) coordination: Arc<crate::coordination::CoordinationState>,
+    pub(crate) coordination: Arc<agentor_team::TeamState>,
+    pub(crate) team_host: crate::team_host::RuntimeTeamHost,
     sessions: Arc<Mutex<Registry>>,
     permissions: crate::permissions::PermissionRequests,
 }
 
+impl Default for Runtime {
+    /// An application with an empty registry whose workers are served by its
+    /// own team host.
+    fn default() -> Self {
+        let host = crate::team_host::RuntimeTeamHost::default();
+        let coordination = Arc::new(agentor_team::TeamState::new(Arc::new(host.clone())));
+        host.bind(&coordination);
+        Self {
+            coordination,
+            team_host: host,
+            sessions: Arc::default(),
+            permissions: crate::permissions::PermissionRequests::default(),
+        }
+    }
+}
+
 type Registry = HashMap<(PathBuf, SessionId), RegisteredSession>;
+
+impl Runtime {
+    /// A view of this runtime's team, without a journal or an owner session.
+    pub fn coordination(&self) -> agentor_team::Coordination {
+        self.coordination.coordination()
+    }
+}
 
 /// Delegation must survive replacing a view handle, but must not retain the
 /// registry containing its own dispatcher.
 pub(crate) struct WeakRuntime {
     sessions: std::sync::Weak<Mutex<Registry>>,
-    coordination: std::sync::Weak<crate::coordination::CoordinationState>,
+    coordination: std::sync::Weak<agentor_team::TeamState>,
+    team_host: crate::team_host::RuntimeTeamHost,
     permissions: crate::permissions::PermissionRequests,
 }
 
@@ -158,9 +181,14 @@ impl WeakRuntime {
         Some(Runtime {
             sessions: self.sessions.upgrade()?,
             coordination: self.coordination.upgrade()?,
+            team_host: self.team_host.clone(),
             permissions: self.permissions.clone(),
         })
     }
+}
+
+fn host_error(error: RuntimeError) -> agentor_team::CoordinationError {
+    agentor_team::CoordinationError::Host(Box::new(error))
 }
 
 impl RuntimeError {
@@ -207,6 +235,8 @@ pub enum RuntimeError {
     InvalidAnswer(#[from] agentor_protocol::InvalidAnswer),
     #[error(transparent)]
     Session(#[from] SessionError),
+    #[error("transparent")]
+    ToolHost(#[from] crate::tools::ToolHostError),
     #[error(transparent)]
     PermissionMode(#[from] tools::SetPermissionModeError),
     #[error(transparent)]
@@ -229,6 +259,22 @@ pub enum RuntimeError {
     Worker(#[from] tokio::task::JoinError),
 }
 
+/// A dispatcher bound to this runtime's host services: the `session_goal`
+/// tool and MCP discovery. Every session dispatcher in the runtime is built
+/// here, so no session loses the goal tool. The caller installs the catalog
+/// on its session (`register_prepared`, `run_once`).
+pub(crate) fn session_dispatcher(
+    workspace: &Workspace,
+    policy: PermissionPolicy,
+    editing: Editing,
+) -> Dispatcher {
+    use crate::tools_host::{GoalToolHost, McpConfigHost};
+    Dispatcher::new(workspace, policy)
+        .with_editing(editing)
+        .with_goal_tool(Arc::new(GoalToolHost))
+        .with_mcp_config(Arc::new(McpConfigHost))
+}
+
 /// Session configuration. Omit `journal_path` for an in-memory session.
 pub struct SessionOptions<'a> {
     pub bootstrap: BootstrapOptions<'a>,
@@ -241,7 +287,8 @@ impl Runtime {
     pub(crate) fn downgrade(&self) -> WeakRuntime {
         WeakRuntime {
             sessions: Arc::downgrade(&self.sessions),
-            coordination: Arc::downgrade(&self.coordination),
+            coordination: self.coordination.weak(),
+            team_host: self.team_host.clone(),
             permissions: self.permissions.clone(),
         }
     }
@@ -250,6 +297,7 @@ impl Runtime {
     pub(crate) fn foreground_scope(&self) -> Self {
         Self {
             coordination: self.coordination.clone(),
+            team_host: self.team_host.clone(),
             permissions: self.permissions.clone(),
             sessions: Arc::default(),
         }
@@ -257,9 +305,8 @@ impl Runtime {
 
     pub(crate) fn conversation_scope(&self) -> Self {
         Self {
-            coordination: Arc::default(),
             permissions: self.permissions.clone(),
-            sessions: Arc::default(),
+            ..Self::default()
         }
     }
 
@@ -280,9 +327,9 @@ impl Runtime {
         options: SessionOptions<'_>,
         mailbox: AgentMailbox,
         register: impl FnOnce() -> Result<(), agentor_agents::TeamError>,
-    ) -> Result<SessionHandle, AgentError> {
+    ) -> Result<SessionHandle, RuntimeError> {
         self.open_session_registered(options, Some(mailbox), || {
-            register().map_err(AgentError::from)
+            register().map_err(|error| RuntimeError::Persistence(error.to_string()))
         })
     }
 
@@ -295,7 +342,7 @@ impl Runtime {
         let policy = options.bootstrap.policy;
         let directory = options.bootstrap.directory;
         let setup = bootstrap(options.bootstrap).map_err(RuntimeError::from)?;
-        let dispatcher = Dispatcher::new(&setup.workspace, policy).with_editing(setup.editing);
+        let dispatcher = session_dispatcher(&setup.workspace, policy, setup.editing);
         let journal_path = options.journal_path.map(|path| directory.join(path));
         self.register_prepared(
             setup,
@@ -332,6 +379,12 @@ impl Runtime {
         if let Some(mailbox) = mailbox {
             dispatcher = dispatcher.local_only();
             SessionHandle::attach_mailbox(&mut setup.session, &mut dispatcher, mailbox)?;
+        } else {
+            // The catalog carries the host tools, so it comes from the dispatcher
+            // rather than from a bare `configure_catalog`.
+            dispatcher
+                .install_catalog(&mut setup.session)
+                .map_err(RuntimeError::from)?;
         }
         let handle = SessionHandle::restore(
             Arc::new(self.clone()),
@@ -517,32 +570,35 @@ impl SessionHandle {
     }
 
     /// Coordinates agents with this session as the owner of their operation records.
-    pub fn coordination(&self) -> crate::coordination::Coordination {
+    pub fn coordination(&self) -> agentor_team::Coordination {
         self.runtime()
             .coordination()
             .with_journal(self.inner.task_journal.clone())
-            .with_owner(self.clone())
+            .with_owner(Arc::new(crate::team_host::Worker(self.clone())))
     }
 
-    pub(crate) fn with_delegation<T>(
+    /// The delegation settings of this session's dispatcher with the workspace
+    /// and policy its tools use, or `None` when it cannot delegate.
+    pub(crate) fn delegation_context(
         &self,
-        operation: impl FnOnce(&crate::coordination::ModelDelegation, &Workspace, PermissionPolicy) -> T,
-    ) -> Result<T, RuntimeError> {
+    ) -> Result<Option<agentor_team::DelegationContext>, RuntimeError> {
         let state = self
             .inner
             .state
             .try_lock()
             .map_err(|_| RuntimeError::Busy)?;
         let state = state.as_ref().ok_or(RuntimeError::Closed)?;
-        let delegation = state.dispatcher.delegation().ok_or_else(|| {
-            RuntimeError::Persistence("automatic delegation is unavailable".into())
-        })?;
-        Ok(operation(
-            delegation,
-            &state.workspace,
-            state.dispatcher.policy(),
-        ))
+        Ok(state.dispatcher.delegation().and_then(|delegation| {
+            agentor_team::coordination::host::model_delegation(delegation.host.as_ref())
+                .and_then(|delegation| delegation.settings())
+                .map(|settings| agentor_team::DelegationContext {
+                    settings,
+                    workspace: state.workspace.clone(),
+                    policy: state.dispatcher.policy(),
+                })
+        }))
     }
+
     /// Attempts without a committed outcome when the journal was opened. These
     /// are not live tasks, and may still be running in another process.
     pub fn unresolved_attempts_at_open(&self) -> &[crate::saved_sessions::ExternalAction] {
@@ -552,6 +608,18 @@ impl SessionHandle {
     /// Whether the most recent recorded foreground turn was cancelled before opening.
     pub fn latest_cancelled_turn_at_open(&self) -> bool {
         self.inner.latest_cancelled_turn
+    }
+
+    /// Whether the session has accepted a command since it was opened. Once it
+    /// has, the interrupted turns recorded at open describe work the operator has
+    /// already moved past, and clients stop warning about them.
+    pub fn turn_started_after_open(&self) -> bool {
+        self.inner
+            .state
+            .try_lock()
+            .ok()
+            .and_then(|state| state.as_ref().map(|state| !state.restored))
+            .unwrap_or(true)
     }
 
     /// Shares the original registry and permission requests with background agents.
@@ -570,7 +638,9 @@ impl SessionHandle {
         journal: Option<Journal>,
         history: Option<FileHistory>,
     ) -> Result<Self, RuntimeError> {
-        let dispatcher = Dispatcher::new(&workspace, policy).with_editing(editing);
+        let mut session = session;
+        let dispatcher = session_dispatcher(&workspace, policy, editing);
+        dispatcher.install_catalog(&mut session)?;
         Self::restore(
             Arc::new(Runtime::default()),
             session,
@@ -665,7 +735,7 @@ impl SessionHandle {
             let mut notes = task_updates::process_context(&registry);
             notes.extend(supervisor.context());
             if let Some(runtime) = coordinator.as_ref().and_then(WeakRuntime::upgrade)
-                && let Ok(agents) = Arc::new(runtime).coordination().list()
+                && let Ok(agents) = runtime.coordination().list()
             {
                 for agent in agents {
                     let phase = match agent.phase {
@@ -695,7 +765,7 @@ impl SessionHandle {
         let provider: Arc<dyn ModelProvider> = Arc::new(usage::Metered {
             supervisor: view.supervisor.clone(),
             inner: provider,
-            totals: runtime.coordination.usage.clone(),
+            totals: runtime.coordination.usage(),
         });
         dispatcher.sampling = Some((provider.clone(), session.model().to_owned()));
         let tasks = Arc::new(Mutex::new(Some(tasks)));
@@ -746,6 +816,7 @@ impl SessionHandle {
         let provider = state.provider.clone();
         let dispatcher = std::mem::replace(
             &mut state.dispatcher,
+            // A placeholder until the prepared model takes over; it never dispatches.
             Dispatcher::new(&state.workspace, policy),
         );
         Ok(PreparedModel {
@@ -823,7 +894,7 @@ impl SessionHandle {
     pub fn operations(&self) -> Vec<crate::OperationSnapshot> {
         let mut operations = self.local_operations();
         if !self.inner.local_only {
-            for worker in self.coordination().worker_sessions() {
+            for worker in crate::team_host::worker_handles(&self.coordination()) {
                 operations.extend(worker.local_operations());
             }
         }
@@ -835,7 +906,7 @@ impl SessionHandle {
         self.inner.view.supervisor.tool_output()
     }
 
-    fn local_operations(&self) -> Vec<crate::OperationSnapshot> {
+    pub(crate) fn local_operations(&self) -> Vec<crate::OperationSnapshot> {
         self.inner.view.supervisor.snapshot(self.agent_name())
     }
 
@@ -926,7 +997,7 @@ impl SessionHandle {
 
     pub fn list_tasks(&self) -> Result<Vec<TaskSummary>, RuntimeError> {
         let mut tasks = self.with_tasks(|tasks| Ok(tasks.list()))?;
-        for worker in self.coordination().worker_sessions() {
+        for worker in crate::team_host::worker_handles(&self.coordination()) {
             tasks.extend(worker.with_tasks(|tasks| Ok(tasks.list()))?);
         }
         Ok(tasks)
@@ -944,7 +1015,7 @@ impl SessionHandle {
         if result != CancelOutcome::NotFound {
             return Ok(result);
         }
-        for worker in self.coordination().worker_sessions() {
+        for worker in crate::team_host::worker_handles(&self.coordination()) {
             let result = worker.cancel_owned_task(key)?;
             if result != CancelOutcome::NotFound {
                 return Ok(result);
@@ -1164,7 +1235,7 @@ impl SessionHandle {
                 }
             }
         }
-        Ok(crate::RestoredTranscript::project(
+        Ok(crate::restored_transcript::project(
             history,
             &outcomes,
             include_details,
@@ -1209,7 +1280,7 @@ impl SessionHandle {
         *self
             .runtime
             .coordination
-            .usage
+            .usage()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
     }
@@ -1306,9 +1377,20 @@ impl SessionHandle {
             if self.coordination().has_live_coding_worker() {
                 return Err(RuntimeError::Busy);
             }
+            let workspace = state.workspace.clone();
             state
                 .dispatcher
-                .trust_session(&mut state.session, project, save)
+                .trust_session(
+                    &mut state.session,
+                    |session| {
+                        if project.enabled() {
+                            crate::instructions::attach_scoped(session, &workspace, project, true);
+                        }
+                        Ok(())
+                    },
+                    || save().map_err(|error| ToolHostError::Persistence(error.to_string())),
+                )
+                .map_err(RuntimeError::from)
         })
     }
 
@@ -1320,9 +1402,9 @@ impl SessionHandle {
             .map_err(|_| RuntimeError::Busy)?;
         let state = Self::idle_state(&mut guard)?;
         let operation: std::pin::Pin<
-            Box<dyn Future<Output = Result<serde_json::Value, RuntimeError>> + Send + '_>,
+            Box<dyn Future<Output = Result<serde_json::Value, ToolHostError>> + Send + '_>,
         > = Box::pin(state.dispatcher.manage_mcp(command));
-        operation.await
+        Ok(operation.await?)
     }
 
     pub fn set_permission_mode(&self, mode: PermissionMode) -> Result<(), RuntimeError> {
@@ -1359,16 +1441,17 @@ impl SessionHandle {
         home: Option<PathBuf>,
         config: Option<PathBuf>,
         profile: Option<String>,
-    ) -> Result<(), crate::coordination::CoordinationError> {
+    ) -> Result<(), agentor_team::CoordinationError> {
         let mut guard = self
             .inner
             .state
             .try_lock()
-            .map_err(|_| RuntimeError::Busy)?;
-        let state = Self::idle_state(&mut guard)?;
+            .map_err(|_| RuntimeError::Busy)
+            .map_err(host_error)?;
+        let state = Self::idle_state(&mut guard).map_err(host_error)?;
         let coordination = self.runtime().coordination();
         if self.inner.view.snapshot.borrow().agent_id.is_some() {
-            return Err(crate::coordination::CoordinationError::AlreadyBound);
+            return Err(agentor_team::CoordinationError::AlreadyBound);
         }
         coordination.team().create(goal)?;
         let team = coordination.team().shared_team()?;
@@ -1378,13 +1461,13 @@ impl SessionHandle {
             state
                 .dispatcher
                 .attach_mailbox(&mut state.session, mailbox)
-                .map_err(RuntimeError::from)?;
+                .map_err(|error| host_error(RuntimeError::from(error)))?;
         } else {
             let delegation = coordination.model_delegate(home, config, profile);
             state
                 .dispatcher
-                .attach_delegation(&mut state.session, Some(mailbox), delegation)
-                .map_err(RuntimeError::from)?;
+                .attach_delegation(&mut state.session, Some(mailbox), Arc::new(delegation))
+                .map_err(|error| host_error(RuntimeError::from(error)))?;
         }
         self.inner
             .view
@@ -1404,7 +1487,7 @@ impl SessionHandle {
             .state
             .try_lock()
             .map_err(|_| RuntimeError::Busy)?;
-        let Some(settings) = guard
+        let Some(previous) = guard
             .as_ref()
             .ok_or(RuntimeError::Closed)?
             .dispatcher
@@ -1412,6 +1495,10 @@ impl SessionHandle {
         else {
             return Ok(());
         };
+        let settings = agentor_team::coordination::host::model_delegation(previous.host.as_ref())
+            .ok_or(RuntimeError::Closed)?;
+        let (home, config) = settings.paths();
+        drop(guard);
         let coordination = self.runtime().coordination();
         let team = coordination
             .team()
@@ -1419,12 +1506,13 @@ impl SessionHandle {
             .map_err(|_| RuntimeError::Closed)?;
         let mailbox = AgentMailbox::coordinator(team);
         let id = mailbox.instance_id().0.clone();
-        let delegation =
-            coordination.model_delegate(settings.home.clone(), settings.config.clone(), profile);
+        let delegation = coordination.model_delegate(home, config, profile);
         self.with_idle(|state| {
-            state
-                .dispatcher
-                .attach_delegation(&mut state.session, Some(mailbox), delegation)?;
+            state.dispatcher.attach_delegation(
+                &mut state.session,
+                Some(mailbox),
+                Arc::new(delegation),
+            )?;
             self.inner
                 .view
                 .snapshot
@@ -1572,7 +1660,7 @@ type SaveMode = Box<dyn FnOnce() -> Result<(), RuntimeError> + Send>;
 
 struct QueuedMode {
     value: PermissionMode,
-    coordination: crate::coordination::Coordination,
+    coordination: agentor_team::Coordination,
     save: SaveMode,
 }
 
@@ -2419,33 +2507,7 @@ impl View {
     }
 }
 
-pub(crate) fn dialogue(messages: &[Message]) -> Arc<Vec<DialogueMessage>> {
-    Arc::new(messages.iter().filter_map(visible_message).collect())
-}
-
-pub(crate) fn visible_message(message: &Message) -> Option<DialogueMessage> {
-    match message {
-        Message::User { content } | Message::Steering { content } => {
-            Some(DialogueMessage::User(content.clone()))
-        }
-        Message::UserMedia { content, images } => {
-            Some(user_dialogue(content.clone(), images.clone()))
-        }
-        Message::Assistant(message) => message
-            .content
-            .as_ref()
-            .map(|content| DialogueMessage::Agent(content.clone())),
-        _ => None,
-    }
-}
-
-fn user_dialogue(text: String, images: Vec<agentor_protocol::ImageRef>) -> DialogueMessage {
-    if images.is_empty() {
-        DialogueMessage::User(text)
-    } else {
-        DialogueMessage::UserMedia { text, images }
-    }
-}
+pub(crate) use crate::journal::{dialogue, user_dialogue, visible_message};
 
 #[cfg(test)]
 #[path = "runtime_tests.rs"]

@@ -1,11 +1,21 @@
 use agentor_context::HistoryGroup;
-use agentor_model::Message;
+use agentor_model::{Continuation, Message};
 
-use super::{Session, SessionError, compaction::CompactionState};
+use super::{History, Session, SessionError, aligned, compaction::CompactionState};
 
 impl Session {
     /// History at a question boundary, including results already submitted from this batch.
     pub fn history_at_question(&self, tool_call_id: &str) -> Result<&[Message], SessionError> {
+        Ok(self
+            .history_at_question_with_continuations(tool_call_id)?
+            .messages)
+    }
+
+    /// [`Self::history_at_question`] with the provider state aligned with it.
+    pub fn history_at_question_with_continuations(
+        &self,
+        tool_call_id: &str,
+    ) -> Result<History<'_>, SessionError> {
         if self.abort_boundary.is_none()
             || !self
                 .next_tool()
@@ -13,7 +23,10 @@ impl Session {
         {
             return Err(SessionError::InvalidQuestionCheckpoint);
         }
-        Ok(&self.request.messages)
+        Ok(History {
+            messages: &self.request.messages,
+            continuations: &self.continuations,
+        })
     }
 
     /// Restores conversation state at a question. Does not run tools or contact a model.
@@ -23,6 +36,17 @@ impl Session {
     pub fn restore_at_question(
         &mut self,
         messages: Vec<Message>,
+        tool_call_id: &str,
+    ) -> Result<(), SessionError> {
+        self.restore_at_question_with(messages, Vec::new(), tool_call_id)
+    }
+
+    /// Like [`Self::restore_at_question`], with the provider state that was journaled
+    /// with the history. See [`Self::restore_history_with`] for how it is read.
+    pub fn restore_at_question_with(
+        &mut self,
+        messages: Vec<Message>,
+        continuations: Vec<Option<Continuation>>,
         tool_call_id: &str,
     ) -> Result<(), SessionError> {
         if self.abort_boundary.is_some() {
@@ -68,8 +92,10 @@ impl Session {
         } else {
             prefix.len()
         };
+        let continuations = aligned(&messages, continuations);
         self.pending = pending.iter().cloned().collect();
         self.request.messages = messages;
+        self.continuations = continuations;
         self.abort_boundary = Some(boundary);
         self.compaction = CompactionState::default();
         Ok(())

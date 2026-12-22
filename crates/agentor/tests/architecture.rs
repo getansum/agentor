@@ -43,6 +43,13 @@ fn allowed(from: &str, dependency: &Dependency, packages: &[Package]) -> bool {
     if from == "agentor-diagnostics" && to.starts_with("agentor") {
         return false;
     }
+    // The runtime decomposition (docs/runtime-decomposition.md §3–4). Each
+    // lower crate answers one question and never depends on the one above it;
+    // only `agentor-runtime` may see `agentor-tools-host`, and clients keep
+    // using the runtime facade instead of the new crates directly.
+    if let Some(allowed) = decomposition_internal(from, to) {
+        return allowed;
+    }
     let (internal, external): (&[&str], &[&str]) = match from {
         "agentor" => (
             &[
@@ -138,6 +145,47 @@ fn allowed(from: &str, dependency: &Dependency, packages: &[Package]) -> bool {
     external.contains(&to)
         && dependency.source.as_deref()
             == Some("registry+https://github.com/rust-lang/crates.io-index")
+}
+
+/// Internal `agentor-*` edges that the decomposition fixes in code.
+///
+/// Returns `Some(allowed)` when the edge concerns one of the decomposed
+/// crates and the generic rule below must not decide it.
+fn decomposition_internal(from: &str, to: &str) -> Option<bool> {
+    const DECOMPOSED: &[&str] = &[
+        "agentor-journal",
+        "agentor-executor",
+        "agentor-workspace-change",
+        "agentor-tools-host",
+        "agentor-team",
+    ];
+    let client = matches!(
+        from,
+        "agentor" | "agentor-desktop" | "agentor-desktop-model" | "agentor-tui" | "agentor-ui"
+    );
+    if client && DECOMPOSED.contains(&to) {
+        // Clients go through `agentor-runtime`, which re-exports the modules.
+        return Some(false);
+    }
+    match (from, to) {
+        ("agentor-runtime", "agentor-tools-host" | "agentor-team") => Some(true),
+        ("agentor-team", "agentor-tools-host") => Some(true),
+        ("agentor-team", "agentor-executor" | "agentor-journal" | "agentor-workspace-change") => {
+            Some(true)
+        }
+        (
+            "agentor-tools-host",
+            "agentor-executor" | "agentor-journal" | "agentor-workspace-change",
+        ) => Some(true),
+        ("agentor-executor", "agentor-journal") => Some(true),
+        ("agentor-workspace-change", "agentor-journal") => Some(true),
+        // Leaf crates carry contracts and storage only; depending on them is
+        // not a layering violation. The forbidden targets are the runtime
+        // above and the decomposed crates beside.
+        (_, "agentor-runtime") if DECOMPOSED.contains(&from) => Some(false),
+        (from, to) if DECOMPOSED.contains(&from) && DECOMPOSED.contains(&to) => Some(false),
+        _ => None,
+    }
 }
 
 #[test]

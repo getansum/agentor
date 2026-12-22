@@ -209,14 +209,7 @@ async fn inspect_lines(provider: &FakeModel, notes: &str) -> (Vec<Value>, Outcom
 }
 
 fn fixture_session() -> Session {
-    let mut session = Session::new("fake".into(), "inspect".into(), Vec::new());
-    tools::configure_catalog(
-        &mut session,
-        tools::read_only_policy(),
-        agentor_config::EditFormat::Exact,
-    )
-    .unwrap();
-    session
+    Session::new("fake".into(), "inspect".into(), Vec::new())
 }
 
 #[tokio::test]
@@ -230,7 +223,9 @@ async fn tool_discovery_guidance_tracks_the_installed_catalog() {
     let workspace = Workspace::new(directory.path()).unwrap();
     let mut session = fixture_session();
     let policy = tools::read_only_policy().with_workspace_trust(crate::WorkspaceTrust::Trusted);
-    let mut dispatcher = tools::Dispatcher::new(&workspace, policy);
+    let mut dispatcher =
+        crate::runtime::session_dispatcher(&workspace, policy, tools::Editing::default());
+    dispatcher.install_catalog(&mut session).unwrap();
     for mode in [
         crate::PermissionMode::ReadOnly,
         crate::PermissionMode::ReadWrite,

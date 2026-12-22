@@ -162,6 +162,25 @@ pub struct Login<'a> {
     pub folder: Option<&'a str>,
 }
 
+/// Models offered by the browser sign-in before the catalog is reachable.
+/// Z.ai accepts only low/high/max on GLM-5.4/5.3; the picker offers exactly those.
+/// No effort is pinned: without the parameter the API reasons at `max`, and the
+/// user chooses the level in the UI.
+fn zai_models() -> Table {
+    let mut models = Table::new();
+    for id in ["glm-5.4", "glm-5.3", "glm-5.3-flash"] {
+        let mut model = Table::new();
+        model["id"] = value(id);
+        model["reasoning_efforts"] = value(toml_edit::Array::from_iter([
+            toml_edit::Value::from("low"),
+            toml_edit::Value::from("high"),
+            toml_edit::Value::from("max"),
+        ]));
+        models[id] = Item::Table(model);
+    }
+    models
+}
+
 fn host_id() -> Result<String> {
     let dir = home()?.join(".config/agentor");
     fs::create_dir_all(&dir)?;
@@ -330,13 +349,7 @@ async fn login_inner(
     setup.apply(p);
     p["protocol"] = value(protocol);
     if zai_oauth && p.get("models").is_none() {
-        let mut models = Table::new();
-        for id in ["glm-5.4", "glm-5.3", "glm-5.3-flash"] {
-            let mut model = Table::new();
-            model["id"] = value(id);
-            models[id] = Item::Table(model);
-        }
-        p["models"] = Item::Table(models);
+        p["models"] = Item::Table(zai_models());
     }
     match &method {
         Method::Anonymous => p["auth"] = value("none"),
@@ -784,6 +797,28 @@ mod tests {
         ] {
             assert_eq!(kind.login_protocol(false).unwrap(), expected);
             assert!(kind.login_protocol(true).is_err());
+        }
+    }
+
+    /// Z.ai accepts only low/high/max on GLM-5.4/5.3; the sign-in models list
+    /// exactly those. No level is pinned: the user picks it in the UI, and
+    /// "Default" means sending nothing, which the API treats as `max`.
+    #[test]
+    fn zai_models_offer_only_supported_levels_and_pin_no_effort() {
+        use super::zai_models;
+        let models = zai_models();
+        assert_eq!(models.len(), 3);
+        for id in ["glm-5.4", "glm-5.3", "glm-5.3-flash"] {
+            let model = models[id].as_table().unwrap();
+            assert_eq!(model["id"].as_str(), Some(id));
+            assert!(model.get("reasoning_effort").is_none(), "{id}");
+            let levels: Vec<&str> = model["reasoning_efforts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|level| level.as_str().unwrap())
+                .collect();
+            assert_eq!(levels, ["low", "high", "max"], "{id}");
         }
     }
 }

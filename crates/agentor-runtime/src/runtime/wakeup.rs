@@ -50,7 +50,7 @@ impl Wake {
                 json!({"event":"timer_elapsed","wake_id":id,"seconds":seconds})
             }
             WakeTrigger::Agent { agent, turn, .. } => json!({"event":"agent_finished","wake_id":id,
-                "agent_id":agent.0,"command_id":turn.id.0,"next":"agent_status"}),
+                "agent_id":agent.0,"command_id":turn.id,"next":"agent_status"}),
         }
         .to_string()
     }
@@ -105,7 +105,13 @@ impl Wake {
                     TaskStatus::Cancelled | TaskStatus::Interrupted | TaskStatus::Cancelling
                 ),
                 WakeTrigger::Agent { turn, .. } => {
-                    matches!(turn.done.peek(), Some(Err(error)) if matches!(error.as_ref(), RuntimeError::Cancelled))
+                    matches!(
+                        turn.done.peek(),
+                        Some(Err(error)) if matches!(
+                            error.downcast_ref::<agentor_team::WorkerError>(),
+                            Some(agentor_team::WorkerError::Cancelled)
+                        )
+                    )
                 }
                 WakeTrigger::Timer { .. } => false,
             }

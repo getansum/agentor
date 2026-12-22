@@ -41,7 +41,12 @@ impl Rejection {
             .get(RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
             .and_then(retry_after);
-        Err(http_error(response, adapter.llama_cpp).await)
+        Err(http_error(
+            response,
+            adapter.llama_cpp,
+            OpenAiCompatible::is_zai(adapter.base.as_str()),
+        )
+        .await)
     }
 
     // A stalled error body must not turn e.g. a known HTTP 403 into a retry.
@@ -103,7 +108,7 @@ pub(super) fn stream(
             let response=rejection.send(&adapter,&prepared);
             let mut events = match &adapter.responses {
                 Some(state)=>super::responses::read(response,state,&request.model,token.clone()),
-                None=>super::stream::read(response, token.clone(), adapter.llama_cpp, adapter.thinking_for(&request).map(|s| (s, request.model.as_str()))),
+                None=>super::stream::read(response, token.clone(), adapter.llama_cpp, OpenAiCompatible::is_zai(adapter.base.as_str()), adapter.thinking_for(&request).map(|s| (s, request.model.as_str()))),
             };
             let mut offset = 0;
             let mut output = false;
@@ -144,6 +149,13 @@ pub(super) fn stream(
                 notice = NOTICE;
                 let Some(mut event) = event else { continue; };
                 adapter.succeeded.store(true, Ordering::Relaxed);
+                // Reasoning is display only and never becomes the assistant
+                // message. A regenerated attempt may differ, so it is neither
+                // published output nor subject to the text prefix check.
+                if matches!(&event, ModelEvent::ReasoningDelta(_)) {
+                    yield event;
+                    continue;
+                }
                 output = true;
                 if let ModelEvent::TextDelta(text) = &mut event {
                     reconcile(text, &mut published, &mut offset)?;

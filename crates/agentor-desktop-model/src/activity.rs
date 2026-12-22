@@ -44,6 +44,9 @@ pub struct Step {
     pub tool: Option<Arc<ToolDetail>>,
     // A background process can outlive the tool call and the turn.
     pub(crate) process: Option<usize>,
+    /// Recording order shared with reasoning blocks; keeps interleaving exact
+    /// when several model steps anchor at the same dialogue index.
+    pub(crate) order: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,15 +74,36 @@ pub struct QueuedMessage {
     pub images: usize,
 }
 
+/// Provider reasoning shown as a collapsible "Thinking" block before the
+/// assistant message it precedes. Display only: never journaled or replayed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reasoning {
+    /// Stable identity within one opened session, for the expand toggle.
+    pub key: usize,
+    /// Dialogue index of the assistant message this reasoning introduces.
+    pub after: usize,
+    pub text: String,
+    /// Still receiving fragments for the current model step.
+    pub running: bool,
+    /// Recording order shared with steps; keeps interleaving exact when
+    /// several model steps anchor at the same dialogue index.
+    pub(crate) order: usize,
+}
+
 #[derive(Default, Clone)]
 pub struct Activity {
     pub steps: Arc<Vec<Step>>,
+    pub reasoning: Arc<Vec<Reasoning>>,
     pub queued: Vec<QueuedMessage>,
     pub working: bool,
     pub waiting_permission: bool,
     pub agents: crate::agents::Props,
+    /// Byte offsets that split the streamed answer per model step. Only the
+    /// streamed view needs them; committed messages are shown as recorded.
     pub boundaries: Vec<usize>,
     start: usize,
+    /// Arrival sequence assigned to recorded steps and reasoning blocks.
+    order: usize,
 }
 
 impl Activity {
@@ -110,11 +134,13 @@ impl Activity {
                         Arc::new(tool)
                     }),
                     process: None,
+                    order: key,
                 }
             })
             .collect();
         Self {
             start: steps.len(),
+            order: steps.len(),
             steps: Arc::new(steps),
             ..Self::default()
         }
@@ -142,6 +168,9 @@ impl Activity {
             }
             self.start = self.steps.len();
         }
+        for block in Arc::make_mut(&mut self.reasoning) {
+            block.running = false;
+        }
         self.boundaries.clear();
     }
 
@@ -150,6 +179,35 @@ impl Activity {
             .iter()
             .rposition(|step| step.id.as_deref() == Some(id))?;
         Some(&mut Arc::make_mut(&mut self.steps)[self.start + index])
+    }
+
+    /// Append a reasoning fragment. Consecutive fragments of one model step join
+    /// the running block; a finished block (or a new anchor) starts another.
+    fn push_reasoning(&mut self, fragment: &str, after: usize) {
+        let blocks = Arc::make_mut(&mut self.reasoning);
+        if let Some(last) = blocks.last_mut()
+            && last.running
+            && last.after == after
+        {
+            last.text.push_str(fragment);
+            return;
+        }
+        let order = self.order;
+        self.order += 1;
+        blocks.push(Reasoning {
+            key: blocks.len(),
+            after,
+            text: fragment.to_owned(),
+            running: true,
+            order,
+        });
+    }
+
+    /// The current model step ended; its reasoning block is complete.
+    pub fn finish_reasoning(&mut self) {
+        if let Some(last) = Arc::make_mut(&mut self.reasoning).last_mut() {
+            last.running = false;
+        }
     }
 }
 
@@ -183,6 +241,9 @@ impl Cursor {
             log.end_turn();
             base()
         });
+        // Every entry anchors at the dialogue index of the message its model step
+        // is writing; step boundaries only split streamed text. Ties (steps that
+        // wrote no text) resolve by arrival order, so the feed stays chronological.
         let after = base + log.boundaries.len();
         self.record_at(log, event, after, label);
     }
@@ -201,10 +262,15 @@ impl Cursor {
                 self.text_bytes += text.len();
                 return;
             }
+            Progress::ReasoningDelta(text) => {
+                log.push_reasoning(text, after);
+                return;
+            }
             Progress::ModelStepEnded => {
                 if self.text_bytes > log.boundaries.last().copied().unwrap_or_default() {
                     log.boundaries.push(self.text_bytes);
                 }
+                log.finish_reasoning();
                 return;
             }
             Progress::ToolStarted {
@@ -273,6 +339,8 @@ impl Cursor {
             Progress::HistoryFailure(text) => (text.to_owned(), Status::Failed, None),
             Progress::Steering(_) => return,
         };
+        let order = log.order;
+        log.order += 1;
         Arc::make_mut(&mut log.steps).push(Step {
             after,
             label,
@@ -280,6 +348,7 @@ impl Cursor {
             id,
             tool,
             process: None,
+            order,
         });
     }
 }

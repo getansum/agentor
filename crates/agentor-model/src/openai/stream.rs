@@ -16,7 +16,8 @@ pub(super) fn read<'a>(
     response: impl Future<Output = Result<reqwest::Response, ModelError>> + Send + 'a,
     cancellation: CancellationToken,
     llama_cpp: bool,
-    thinking: Option<(&'a super::thinking::State, &'a str)>,
+    zai: bool,
+    thinking: Option<(super::thinking::Mode, &'a str)>,
 ) -> futures_util::stream::BoxStream<'a, Result<Option<ModelEvent>, ModelError>> {
     let stream = try_stream! {
         let started = std::time::Instant::now();
@@ -57,7 +58,7 @@ pub(super) fn read<'a>(
             let chunk: wire::Chunk = serde_json::from_str(&event.data)
                 .map_err(|_| ModelError::InvalidStream)?;
             if let Some(error) = chunk.error {
-                Err(error.kind(llama_cpp))?;
+                Err(error.kind(llama_cpp, zai))?;
             }
             if llama_cpp && chunk.prompt_progress.as_ref().is_some_and(serde_json::Value::is_object) {
                 yield None;
@@ -70,7 +71,12 @@ pub(super) fn read<'a>(
                     delta.reasoning_content.as_ref().is_some_and(|s| !s.is_empty()) ||
                     delta.reasoning.as_ref().and_then(serde_json::Value::as_str).is_some_and(|s| !s.is_empty())
                 });
-                if thinking.is_some() && let Some(fragment) = choice.delta.as_ref().and_then(|d| d.reasoning_content.as_deref()) {
+                // Display only: never appended to the message content or the transcript.
+                let thought = choice.delta.as_ref().and_then(|delta| {
+                    delta.reasoning_content.as_deref().or_else(|| delta.reasoning.as_ref().and_then(serde_json::Value::as_str))
+                }).filter(|fragment| !fragment.is_empty()).map(str::to_owned);
+                // The stored continuation keeps reading `reasoning_content` only.
+                if thinking.is_some() && let Some(fragment) = choice.delta.as_ref().and_then(|d| d.reasoning_content.as_deref()).filter(|s| !s.is_empty()) {
                     if reasoning.len().saturating_add(fragment.len()) > 1024 * 1024 {
                         Err(ModelError::InvalidStream)?;
                     }
@@ -78,6 +84,12 @@ pub(super) fn read<'a>(
                 }
                 let changes = completion.apply(choice)?;
                 if progress && changes.is_empty() { yield None; }
+                if let Some(fragment) = thought {
+                    if cancellation.is_cancelled() {
+                        break 'stream Err(ModelError::Cancelled);
+                    }
+                    yield Some(ModelEvent::ReasoningDelta(fragment));
+                }
                 for event in changes {
                     if cancellation.is_cancelled() {
                         break 'stream Err(ModelError::Cancelled);
@@ -93,11 +105,18 @@ pub(super) fn read<'a>(
         drop(events);
         let response = outcome?;
         agentor_diagnostics::info!(event = "model_stream_completed", event_count, elapsed_ms = started.elapsed().as_millis() as u64, finish_reason = ?response.finish_reason, input_tokens = response.usage.and_then(|usage| usage.input_tokens), output_tokens = response.usage.and_then(|usage| usage.output_tokens), total_tokens = response.usage.and_then(|usage| usage.total_tokens), tool_count = response.message.tool_calls.len(), text_bytes = response.message.content.as_ref().map_or(0, String::len));
-        if let Some((state, model)) = thinking {
-            if reasoning.is_empty() && !response.message.tool_calls.is_empty() {
+        if let Some((mode, model)) = thinking {
+            if mode.requires_reasoning()
+                && reasoning.is_empty()
+                && !response.message.tool_calls.is_empty()
+            {
                 Err(ModelError::ContinuationUnavailable)?;
             }
-            state.remember(model, &response.message, reasoning)?;
+            // The conversation keeps the reasoning; the adapter holds none of its own.
+            yield Some(ModelEvent::Continuation(crate::Continuation {
+                kind: super::thinking::KIND.to_owned(),
+                state: serde_json::json!({ "model": model, "reasoning": reasoning }),
+            }));
         }
         yield Some(ModelEvent::Completed(response));
     };
@@ -108,6 +127,21 @@ pub(super) fn read<'a>(
             }
         }),
     )
+}
+
+/// Z.ai ends a stream that terminated abnormally with HTTP 200 and names the
+/// cause in `finish_reason` instead of returning an error body. Such a stream
+/// must not pass for a completed answer.
+fn finish_reason(reason: &str) -> Result<FinishReason, ModelError> {
+    Ok(match reason {
+        "stop" => FinishReason::Stop,
+        "tool_calls" => FinishReason::ToolCalls,
+        "length" => FinishReason::Length,
+        "content_filter" | "sensitive" => FinishReason::ContentFilter,
+        "model_context_window_exceeded" => return Err(ModelError::ContextLengthExceeded),
+        "network_error" => return Err(ModelError::Interrupted),
+        _ => FinishReason::Other,
+    })
 }
 
 #[derive(Default)]
@@ -141,13 +175,11 @@ impl Completion {
                 events.push(ModelEvent::ToolCallDelta(delta));
             }
         }
-        self.reason = choice.finish_reason.as_deref().map(|reason| match reason {
-            "stop" => FinishReason::Stop,
-            "tool_calls" => FinishReason::ToolCalls,
-            "length" => FinishReason::Length,
-            "content_filter" => FinishReason::ContentFilter,
-            _ => FinishReason::Other,
-        });
+        self.reason = choice
+            .finish_reason
+            .as_deref()
+            .map(finish_reason)
+            .transpose()?;
         Ok(events)
     }
 

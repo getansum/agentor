@@ -16,46 +16,24 @@ pub(super) const MAX_SOURCE: usize = 512 * 1024;
 
 pub(super) fn rename_definition() -> serde_json::Result<ToolDefinition> {
     serde_json::from_value(
-        json!({"name":"apply_rename_symbol","description":"Perform a checked language-server rename. First use rename_symbol to discover paths, then read each file completely for edit. Supply a snapshot for every LSP target.","parameters":{
-            "type":"object","required":["path","language","line","character","new_name","bases"],"additionalProperties":false,
+        json!({"name":"apply_rename_symbol","description":"Perform a checked language-server rename. First use rename_symbol to preview the plan, then call this with the same arguments. Every affected file is checked before the first write.","parameters":{
+            "type":"object","required":["path","language","line","character","new_name"],"additionalProperties":false,
             "properties":{"path":{"type":"string"},"language":{"type":"string"},"line":{"type":"integer","minimum":0},
-                "character":{"type":"integer","minimum":0},"new_name":{"type":"string"},"bases":{"type":"array","minItems":1,
-                "items":{"type":"object","required":["path","snapshot_id"],"additionalProperties":false,
-                "properties":{"path":{"type":"string"},"snapshot_id":{"type":"string"}}}}}
-        }}),
+                "character":{"type":"integer","minimum":0},"new_name":{"type":"string"}}}
+        }),
     )
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Base {
-    path: String,
-    snapshot_id: String,
 }
 
 pub(super) async fn rename(
     server: &mut LanguageServer,
     workspace: &Workspace,
-    snapshots: &mut super::files::Snapshots,
+    files: &mut super::files::Files,
     arguments: serde_json::Map<String, Value>,
 ) -> Result<(Vec<super::files::FileMutation>, Value), Box<dyn Error>> {
-    let mut arguments = arguments;
-    let bases: Vec<Base> = serde_json::from_value(
-        arguments
-            .remove("bases")
-            .ok_or_else(|| invalid("missing rename snapshots"))?,
-    )?;
-    let bases = bases
-        .into_iter()
-        .map(|base| (base.path, base.snapshot_id))
-        .collect::<Vec<_>>();
-    if bases.is_empty() {
-        return Err(invalid("provide at least one rename snapshot").into());
-    }
     let result = invoke(server, workspace, "rename_symbol", Value::Object(arguments)).await?;
     let edit: WorkspaceEdit =
         serde_json::from_value(result.get("result").cloned().unwrap_or(Value::Null))?;
-    snapshots.apply_structural_edits(workspace, file_edits(edit)?, bases)
+    files.apply_structural_edits(workspace, file_edits(edit)?)
 }
 
 pub(super) struct FileEdits {
@@ -190,7 +168,7 @@ pub(super) fn definitions() -> serde_json::Result<Vec<ToolDefinition>> {
             "Get diagnostics published by the configured language server for a file.",
             &["path", "language"]
         ),
-        {"name":"rename_symbol","description":"Preview a language-server rename without writing. Use apply_rename_symbol to apply it with checked snapshots.","parameters":{
+        {"name":"rename_symbol","description":"Preview a language-server rename without writing. Use apply_rename_symbol to apply it with the same arguments.","parameters":{
             "type":"object","required":["path","language","line","character","new_name"],"additionalProperties":false,
             "properties":{"path":{"type":"string"},"language":{"type":"string"},"line":{"type":"integer","minimum":0},
                 "character":{"type":"integer","minimum":0},"new_name":{"type":"string"}}

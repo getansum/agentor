@@ -297,7 +297,9 @@ pub(super) struct Reply {
     pub content: Option<String>,
     #[serde(default)]
     pub tool_calls: Vec<IncomingCall>,
-    // Ollama's `thinking` is deliberately ignored; it is not portable assistant text.
+    // Display only. Ollama's `thinking` is not portable assistant text and is
+    // never replayed in history.
+    pub thinking: Option<String>,
 }
 
 #[derive(Deserialize)]

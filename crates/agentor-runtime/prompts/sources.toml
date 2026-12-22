@@ -23,3 +23,16 @@ notice_file = "Codex-NOTICE.txt"
 codebase = ["136-137", "139"]
 validation = ["149-151", "153 (first sentence only)"]
 changes = "Agentor extracted selected bullets and validation guidance into system/codebase.md and system/validation.md, omitting other sections and trimming whitespace."
+
+[zcode]
+repository = "https://github.com/zai-org/ZCode"
+revision = "82a618d43999f50b22115cfba5d602ec2c6b9e8b"
+license = "Apache-2.0"
+license_file = "ZCode-LICENSE.txt"
+communication = ["apps/zcode-cli/packages/core/src/context/dynamic-sections.ts:L20 (ACT_DONT_REDERIVE_PROMPT, adapted)"]
+autonomy = ["apps/zcode-cli/packages/core/src/subagent/listing.ts:L12 (CONCURRENCY_NOTE, adapted)"]
+agent_start = [
+    "apps/zcode-cli/packages/core/src/tool/handlers/agent.ts:L104-L115 (when-to-use guidance, adapted)",
+    "apps/zcode-cli/packages/core/src/subagent/system-prompt.ts:L12 (no colon before tool calls, adapted)",
+]
+changes = "Agentor adapted the acting-without-narration rule, the parallel-launch note and the when-to-use guidance of the Agent tool to its own tools (agent_start, team_*, agent_*). ZCode keeps its delegation guidance out of the system prompt (dynamic-sections.ts L56-L66); Agentor keeps a conditional line in autonomy.md because its base prompt is also used without a tool catalog."

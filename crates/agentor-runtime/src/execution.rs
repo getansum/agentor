@@ -22,7 +22,7 @@ use agentor_storage::SessionPayload;
 use serde_json::{Value, json};
 
 use crate::{
-    file_history::{self, FileHistory},
+    file_history::FileHistory,
     goal::{self, GoalSnapshot},
     journal::{
         ExistingJournal, ExternalActions, Journal, QuestionCheckpoint, SavedAnswer,
@@ -220,7 +220,6 @@ where
         provider: &dyn ModelProvider,
     ) -> Result<Option<std::sync::Arc<dyn ModelProvider>>, SessionError> {
         self.before_model(session)?;
-        self.dispatcher.expose_reads();
         let replacement = match self.reconfigure.as_deref_mut() {
             Some(reconfigure) => reconfigure.apply(session, provider)?,
             None => None,
@@ -305,6 +304,8 @@ where
         }
         (self.progress)(match event {
             TurnEvent::TextDelta(text) => Progress::TextDelta(text),
+            // Display only: no checkpoint, history or snapshot receives reasoning.
+            TurnEvent::ReasoningDelta(text) => Progress::ReasoningDelta(text),
             TurnEvent::Compacting => Progress::Compacting,
             TurnEvent::ModelStepEnded => Progress::ModelStepEnded,
             TurnEvent::ToolStarted(call) => {
@@ -335,11 +336,8 @@ where
         }
         match call.name.as_str() {
             "read" => {
-                // Writable reads prepare a snapshot in the owning dispatcher.
-                !self.dispatcher.can_prepare_edits()
-                    && !crate::media::image_read(call)
-                    && !call.arguments.contains_key("for_edit")
-                    && !call.arguments.contains_key("snapshot_id")
+                // Reads never mutate, so several may share one inspection batch.
+                !crate::media::image_read(call)
             }
             "glob" | "grep" | "symbols" => true,
             _ => false,
@@ -633,22 +631,19 @@ where
         };
         tokio::pin!(wake);
         let result = {
-            let operation = file_history::dispatch(
-                self.history.as_deref_mut(),
-                self.dispatcher,
-                call,
-                |files| {
-                    published |= files.iter().any(|file| {
-                        !matches!(file.versions, agentor_tools::builtin::Versions::Unchanged)
+            let operation =
+                self.dispatcher
+                    .dispatch_with_history(self.history.as_deref_mut(), call, |files| {
+                        published |= files.iter().any(|file| {
+                            !matches!(file.versions, agentor_tools::builtin::Versions::Unchanged)
+                        });
+                        if matches!(
+                            call.name.as_str(),
+                            "edit" | "write" | "apply_patch" | "apply_rename_symbol"
+                        ) {
+                            changes = Some(change_summary(files, &mut diff));
+                        }
                     });
-                    if matches!(
-                        call.name.as_str(),
-                        "edit" | "write" | "apply_patch" | "apply_rename_symbol"
-                    ) {
-                        changes = Some(change_summary(files, &mut diff));
-                    }
-                },
-            );
             tokio::pin!(operation);
             loop {
                 tokio::select! {
@@ -2008,6 +2003,8 @@ pub enum OneShotError {
     Save(SaveError),
     #[error(transparent)]
     Checkpoint(QuestionCheckpointError),
+    #[error(transparent)]
+    Catalog(#[from] crate::tools::SetPermissionModeError),
 }
 
 /// Starting point for single-turn clients. A saved reply is resumed without
@@ -2033,6 +2030,9 @@ pub async fn run_once(
     progress: impl for<'event> FnMut(Progress<'event>) -> io::Result<()> + Send,
 ) -> Result<CommandResult, OneShotError> {
     check_cancellation(cancellation)?;
+    // The dispatcher owns the catalog: host tools (goal, MCP) are part of it,
+    // and a session prepared without the dispatcher must not lose them.
+    dispatcher.install_catalog(&mut session)?;
     let continuing = matches!(input, OneShot::Resume(_));
     let (mut checkpoints, checkpoint, new_prompt) = match input {
         OneShot::Send {

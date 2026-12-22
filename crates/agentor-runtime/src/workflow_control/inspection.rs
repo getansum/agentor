@@ -34,7 +34,7 @@ pub(super) async fn run(
     workspace: &Workspace,
     cancellation: &CancellationToken,
 ) -> Result<String, WorkflowStepRunError> {
-    let schemas = Catalog::inspection(false, EditFormat::Exact)
+    let schemas = Catalog::inspection(EditFormat::Exact)
         .into_iter()
         .filter(|schema| schema["name"].as_str().is_some_and(allowed))
         .collect();

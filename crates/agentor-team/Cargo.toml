@@ -1,0 +1,43 @@
+[package]
+name = "agentor-team"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+agentor-agents = { path = "../agentor-agents" }
+agentor-config.workspace = true
+agentor-core.workspace = true
+agentor-diagnostics.workspace = true
+agentor-executor = { path = "../agentor-executor" }
+agentor-git = { path = "../agentor-git" }
+agentor-journal.workspace = true
+agentor-mcp = { path = "../agentor-mcp" }
+agentor-model.workspace = true
+agentor-protocol.workspace = true
+agentor-storage.workspace = true
+agentor-tasks = { path = "../agentor-tasks" }
+agentor-tools = { workspace = true, features = ["builtin"] }
+agentor-tools-host = { path = "../agentor-tools-host" }
+agentor-workspace.workspace = true
+agentor-workspace-change = { path = "../agentor-workspace-change" }
+blake3 = "1.8"
+cap-fs-ext = "4.0.3"
+cap-std = "4.0.3"
+futures-util = "0.3"
+getrandom = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util", "rt-multi-thread", "fs"] }
+
+[features]
+# Internal seams for the runtime's integration tests; never enabled by a production build.
+test-support = []
+
+[lints]
+workspace = true

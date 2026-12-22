@@ -212,9 +212,12 @@ impl Session {
         use_summary: bool,
     ) -> Result<(super::ContextReport, bool), SessionError> {
         self.history()?;
-        self.request.messages.push(Message::User {
-            content: "Continue".into(),
-        });
+        self.push_message(
+            Message::User {
+                content: "Continue".into(),
+            },
+            None,
+        );
         let result = context::build_request(
             &self.request,
             self.goal(),
@@ -227,6 +230,7 @@ impl Session {
             None,
         );
         self.request.messages.pop();
+        self.continuations.pop();
         let (request, report) = result?;
         Ok((
             report,

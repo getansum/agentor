@@ -1,7 +1,6 @@
 //! Recovery metadata must come from the authorized directory view or the
-//! displayed snapshot, never a second read of the live file.
+//! captured base, never a second read of the live file.
 use super::*;
-use crate::mutation::OutsideSnapshot;
 
 #[derive(Debug, thiserror::Error)]
 #[error("{source}")]
@@ -70,18 +69,15 @@ pub(super) fn missing(workspace: &Workspace, path: &str, error: Box<dyn Error>) 
     })
 }
 
-pub(super) fn replacement(
-    base: &mut EditFile,
-    shown: &[Range<u64>],
-    error: MutationError,
-) -> Box<dyn Error> {
+/// Explains a rejected replacement against the captured base the model matched.
+pub(super) fn replacement(base: &mut EditFile, error: MutationError) -> Box<dyn Error> {
     use MutationError::*;
     let (index, reason, hint) = match &error {
         EmptyMatch { index } => (*index, "empty_match", "Use a non-empty old fragment."),
         MatchNotFound { index } => (
             *index,
             "match_not_found",
-            "Check exact spelling, line endings and at_line against the snapshot.",
+            "Check exact spelling, line endings and at_line against the current file.",
         ),
         OverlappingMatch { index } => (
             *index,
@@ -93,16 +89,6 @@ pub(super) fn replacement(
             "ambiguous_match",
             "Include more surrounding text or use at_line if the match is unique on that line.",
         ),
-        Io(e) => {
-            let Some(OutsideSnapshot(index)) = e.get_ref().and_then(|e| e.downcast_ref()) else {
-                return error.into();
-            };
-            (
-                *index,
-                "outside_snapshot",
-                "Read the entire replacement range before editing; do not span unread gaps.",
-            )
-        }
         _ => return error.into(),
     };
     let mut extra = json!({"replacement_index": index, "field":format!("changes[{index}]"), "reason":reason, "hint":hint,"code":"invalid_replacement"});
@@ -110,9 +96,6 @@ pub(super) fn replacement(
         let mut context = Vec::new();
         for &number in lines {
             if let Ok(page) = base.page(number, number, 0, 1, 256)
-                && shown
-                    .iter()
-                    .any(|view| view.start <= page.shown.start && page.shown.end <= view.end)
                 && let Some(line) = page.lines.first()
                 && !line.truncated
             {

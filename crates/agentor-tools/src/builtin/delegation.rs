@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 pub fn definitions() -> serde_json::Result<Vec<ToolDefinition>> {
     serde_json::from_value(json!([
-        {"name":"agent_start","description":"Without item: read-only research (team_claim then team_submit for board research). For isolated implementation: team_add, then pass an open implementation item with completed dependencies. Requires automatic delegation, a saved project journal, trust and write access. Start independent workers before waiting.","parameters":{
+        {"name":"agent_start","description":"Launch a worker that runs its own session and reports back. Workers inherit the active model and profile unless a configured profile is explicitly selected.\n\n## When to use\n\nReach for this when the task splits into independent parts you can run in parallel, when answering means reading across many files (delegate the search and keep the conclusion, not the file dumps), or when a subtask has a clear deliverable that another session can verify on its own. For a single-fact lookup where you already know the file, symbol or value, search directly. Once you have delegated a search or task, do not also run it yourself; wait for the result or continue other work.\n\nSend several agent_start calls in one message when the assignments are independent: they start concurrently. Plan the split before the first call, not after waiting on one worker.\n\n## Kinds of work\n\nWithout item: read-only research. The worker uses team_claim and team_submit; paths are optional research hints, not access restrictions.\n\nWith item: isolated implementation in its own checkout. Add the work with team_add first, then pass an open implementation item whose dependencies are complete; paths are the implementation scope (optional in Git, otherwise selects what to copy). Review with agent_diff, then agent_publish and agent_accept.\n\nBoth kinds need the session to allow delegation; when implementation is not available, the description above states what the operator can enable. Research-only sessions still allow research workers.","parameters":{
             "type":"object","required":["id","prompt"],"additionalProperties":false,
             "properties":{"id":{"type":"string","minLength":1,"description":"Fresh worker instance ID, not a profile or item reference."},"prompt":{"type":"string","minLength":1},"include_images":{"type":"boolean","description":"Forward this turn's user and tool images to the worker. Defaults to false."},"profile":{"type":"string"},"item":{"type":"string"},"paths":{"type":"array","description":"Without item: suggested research paths, not access restrictions. With item: implementation scope; optional in Git, otherwise selects what to copy.","items":{"type":"string"}}}
         }},
@@ -90,7 +90,7 @@ pub fn handles(name: &str) -> bool {
     )
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Resolution {
     pub path: String,
@@ -299,5 +299,35 @@ mod tests {
         ] {
             assert!(Request::parse("agent_wait", args).is_err());
         }
+    }
+
+    /// Models that read preconditions as prohibitions (observed with GLM) only
+    /// delegate when the description says when to do it. The runtime appends the
+    /// session-specific limit to this text; it must never be a blanket "Requires".
+    #[test]
+    fn agent_start_explains_when_to_delegate_and_keeps_parallel_launch_rule() {
+        let description = definitions()
+            .unwrap()
+            .into_iter()
+            .find(|tool| tool.name == "agent_start")
+            .unwrap()
+            .description
+            .unwrap();
+        for phrase in [
+            "## When to use",
+            "independent parts",
+            "reading across many files",
+            "do not also run it yourself",
+            "several agent_start calls in one message",
+        ] {
+            assert!(
+                description.contains(phrase),
+                "missing {phrase:?} in {description}"
+            );
+        }
+        assert!(
+            !description.contains("Requires"),
+            "preconditions must read as state, not as a stop sign: {description}"
+        );
     }
 }

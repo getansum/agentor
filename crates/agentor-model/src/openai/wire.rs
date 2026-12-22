@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize, Serializer, ser::Error};
 use serde_json::{Map, Value};
 
+use super::thinking::Replay;
 use crate::{
     Message, ModelError, ModelRequest, ReasoningEffort, TokenUsage, ToolCall, ToolDefinition,
 };
@@ -18,11 +19,26 @@ impl Reasoning {
     }
 }
 
+/// Wire dialect for connections that replay provider reasoning. The host of the
+/// endpoint decides, not the adapter flag: the same stored reasoning is encoded
+/// differently for official DeepSeek and Z.ai GLM chat endpoints.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Thinking {
+    /// DeepSeek Thinking contract: `thinking.type` toggles reasoning, and tool
+    /// chains must replay `reasoning_content`.
+    DeepSeek,
+    /// Z.ai GLM contract: thinking is forced on, glm-5 models stream tool
+    /// arguments, and earlier reasoning is kept in context only as a whole.
+    Glm,
+}
+
 #[derive(Serialize)]
 pub(super) struct Request<'a> {
     model: &'a str,
     stream: bool,
     stream_options: StreamOptions,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_stream: Option<bool>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tools: Vec<FunctionTool<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -50,9 +66,15 @@ impl<'a> Request<'a> {
         request: &'a ModelRequest,
         llama_cpp: bool,
         openrouter: bool,
-        deepseek: bool,
-        reasoning: Option<&'a [Option<String>]>,
+        thinking: Option<Thinking>,
+        zai: bool,
+        replay: Option<&'a Replay>,
     ) -> Self {
+        // Z.ai keeps earlier reasoning in context only as a complete set. A
+        // partial set is not sent and comes with `clear_thinking: true`;
+        // DeepSeek still receives whatever the conversation holds.
+        let replayable =
+            replay.filter(|replay| replay.is_complete() || thinking != Some(Thinking::Glm));
         let mut messages: Vec<_> = request
             .instructions
             .as_deref()
@@ -82,7 +104,7 @@ impl<'a> Request<'a> {
                 reasoning_content, ..
             } = &mut wire
             {
-                *reasoning_content = reasoning.and_then(|r| r[index].as_deref());
+                *reasoning_content = replayable.and_then(|replay| replay.get(index));
             }
             messages.push(wire);
             if let Message::Tool(t) = message
@@ -104,6 +126,9 @@ impl<'a> Request<'a> {
             stream_options: StreamOptions {
                 include_usage: true,
             },
+            // Z.ai documents streamed tool arguments for glm-5 models only.
+            tool_stream: (thinking == Some(Thinking::Glm) && request.model.starts_with("glm-5"))
+                .then_some(true),
             messages,
             tools: request
                 .tools
@@ -116,16 +141,39 @@ impl<'a> Request<'a> {
             max_completion_tokens: request
                 .generation
                 .max_output_tokens
-                .filter(|_| !llama_cpp && !deepseek),
+                .filter(|_| !llama_cpp && !zai && thinking != Some(Thinking::DeepSeek)),
             max_tokens: request
                 .generation
                 .max_output_tokens
-                .filter(|_| llama_cpp || deepseek),
-            thinking: deepseek.then(|| serde_json::json!({"type": if reasoning.is_some() { "enabled" } else { "disabled" }})),
-            reasoning_effort: request.generation.reasoning_effort
-                .filter(|effort| !openrouter && !(deepseek && *effort == ReasoningEffort::None))
+                .filter(|_| llama_cpp || zai || thinking == Some(Thinking::DeepSeek)),
+            thinking: match thinking {
+                Some(Thinking::DeepSeek) => Some(serde_json::json!({
+                    "type": if replay.is_some() { "enabled" } else { "disabled" }
+                })),
+                // Preserved Thinking needs every earlier block. The server keeps
+                // them by default on GLM-5.4 and later; without the full set, ask
+                // it to drop them rather than send an incomplete history.
+                Some(Thinking::Glm) => Some(if replay.is_some_and(Replay::is_complete) {
+                    serde_json::json!({"type": "enabled"})
+                } else {
+                    serde_json::json!({"type": "enabled", "clear_thinking": true})
+                }),
+                None => None,
+            },
+            reasoning_effort: request
+                .generation
+                .reasoning_effort
+                .filter(|effort| {
+                    !openrouter
+                        && !(thinking == Some(Thinking::DeepSeek)
+                            && *effort == ReasoningEffort::None)
+                })
                 .map(ReasoningEffort::as_str),
-            reasoning: request.generation.reasoning_effort.filter(|_| openrouter).map(Reasoning::new),
+            reasoning: request
+                .generation
+                .reasoning_effort
+                .filter(|_| openrouter)
+                .map(Reasoning::new),
             return_progress: llama_cpp.then_some(true),
             temperature: request.generation.temperature,
             top_p: request.generation.top_p,
@@ -354,7 +402,7 @@ impl ProviderError {
                 .flatten()
         })
     }
-    pub(super) fn kind(&self, llama_cpp: bool) -> ModelError {
+    pub(super) fn kind(&self, llama_cpp: bool, zai: bool) -> ModelError {
         if llama_cpp {
             let message = self
                 .message
@@ -380,6 +428,16 @@ impl ProviderError {
                 }
                 _ => {}
             }
+        }
+        // The business code names the failure where the status alone misreads it.
+        if zai
+            && let Some(error) = self
+                .code
+                .as_ref()
+                .and_then(Value::as_str)
+                .and_then(zai_code)
+        {
+            return error;
         }
         for code in [
             self.code.as_ref().and_then(Value::as_str),
@@ -413,4 +471,18 @@ impl ProviderError {
         self.window()
             .map_or(ModelError::Provider, ModelError::ContextWindow)
     }
+}
+
+/// Z.ai business codes: strings in `error.code` next to the HTTP status. The
+/// codes the status already reads correctly are left to it: 1302 and 1305 are
+/// ordinary rate limits and stay retriable, 5xx transient.
+fn zai_code(code: &str) -> Option<ModelError> {
+    Some(match code.parse::<u16>().ok()? {
+        1000 | 1001 | 1003 | 1005 => ModelError::Authentication,
+        1113 => ModelError::QuotaExceeded,
+        1261 => ModelError::ContextLengthExceeded,
+        // Usage limits, an expired plan or a model outside the subscription.
+        1308..=1321 => ModelError::SubscriptionLimitReached,
+        _ => return None,
+    })
 }

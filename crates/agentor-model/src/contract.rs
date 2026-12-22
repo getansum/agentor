@@ -83,6 +83,10 @@ pub struct ModelRequest {
     /// Ephemeral data URLs by projected message index, never serialized into history.
     #[serde(skip)]
     pub images: std::collections::BTreeMap<usize, Vec<String>>,
+    /// Provider-private state of `messages`, aligned with them. The session journals it
+    /// with the history; it is never serialized and never counts toward the request size.
+    #[serde(skip)]
+    pub continuations: Vec<Option<std::sync::Arc<Continuation>>>,
     pub model: String,
     pub instructions: Option<String>,
     pub messages: Vec<Message>,
@@ -137,8 +141,27 @@ pub enum ModelEvent {
         delay: std::time::Duration,
     },
     TextDelta(String),
+    /// Provider reasoning for display only. Never part of the assistant message
+    /// or the portable transcript; may be interleaved with text and tool deltas.
+    ReasoningDelta(String),
+    /// Provider state of the message in the `Completed` event that follows. Only the
+    /// latest one before `Completed` counts: a reconnect may replace it. Never part of
+    /// the assistant message or the portable transcript.
+    Continuation(Continuation),
     ToolCallDelta(ToolCallDelta),
     Completed(ModelResponse),
+}
+
+/// Provider-private state produced with one assistant message, such as the reasoning a
+/// provider requires back with later requests. The harness stores and replays it
+/// untouched together with the conversation; only an adapter of the same `kind` reads
+/// `state`. It never becomes part of the assistant message or of a portable transcript.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Continuation {
+    /// Adapter and format version that understand `state`.
+    pub kind: String,
+    /// Opaque to the harness.
+    pub state: serde_json::Value,
 }
 
 pub struct ToolCallDelta {

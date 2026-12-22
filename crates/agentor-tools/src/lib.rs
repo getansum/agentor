@@ -25,9 +25,8 @@ pub use directory::{DirectoryEntryKind, DirectoryPage};
 pub use hashline::{Hashline, HashlineError, HashlineLine, HashlineRef, HashlineReplacement};
 pub use merge::{MergeConflict, MergeSnapshots, merge_text};
 pub use mutation::{
-    AutoMergeError, ConfirmedEdit, ConfirmedWrite, EditFile, EditPage, EditViewLine, FileSnapshot,
-    HashlineEditError, HashlineEditMode, LineEdit, MutationError, PlannedEdit, StreamEdit,
-    WriteMode,
+    ConfirmedEdit, ConfirmedWrite, EditFile, EditPage, EditViewLine, FileSnapshot, LineEdit,
+    MutationError, PlannedEdit, StreamEdit, WriteMode,
 };
 pub use replacement::Replacement;
 pub use search::{GrepLine, GrepMode, GrepOptions, GrepPage, GrepRow, SearchOptions, SearchResult};

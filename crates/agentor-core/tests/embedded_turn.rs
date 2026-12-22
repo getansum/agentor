@@ -24,10 +24,32 @@ impl ModelProvider for Provider {
     }
 }
 
+/// Publishes provider reasoning before the visible text of every response.
+struct ReasoningProvider(Mutex<VecDeque<ModelResponse>>);
+
+impl ModelProvider for ReasoningProvider {
+    fn stream(&self, _: ModelRequest, _: CancellationToken) -> ModelStream {
+        let response = self
+            .0
+            .lock()
+            .unwrap_or_else(|error| panic!("provider lock: {error}"))
+            .pop_front()
+            .unwrap_or_else(|| panic!("unexpected model request"));
+        Box::pin(futures_util::stream::iter([
+            Ok(ModelEvent::ReasoningDelta("private ".into())),
+            Ok(ModelEvent::ReasoningDelta("thoughts".into())),
+            Ok(ModelEvent::TextDelta("visible".into())),
+            Ok(ModelEvent::Completed(response)),
+        ]))
+    }
+}
+
 #[derive(Default)]
 struct Host {
     started: Vec<String>,
     finished: Vec<String>,
+    text: String,
+    reasoning: String,
 }
 
 impl TurnHost for Host {
@@ -35,6 +57,8 @@ impl TurnHost for Host {
         match event {
             TurnEvent::ToolStarted(call) => self.started.push(call.id.clone()),
             TurnEvent::ToolFinished { call, ok: true } => self.finished.push(call.id.clone()),
+            TurnEvent::TextDelta(text) => self.text.push_str(text),
+            TurnEvent::ReasoningDelta(text) => self.reasoning.push_str(text),
             _ => {}
         }
         Ok(())
@@ -198,5 +222,43 @@ async fn embeds_a_turn_and_resumes_the_tool_batch_after_an_answer() {
     assert_eq!(host.finished, ["first", "last"]);
     assert!(
         matches!(session.history().unwrap().last(), Some(Message::Assistant(message)) if message.content.as_deref() == Some("done"))
+    );
+}
+
+#[tokio::test]
+async fn reasoning_reaches_the_host_but_never_the_history() {
+    let done = ModelResponse {
+        message: AssistantMessage {
+            content: Some("done".into()),
+            tool_calls: Vec::new(),
+        },
+        finish_reason: FinishReason::Stop,
+        usage: None,
+    };
+    let provider = ReasoningProvider(Mutex::new(VecDeque::from([done])));
+    let mut session = Session::new("fixture".into(), String::new(), Vec::new());
+    let mut host = Host::default();
+    session.start_turn("start".into()).unwrap();
+    assert!(matches!(
+        Turn::default()
+            .advance(
+                &mut session,
+                &provider,
+                &mut host,
+                &CancellationToken::new()
+            )
+            .await
+            .unwrap(),
+        TurnOutcome::Finished(FinishReason::Stop)
+    ));
+    assert_eq!(host.reasoning, "private thoughts");
+    assert_eq!(host.text, "visible");
+    let history = session.history().unwrap();
+    assert!(
+        matches!(history.last(), Some(Message::Assistant(message)) if message.content.as_deref() == Some("done"))
+    );
+    assert!(
+        !serde_json::to_string(&history).unwrap().contains("private"),
+        "reasoning must stay out of the portable transcript"
     );
 }

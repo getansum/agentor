@@ -5,6 +5,8 @@ pub enum Progress<'a> {
     /// User guidance admitted at a complete tool boundary.
     Steering(&'a str),
     TextDelta(&'a str),
+    /// Provider reasoning for display only. Never part of the dialogue or history.
+    ReasoningDelta(&'a str),
     /// Automatic history compaction is starting, before the next model request.
     Compacting,
     ModelStepEnded,

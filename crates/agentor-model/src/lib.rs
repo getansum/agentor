@@ -15,9 +15,9 @@ mod tests;
 
 pub use agentor_protocol::{ImageRef, ReasoningEffort};
 pub use contract::{
-    AssistantMessage, FinishReason, GenerationOptions, Message, ModelError, ModelEvent,
-    ModelProvider, ModelRequest, ModelResponse, ModelStream, TokenUsage, ToolCall, ToolCallDelta,
-    ToolDefinition, ToolResult,
+    AssistantMessage, Continuation, FinishReason, GenerationOptions, Message, ModelError,
+    ModelEvent, ModelProvider, ModelRequest, ModelResponse, ModelStream, TokenUsage, ToolCall,
+    ToolCallDelta, ToolDefinition, ToolResult,
 };
 pub use embeddings::{EmbeddingError, EmbeddingProvider, HttpEmbeddings};
 pub use futures_util::StreamExt;

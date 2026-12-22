@@ -58,7 +58,10 @@ async fn batches_large_prefix_and_uses_target_only_after_provider_failure() -> R
                     content: format!("task {i}"),
                 },
                 Message::Assistant(AssistantMessage {
-                    content: Some("long ".repeat(8000)),
+                    // About one token per repeated word. Each message stays
+                    // under the 64 KiB summary batch cap while the whole
+                    // prefix crosses it, so summaries batch the same way.
+                    content: Some("long ".repeat(13000)),
                     tool_calls: vec![],
                 }),
             ]
@@ -66,7 +69,7 @@ async fn batches_large_prefix_and_uses_target_only_after_provider_failure() -> R
         .collect();
     for model in ["source", "offline", "verbose"] {
         let recorder = Recorder::default();
-        let mut session = fixture(60000);
+        let mut session = fixture(24000);
         session.restore_history(history.clone())?;
         assert!(
             adapt(

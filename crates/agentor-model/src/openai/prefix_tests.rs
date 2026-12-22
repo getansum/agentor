@@ -1,5 +1,93 @@
 use super::{responses, wire};
-use crate::{Message, ModelProvider, ModelRequest, ToolDefinition};
+use crate::{Message, ModelProvider, ModelRequest, ReasoningEffort, ToolDefinition};
+
+/// Z.ai accepts only low/high/max on GLM-5.4/5.3 and maps or ignores the rest;
+/// `none` must not be offered there, while other compatible hosts keep every level.
+#[test]
+fn zai_hosts_offer_only_the_reasoning_levels_the_api_accepts() {
+    use ReasoningEffort::*;
+    let zai = reqwest::Url::parse("https://api.z.ai/api/coding/paas/v4").unwrap();
+    let other = reqwest::Url::parse("https://example.invalid/v1").unwrap();
+    for effort in [None, Minimal, Low, Medium, High, Xhigh, Max] {
+        assert_eq!(
+            super::OpenAiCompatible::accepts_reasoning_effort(&zai, false, false, effort),
+            matches!(effort, Low | High | Max),
+            "{effort:?}"
+        );
+        assert!(super::OpenAiCompatible::accepts_reasoning_effort(
+            &other, false, false, effort
+        ));
+    }
+    // Responses protocol is not Z.ai's path; the restriction is Chat Completions only.
+    assert!(super::OpenAiCompatible::accepts_reasoning_effort(
+        &zai, true, false, None
+    ));
+    // A DeepSeek contract configured on a Z.ai host must not re-enable `none`.
+    assert!(!super::OpenAiCompatible::accepts_reasoning_effort(
+        &zai, false, true, None
+    ));
+    // Host detection: official hosts only; credentials, ports and look-alikes do not count.
+    for (url, expected) in [
+        ("https://api.z.ai/api/coding/paas/v4", true),
+        ("https://open.bigmodel.cn/api/paas/v4", false),
+        ("https://api.z.ai.example.invalid/v1", false),
+        ("https://user@api.z.ai:443/v1", true),
+        ("not a url", false),
+    ] {
+        assert_eq!(super::OpenAiCompatible::is_zai(url), expected, "{url}");
+    }
+}
+
+/// Official DeepSeek hosts replay reasoning automatically; look-alikes do not count.
+#[test]
+fn deepseek_hosts_are_detected_for_automatic_reasoning_replay() {
+    for (url, expected) in [
+        ("https://api.deepseek.com/v1", true),
+        ("https://api.deepseek.com", true),
+        ("https://api.deepseek.com.evil.test/v1", false),
+        ("https://deepseek.example.invalid/v1", false),
+        ("not a url", false),
+    ] {
+        assert_eq!(super::OpenAiCompatible::is_deepseek(url), expected, "{url}");
+    }
+}
+
+#[test]
+fn zai_uses_documented_max_tokens_without_changing_effort() {
+    let mut request = ModelRequest {
+        continuations: Vec::new(),
+        model: "glm-5.4".into(),
+        instructions: None,
+        images: Default::default(),
+        tools: vec![],
+        generation: Default::default(),
+        messages: vec![Message::User {
+            content: "test".into(),
+        }],
+    };
+    request.generation.max_output_tokens = Some(64);
+    request.generation.reasoning_effort = Some(ReasoningEffort::High);
+    let zai = serde_json::to_value(wire::Request::chat(
+        &request, false, false, None, true, None,
+    ))
+    .unwrap();
+    let other = serde_json::to_value(wire::Request::chat(
+        &request, false, false, None, false, None,
+    ))
+    .unwrap();
+    assert_eq!(zai["max_tokens"], 64);
+    assert!(zai.get("max_completion_tokens").is_none());
+    assert_eq!(other["max_completion_tokens"], 64);
+    assert_eq!(zai["reasoning_effort"], "high");
+    request.generation.max_output_tokens = None;
+    request.generation.reasoning_effort = None;
+    let zai = serde_json::to_value(wire::Request::chat(
+        &request, false, false, None, true, None,
+    ))
+    .unwrap();
+    assert!(zai.get("max_tokens").is_none());
+    assert!(zai.get("reasoning_effort").is_none());
+}
 
 #[test]
 fn responses_keeps_history_prefix_when_late_system_state_changes() {
@@ -17,6 +105,7 @@ fn responses_keeps_history_prefix_when_late_system_state_changes() {
         }),
     ];
     let mut request = ModelRequest {
+        continuations: Vec::new(),
         model: "fixture".into(),
         instructions: Some("Trusted baseline".into()),
         images: Default::default(),
@@ -62,11 +151,15 @@ fn appending_history_keeps_everything_before_the_closing_array() {
     let state = responses::State::default();
     let encode = |request: &ModelRequest| {
         [
-            serde_json::to_vec(&wire::Request::chat(request, false, false, false, None)).unwrap(),
+            serde_json::to_vec(&wire::Request::chat(
+                request, false, false, None, false, None,
+            ))
+            .unwrap(),
             serde_json::to_vec(&state.body(request).unwrap()).unwrap(),
         ]
     };
     let mut request = ModelRequest {
+        continuations: Vec::new(),
         model: "fixture".into(),
         instructions: Some("rules".into()),
         images: Default::default(),

@@ -1,0 +1,48 @@
+[package]
+name = "agentor-tools-host"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+test-support = []
+
+[dependencies]
+agentor-agents = { path = "../agentor-agents" }
+agentor-config.workspace = true
+agentor-core.workspace = true
+agentor-diagnostics.workspace = true
+agentor-executor = { path = "../agentor-executor" }
+agentor-index.workspace = true
+agentor-journal.workspace = true
+agentor-mcp = { path = "../agentor-mcp" }
+agentor-memory = { path = "../agentor-memory" }
+agentor-model.workspace = true
+agentor-process = { path = "../agentor-process" }
+agentor-protocol.workspace = true
+agentor-storage.workspace = true
+agentor-tasks = { path = "../agentor-tasks" }
+agentor-tools = { workspace = true, features = ["builtin"] }
+agentor-workspace.workspace = true
+agentor-workspace-change = { path = "../agentor-workspace-change" }
+base64 = "0.22"
+cap-fs-ext = "4.0.3"
+cap-std = "4.0.3"
+blake3 = "1.8"
+futures-util = "0.3"
+getrandom = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+memchr = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "macros", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
+tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
+
+[lints]
+workspace = true

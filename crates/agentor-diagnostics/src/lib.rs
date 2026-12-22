@@ -5,10 +5,13 @@ mod layer;
 pub mod preference;
 mod recording;
 mod store;
+#[cfg(test)]
+mod test_support;
 
 pub use capture::{ArtifactKind, capture, capture_json};
 use recording::Record;
 pub use recording::{Guard, Mode, directory, start};
+use store::AppendError;
 pub use store::{clear, inspection, report};
 #[doc(hidden)]
 pub use tracing::{self, Event, Metadata, Subscriber, span, subscriber};

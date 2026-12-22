@@ -12,8 +12,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub use crate::journal::SESSION_PATH;
 pub use agentor_config::project_root;
-pub(crate) const SESSION_PATH: &str = ".agentor/local/sessions.sqlite3";
+pub(crate) use agentor_journal::project_local::{
+    check_directory, check_file, database_path, ensure_directory,
+};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 /// List the project's saved conversations without bootstrapping a model or creating a database.
@@ -84,75 +87,6 @@ pub(crate) struct ProjectData {
     pub store: SessionStore,
     pub mode_key: ModeKey,
     pub catalog_key: String,
-}
-
-pub(crate) fn ensure_directory(path: &Path) -> io::Result<()> {
-    let builder = &mut fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    if let Err(error) = builder.create(path)
-        && error.kind() != io::ErrorKind::AlreadyExists
-    {
-        return Err(error);
-    }
-    check_directory(path)
-}
-
-fn check_directory(path: &Path) -> io::Result<()> {
-    if !fs::symlink_metadata(path)?.is_dir() || path.canonicalize()? != path {
-        return Err(io::Error::other(format!(
-            "Expected a project-local directory: {}",
-            path.display()
-        )));
-    }
-    Ok(())
-}
-
-fn check_file(path: &Path) -> io::Result<()> {
-    match path.symlink_metadata() {
-        Ok(meta) if meta.is_file() && path.canonicalize()? == path => Ok(()),
-        Ok(_) => Err(io::Error::other(format!(
-            "Expected a regular project file: {}",
-            path.display()
-        ))),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    }
-}
-
-pub(crate) fn database_path(local: &Path, name: &str) -> io::Result<PathBuf> {
-    for suffix in ["", "-journal", "-shm", "-wal"] {
-        check_file(&local.join(format!("{name}.sqlite3{suffix}")))?;
-    }
-    Ok(local.join(format!("{name}.sqlite3")))
-}
-
-pub(crate) fn open_versions(root: &WorkspaceRoot) -> Result<agentor_storage::FileVersionStore> {
-    let project = root.as_path().join(".agentor");
-    check_directory(&project)?;
-    let local = project.join("local");
-    check_directory(&local)?;
-    Ok(agentor_storage::FileVersionStore::open(database_path(
-        &local, "versions",
-    )?)?)
-}
-
-pub(crate) fn recorded_publication(
-    root: &WorkspaceRoot,
-    change_set: &agentor_storage::ChangeSetId,
-) -> Result<Vec<agentor_storage::RecordedFileChange>> {
-    let project = root.as_path().join(".agentor");
-    check_directory(&project)?;
-    let local = project.join("local");
-    check_directory(&local)?;
-    Ok(agentor_storage::FileHistoryStore::read_existing_change_set(
-        &database_path(&local, "history")?,
-        &HistoryWorkspaceId::new("project")?,
-        change_set,
-    )?)
 }
 
 fn memory_options(root: &Path, local: &Path) -> Result<MemoryOptions> {

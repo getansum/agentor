@@ -65,6 +65,11 @@ pub(super) fn chat(
                 if message.role.as_deref().is_some_and(|role| role != "assistant") {
                     Err(ModelError::InvalidStream)?;
                 }
+                if let Some(thinking) = message.thinking.filter(|text| !text.is_empty()) {
+                    add_output(&mut output_size, thinking.len())?;
+                    // Display only; never added to `text` or the assistant message.
+                    yield ModelEvent::ReasoningDelta(thinking);
+                }
                 if let Some(content) = message.content.filter(|text| !text.is_empty()) {
                     add_output(&mut output_size, content.len())?;
                     text.push_str(&content);

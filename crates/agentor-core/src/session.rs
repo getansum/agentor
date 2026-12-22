@@ -2,11 +2,12 @@ use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::num::NonZeroU32;
+use std::sync::Arc;
 
 use agentor_context::{HistoryGroup, HistoryGroupError};
 use agentor_model::{
-    CancellationToken, FinishReason, GenerationOptions, Message, ModelError, ModelEvent,
-    ModelProvider, ModelRequest, StreamExt, ToolCall, ToolDefinition, ToolResult,
+    CancellationToken, Continuation, FinishReason, GenerationOptions, Message, ModelError,
+    ModelEvent, ModelProvider, ModelRequest, StreamExt, ToolCall, ToolDefinition, ToolResult,
 };
 use thiserror::Error;
 
@@ -50,6 +51,11 @@ pub struct Session {
     summarizer: Option<Summarizer>,
     attempted_prefix: usize,
     request: ModelRequest,
+    /// Provider-private state of `request.messages`, aligned with them and journaled with
+    /// the history. Shared so that projecting a request never copies it.
+    continuations: Vec<Option<Arc<Continuation>>>,
+    /// State reported for the response being streamed; stored with its message once it completes.
+    pending_continuation: Option<Arc<Continuation>>,
     project_start: usize,
     deferred_tools: Vec<ToolDefinition>,
     selected_tools: VecDeque<String>,
@@ -124,18 +130,28 @@ pub enum SessionProgress {
     Finished(FinishReason),
 }
 
+/// The conversation and the provider state aligned with its messages.
+#[derive(Clone, Copy)]
+pub struct History<'a> {
+    pub messages: &'a [Message],
+    pub continuations: &'a [Option<Arc<Continuation>>],
+}
+
 impl Session {
     pub fn new(model: String, instructions: String, tools: Vec<ToolDefinition>) -> Self {
         Self {
             project_start: instructions.len(),
             request: ModelRequest {
                 images: Default::default(),
+                continuations: Vec::new(),
                 model,
                 instructions: Some(instructions),
                 messages: Vec::new(),
                 tools,
                 generation: GenerationOptions::default(),
             },
+            continuations: Vec::new(),
+            pending_continuation: None,
             goal: None,
             deferred_tools: Vec::new(),
             selected_tools: VecDeque::new(),
@@ -330,6 +346,11 @@ impl Session {
     /// A newly admitted prompt or a fully submitted tool batch is safe to
     /// journal without ending the active turn.
     pub fn history_for_save(&self) -> Result<&[Message], SessionError> {
+        Ok(self.history_for_save_with_continuations()?.messages)
+    }
+
+    /// [`Self::history_for_save`] with the provider state aligned with it.
+    pub fn history_for_save_with_continuations(&self) -> Result<History<'_>, SessionError> {
         if self.abort_boundary.is_some()
             && (matches!(
                 self.request.messages.last(),
@@ -338,9 +359,18 @@ impl Session {
                 && self.abort_boundary == Some(self.request.messages.len())
                 && matches!(self.request.messages.last(), Some(Message::Tool(_)))))
         {
-            return Ok(&self.request.messages);
+            return Ok(self.journaled());
         }
-        self.history()
+        self.history()?;
+        Ok(self.journaled())
+    }
+
+    /// The messages and the provider state aligned with them.
+    fn journaled(&self) -> History<'_> {
+        History {
+            messages: &self.request.messages,
+            continuations: &self.continuations,
+        }
     }
 
     pub fn start_turn(&mut self, content: String) -> Result<(), SessionError> {
@@ -353,11 +383,14 @@ impl Session {
         images: Vec<agentor_model::ImageRef>,
     ) -> Result<(), SessionError> {
         self.begin_turn(None)?;
-        self.request.messages.push(if images.is_empty() {
-            Message::User { content }
-        } else {
-            Message::UserMedia { content, images }
-        });
+        self.push_message(
+            if images.is_empty() {
+                Message::User { content }
+            } else {
+                Message::UserMedia { content, images }
+            },
+            None,
+        );
         Ok(())
     }
 
@@ -403,7 +436,7 @@ impl Session {
             self.media_guidance_turn_start = Some(self.active_turn_start());
             Message::UserMedia { content, images }
         };
-        self.request.messages.push(message);
+        self.push_message(message, None);
         self.abort_boundary = Some(self.request.messages.len());
         Ok(())
     }
@@ -539,6 +572,7 @@ impl Session {
     pub fn abort_turn(&mut self) -> Result<(), SessionError> {
         let boundary = self.abort_boundary.take().ok_or(SessionError::NoTurn)?;
         self.request.messages.truncate(boundary);
+        self.continuations.truncate(boundary);
         self.pending.clear();
         self.selected_tools.clear();
         Ok(())
@@ -558,13 +592,26 @@ impl Session {
     /// Model and tool configuration remain unchanged.
     /// The goal is separate from the history and can be installed with [`Self::set_goal`].
     pub fn restore_history(&mut self, messages: Vec<Message>) -> Result<(), SessionError> {
+        self.restore_history_with(messages, Vec::new())
+    }
+
+    /// Like [`Self::restore_history`], with the provider state that was journaled with
+    /// the history. `continuations` is read by position up to the length of `messages`;
+    /// an entry on a message the provider did not write is dropped.
+    pub fn restore_history_with(
+        &mut self,
+        messages: Vec<Message>,
+        continuations: Vec<Option<Continuation>>,
+    ) -> Result<(), SessionError> {
         if self.abort_boundary.is_some() {
             return Err(SessionError::TurnActive);
         }
         if !messages.is_empty() {
             HistoryGroup::new(&messages, 0)?;
         }
+        let continuations = aligned(&messages, continuations);
         self.request.messages = messages;
+        self.continuations = continuations;
         self.compaction = compaction::CompactionState::default();
         Ok(())
     }
@@ -585,7 +632,9 @@ impl Session {
             |event| match event {
                 super::turn::ModelStepEvent::Text(fragment) => text(fragment),
                 super::turn::ModelStepEvent::Context(_)
-                | super::turn::ModelStepEvent::Compacting => Ok(()),
+                | super::turn::ModelStepEvent::Compacting
+                // This text-only entry point has no reasoning channel.
+                | super::turn::ModelStepEvent::Reasoning(_) => Ok(()),
             },
         )
         .await
@@ -604,6 +653,13 @@ impl Session {
         if !self.pending.is_empty() {
             return Err(SessionError::PendingTools);
         }
+        // Only a missed history mutation can misalign the two. Dropping provider
+        // state is safe; shifting it onto other messages is not.
+        if self.continuations.len() != self.request.messages.len() {
+            debug_assert!(false, "provider state drifted from the history");
+            self.continuations.resize(self.request.messages.len(), None);
+        }
+        self.pending_continuation = None;
         let mut budget = self.context_budget;
         let mut retried = false;
         let (mut stream, first) = loop {
@@ -674,7 +730,7 @@ impl Session {
                     self.media_guidance_turn_start,
                 )
             };
-            let (request, mut report) = if self.selected_tools.is_empty() {
+            let (mut request, mut report) = if self.selected_tools.is_empty() {
                 build(&full)?
             } else {
                 let expanded = full.to_mut();
@@ -703,6 +759,8 @@ impl Session {
                     }
                 }
             };
+            // The request projects the history; provider state follows the messages it was produced with.
+            request.continuations = self.continuations_for(&request.messages);
             if let Some(summarize) = self.summarizer
                 && report.omitted_history_turns
                     > report.summarized_history_turns.max(self.attempted_prefix)
@@ -840,6 +898,12 @@ impl Session {
                 ModelEvent::TextDelta(fragment) => {
                     observe(super::turn::ModelStepEvent::Text(&fragment))?
                 }
+                ModelEvent::ReasoningDelta(fragment) => {
+                    observe(super::turn::ModelStepEvent::Reasoning(&fragment))?
+                }
+                ModelEvent::Continuation(continuation) => {
+                    self.pending_continuation = Some(Arc::new(continuation));
+                }
                 ModelEvent::ToolCallDelta(_) => {}
                 ModelEvent::Waiting { idle } => {
                     if let Some(report) = self.last_context_report {
@@ -886,9 +950,8 @@ impl Session {
                     }
                     self.pending
                         .extend(response.message.tool_calls.iter().cloned());
-                    self.request
-                        .messages
-                        .push(Message::Assistant(response.message));
+                    let continuation = self.pending_continuation.take();
+                    self.push_message(Message::Assistant(response.message), continuation);
                     if has_tools {
                         return Ok(SessionProgress::ToolsRequested);
                     }
@@ -940,12 +1003,64 @@ impl Session {
             return Err(SessionError::UnexpectedResult);
         }
         self.pending.pop_front();
-        self.request.messages.push(Message::Tool(result));
+        self.push_message(Message::Tool(result), None);
         if self.pending.is_empty() {
             self.abort_boundary = Some(self.request.messages.len());
         }
         Ok(())
     }
+
+    /// Appends to the history together with the provider state aligned with it.
+    fn push_message(&mut self, message: Message, continuation: Option<Arc<Continuation>>) {
+        self.request.messages.push(message);
+        self.continuations.push(continuation);
+    }
+
+    /// Provider state for the messages of an outgoing request. The request projects
+    /// the history, so an entry follows the assistant message it was produced with.
+    /// A message the harness synthesized or retrieved has none.
+    fn continuations_for(&self, messages: &[Message]) -> Vec<Option<Arc<Continuation>>> {
+        if !self.continuations.iter().any(Option::is_some) {
+            return vec![None; messages.len()];
+        }
+        messages
+            .iter()
+            .map(|message| {
+                let Message::Assistant(assistant) = message else {
+                    return None;
+                };
+                self.request
+                    .messages
+                    .iter()
+                    .zip(&self.continuations)
+                    .rev()
+                    .find_map(|(history, continuation)| {
+                        matches!(history, Message::Assistant(seen) if seen == assistant)
+                            .then(|| continuation.clone())
+                            .flatten()
+                    })
+            })
+            .collect()
+    }
+}
+
+/// Provider state by message position. Entries past the end of the history are
+/// ignored, and only a message the provider wrote can carry state.
+fn aligned(
+    messages: &[Message],
+    continuations: Vec<Option<Continuation>>,
+) -> Vec<Option<Arc<Continuation>>> {
+    let mut aligned: Vec<_> = continuations
+        .into_iter()
+        .map(|continuation| continuation.map(Arc::new))
+        .collect();
+    aligned.resize(messages.len(), None);
+    for (message, continuation) in messages.iter().zip(&mut aligned) {
+        if !matches!(message, Message::Assistant(_)) {
+            continuation.take();
+        }
+    }
+    aligned
 }
 
 fn last_turn_start(messages: &[Message]) -> usize {

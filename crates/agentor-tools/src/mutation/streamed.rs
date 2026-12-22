@@ -32,8 +32,6 @@ pub(crate) struct EditFileVersion {
 pub struct EditPage {
     pub lines: Vec<EditViewLine>,
     pub next_line: Option<usize>,
-    /// Exact byte range shown by this page, including complete line endings.
-    pub shown: Range<u64>,
     /// Byte offset in the first requested line, when it did not fit on the page.
     pub next_byte: Option<u64>,
 }
@@ -54,15 +52,18 @@ pub struct LineEdit<'a> {
 
 /// Confirmed publication with exact before/after readers when the file changed.
 /// Readers are positioned at the start independently of the live workspace file.
+/// `after` identifies the published bytes, or the unchanged bytes of the base.
 pub struct StreamEdit {
     pub path: PathBuf,
     pub versions: Option<(File, File)>,
+    pub after: blake3::Hash,
 }
 
 pub struct PlannedEdit {
     version: EditFileVersion,
     staged: NamedTempFile,
     versions: Option<(File, File)>,
+    after: blake3::Hash,
 }
 
 impl Workspace {
@@ -72,13 +73,21 @@ impl Workspace {
             .ok_or_else(|| io::Error::other("unbounded snapshot unexpectedly skipped").into())
     }
 
+    /// Canonical target and identity of the complete current bytes without copying
+    /// the file. The identity is `None` when a regular file exceeds `limit`. Unlike a
+    /// capture this does not validate UTF-8.
     #[cfg(feature = "builtin")]
-    pub(crate) fn capture_small_edit_file(
+    pub(crate) fn version_identity(
         &self,
         path: &Path,
         limit: u64,
-    ) -> Result<Option<EditFile>, MutationError> {
-        self.capture_edit_file_with_limit(path, Some(limit))
+    ) -> io::Result<(PathBuf, Option<blake3::Hash>)> {
+        let path = self.mutation_path(path)?;
+        let (mut file, metadata) = open_regular(&path)?;
+        if metadata.len() > limit {
+            return Ok((path, None));
+        }
+        Ok((path, Some(digest(&mut file)?)))
     }
 
     fn capture_edit_file_with_limit(
@@ -115,45 +124,18 @@ impl Workspace {
         base: &mut EditFile,
         changes: &[Replacement<'_>],
     ) -> Result<StreamEdit, MutationError> {
-        self.edit_file_exact_in(path, base, changes, 0..u64::MAX)
-    }
-
-    /// As `edit_file_exact`, but each unique match must be inside `shown`.
-    pub fn edit_file_exact_in(
-        &self,
-        path: &Path,
-        base: &mut EditFile,
-        changes: &[Replacement<'_>],
-        shown: Range<u64>,
-    ) -> Result<StreamEdit, MutationError> {
-        let plan = self.plan_exact_edit(path, base, changes, shown)?;
+        let plan =
+            self.plan_located_edit(path, base, changes.iter().map(|change| (*change, None)))?;
         self.publish_planned_edit(path, base, plan)
     }
 
-    /// Validates and stages a patch without writing its target.
-    pub fn plan_exact_edit(
-        &self,
-        path: &Path,
-        base: &mut EditFile,
-        changes: &[Replacement<'_>],
-        shown: Range<u64>,
-    ) -> Result<PlannedEdit, MutationError> {
-        self.plan_located_edit(
-            path,
-            base,
-            changes.iter().map(|change| (*change, None)),
-            &[shown],
-        )
-    }
-
-    /// A line anchor restricts the start of a literal match, never its contents.
-    /// Every replacement must fit wholly inside one observed interval.
+    /// Validates and stages literal replacements without writing the target.
+    /// A line anchor restricts the start of a match, never its contents.
     pub(crate) fn plan_located_edit<'a>(
         &self,
         path: &Path,
         base: &mut EditFile,
         changes: impl Iterator<Item = (Replacement<'a>, Option<usize>)>,
-        shown: &[Range<u64>],
     ) -> Result<PlannedEdit, MutationError> {
         let mut edits = Vec::new();
         for (index, (change, at_line)) in changes.enumerate() {
@@ -183,39 +165,18 @@ impl Workspace {
                         second_line = lines.map(|lines| lines[1]),
                     );
                 })?;
-            verify_shown(shown, &range, index)?;
             edits.push((range, change.new, index));
         }
         self.stage_stream_edit(path, base, edits)
     }
 
     /// Publishes whole-line replacements with labels bound to the full snapshot.
+    /// A label is valid only for the version it was issued from.
     pub fn edit_file_lines(
         &self,
         path: &Path,
         base: &mut EditFile,
         changes: &[LineEdit<'_>],
-    ) -> Result<StreamEdit, MutationError> {
-        self.edit_file_lines_in(path, base, changes, 0..u64::MAX)
-    }
-
-    /// As `edit_file_lines`, but each complete range must be inside `shown`.
-    pub fn edit_file_lines_in(
-        &self,
-        path: &Path,
-        base: &mut EditFile,
-        changes: &[LineEdit<'_>],
-        shown: Range<u64>,
-    ) -> Result<StreamEdit, MutationError> {
-        self.edit_file_lines_in_ranges(path, base, changes, &[shown])
-    }
-
-    pub(crate) fn edit_file_lines_in_ranges(
-        &self,
-        path: &Path,
-        base: &mut EditFile,
-        changes: &[LineEdit<'_>],
-        shown: &[Range<u64>],
     ) -> Result<StreamEdit, MutationError> {
         let mut edits = Vec::with_capacity(changes.len());
         for (index, change) in changes.iter().enumerate() {
@@ -241,21 +202,19 @@ impl Workspace {
                     format!("invalid line range in edit {index}"),
                 )
             })?;
-            verify_shown(shown, &range, index)?;
             edits.push((range, change.new, index));
         }
         self.publish_stream_edit(path, base, edits)
     }
 
-    /// Replaces the entire file only if the caller received all snapshot bytes.
+    /// Replaces the entire file after comparing the full live file against the snapshot.
     pub fn replace_edit_file(
         &self,
         path: &Path,
         base: &mut EditFile,
         text: &str,
-        shown: Range<u64>,
     ) -> Result<StreamEdit, MutationError> {
-        let plan = self.plan_replace_edit_file(path, base, text, shown)?;
+        let plan = self.plan_replace_edit_file(path, base, text)?;
         self.publish_planned_edit(path, base, plan)
     }
 
@@ -265,12 +224,8 @@ impl Workspace {
         path: &Path,
         base: &mut EditFile,
         text: &str,
-        shown: Range<u64>,
     ) -> Result<PlannedEdit, MutationError> {
         let entire = 0..base.bytes.metadata()?.len();
-        if shown != entire {
-            return Err(MutationError::IncompleteRead);
-        }
         self.stage_stream_edit(path, base, vec![(entire, text, 0)])
     }
 
@@ -390,7 +345,8 @@ impl Workspace {
             io::copy(&mut base.bytes, &mut writer)?;
             writer.flush()?;
         }
-        let changed = digest(staged.as_file_mut())? != base.version.digest;
+        let after = digest(staged.as_file_mut())?;
+        let changed = after != base.version.digest;
         let versions = if changed {
             staged.as_file().sync_all()?;
             base.bytes.rewind()?;
@@ -407,6 +363,7 @@ impl Workspace {
             version: base.version.clone(),
             staged,
             versions,
+            after,
         })
     }
 
@@ -466,6 +423,7 @@ impl Workspace {
             version,
             staged,
             versions,
+            after,
         } = plan;
         version.verify_path(self, path)?;
         let target = &version.path;
@@ -487,6 +445,7 @@ impl Workspace {
         Ok(StreamEdit {
             path: relative,
             versions,
+            after,
         })
     }
 }
@@ -497,16 +456,14 @@ impl EditFile {
         &self.version
     }
 
-    /// Loads the base only when conflict resolution needs an in-memory snapshot.
+    /// Loads the complete base text for callers applying structural edits.
     pub fn load_for_merge(&mut self, max_bytes: usize) -> io::Result<FileSnapshot> {
         let bytes = self.bytes.metadata()?.len();
         if bytes > max_bytes as u64 {
-            agentor_diagnostics::warn!(event = "edit_merge_budget_exceeded", path = %self.version.path.display(), bytes, limit_bytes = max_bytes);
+            agentor_diagnostics::warn!(event = "edit_source_exceeds_limit", path = %self.version.path.display(), bytes, limit_bytes = max_bytes);
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!(
-                    "file exceeds the automatic merge budget of {max_bytes} bytes; read the current version and retry"
-                ),
+                format!("file exceeds the {max_bytes} byte limit for structural edits"),
             ));
         }
         self.bytes.rewind()?;
@@ -545,13 +502,10 @@ impl EditFile {
                     lines,
                     next_line: None,
                     next_byte: None,
-                    shown: 0..0,
                 });
             }
         }
         skip_line_prefix(&mut reader, start_byte)?;
-        let first_byte = reader.stream_position()?;
-        let mut shown = first_byte..first_byte;
         let mut number = start;
         let mut remaining = max_bytes;
         let mut next_byte = None;
@@ -578,7 +532,6 @@ impl EditFile {
                     lines,
                     next_line: Some(number),
                     next_byte,
-                    shown,
                 });
             }
             remaining -= bytes.len();
@@ -588,7 +541,6 @@ impl EditFile {
             if truncated {
                 next_byte = Some(start_byte + bytes.len() as u64);
             }
-            shown.end += bytes.len() as u64;
             lines.push(EditViewLine {
                 label: HashlineRef::for_snapshot(self.version.digest, number),
                 text: String::from_utf8(bytes).map_err(io::Error::other)?,
@@ -604,12 +556,23 @@ impl EditFile {
             lines,
             next_line,
             next_byte,
-            shown,
         })
     }
 }
 
 impl EditFileVersion {
+    /// Canonical path of the captured file.
+    #[cfg(feature = "builtin")]
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Identity of the complete captured bytes.
+    #[cfg(feature = "builtin")]
+    pub(crate) fn digest(&self) -> blake3::Hash {
+        self.digest
+    }
+
     fn verify_path(&self, workspace: &Workspace, path: &Path) -> Result<(), MutationError> {
         if self.root != workspace.root()
             || workspace.mutation_path(path).map_err(stale_target)? != self.path
@@ -619,23 +582,6 @@ impl EditFileVersion {
         Ok(())
     }
 }
-
-fn verify_shown(shown: &[Range<u64>], range: &Range<u64>, index: usize) -> io::Result<()> {
-    if !shown
-        .iter()
-        .any(|view| view.start <= range.start && range.end <= view.end)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            OutsideSnapshot(index),
-        ));
-    }
-    Ok(())
-}
-
-#[derive(Debug, thiserror::Error)]
-#[error("replacement {0} is outside the displayed snapshot range; read that range first")]
-pub(crate) struct OutsideSnapshot(pub usize);
 
 fn skip_line_prefix(reader: &mut impl BufRead, mut bytes: u64) -> io::Result<()> {
     if bytes == 0 {
@@ -828,7 +774,7 @@ mod tests {
             let path = Path::new(name);
             fs::write(directory.path().join(path), "base\n")?;
             let mut base = workspace.capture_edit_file(path)?;
-            let plan = workspace.plan_replace_edit_file(path, &mut base, "patch\n", 0..5)?;
+            let plan = workspace.plan_replace_edit_file(path, &mut base, "patch\n")?;
             plans.push((name.to_owned(), plan));
         }
         fs::write(directory.path().join("last.txt"), "user\n")?;

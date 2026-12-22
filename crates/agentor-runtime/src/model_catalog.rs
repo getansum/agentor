@@ -218,18 +218,30 @@ pub(super) fn reasoning_efforts(
         return Vec::new();
     };
     // Unknown model capability does not justify populating the picker with guesses.
+    // Z.ai is the exception: its API documents the levels for every GLM-5.x model,
+    // so the picker offers exactly those even when the connection lists none.
+    let zai = is_zai(provider);
+    let implicit = zai && model.reasoning_efforts.is_none() && model.reasoning_effort.is_none();
     agentor_protocol::ReasoningEffort::ALL
         .into_iter()
         .filter(|&effort| {
-            model
-                .reasoning_efforts
-                .as_ref()
-                .map_or(model.reasoning_effort == Some(effort), |levels| {
-                    levels.contains(&effort)
-                })
+            (implicit
+                || model
+                    .reasoning_efforts
+                    .as_ref()
+                    .map_or(model.reasoning_effort == Some(effort), |levels| {
+                        levels.contains(&effort)
+                    }))
                 && provider_setup::accepts_reasoning_effort(provider, model, effort)
         })
         .collect()
+}
+
+/// A Chat Completions connection to the official Z.ai hosts.
+pub(super) fn is_zai(provider: &agentor_config::ProviderConfig) -> bool {
+    provider.protocol != agentor_config::Protocol::Responses
+        && provider.kind == agentor_config::ProviderKind::OpenAiCompatible
+        && agentor_model::OpenAiCompatible::is_zai(provider.base_url.as_str())
 }
 
 pub(super) fn check_reasoning_effort(

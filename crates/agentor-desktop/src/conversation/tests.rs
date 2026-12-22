@@ -207,7 +207,7 @@ fn process_status_stays_at_launch_across_turns() {
 #[test]
 fn lists_use_separate_paragraphs_without_rewriting_code() {
     let source = "До\n- **Tasks** — первая\n- **Agents** — вторая\n  - `Context`\n\n```sh\n- not a list\n```\n\n3. Первый\n4. Второй";
-    let rendered = super::model::markdown(&source.into());
+    let rendered = super::model::markdown(source);
     assert!(rendered.contains("До\n\n• **Tasks** — первая\n\n• **Agents** — вторая"));
     assert!(rendered.contains("\n\n\u{2003}• `Context`"));
     assert!(rendered.contains("```sh\n- not a list\n```"));
@@ -664,6 +664,54 @@ fn shows_recovery_only_for_the_focused_saved_session(cx: &mut TestAppContext) {
         assert!(view.read(cx).recovery_summary().is_none());
         assert!(view.read(cx).current_error().is_none());
     });
+}
+
+#[gpui::test]
+fn recovery_notice_emits_its_session_when_dismissed(cx: &mut TestAppContext) {
+    use std::{cell::RefCell, rc::Rc};
+
+    cx.update(gpui_component::init);
+    let view = cx.new(|_| Conversation::default());
+    let mut data = snapshot();
+    data.phase = SessionPhase::Idle;
+    data.partial_answer.clear();
+    view.update(cx, |view, cx| {
+        view.set_recovery(super::RecoveryNotice {
+            interrupted_turns: 1,
+            unknown_actions: 0,
+        });
+        view.sync(Some(7), Some(data.clone()), false, cx);
+    });
+    let dismissed = Rc::new(RefCell::new(Vec::new()));
+    let recorded = dismissed.clone();
+    cx.update(|cx| {
+        cx.subscribe(&view, move |_, event: &super::DismissRecovery, _| {
+            recorded.borrow_mut().push(event.0);
+        })
+        .detach();
+    });
+    let column = cx.new(|_| TranscriptColumn(view.clone()));
+    let (_, cx) = cx.add_window_view(|w, cx| Root::new(column, w, cx));
+    cx.simulate_resize(gpui::size(gpui::px(640.), gpui::px(480.)));
+    cx.run_until_parked();
+    let dismiss = cx.debug_bounds("dismiss-recovery").expect("close button");
+    cx.simulate_click(dismiss.center(), Default::default());
+    cx.run_until_parked();
+    assert_eq!(*dismissed.borrow(), [7]);
+    // The notice stays until the worker confirms, like every other dispatched action.
+    assert!(cx.debug_bounds("conversation-recovery").is_some());
+
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.set_recovery(super::RecoveryNotice::default());
+            view.sync(Some(7), Some(data), false, cx);
+        });
+        window.refresh();
+    });
+    cx.run_until_parked();
+    // The rendered frame keeps stale debug selectors, so assert the cleared
+    // model state instead of the element bounds.
+    assert!(cx.update(|_, cx| view.read(cx).recovery_summary().is_none()));
 }
 
 #[gpui::test]

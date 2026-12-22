@@ -235,4 +235,72 @@ impl Conversation {
                 )
             })
     }
+
+    /// Provider reasoning, display only. Collapsed to one line until the user
+    /// opens it; a block that is still receiving fragments shows a spinner.
+    pub(super) fn thinking_block(
+        &self,
+        block: &Arc<agentor_desktop_model::activity::Reasoning>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let key = block.key;
+        let open = self.expanded_thinking.contains(&key);
+        let running = block.running;
+        let preview: String = block
+            .text
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("")
+            .chars()
+            .take(80)
+            .collect();
+        div()
+            .child(
+                line()
+                    .id(("thinking", key))
+                    .active(|s| s.bg(rgba(0xffffff14)))
+                    .debug_selector(|| format!("thinking-{key}"))
+                    .when_else(
+                        running,
+                        |s| s.child(crate::spinner::running(MUTED)),
+                        |s| s.child(icon(IconName::Info)),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(rgb(MUTED))
+                            .child(if running { "Thinking…" } else { "Thinking" }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(rgb(DIM))
+                            .child(preview),
+                    )
+                    .child(disclosure(open))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if open {
+                            this.expanded_thinking.remove(&key);
+                        } else {
+                            this.expanded_thinking.insert(key);
+                        }
+                        cx.notify();
+                    })),
+            )
+            .when(open, |s| {
+                s.child(
+                    div()
+                        .ml(px(21.))
+                        .mr(px(6.))
+                        .py_1()
+                        .text_size(px(12.5))
+                        .text_color(rgb(MUTED))
+                        .child(block.text.clone()),
+                )
+            })
+    }
 }

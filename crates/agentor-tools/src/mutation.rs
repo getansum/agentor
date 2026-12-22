@@ -11,16 +11,11 @@ use crate::snapshot_publication::{
     SnapshotPublicationError, check_target, is_link, validate_modify,
 };
 use crate::text::text_line;
-use crate::{
-    Hashline, HashlineError, HashlineReplacement, MergeConflict, MergeSnapshots, Replacement,
-    Workspace, merge_text, replacement,
-};
+use crate::{Replacement, Workspace, replacement};
 
 mod rename;
 mod streamed;
 pub use streamed::{EditFile, EditPage, EditViewLine, LineEdit, PlannedEdit, StreamEdit};
-#[cfg(feature = "builtin")]
-pub(crate) use streamed::{EditFileVersion, OutsideSnapshot};
 
 // Координирует проверку и публикацию даже для независимо созданных Workspace.
 static COMMIT: Mutex<()> = Mutex::new(());
@@ -89,7 +84,6 @@ pub enum WriteMode<'a> {
 #[derive(Debug)]
 pub enum MutationError {
     StaleRead,
-    IncompleteRead,
     AlreadyExists,
     /// Публикация запрещена декларативным `BeforeWrite`; причины из реестра не возвращаются.
     BeforeWriteDenied {
@@ -118,9 +112,6 @@ impl fmt::Display for MutationError {
             Self::StaleRead => {
                 formatter.write_str("stale_read: path or contents changed; read the file again")
             }
-            Self::IncompleteRead => formatter.write_str(
-                "write replacement requires a complete read; continue read with for_edit:true and the same snapshot_id, or use edit",
-            ),
             Self::AlreadyExists => formatter.write_str("target already exists"),
             Self::BeforeWriteDenied { path } => {
                 write!(
@@ -160,84 +151,10 @@ impl From<io::Error> for MutationError {
     }
 }
 
-/// Ошибка opt-in правки с трёхсторонним объединением.
-#[derive(Debug)]
-pub enum AutoMergeError {
-    /// Текущие и предложенные изменения несовместимы; файл не записан.
-    Conflict(MergeConflict),
-    /// Ошибка точной замены, проверки снимка или файловой операции.
-    Mutation(MutationError),
-}
-
-impl fmt::Display for AutoMergeError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Conflict(error) => error.fmt(formatter),
-            Self::Mutation(error) => error.fmt(formatter),
-        }
-    }
-}
-
-impl std::error::Error for AutoMergeError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Conflict(error) => Some(error),
-            Self::Mutation(error) => Some(error),
-        }
-    }
-}
-
-impl From<MutationError> for AutoMergeError {
-    fn from(error: MutationError) -> Self {
-        Self::Mutation(error)
-    }
-}
-
-/// Условие публикации правки Hashline на основе прочитанного снимка.
-#[derive(Clone, Copy, Debug, Default)]
-pub enum HashlineEditMode {
-    /// Любое отличие от исходного снимка даёт `stale_read`.
-    #[default]
-    Strict,
-    /// Трёхстороннее объединение. `max_bytes` ограничивает размер свежего снимка.
-    AutoMerge { max_bytes: usize },
-}
-
-/// Ошибка проверки или публикации правки Hashline.
-#[derive(Debug)]
-pub enum HashlineEditError {
-    /// Правка неприменима к исходному снимку.
-    Hashline(HashlineError),
-    /// Исходный путь или версия изменились либо файловая операция не удалась.
-    Mutation(MutationError),
-    /// Текущие и предложенные изменения несовместимы.
-    Conflict(MergeConflict),
-}
-
-impl fmt::Display for HashlineEditError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Hashline(error) => error.fmt(formatter),
-            Self::Mutation(error) => error.fmt(formatter),
-            Self::Conflict(error) => error.fmt(formatter),
-        }
-    }
-}
-
-impl std::error::Error for HashlineEditError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Hashline(error) => Some(error),
-            Self::Mutation(error) => Some(error),
-            Self::Conflict(error) => Some(error),
-        }
-    }
-}
-
 impl Workspace {
     /// Читает файл целиком в память для последующего `edit` или `write` с `Replace`.
     /// Отклоняет конечные ссылки, нештатные типы файлов, NUL и невалидный UTF-8.
-    /// Снимок принадлежит вызывающему коду; `read` с диапазоном строк не выдаёт снимок.
+    /// Снимок принадлежит вызывающему коду и не связан с показанными строками.
     pub fn read_for_edit(&self, path: impl AsRef<Path>) -> Result<FileSnapshot, MutationError> {
         self.capture_snapshot(path.as_ref(), None)
     }
@@ -496,96 +413,6 @@ impl Workspace {
     ) -> Result<ConfirmedWrite, MutationError> {
         let text = replacement::apply(snapshot.text(), changes)?;
         self.write_confirmed(path, text, WriteMode::Replace(snapshot))
-    }
-
-    /// Применяет точные замены к `base`, объединяет их со свежим снимком (до `max_bytes`)
-    /// и публикует результат, только если актуальный снимок всё ещё совпадает с файлом.
-    /// Проверка принадлежности `base` пути и workspace предшествует чтению свежего снимка.
-    /// Если результат равен свежему снимку, содержимое проверяется без перезаписи файла.
-    /// Действуют гарантии и ограничения [`Workspace::write`]; повторных попыток нет.
-    ///
-    /// # Errors
-    ///
-    /// Несовместимые изменения дают [`AutoMergeError::Conflict`]. Если обнаружено,
-    /// что цель или её содержимое изменились после чтения свежего снимка, возвращает
-    /// [`MutationError::StaleRead`] в [`AutoMergeError::Mutation`].
-    pub fn edit_auto_merge_confirmed(
-        &self,
-        path: impl AsRef<Path>,
-        base: &FileSnapshot,
-        changes: &[Replacement<'_>],
-        max_bytes: usize,
-    ) -> Result<ConfirmedEdit, AutoMergeError> {
-        let path = path.as_ref();
-        self.verify_snapshot_path(path, base)?;
-        let proposed = replacement::apply(base.text(), changes)?;
-        self.publish_merged_edit(path, base, &proposed, max_bytes)
-    }
-
-    /// Строит правку Hashline на `base` и публикует её для привязанного пути workspace.
-    /// Возвращает проверенные перед публикацией байты и точный результат для истории.
-    /// В режиме AutoMerge ссылки проверяются по `base`, а объединение выполняется со
-    /// свежим снимком. Если результат совпадает с версией перед публикацией, файл
-    /// не переписывается. Применяются гарантии [`Workspace::write`]; повторных попыток нет.
-    pub fn edit_hashline_confirmed(
-        &self,
-        path: impl AsRef<Path>,
-        base: &FileSnapshot,
-        changes: &[HashlineReplacement<'_>],
-        mode: HashlineEditMode,
-    ) -> Result<ConfirmedEdit, HashlineEditError> {
-        let path = path.as_ref();
-        let proposed = Hashline::new(base.text())
-            .apply(changes)
-            .inspect_err(|error| agentor_diagnostics::warn!(event = "hashline_edit_rejected", path = %path.display(), error = ?error))
-            .map_err(HashlineEditError::Hashline)?;
-        match mode {
-            HashlineEditMode::Strict => {
-                let write = self
-                    .write_confirmed(path, proposed.into_owned(), WriteMode::Replace(base))
-                    .map_err(HashlineEditError::Mutation)?;
-                Ok(ConfirmedEdit {
-                    before: base.text().to_owned(),
-                    write,
-                })
-            }
-            HashlineEditMode::AutoMerge { max_bytes } => {
-                self.verify_snapshot_path(path, base)
-                    .map_err(HashlineEditError::Mutation)?;
-                self.publish_merged_edit(path, base, &proposed, max_bytes)
-                    .map_err(|error| match error {
-                        AutoMergeError::Conflict(error) => HashlineEditError::Conflict(error),
-                        AutoMergeError::Mutation(error) => HashlineEditError::Mutation(error),
-                    })
-            }
-        }
-    }
-
-    // Вызывающий код уже проверил принадлежность base пути и workspace.
-    fn publish_merged_edit(
-        &self,
-        path: &Path,
-        base: &FileSnapshot,
-        proposed: &str,
-        max_bytes: usize,
-    ) -> Result<ConfirmedEdit, AutoMergeError> {
-        text_line(proposed.as_bytes()).map_err(MutationError::from)?;
-        let current = self
-            .capture_snapshot_at(base.path.clone(), Some(max_bytes))
-            .map_err(stale_target)?;
-        let merged = merge_text(MergeSnapshots {
-            base: base.text(),
-            current: current.text(),
-            proposed,
-        })
-        .inspect_err(|_| agentor_diagnostics::warn!(event = "edit_merge_conflict", path = %path.display(), base_bytes = base.text().len(), current_bytes = current.text().len(), proposed_bytes = proposed.len()))
-        .map_err(AutoMergeError::Conflict)?;
-        let write =
-            self.write_confirmed(path, merged.into_owned(), WriteMode::Replace(&current))?;
-        Ok(ConfirmedEdit {
-            before: current.into_text(),
-            write,
-        })
     }
 
     /// Публикует заданный UTF-8 текст без NUL; родительский каталог должен существовать.

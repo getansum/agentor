@@ -170,6 +170,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "agentor-executor"
+version = "0.1.0"
+dependencies = [
+ "agentor-core",
+ "agentor-diagnostics",
+ "agentor-journal",
+ "agentor-model",
+ "agentor-process",
+ "agentor-protocol",
+ "agentor-tasks",
+ "agentor-tools",
+ "blake3",
+ "futures-util",
+ "memchr",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "agentor-git"
 version = "0.1.0"
 dependencies = [
@@ -201,6 +224,26 @@ dependencies = [
  "tokio-util",
  "tree-sitter",
  "tree-sitter-rust",
+]
+
+[[package]]
+name = "agentor-journal"
+version = "0.1.0"
+dependencies = [
+ "agentor-core",
+ "agentor-diagnostics",
+ "agentor-model",
+ "agentor-protocol",
+ "agentor-storage",
+ "agentor-workspace",
+ "blake3",
+ "futures-util",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -290,9 +333,11 @@ dependencies = [
  "agentor-config",
  "agentor-core",
  "agentor-diagnostics",
+ "agentor-executor",
  "agentor-git",
  "agentor-hooks",
  "agentor-index",
+ "agentor-journal",
  "agentor-mcp",
  "agentor-memory",
  "agentor-model",
@@ -300,9 +345,12 @@ dependencies = [
  "agentor-protocol",
  "agentor-storage",
  "agentor-tasks",
+ "agentor-team",
  "agentor-tools",
+ "agentor-tools-host",
  "agentor-workflows",
  "agentor-workspace",
+ "agentor-workspace-change",
  "base64 0.22.1",
  "blake3",
  "cap-fs-ext",
@@ -342,6 +390,38 @@ dependencies = [
  "futures-util",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "agentor-team"
+version = "0.1.0"
+dependencies = [
+ "agentor-agents",
+ "agentor-config",
+ "agentor-core",
+ "agentor-diagnostics",
+ "agentor-executor",
+ "agentor-git",
+ "agentor-journal",
+ "agentor-mcp",
+ "agentor-model",
+ "agentor-protocol",
+ "agentor-storage",
+ "agentor-tasks",
+ "agentor-tools",
+ "agentor-tools-host",
+ "agentor-workspace",
+ "agentor-workspace-change",
+ "blake3",
+ "cap-fs-ext",
+ "cap-std",
+ "futures-util",
+ "getrandom 0.4.4",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -388,6 +468,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "agentor-tools-host"
+version = "0.1.0"
+dependencies = [
+ "agentor-agents",
+ "agentor-config",
+ "agentor-core",
+ "agentor-diagnostics",
+ "agentor-executor",
+ "agentor-index",
+ "agentor-journal",
+ "agentor-mcp",
+ "agentor-memory",
+ "agentor-model",
+ "agentor-process",
+ "agentor-protocol",
+ "agentor-storage",
+ "agentor-tasks",
+ "agentor-tools",
+ "agentor-workspace",
+ "agentor-workspace-change",
+ "base64 0.22.1",
+ "blake3",
+ "cap-fs-ext",
+ "cap-std",
+ "futures-util",
+ "getrandom 0.4.4",
+ "image",
+ "memchr",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "agentor-tui"
 version = "0.1.0"
 dependencies = [
@@ -422,6 +539,26 @@ dependencies = [
 name = "agentor-workspace"
 version = "0.1.0"
 dependencies = [
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "agentor-workspace-change"
+version = "0.1.0"
+dependencies = [
+ "agentor-core",
+ "agentor-diagnostics",
+ "agentor-git",
+ "agentor-journal",
+ "agentor-protocol",
+ "agentor-storage",
+ "agentor-tools",
+ "agentor-workspace",
+ "blake3",
+ "getrandom 0.4.4",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
 ]

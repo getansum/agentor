@@ -1,7 +1,6 @@
 use std::{borrow::Cow, path::Path};
 
 use agentor_config::{Config, ModelConfig, PromptOverride, PromptSection};
-use agentor_model::ToolDefinition;
 use serde::Serialize;
 
 mod scoped;
@@ -65,6 +64,8 @@ pub const PROMPT_LICENSES: &str = concat!(
     include_str!("../prompts/Codex-NOTICE.txt"),
     "\n\n",
     include_str!("../prompts/Codex-LICENSE.txt"),
+    "\n\nZCode — Apache-2.0\n\n",
+    include_str!("../prompts/ZCode-LICENSE.txt"),
 );
 
 /// Origin of a block in the initial system message.
@@ -315,54 +316,6 @@ fn render_with_boundary(blocks: &[Block<'_>]) -> (String, usize) {
     }
     let start = project_start.unwrap_or(system.len());
     (system, start)
-}
-
-/// Guide discovery through the advertised `tool_search` schema. Only reference tools
-/// in its installed deferred catalog; the same text never enters search rankings.
-pub(crate) fn guide_tool_discovery(core: &mut [ToolDefinition], deferred: &[ToolDefinition]) {
-    let Some(description) = core
-        .iter_mut()
-        .find(|tool| tool.name == "tool_search")
-        .and_then(|tool| tool.description.as_mut())
-    else {
-        return;
-    };
-    for (name, guidance) in [
-        ("exec", "For shell-free argv, load exec."),
-        (
-            "mcp_call",
-            "For external tools, discover mcp_servers, then query 'server-id tool keywords' to load matching schemas and mcp_call. Use mcp_result to page through retained outputs.",
-        ),
-        (
-            "github_search_repos",
-            "For public GitHub repositories, load github_search_repos.",
-        ),
-        (
-            "web_search",
-            "For sources on the public web, load web_search.",
-        ),
-        (
-            "semantic_search",
-            "For related code when keywords are unknown, load semantic_search.",
-        ),
-        (
-            "definitions",
-            "For language-server navigation, load definitions.",
-        ),
-        (
-            "apply_patch",
-            "For a coordinated patch across files, load apply_patch.",
-        ),
-        (
-            "agent_start",
-            "For independent research or parallel implementation, load agent_start. Use read-only workers by default for research; for implementation in a trusted writable workspace, create a board item and select its paths. Outside Git, workers receive only copies of the selected files; check integration in the coordinator workspace. Review the result, publish it, check integration and accept it; return unpublished work for revision when needed.",
-        ),
-    ] {
-        if deferred.iter().any(|tool| tool.name == name) {
-            description.push(' ');
-            description.push_str(guidance);
-        }
-    }
 }
 
 #[cfg(test)]

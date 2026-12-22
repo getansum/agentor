@@ -28,6 +28,7 @@ fn command(attempt: u64) -> Value {
 #[test]
 fn repeated_outputs_keep_originals_and_last_diagnostics() {
     let envelope = ModelRequest {
+        continuations: Vec::new(),
         model: "fixture".into(),
         instructions: None,
         tools: vec![],

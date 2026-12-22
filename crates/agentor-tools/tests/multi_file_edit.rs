@@ -2,7 +2,6 @@
 
 use std::{fs, io::Read};
 
-use agentor_config::EditFormat;
 use agentor_tools::{
     MutationError, Workspace,
     builtin::{Editing, Outcome, State, Tool, Versions},
@@ -21,18 +20,14 @@ async fn try_invoke(
     tool: Tool,
     args: Value,
 ) -> Result<Outcome, Box<dyn std::error::Error>> {
-    let editing = Editing {
-        format: EditFormat::Exact,
-        ..Editing::default()
-    };
     state
-        .invoke(workspace, tool, args, editing, true, || {
+        .invoke(workspace, tool, args, Editing::default(), true, || {
             unreachable!("file operations do not need tool discovery")
         })
         .await
 }
 
-async fn read_patch(state: &mut State, workspace: &Workspace) -> Vec<Value> {
+async fn patch(state: &mut State, workspace: &Workspace) -> Vec<Value> {
     let mut files = Vec::new();
     for i in 0..12 {
         let path = format!("file-{i}.txt");
@@ -42,25 +37,24 @@ async fn read_patch(state: &mut State, workspace: &Workspace) -> Vec<Value> {
             state,
             workspace,
             Tool::Read,
-            json!({"path":path,"for_edit":true,"end_line":1}),
+            json!({"path":path,"end_line":1}),
         )
         .await
         else {
             panic!("expected read result");
         };
-        assert_eq!(read["text"], "old\n");
-        files.push(json!({"path":path,"snapshot_id":read["snapshot_id"],
-            "changes":[{"old":"old","new":"new"}]}));
+        assert_eq!(read["lines"][0]["text"], "old");
+        files.push(json!({"path":path,"changes":[{"old":"old","new":"new"}]}));
     }
     files
 }
 
 #[tokio::test]
-async fn patch_publishes_more_than_eight_separately_read_files_with_history_versions() {
+async fn patch_publishes_many_files_with_history_versions() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = Workspace::new(dir.path()).unwrap();
     let mut state = State::default();
-    let files = read_patch(&mut state, &workspace).await;
+    let files = patch(&mut state, &workspace).await;
     let Outcome::Batch(mutations, status) = invoke(
         &mut state,
         &workspace,
@@ -93,14 +87,34 @@ async fn patch_publishes_more_than_eight_separately_read_files_with_history_vers
 }
 
 #[tokio::test]
-async fn patch_conflict_in_last_evicted_base_leaves_every_target_untouched() {
+async fn patch_keeps_external_changes_and_writes_nothing_when_one_file_diverged() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = Workspace::new(dir.path()).unwrap();
     let mut state = State::default();
-    let mut files = read_patch(&mut state, &workspace).await;
+    let mut files = patch(&mut state, &workspace).await;
     files.rotate_left(1);
-    // Change bytes outside the displayed range, leaving the requested old text intact.
+    // Bytes outside the replaced text are the live file's business, not the patch's.
     fs::write(dir.path().join("file-0.txt"), "old\nuser edit\n").unwrap();
+    let Outcome::Batch(_, status) = invoke(
+        &mut state,
+        &workspace,
+        Tool::ApplyPatch,
+        json!({"files":files}),
+    )
+    .await
+    else {
+        panic!("expected a patch batch");
+    };
+    assert_eq!(status["status"], "applied");
+    assert_eq!(
+        fs::read(dir.path().join("file-0.txt")).unwrap(),
+        b"new\nuser edit\n"
+    );
+
+    // A replaced fragment that no longer exists rejects the whole patch before any write.
+    let mut files = patch(&mut state, &workspace).await;
+    files.rotate_left(1);
+    fs::write(dir.path().join("file-0.txt"), "renamed\nhidden\n").unwrap();
     let Err(error) = try_invoke(
         &mut state,
         &workspace,
@@ -109,66 +123,80 @@ async fn patch_conflict_in_last_evicted_base_leaves_every_target_untouched() {
     )
     .await
     else {
-        panic!("expected stale read");
+        panic!("expected a rejected replacement");
     };
-    assert!(matches!(
-        error.source().and_then(|cause| cause.downcast_ref()),
-        Some(MutationError::StaleRead)
-    ));
     let failure = agentor_tools::builtin::file_error("apply_patch", None, error.as_ref()).unwrap();
-    assert_eq!(failure["code"], "stale_read");
+    assert_eq!(failure["code"], "invalid_replacement");
+    assert_eq!(failure["reason"], "match_not_found");
     assert_eq!(failure["path"], "file-0.txt");
     assert_eq!(failure["file_index"], files.len() - 1);
-    assert_eq!(
-        fs::read(dir.path().join("file-0.txt")).unwrap(),
-        b"old\nuser edit\n"
-    );
-    for i in 1..files.len() {
+    for i in 0..files.len() {
+        let expected = if i == 0 {
+            b"renamed\nhidden\n".as_slice()
+        } else {
+            b"new\nhidden\n".as_slice()
+        };
         assert_eq!(
             fs::read(dir.path().join(format!("file-{i}.txt"))).unwrap(),
-            b"old\nhidden\n"
+            expected
         );
     }
 }
 
 #[tokio::test]
-async fn evicted_base_cannot_edit_unseen_bytes_or_cross_turns() {
+async fn edits_and_replacements_need_no_reread_within_or_across_turns() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = Workspace::new(dir.path()).unwrap();
     let mut state = State::default();
-    let mut files = read_patch(&mut state, &workspace).await;
-    files[0]["changes"][0]["old"] = json!("hidden");
+    fs::write(dir.path().join("file.txt"), "old\nhidden\n").unwrap();
+    // Text that was never displayed can be replaced as long as it matches once.
+    invoke(
+        &mut state,
+        &workspace,
+        Tool::Edit,
+        json!({"path":"file.txt","changes":[{"old":"hidden","new":"shown"}]}),
+    )
+    .await;
+    // The session produced the current bytes, so it can replace the whole file.
+    invoke(
+        &mut state,
+        &workspace,
+        Tool::Write,
+        json!({"path":"file.txt","text":"rewritten\n"}),
+    )
+    .await;
+    // An external change makes the known version stale until the file is read again.
+    fs::write(dir.path().join("file.txt"), "external\n").unwrap();
     let Err(error) = try_invoke(
         &mut state,
         &workspace,
-        Tool::ApplyPatch,
-        json!({"files":[files[0]]}),
+        Tool::Write,
+        json!({"path":"file.txt","text":"mine\n"}),
     )
     .await
     else {
-        panic!("expected rejection of undisplayed bytes");
+        panic!("expected a stale write");
     };
-    assert!(
-        error
-            .to_string()
-            .contains("outside the displayed snapshot range")
-    );
-
-    files[0]["changes"][0]["old"] = json!("old");
-    state.reset_turn();
-    let Err(error) = try_invoke(
+    assert!(matches!(
+        error.source().and_then(|cause| cause.downcast_ref()),
+        Some(MutationError::StaleRead)
+    ));
+    let Outcome::Data(_) = invoke(
         &mut state,
         &workspace,
-        Tool::ApplyPatch,
-        json!({"files":[files[0]]}),
+        Tool::Read,
+        json!({"path":"file.txt"}),
     )
     .await
     else {
-        panic!("expected an unavailable snapshot");
+        panic!("expected read result");
     };
-    assert!(error.to_string().contains("snapshot unavailable"));
-    assert_eq!(
-        fs::read(dir.path().join("file-0.txt")).unwrap(),
-        b"old\nhidden\n"
-    );
+    invoke(
+        &mut state,
+        &workspace,
+        Tool::Write,
+        json!({"path":"file.txt","text":"mine\n"}),
+    )
+    .await;
+    assert_eq!(fs::read(dir.path().join("file.txt")).unwrap(), b"mine\n");
 }

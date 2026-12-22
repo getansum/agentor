@@ -22,7 +22,7 @@ mod web;
 
 use std::{error::Error, io, path::PathBuf};
 
-use agentor_config::{EditConflictStrategy, EditFormat};
+use agentor_config::EditFormat;
 use agentor_index::LanguageServer;
 use agentor_model::{EmbeddingProvider, ToolDefinition};
 use agentor_storage::EmbeddingCache;
@@ -34,11 +34,10 @@ pub use catalog::{Access, Catalog, Tool};
 pub use files::{FileMutation, Versions, file_error};
 pub use question::{ParseAnswerError, QuestionRequest, parse_answer};
 
-/// Edit syntax advertised to the model and conflict handling for checked edits.
+/// Edit syntax advertised to the model.
 #[derive(Clone, Copy, Default)]
 pub struct Editing {
     pub format: EditFormat,
-    pub conflicts: EditConflictStrategy,
 }
 
 /// Tool output before the host records history or asks the user a question.
@@ -50,36 +49,28 @@ pub enum Outcome {
     SelectedTools { data: Value, names: Vec<String> },
 }
 
-/// State for one dispatcher. Edit snapshots are cleared between turns.
+/// State for one dispatcher. File versions outlive turns so that a file read
+/// earlier can still be replaced while nobody else changed it.
 #[derive(Default)]
 pub struct State {
-    snapshots: files::Snapshots,
+    files: files::Files,
     artifacts: knowledge::Artifacts,
     downloads: web::Downloads,
     fetched_page: Option<web::FetchedPage>,
 }
 
 impl State {
-    pub fn reset_turn(&mut self) {
-        self.snapshots = files::Snapshots::default();
-    }
-
-    /// Allow implicit edits from reads returned on a previous model step.
-    pub fn expose_reads(&mut self) {
-        self.snapshots.expose_reads();
-    }
-
     pub fn artifacts(&self) -> impl Iterator<Item = (&str, &str)> {
         self.artifacts.entries()
     }
 
-    /// Validate the snapshot and identify the path the host needs approval to delete.
+    /// Identify the path the host needs approval to delete, before any change.
     pub fn deletion_target(
         &self,
         workspace: &Workspace,
         args: &Map<String, Value>,
     ) -> Result<PathBuf, Box<dyn Error>> {
-        self.snapshots.deletion_target(workspace, args)
+        self.files.deletion_target(workspace, args)
     }
 
     /// Run a synchronous read-only inspection against an already-authorized workspace.
@@ -91,15 +82,16 @@ impl State {
         format: EditFormat,
     ) -> Result<Value, Box<dyn Error>> {
         match tool {
-            Tool::Read => self.snapshots.read(workspace, args, false, format),
+            Tool::Read => self.files.read(workspace, args, false, format),
             Tool::Glob => search::glob(workspace, args),
             Tool::Grep => search::grep(workspace, args),
             _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown tool").into()),
         }
     }
 
-    /// Run an authorized built-in. `can_edit` controls write-capable options on read tools.
-    /// The catalog callback is evaluated only by the discovery tools.
+    /// Run an authorized built-in. `can_edit` lets reads remember file versions
+    /// for whole-file operations. The catalog callback is evaluated only by the
+    /// discovery tools.
     pub async fn invoke(
         &mut self,
         workspace: &Workspace,
@@ -110,9 +102,7 @@ impl State {
         catalog: impl FnOnce() -> serde_json::Result<Vec<ToolDefinition>>,
     ) -> Result<Outcome, Box<dyn Error>> {
         let data = match tool {
-            Tool::Read => self
-                .snapshots
-                .read(workspace, args, can_edit, editing.format)?,
+            Tool::Read => self.files.read(workspace, args, can_edit, editing.format)?,
             Tool::ReadBatch => files::read_batch(workspace, args).await?,
             Tool::Glob => search::glob(workspace, args)?,
             Tool::Grep => search::grep(workspace, args)?,
@@ -131,41 +121,35 @@ impl State {
             Tool::GithubSearchRepos => web::search_repos(args).await?,
             Tool::Question => return Ok(Outcome::Question(question::parse(args)?)),
             Tool::Mkdir => files::mkdir(workspace, args)?,
-            Tool::Write => return self.snapshots.write(workspace, args).map(Outcome::Mutation),
+            Tool::Write => return self.files.write(workspace, args).map(Outcome::Mutation),
             Tool::Edit => {
                 return self
-                    .snapshots
+                    .files
                     .edit(workspace, args, editing)
                     .map(Outcome::Mutation);
             }
             Tool::Move => {
-                return self
-                    .snapshots
-                    .move_file(workspace, args)
-                    .map(Outcome::Mutation);
+                return self.files.move_file(workspace, args).map(Outcome::Mutation);
             }
             Tool::Delete => {
-                return self
-                    .snapshots
-                    .delete(workspace, args)
-                    .map(Outcome::Mutation);
+                return self.files.delete(workspace, args).map(Outcome::Mutation);
             }
             Tool::ApplyPatch => {
-                let (changes, status) = self.snapshots.apply_patch(workspace, args)?;
+                let (changes, status) = self.files.apply_patch(workspace, args)?;
                 return Ok(Outcome::Batch(changes, status));
             }
         };
         Ok(Outcome::Data(data))
     }
 
-    /// Apply an authorized LSP rename against the current turn's file snapshots.
+    /// Apply an authorized LSP rename to the current files.
     pub async fn apply_rename(
         &mut self,
         server: &mut LanguageServer,
         workspace: &Workspace,
         args: Map<String, Value>,
     ) -> Result<Outcome, Box<dyn Error>> {
-        let (changes, status) = lsp::rename(server, workspace, &mut self.snapshots, args).await?;
+        let (changes, status) = lsp::rename(server, workspace, &mut self.files, args).await?;
         Ok(Outcome::Batch(changes, status))
     }
 }

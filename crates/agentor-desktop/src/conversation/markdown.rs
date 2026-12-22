@@ -112,8 +112,7 @@ pub(super) fn render(
                 if matches!(event, Event::Start(Tag::List(_) | Tag::BlockQuote(_))) {
                     block = block.py(px(5.));
                 }
-                let raw: SharedString = source[span].to_owned().into();
-                let text = model::markdown(&raw);
+                let text = model::markdown(&source[span]);
                 block = block.child(
                     TextView::markdown(
                         SharedString::from(format!("body-{index}-{start}")),

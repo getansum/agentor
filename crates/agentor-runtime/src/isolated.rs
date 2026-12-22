@@ -1,90 +1,34 @@
 //! One foreground coding turn in a detached Git worktree, with explicit publication.
 
-use std::path::{Path, PathBuf};
+use crate::team_host::worker_error;
+use std::path::Path;
 
 use agentor_core::{PermissionAction, PermissionDecision};
 use agentor_git::CommitOid;
-use agentor_protocol::{FinishReason, Question};
-use thiserror::Error;
+use agentor_protocol::FinishReason;
+use agentor_workspace_change::git_summary::GitSummaryError;
 
 use crate::{
     BootstrapOptions, CancellationToken, CommandResult, PermissionMode, Runtime, RuntimeError,
-    SessionCommand, SessionId, SessionOptions, SnapshotPath, WorkspaceTrust,
-    git_startup_apply::{WorktreePrepareError, prepare_worktree},
-    git_summary::{GitSummaryError, checked_repository},
-    snapshot_preview::{
-        PreparedSnapshotTransfer, SnapshotApplyError, SnapshotBaseline, SnapshotPreviewError,
-        SnapshotTransferMode,
-    },
+    SessionCommand, SessionOptions, WorkspaceTrust, git_startup_apply::prepare_worktree,
+    git_summary::checked_repository, snapshot_preview::SnapshotBaseline,
+};
+use agentor_workspace_change::snapshot_preview::PreparedSnapshotTransfer;
+
+pub use agentor_team::{
+    IsolatedOptions, IsolatedRun, IsolatedRunError, IsolatedTurnError, IsolatedWorkItemRun,
+    WorkItemRunError, WorkItemSelection,
 };
 
-mod work_item;
-pub use work_item::{IsolatedWorkItemRun, WorkItemRunError, WorkItemSelection, run_work_item};
-pub(crate) use work_item::{publication_lock, recover_publication};
-
-pub struct IsolatedOptions<'a> {
-    /// The source repository root. The caller supplies its current trust decision
-    /// in `policy`, which must explicitly grant trust and select Read/Write.
-    /// Relative `config_path` is resolved in the initialized checkout, as are
-    /// project configuration and instructions.
-    pub source: BootstrapOptions<'a>,
-    /// Full source commit object ID as text; no Git crate dependency is needed.
-    pub commit_oid: &'a str,
-    /// Absolute, nonexistent directory outside the source worktree.
-    pub checkout: &'a Path,
-    /// The nonempty list of paths to initialize, capture and consider for transfer.
-    /// The list does not restrict which files the session can edit in the checkout.
-    pub paths: &'a [SnapshotPath],
-    pub session_id: SessionId,
-    pub prompt: String,
-    pub mode: SnapshotTransferMode,
-}
-
-pub struct IsolatedRun {
-    pub checkout: PathBuf,
-    pub text: Option<String>,
-    /// Inspect the pending paths and obtain explicit authorization before publishing.
-    pub transfer: PreparedSnapshotTransfer,
-}
-
-#[derive(Debug, Error)]
-pub enum IsolatedRunError {
-    #[error("an isolated coding turn requires an explicitly trusted source workspace")]
-    TrustRequired,
-    #[error("an isolated coding turn requires Read/Write mode, got {0:?}")]
-    Mode(PermissionMode),
-    #[error("an isolated coding turn requires a nonempty prompt")]
-    EmptyPrompt,
-    #[error(transparent)]
-    Repository(#[from] GitSummaryError),
-    #[error(transparent)]
-    Prepare(#[from] WorktreePrepareError),
-    #[error("isolated turn stopped before creating a worktree: {0}")]
-    BeforeCheckout(#[source] RuntimeError),
-    #[error(
-        "isolated turn did not prepare a transfer; worktree retained at {checkout:?}: {source}"
-    )]
-    AfterCheckout {
-        checkout: PathBuf,
-        #[source]
-        source: Box<IsolatedTurnError>,
-    },
-}
-
-#[derive(Debug, Error)]
-pub enum IsolatedTurnError {
-    #[error(transparent)]
-    Baseline(#[from] SnapshotPreviewError),
-    #[error(transparent)]
-    Runtime(#[from] RuntimeError),
-    #[error("the isolated turn is waiting for an answer")]
-    WaitingForAnswer(Question),
-    #[error("the isolated turn requested permission that requires an interactive session")]
-    PermissionRequired,
-    #[error("the isolated turn ended with {0:?} instead of Stop")]
-    Incomplete(FinishReason),
-    #[error(transparent)]
-    Transfer(#[from] SnapshotApplyError),
+/// Runs the existing isolated turn for an assigned item on the durable local
+/// board, with this runtime as the worker host.
+pub async fn run_work_item(
+    options: IsolatedOptions<'_>,
+    selection: WorkItemSelection,
+    cancellation: &CancellationToken,
+) -> Result<IsolatedWorkItemRun, WorkItemRunError> {
+    let host = crate::team_host::RuntimeTeamHost::default();
+    agentor_team::run_work_item(&host, options, selection, cancellation).await
 }
 
 /// Starts one configured, in-memory session at a new worktree root. The caller
@@ -108,19 +52,22 @@ pub async fn run_isolated(
     if options.prompt.trim().is_empty() {
         return Err(IsolatedRunError::EmptyPrompt);
     }
-    check_cancellation(cancellation).map_err(IsolatedRunError::BeforeCheckout)?;
+    check_cancellation(cancellation)
+        .map_err(|error| IsolatedRunError::BeforeCheckout(worker_error(&error)))?;
 
     let commit = options
         .commit_oid
         .parse::<CommitOid>()
-        .map_err(GitSummaryError::from)?;
+        .map_err(|error| IsolatedRunError::Repository(error.into()))?;
     let trust = WorkspaceTrust::Trusted;
     let repository = checked_repository(
         options.source.directory,
         trust,
         GitSummaryError::WorktreePrepareTrustRequired { trust },
-    )?;
-    check_cancellation(cancellation).map_err(IsolatedRunError::BeforeCheckout)?;
+    )
+    .map_err(IsolatedRunError::Repository)?;
+    check_cancellation(cancellation)
+        .map_err(|error| IsolatedRunError::BeforeCheckout(worker_error(&error)))?;
     let (checkout, _) = prepare_worktree(&repository, &commit, options.checkout, options.paths)?;
     match run_checkout(options, &checkout, repository.root(), cancellation).await {
         Ok((text, transfer)) => Ok(IsolatedRun {
@@ -151,26 +98,32 @@ async fn run_checkout(
     source: &Path,
     cancellation: &CancellationToken,
 ) -> Result<(Option<String>, PreparedSnapshotTransfer), IsolatedTurnError> {
-    check_cancellation(cancellation)?;
+    check_cancellation(cancellation)
+        .map_err(|error| IsolatedTurnError::Runtime(worker_error(&error)))?;
     let baseline = SnapshotBaseline::capture(checkout, options.paths)?;
     let runtime = Runtime::default();
-    let session = runtime.open_session(SessionOptions {
-        bootstrap: BootstrapOptions {
-            directory: checkout,
-            ..options.source
-        },
-        id: options.session_id,
-        journal_path: None,
-        history: None,
-    })?;
+    let session = runtime
+        .open_session(SessionOptions {
+            bootstrap: BootstrapOptions {
+                directory: checkout,
+                ..options.source
+            },
+            id: options.session_id,
+            journal_path: None,
+            history: None,
+        })
+        .map_err(|error| IsolatedTurnError::Runtime(worker_error(&error)))?;
     let mut permissions = runtime.permissions().subscribe();
     let result = tokio::select! {
         biased;
         _ = permissions.changed() => return Err(IsolatedTurnError::PermissionRequired),
-        result = session.execute_turn(SessionCommand::Send(options.prompt), cancellation, |_| Ok(())) => result?,
+        result = session.execute_turn(SessionCommand::Send(options.prompt), cancellation, |_| Ok(())) => result.map_err(|error| IsolatedTurnError::Runtime(worker_error(&error)))?,
     };
-    runtime.close_session(&session)?;
-    check_cancellation(cancellation)?;
+    runtime
+        .close_session(&session)
+        .map_err(|error| IsolatedTurnError::Runtime(worker_error(&error)))?;
+    check_cancellation(cancellation)
+        .map_err(|error| IsolatedTurnError::Runtime(worker_error(&error)))?;
     let text = match result {
         CommandResult::Completed {
             text,
@@ -184,7 +137,8 @@ async fn run_checkout(
         }
     };
     let transfer = baseline.prepare(source, options.mode)?;
-    check_cancellation(cancellation)?;
+    check_cancellation(cancellation)
+        .map_err(|error| IsolatedTurnError::Runtime(worker_error(&error)))?;
     Ok((text, transfer))
 }
 

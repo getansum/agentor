@@ -5,7 +5,7 @@ use gpui_component::IconName;
 /// GPUI Component 0.5 lays out tight Markdown list items as horizontal
 /// children. Give each item a paragraph, preserving inline markup and source
 /// offsets for fenced code, nested lists and ordered markers.
-pub(super) fn markdown(source: &gpui::SharedString) -> gpui::SharedString {
+pub(super) fn markdown(source: &str) -> gpui::SharedString {
     use pulldown_cmark::{Event, Parser, Tag, TagEnd};
     let mut output = String::new();
     let mut end = 0;
@@ -46,7 +46,7 @@ pub(super) fn markdown(source: &gpui::SharedString) -> gpui::SharedString {
         }
     }
     if end == 0 {
-        return source.clone();
+        return gpui::SharedString::from(source.to_owned());
     }
     output.push_str(&source[end..]);
     output.into()

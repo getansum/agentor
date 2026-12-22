@@ -62,6 +62,82 @@ impl fmt::Display for InvalidAnswer {
 
 impl Error for InvalidAnswer {}
 
+/// A console answer could not be parsed. Validation failures keep their
+/// [`InvalidAnswer`] reason.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ParseAnswerError {
+    OptionNumberOutOfRange,
+    InvalidAnswer(InvalidAnswer),
+}
+
+impl fmt::Display for ParseAnswerError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OptionNumberOutOfRange => formatter.write_str("No option with that number"),
+            Self::InvalidAnswer(reason) => reason.fmt(formatter),
+        }
+    }
+}
+
+impl Error for ParseAnswerError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::OptionNumberOutOfRange => None,
+            Self::InvalidAnswer(reason) => Some(reason),
+        }
+    }
+}
+
+impl From<InvalidAnswer> for ParseAnswerError {
+    fn from(reason: InvalidAnswer) -> Self {
+        Self::InvalidAnswer(reason)
+    }
+}
+
+/// Parses and validates an explicit answer using the console's answer syntax.
+///
+/// Trailing CR and LF characters are removed. Whitespace-only input skips the
+/// question. If the question has options and every comma-separated part parses
+/// as a `usize` after trimming, the input selects one-based option numbers in
+/// the given order. All other input is preserved as free text.
+pub fn parse_answer(question: &Question, input: &str) -> Result<QuestionAnswer, ParseAnswerError> {
+    let response = AnswerQuestion {
+        question_id: question.id,
+        answer: parse_selection_or_text(question, input.trim_end_matches(['\r', '\n']))?,
+    };
+    question.validate_answer(&response)?;
+    Ok(response.answer)
+}
+
+fn parse_selection_or_text(
+    question: &Question,
+    line: &str,
+) -> Result<QuestionAnswer, ParseAnswerError> {
+    if line.trim().is_empty() {
+        return Ok(QuestionAnswer::Skipped);
+    }
+    if !question.options.is_empty() {
+        let numbers = line
+            .split(',')
+            .map(|part| part.trim().parse::<usize>())
+            .collect::<Result<Vec<_>, _>>();
+        if let Ok(numbers) = numbers {
+            let selected = numbers
+                .into_iter()
+                .map(|number| {
+                    number
+                        .checked_sub(1)
+                        .and_then(|index| question.options.get(index))
+                        .map(|option| option.id.clone())
+                        .ok_or(ParseAnswerError::OptionNumberOutOfRange)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok(QuestionAnswer::Selected(selected));
+        }
+    }
+    Ok(QuestionAnswer::Text(line.to_owned()))
+}
+
 impl Question {
     pub fn validate_answer(&self, response: &AnswerQuestion) -> Result<(), InvalidAnswer> {
         if response.question_id != self.id {
@@ -201,5 +277,83 @@ mod tests {
         assert_eq!(question.validate_answer(&reply), Err(InvalidAnswer::Empty));
         reply.answer = QuestionAnswer::Skipped;
         assert_eq!(question.validate_answer(&reply), Ok(()));
+    }
+
+    fn option_question(multiple: bool) -> Question {
+        Question {
+            id: QuestionId(7),
+            text: "Which formats?".into(),
+            multiple,
+            options: vec![
+                QuestionOption {
+                    id: "json".into(),
+                    label: "JSON".into(),
+                },
+                QuestionOption {
+                    id: "text".into(),
+                    label: "Text".into(),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn parses_console_answer_syntax() {
+        let mut question = option_question(true);
+        assert_eq!(
+            parse_answer(&question, " \t\r\n"),
+            Ok(QuestionAnswer::Skipped)
+        );
+        assert_eq!(
+            parse_answer(&question, " +02, 1 \r\n"),
+            Ok(QuestionAnswer::Selected(vec!["text".into(), "json".into()]))
+        );
+        for text in [" 3, text ", "1,", "0, -1", "JSON"] {
+            assert_eq!(
+                parse_answer(&question, &format!("{text}\r\n")),
+                Ok(QuestionAnswer::Text(text.into()))
+            );
+        }
+        let overflow = format!("{}0", usize::MAX);
+        assert_eq!(
+            parse_answer(&question, &overflow),
+            Ok(QuestionAnswer::Text(overflow))
+        );
+
+        question.options.clear();
+        assert_eq!(
+            parse_answer(&question, " 2, 1 "),
+            Ok(QuestionAnswer::Text(" 2, 1 ".into()))
+        );
+    }
+
+    #[test]
+    fn reports_number_and_validation_errors_with_console_diagnostics() {
+        let single = option_question(false);
+        let multiple = option_question(true);
+        for (question, input, expected, message) in [
+            (
+                &single,
+                "0, 1",
+                ParseAnswerError::OptionNumberOutOfRange,
+                "No option with that number",
+            ),
+            (
+                &single,
+                "1, 2",
+                ParseAnswerError::InvalidAnswer(InvalidAnswer::TooManyOptions),
+                "select only one option",
+            ),
+            (
+                &multiple,
+                "2, 2",
+                ParseAnswerError::InvalidAnswer(InvalidAnswer::DuplicateOption("text".into())),
+                "option selected twice: \"text\"",
+            ),
+        ] {
+            let error = parse_answer(question, input).unwrap_err();
+            assert_eq!(error, expected);
+            assert_eq!(error.to_string(), message);
+        }
     }
 }

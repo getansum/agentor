@@ -11,7 +11,6 @@ use crate::{
     BootstrapOptions, PermissionMode, PermissionPolicy, Runtime, SessionId,
     application::{ConfiguredSession, JournalOptions, SessionServices},
     bootstrap_configured,
-    coordination::AutomaticDelegation,
     journal::Journal,
     project_data::{self, ModeKey, ProjectData},
     saved_sessions::SessionReadError,
@@ -201,7 +200,7 @@ impl InteractiveSessions {
         services: SessionServices,
         mode: Option<PermissionMode>,
     ) -> Result<(Self, ConfiguredSession)> {
-        let enabled = AutomaticDelegation::authorize(options.policy).is_ok();
+        let enabled = agentor_team::coordination::authorize_automatic(options.policy).is_ok();
         Self::open_with_delegation(options, services, mode, enabled)
     }
 
@@ -240,7 +239,7 @@ impl InteractiveSessions {
             );
         }
         if delegation {
-            AutomaticDelegation::authorize(options.policy)?;
+            agentor_team::coordination::authorize_automatic(options.policy)?;
         }
         let config_path = options.config_path.map(|path| options.directory.join(path));
         let config = match &config_path {
@@ -562,12 +561,14 @@ impl InteractiveSessions {
             || self.runtime.conversation_scope(),
             |session| session.runtime().foreground_scope(),
         );
-        let delegation = self.delegation.then(|| AutomaticDelegation {
-            project_journal: self.project_journal(),
-            config: Arc::clone(&self.config),
-            instructions: Arc::clone(&self.project_instructions),
-            profile: choices.profile.clone(),
-            model: model.clone(),
+        let delegation = self.delegation.then(|| {
+            Arc::new(crate::team_host::RuntimeDelegation {
+                project_journal: self.project_journal(),
+                config: Arc::clone(&self.config),
+                instructions: Arc::clone(&self.project_instructions),
+                profile: choices.profile.clone(),
+                model: model.clone(),
+            }) as Arc<dyn agentor_team::DelegationSettings>
         });
         let mut view = runtime.open_prepared(
             setup,

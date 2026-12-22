@@ -63,7 +63,8 @@ impl SessionHandle {
     ) -> Result<(), RuntimeError> {
         let mut waits = Vec::new();
         for owner in sessions.iter().flat_map(|session| {
-            std::iter::once(session.clone()).chain(session.coordination().worker_sessions())
+            std::iter::once(session.clone())
+                .chain(crate::team_host::worker_handles(&session.coordination()))
         }) {
             owner.with_tasks(|tasks| {
                 for task in tasks
@@ -101,7 +102,8 @@ impl SessionHandle {
         let owners: Vec<_> = sessions
             .iter()
             .flat_map(|session| {
-                std::iter::once(session.clone()).chain(session.coordination().worker_sessions())
+                std::iter::once(session.clone())
+                    .chain(crate::team_host::worker_handles(&session.coordination()))
             })
             .collect();
         let mut waits = Vec::with_capacity(keys.len());

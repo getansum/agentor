@@ -6,6 +6,8 @@ use agentor_tui::{TerminalEvent, TerminalRenderer, TerminalState, TerminalStatus
 #[derive(Default)]
 pub(super) struct ToolProgress {
     active: Vec<ActiveTool>,
+    /// Reasoning bytes received since the last model step ended.
+    reasoning_bytes: usize,
 }
 
 struct ActiveTool {
@@ -20,6 +22,8 @@ pub(super) enum Update {
     McpProgress(String),
     Steering(String),
     TextDelta(String),
+    /// Provider reasoning, display only: counted per step, never printed as the answer.
+    ReasoningDelta(usize),
     Compacting,
     ModelStepEnded,
     ToolStarted {
@@ -46,6 +50,7 @@ impl From<Progress<'_>> for Update {
             Progress::McpProgress(detail) => Self::McpProgress(detail.to_owned()),
             Progress::Steering(text) => Self::Steering(text.to_owned()),
             Progress::TextDelta(text) => Self::TextDelta(text.to_owned()),
+            Progress::ReasoningDelta(text) => Self::ReasoningDelta(text.len()),
             Progress::Compacting => Self::Compacting,
             Progress::ModelStepEnded => Self::ModelStepEnded,
             Progress::ToolStarted {
@@ -166,8 +171,18 @@ impl ToolProgress {
             (Update::Compacting, _) => {
                 renderer.render(TerminalEvent::Divider("Compacting history…"))
             }
+            (Update::ReasoningDelta(bytes), _) => {
+                self.reasoning_bytes = self.reasoning_bytes.saturating_add(bytes);
+                Ok(())
+            }
             (Update::ModelStepEnded, Some(status)) => {
                 status.finish_markdown()?;
+                if self.reasoning_bytes > 0 {
+                    let chars = self.reasoning_bytes;
+                    self.reasoning_bytes = 0;
+                    renderer
+                        .render(TerminalEvent::Result(&format!("Thinking · {chars} chars",)))?;
+                }
                 status.activity(TerminalState::Working, None)
             }
             (event @ Update::ToolStarted { .. }, Some(status)) => {
@@ -217,7 +232,10 @@ impl ToolProgress {
                 self.show_tools(status)
             }
             (Update::TextDelta(text), None) => renderer.render(TerminalEvent::TextDelta(&text)),
-            (Update::ModelStepEnded, None) => renderer.finish(),
+            (Update::ModelStepEnded, None) => {
+                self.reasoning_bytes = 0;
+                renderer.finish()
+            }
             (Update::ToolStarted { name, .. }, None) => {
                 renderer.render(TerminalEvent::Result(&format!("{name} …")))
             }

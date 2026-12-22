@@ -1,4 +1,7 @@
-use crate::{layer::DiagnosticsLayer, store::Store};
+//! Process-local recorder: queue, writer thread and run markers.
+#[cfg(test)]
+mod tests;
+use crate::{AppendError, layer::DiagnosticsLayer, store::Store};
 use serde_json::{Value, json};
 use std::{
     io,
@@ -6,7 +9,7 @@ use std::{
     sync::{
         Arc, OnceLock, Weak,
         atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
-        mpsc::{SyncSender, sync_channel},
+        mpsc::{Receiver, SyncSender, sync_channel},
     },
     thread::{self, JoinHandle},
     time::Instant,
@@ -97,6 +100,94 @@ impl Recorder {
     }
 }
 
+/// How the writer ended.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum Outcome {
+    /// The sender was dropped and recording_closed was stored (or attempted).
+    Closed,
+    /// The run row disappeared; nothing more can be written.
+    RunRemoved,
+}
+
+/// Store queued records until the recorder is dropped. Failures are counted and
+/// reported inside the run on the next successful append; a vanished run ends
+/// the loop early so the process stops paying for inserts that cannot succeed.
+fn drain(mut store: Store, rx: Receiver<Record>, health: &Health, start: Instant) -> Outcome {
+    let mut failures = 0u64;
+    // Failed records not yet visible in the stored report.
+    let mut unreported = 0u64;
+    let mut batch = Vec::with_capacity(64);
+    while let Ok(first) = rx.recv() {
+        batch.push(first);
+        batch.extend(rx.try_iter().take(63));
+        match store.append(&batch) {
+            Ok(()) => {
+                if unreported > 0
+                    && store
+                        .append(&[marker(
+                            start,
+                            "recording_write_failed",
+                            json!({"count":unreported}),
+                        )])
+                        .is_ok()
+                {
+                    unreported = 0;
+                }
+            }
+            Err(AppendError::RunRemoved) => {
+                // Retention or `clear` dropped this run while the process was
+                // recording. Every later insert fails the same way, so stop instead
+                // of losing each batch; there is no row left for recording_closed.
+                eprintln!(
+                    "agentor-diagnostics: this run was removed from the database, recording stopped"
+                );
+                // Everything still queued is lost too; release its content budget.
+                let queued = release(rx.try_iter(), health);
+                let lost = release(batch.drain(..), health) + queued;
+                health.dropped.fetch_add(lost as u64, Relaxed);
+                return Outcome::RunRemoved;
+            }
+            Err(AppendError::Io(error)) => {
+                failures += 1;
+                unreported += batch.len() as u64;
+                health.dropped.fetch_add(batch.len() as u64, Relaxed);
+                eprintln!("agentor-diagnostics: cannot write events: {error}");
+            }
+        }
+        release(batch.drain(..), health);
+    }
+    let _ = store.append(&[marker(
+        start,
+        "recording_closed",
+        json!({"dropped":health.dropped.load(Relaxed),"write_failures":failures}),
+    )]);
+    Outcome::Closed
+}
+
+/// Return the content budget of records that will not be stored; yields how many.
+fn release(records: impl IntoIterator<Item = Record>, health: &Health) -> usize {
+    let mut lost = 0;
+    for record in records {
+        if let Some(data) = record.content {
+            health.bytes.fetch_sub(data.len(), Relaxed);
+        }
+        lost += 1;
+    }
+    lost
+}
+
+/// Run-level marker written by the worker itself, outside the tracing layer.
+fn marker(start: Instant, name: &'static str, fields: Value) -> Record {
+    Record {
+        elapsed_us: start.elapsed().as_micros() as u64,
+        operation: 0,
+        parent: 0,
+        name,
+        fields,
+        content: None,
+    }
+}
+
 /// Keep alive until the client exits. The subscriber only holds a weak reference.
 #[must_use]
 pub struct Guard(Option<(Arc<Recorder>, JoinHandle<()>)>);
@@ -120,7 +211,7 @@ pub fn start(dir: &Path, mode: Mode) -> io::Result<Guard> {
             .map_err(|_| io::Error::other("cannot create run ID"))?
             .to_ne_bytes(),
     ) & i64::MAX;
-    let mut store = Store::open(dir, run, full)?;
+    let store = Store::open(dir, run, full)?;
     let (tx, rx) = sync_channel::<Record>(4096);
     let health = Arc::new(Health {
         dropped: AtomicU64::new(0),
@@ -136,30 +227,7 @@ pub fn start(dir: &Path, mode: Mode) -> io::Result<Guard> {
     let worker = thread::Builder::new()
         .name("diagnostics".into())
         .spawn(move || {
-            let mut failures = 0u64;
-            let mut batch = Vec::with_capacity(64);
-            while let Ok(first) = rx.recv() {
-                batch.push(first);
-                batch.extend(rx.try_iter().take(63));
-                if store.append(&batch).is_err() {
-                    failures += 1;
-                    health.dropped.fetch_add(batch.len() as u64, Relaxed);
-                }
-                for record in batch.drain(..) {
-                    if let Some(data) = record.content {
-                        health.bytes.fetch_sub(data.len(), Relaxed);
-                    }
-                }
-            }
-            let fields = json!({"dropped":health.dropped.load(Relaxed),"write_failures":failures});
-            let _ = store.append(&[Record {
-                elapsed_us: start.elapsed().as_micros() as u64,
-                operation: 0,
-                parent: 0,
-                name: "recording_closed",
-                fields,
-                content: None,
-            }]);
+            let _ = drain(store, rx, &health, start);
         })?;
     tracing::subscriber::set_global_default(
         tracing_subscriber::registry().with(DiagnosticsLayer::default()),

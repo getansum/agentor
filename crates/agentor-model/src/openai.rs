@@ -5,6 +5,8 @@ mod retry;
 mod stream;
 mod thinking;
 mod wire;
+#[cfg(test)]
+mod wire_tests;
 
 use reqwest::{
     Client, StatusCode, Url,
@@ -26,7 +28,7 @@ pub struct OpenAiCompatible {
     base: Url,
     account: Option<agentor_auth::Account>,
     responses: Option<responses::State>,
-    thinking: Option<thinking::State>,
+    thinking: Option<thinking::Mode>,
     authorization: Option<HeaderValue>,
     succeeded: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -131,11 +133,27 @@ impl OpenAiCompatible {
     }
 
     /// Opt in only for endpoints implementing the DeepSeek Thinking wire contract.
+    /// Strict: a tool chain without stored reasoning fails before the request.
     pub fn deepseek_thinking(mut self) -> Self {
         if self.responses.is_none() && !self.llama_cpp {
-            self.thinking = Some(thinking::State::default());
+            self.thinking = Some(thinking::Mode::strict());
         }
         self
+    }
+
+    /// Replay reasoning on official endpoints whose contract expects it back
+    /// (DeepSeek API and Z.ai GLM chat). Lenient: a history restored or compacted
+    /// without its reasoning continues without it instead of failing the request.
+    pub fn reasoning_replay(mut self) -> Self {
+        if self.responses.is_none() && !self.llama_cpp {
+            self.thinking = Some(thinking::Mode::lenient());
+        }
+        self
+    }
+
+    /// Whether this adapter replays the reasoning stored with the conversation.
+    pub fn replays_reasoning(&self) -> bool {
+        self.thinking.is_some()
     }
 
     /// Require live Responses continuation state for unfinished tool chains.
@@ -259,22 +277,47 @@ impl OpenAiCompatible {
 
     /// Wire support, independent of credentials and model catalog availability.
     pub fn accepts_reasoning_effort(
-        _base_url: &Url,
+        base_url: &Url,
         responses: bool,
         deepseek_thinking: bool,
         effort: crate::ReasoningEffort,
     ) -> bool {
         use crate::ReasoningEffort::*;
-        if !responses && deepseek_thinking {
-            matches!(effort, None | Low | High | Max)
-        } else {
-            true
+        // Z.ai (GLM): thinking cannot be switched off for GLM-5.4/5.3 and the API
+        // accepts only low/high/max there; other values are mapped or ignored.
+        // The host wins even when a DeepSeek contract is also configured.
+        if !responses && Self::is_zai(base_url.as_str()) {
+            return matches!(effort, Low | High | Max);
         }
+        if !responses && deepseek_thinking {
+            return matches!(effort, None | Low | High | Max);
+        }
+        true
     }
 
-    fn thinking_for(&self, request: &ModelRequest) -> Option<&thinking::State> {
+    /// Official Z.ai hosts, Coding Plan endpoint included.
+    pub fn is_zai(base_url: &str) -> bool {
+        Self::url_host(base_url).is_some_and(|host| host == "api.z.ai" || host.ends_with(".z.ai"))
+    }
+
+    /// Official DeepSeek API hosts.
+    pub fn is_deepseek(base_url: &str) -> bool {
+        Self::url_host(base_url)
+            .is_some_and(|host| host == "api.deepseek.com" || host.ends_with(".deepseek.com"))
+    }
+
+    fn url_host(base_url: &str) -> Option<&str> {
+        base_url
+            .trim()
+            .strip_prefix("https://")
+            .or_else(|| base_url.trim().strip_prefix("http://"))
+            .and_then(|rest| rest.split(['/', '?', '#']).next())
+            .and_then(|authority| authority.rsplit('@').next())
+            .and_then(|host| host.split(':').next())
+    }
+
+    fn thinking_for(&self, request: &ModelRequest) -> Option<thinking::Mode> {
         self.thinking
-            .as_ref()
             .filter(|_| request.generation.reasoning_effort != Some(crate::ReasoningEffort::None))
     }
 
@@ -319,17 +362,26 @@ impl OpenAiCompatible {
                 let json = match state {
                     Some(state) => serde_json::to_vec(&state.body(request)?),
                     None => {
-                        let reasoning = self
+                        // The dialect follows adapter state, not the request: a
+                        // disabled-effort DeepSeek request still declares `disabled`.
+                        let replay = self
                             .thinking_for(request)
-                            .map(|s| s.resolve(request))
+                            .map(|state| state.resolve(request))
                             .transpose()?;
                         serde_json::to_vec(&wire::Request::chat(
                             request,
                             self.llama_cpp,
                             self.thinking.is_none()
                                 && self.base.host_str() == Some("openrouter.ai"),
-                            self.thinking.is_some(),
-                            reasoning.as_deref(),
+                            self.thinking.as_ref().map(|_| {
+                                if Self::is_zai(self.base.as_str()) {
+                                    wire::Thinking::Glm
+                                } else {
+                                    wire::Thinking::DeepSeek
+                                }
+                            }),
+                            Self::is_zai(self.base.as_str()),
+                            replay.as_ref(),
                         ))
                     }
                 }
@@ -404,7 +456,7 @@ impl ModelProvider for OpenAiCompatible {
     }
 }
 
-async fn http_error(mut response: reqwest::Response, llama_cpp: bool) -> ModelError {
+async fn http_error(mut response: reqwest::Response, llama_cpp: bool, zai: bool) -> ModelError {
     let status = response.status();
     if llama_cpp && matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
         return ModelError::Authentication;
@@ -424,7 +476,7 @@ async fn http_error(mut response: reqwest::Response, llama_cpp: bool) -> ModelEr
     let classified = serde_json::from_slice::<wire::Chunk>(&body)
         .ok()
         .and_then(|chunk| chunk.error)
-        .map(|error| error.kind(llama_cpp))
+        .map(|error| error.kind(llama_cpp, zai))
         .unwrap_or(ModelError::Provider);
     agentor_diagnostics::warn!(event="model_http_rejected", status=status.as_u16(), classification=?classified);
     match status {

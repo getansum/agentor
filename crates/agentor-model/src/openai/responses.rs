@@ -263,6 +263,11 @@ pub(super) fn read<'a>(
                     let delta=data["delta"].as_str().ok_or(ModelError::InvalidStream)?;
                     published.push_str(delta);yield Some(ModelEvent::TextDelta(delta.into()));
                 },
+                // Reasoning summaries are display only; `published` tracks visible text for the prefix check.
+                Some("response.reasoning_text.delta"|"response.reasoning_summary_text.delta")=>{
+                    let delta=data["delta"].as_str().ok_or(ModelError::InvalidStream)?;
+                    yield Some(ModelEvent::ReasoningDelta(delta.into()));
+                },
                 Some("response.completed"|"response.incomplete")=>{
                     let (response, items)=state.finish(&data["response"],data["type"]=="response.incomplete")?;
                     let suffix=response.message.content.as_deref().unwrap_or_default().strip_prefix(&published).ok_or(ModelError::Diverged)?;
@@ -274,7 +279,7 @@ pub(super) fn read<'a>(
                 },
                 Some("error"|"response.failed")=>{
                     let error=if data["response"]["error"].is_object(){&data["response"]["error"]}else if data["error"].is_object(){&data["error"]}else{&data};
-                    Err(serde_json::from_value::<super::wire::ProviderError>(error.clone()).map_or(ModelError::Provider,|e|e.kind(false)))?;
+                    Err(serde_json::from_value::<super::wire::ProviderError>(error.clone()).map_or(ModelError::Provider,|e|e.kind(false, false)))?;
                 },
                 _=>yield None,
             }

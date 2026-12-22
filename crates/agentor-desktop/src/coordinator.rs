@@ -127,6 +127,14 @@ impl Coordinator {
             },
         )
         .detach();
+        cx.subscribe_in(
+            &conversation,
+            w,
+            |host, _, event: &crate::conversation::DismissRecovery, w, cx| {
+                host.dispatch(Action::DismissRecovery(event.0), Origin::Other, w, cx);
+            },
+        )
+        .detach();
         let composer = cx.new(|cx| Composer::new(Default::default(), w, cx));
         cx.subscribe_in(&composer, w, |host, _, event, w, cx| {
             use composer::Event::*;
