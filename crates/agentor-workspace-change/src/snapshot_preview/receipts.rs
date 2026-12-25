@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use agentor_journal::project_local::ensure_directory;
+use agentor_storage::project_local::ensure_directory;
 use agentor_storage::{
     ChangeSetId, FileChange, FileHistoryError, FileRevision, FileVersionId, HistoryPath,
     HistoryWorkspaceId,

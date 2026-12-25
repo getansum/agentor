@@ -27,6 +27,7 @@ fn reopens_team_with_its_board_and_unread_mail_without_replaying_work() -> Resul
         config_path: Some(Path::new("config.toml")),
         profile: None,
         policy: read_only_policy(),
+        environment: None,
     };
     let open = || InteractiveSessions::open(options(), SessionServices::default(), None);
     let (manager, session) = open()?;
@@ -152,6 +153,7 @@ prompt = 'Inspect'
             config_path: Some(Path::new("config.toml")),
             profile: None,
             policy: read_only_policy(),
+            environment: None,
         },
         SessionServices {
             memory: Some(MemoryOptions {

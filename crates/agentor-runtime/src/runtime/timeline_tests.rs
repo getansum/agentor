@@ -305,12 +305,15 @@ fn attempt_links_connect_turn_records() {
 
     recorder.turn_started(Some(41), Some(40));
     recorder.assistant_delta("partial");
-    recorder.question_asked(&agentor_protocol::Question {
-        id: agentor_protocol::QuestionId(1),
-        text: "continue?".into(),
-        options: vec![],
-        multiple: false,
-    });
+    recorder.question_asked(
+        "q-call",
+        &agentor_protocol::Question {
+            id: agentor_protocol::QuestionId(1),
+            text: "continue?".into(),
+            options: vec![],
+            multiple: false,
+        },
+    );
     recorder.turn_ended(None);
 
     let timeline = recorder
@@ -453,7 +456,7 @@ async fn fixture_turn_writes_the_expected_records() -> Result<(), Box<dyn std::e
         editing,
         None,
         None,
-        Some(environment),
+        Some(crate::runtime::TapeSource::Root(environment)),
     )?;
     session.send_message("Check".into())?.wait().await?;
 
@@ -539,7 +542,7 @@ async fn restore_from_tape_matches_live_session_after_forced_stop()
         editing,
         None,
         None,
-        Some(environment),
+        Some(crate::runtime::TapeSource::Root(environment)),
     )?;
     session.send_message("Check restore".into())?.wait().await?;
 
@@ -606,7 +609,7 @@ async fn subscribe_records_delivers_turn_records_and_live_state_changes()
         editing,
         None,
         None,
-        Some(environment),
+        Some(crate::runtime::TapeSource::Root(environment)),
     )?;
 
     // Подписка до хода: пустая лента, голова Seq(0).

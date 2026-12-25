@@ -1,22 +1,28 @@
 //! The team's view of one open worker session. The runtime that owns the
 //! session implements [`WorkerSession`] for its handle; the team only sees the
 //! operations it needs and never a runtime, a registry or a bootstrap.
+//!
+//! Everything durable about a worker lives on its conversation tape in the
+//! environment: the runtime hands the tape over with [`WorkerSession::tape`],
+//! and the team reads the worker's saved question or interrupted turn from
+//! it instead of a snapshot journal.
 
 use std::sync::Arc;
 
 use agentor_core::{ContextReport, PermissionMode, PermissionPolicy};
 use agentor_executor::{OperationSnapshot, supervisor::Supervisor};
-use agentor_journal::{PendingInput, PendingMessage};
 use agentor_protocol::TaskIdentity;
 use agentor_protocol::{
-    CommandId, CommandResult, SessionCommand, SessionEvent, SessionInstanceId, SessionPhase,
-    SessionSnapshot,
+    CommandId, CommandResult, ImageRef, SessionCommand, SessionEvent, SessionInstanceId,
+    SessionPhase, SessionSnapshot,
 };
 use agentor_tools::Workspace;
 use futures_util::future::BoxFuture;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch};
 
 use crate::host::DelegationSettings;
+use crate::tape::SessionTape;
 use crate::worker_view::WorkerActivity;
 
 /// Why a host command did not finish, in the terms the team understands. The
@@ -77,6 +83,24 @@ pub struct DelegationContext {
     pub policy: PermissionPolicy,
 }
 
+/// How a queued message reaches the model: guidance at the next tool boundary
+/// or a follow-up after the turn completes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InputKind {
+    Steer,
+    Next,
+}
+
+/// Editable input the runtime queued ahead of the worker's next turn.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PendingMessage {
+    pub id: u64,
+    pub kind: InputKind,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageRef>,
+}
+
 /// An open worker session as the host runtime provides it.
 pub trait WorkerSession: Send + Sync {
     /// The concrete host session, for runtimes that need their typed handle back.
@@ -88,17 +112,11 @@ pub trait WorkerSession: Send + Sync {
     fn subscribe(&self) -> broadcast::Receiver<SessionEvent>;
     /// Observe dialogue changes without consuming the worker's command receipt.
     fn watch_worker(&self) -> watch::Receiver<SessionSnapshot>;
-    /// The dialogue with its live tool overlay, and the editable input queue.
-    fn worker_snapshot(
-        &self,
-    ) -> (
-        (SessionSnapshot, WorkerActivity),
-        (bool, Vec<PendingMessage>),
-    );
+    /// The dialogue with its live tool overlay.
+    fn worker_snapshot(&self) -> (SessionSnapshot, WorkerActivity);
     /// Configured model window and the last request's usage, read together while idle.
     fn context_status(&self) -> Result<(Option<u64>, Option<ContextReport>), WorkerError>;
     fn subscribe_context(&self) -> watch::Receiver<Option<ContextReport>>;
-    fn pending_input(&self) -> &PendingInput;
     fn process_label(&self, id: TaskIdentity) -> Option<String>;
     fn live_tool_output(&self) -> Vec<(String, [String; 2])>;
     fn agent_name(&self) -> Option<String>;
@@ -114,4 +132,50 @@ pub trait WorkerSession: Send + Sync {
     fn close(&self) -> Result<(), WorkerError>;
     /// `None` when this session's tools cannot delegate to workers.
     fn delegation(&self) -> Result<Option<DelegationContext>, WorkerError>;
+
+    /// The worker's conversation tape in the environment. `None` when the
+    /// runtime keeps the session in memory: nothing about it survives a
+    /// restart, and operations that need saved state are refused.
+    fn tape(&self) -> Option<SessionTape> {
+        None
+    }
+
+    /// Admits guidance for the running turn at its next tool boundary. The
+    /// runtime records the command (`command_queued`) and its admission
+    /// (`steering_admitted`) on the tape.
+    fn steer(&self, _text: String, _images: Vec<ImageRef>) -> Result<(), WorkerError> {
+        Err(WorkerError::Persistence(
+            "steering requires a session tape".into(),
+        ))
+    }
+
+    /// Input the runtime queued ahead of the next turn, in admission order,
+    /// and whether the queue is paused by a cancellation or a non-terminal
+    /// error.
+    fn queued_input(&self) -> (bool, Vec<PendingMessage>) {
+        (false, Vec::new())
+    }
+
+    /// Claims the head of the runtime's queue for a follow-up turn, once.
+    fn take_queued_input(&self) -> Result<Option<PendingMessage>, WorkerError> {
+        Ok(None)
+    }
+
+    /// Edits the text of a queued entry, leaving its attachments. `false`
+    /// when the entry is gone.
+    fn edit_queued_input(&self, _id: u64, _text: String) -> Result<bool, WorkerError> {
+        Ok(false)
+    }
+
+    /// Removes just this queued entry. `false` when it is gone.
+    fn remove_queued_input(&self, _id: u64) -> Result<bool, WorkerError> {
+        Ok(false)
+    }
+
+    /// Pauses or resumes the runtime's editable queue: a paused queue does not
+    /// turn new prompts into steering of the running turn, and holds queued
+    /// follow-ups until resumed.
+    fn pause_queued_input(&self, _paused: bool) -> Result<(), WorkerError> {
+        Ok(())
+    }
 }

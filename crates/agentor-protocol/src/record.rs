@@ -371,6 +371,10 @@ pub struct SteeringAdmitted {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QuestionAsked {
     pub question: Question,
+    /// Идентификатор вызова инструмента `question`; восстановление по нему
+    /// открывает историю на границе вопроса.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub call_id: String,
 }
 
 /// Ответ на вопрос из [`DialoguePayload::QuestionAsked`].
@@ -714,10 +718,15 @@ pub enum EffectPayload {
 
 /// Внешнее действие началось: намерение зафиксировано до запуска.
 /// Отсутствие [`EffectPayload::Finished`] означает «исход неизвестен».
+///
+/// Поле рода называется `effect_kind`, а не `kind`: `EffectPayload`
+/// различает варианты тегом `kind`, и второй `kind` внутри структуры
+/// делал запись `effect_started` нечитаемой.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EffectStarted {
     pub attempt: AttemptId,
     /// Род эффекта: команда оболочки, процесс, публикация рабочего элемента.
+    #[serde(rename = "effect_kind")]
     pub kind: String,
     /// Краткое описание намерения без содержимого результата.
     pub summary: String,

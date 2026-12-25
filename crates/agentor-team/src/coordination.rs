@@ -9,20 +9,23 @@ use std::{
 use agentor_core::{PermissionMode, PermissionPolicy};
 use agentor_diagnostics::Instrument;
 use agentor_protocol::{AnswerQuestion, CommandId, SessionCommand, SessionSnapshot};
-use agentor_protocol::{QuestionId, SessionPhase};
+use agentor_protocol::{AttemptId, QuestionId, SessionPhase};
 use agentor_storage::SessionId;
 use futures_util::{
     FutureExt,
     future::{BoxFuture, Shared},
 };
 
+pub use crate::effects::{ExternalAction, ExternalActionError};
 use crate::{
     agents::{AgentError, AgentHandle, AgentIdentityId, AgentTurn},
+    effects::{self, ExternalActionAttempt, ExternalActionStatus, ExternalActions},
     host::{DelegationSettings, TeamHost, WorkerBootstrap},
     session::{DelegationContext, WorkerError, WorkerSession},
+    tape::SessionTape,
     team::{AgentInstanceId, AgentProfileId, LocalTeam, LocalTeamError, Member},
 };
-pub use agentor_journal::{ExternalActionAttempt, ExternalActionStatus, ExternalActions};
+pub use agentor_protocol::{ExternalActionKind, WorkItemPublication};
 pub use agentor_tools_host::tools::{ParseAnswerError, parse_answer};
 
 pub mod coding;
@@ -85,14 +88,14 @@ impl WorkerNotice {
         }
     }
 
-    fn send(&self, attempt: i64, status: &str, reason: &str, next: &str) {
-        let body = serde_json::json!({"event":"worker_outcome", "item":self.item, "attempt":attempt,
+    fn send(&self, attempt: &AttemptId, status: &str, reason: &str, next: &str) {
+        let body = serde_json::json!({"event":"worker_outcome", "item":self.item, "attempt":attempt.as_str(),
             "status":status, "reason":reason, "next_action":next});
         if let Err(error) = self
             .mailbox
             .send(self.coordinator.clone(), body.to_string())
         {
-            agentor_diagnostics::warn!(event = "worker_notice_failed", %error, attempt);
+            agentor_diagnostics::warn!(event = "worker_notice_failed", %error, attempt_id = attempt.as_str());
         }
     }
 }
@@ -114,7 +117,7 @@ impl TrackedTurn {
         freeze: Option<coding::FreezeResult>,
         notice: Option<WorkerNotice>,
     ) -> Self {
-        let attempt_id = attempt.as_ref().map(ExternalActionAttempt::id);
+        let attempt_id = attempt.as_ref().map(|attempt| attempt.id().clone());
         Self {
             id: turn.command_id(),
             done: async move {
@@ -129,15 +132,15 @@ impl TrackedTurn {
                 // Execution and handoff are separate outcomes. Never turn a saved
                 // question or a cancellation into a failure to write a checkpoint.
                 let snapshot_error = if let Some(freeze) = &freeze {
-                    let id = attempt_id.ok_or_else(|| Arc::new(WorkerError::Persistence("missing coding attempt".into())))?;
-                    freeze.save(id, ready).err().map(|error| {
-                        agentor_diagnostics::warn!(event="worker_snapshot_failed", attempt_id=id, %error);
+                    let id = attempt_id.clone().ok_or_else(|| Arc::new(WorkerError::Persistence("missing coding attempt".into())))?;
+                    freeze.save(&id, ready).err().map(|error| {
+                        agentor_diagnostics::warn!(event="worker_snapshot_failed", attempt_id = id.as_str(), %error);
                         error.to_string()
                     })
                 } else {
                     None
                 };
-                if let Some(mut attempt) = attempt {
+                if let Some(attempt) = attempt {
                     use agentor_protocol::CommandResult;
                     let status = match &result {
                         Ok(CommandResult::Completed { .. }) if ready => {
@@ -153,14 +156,14 @@ impl TrackedTurn {
                     };
                     if let Some(status) = status {
                         let reply = match &result {
-                            Ok(CommandResult::Completed { text, .. }) => text.as_ref().map(|text| {
-                                agentor_executor::command::retain_worker_reply(&mut attempt, text)
-                            }),
+                            Ok(CommandResult::Completed { text, .. }) => text
+                                .as_ref()
+                                .map(|text| effects::retain_reply(text)),
                             _ => None,
                         };
                         agentor_diagnostics::info!(
                             event = "worker_outcome",
-                            attempt_id = attempt.id(),
+                            attempt_id = attempt.id().as_str(),
                             ?status,
                             has_report = reply.is_some()
                         );
@@ -176,12 +179,12 @@ impl TrackedTurn {
                 if ready && let Some(freeze) = freeze
                     && let Some(error) = snapshot_error.or_else(|| freeze.submit().err().map(|e| e.to_string()))
                 {
-                    if let (Some(notice), Some(id)) = (&notice, attempt_id) {
+                    if let (Some(notice), Some(id)) = (&notice, &attempt_id) {
                         notice.send(id, "handoff_failed", "worker stopped without a confirmed submission", "inspect agent_status and agent_diff before team_rework");
                     }
                     return Err(Arc::new(WorkerError::Persistence(format!("worker handoff failed: {error}; inspect agent_status and agent_diff"))));
                 }
-                if let (Some(notice), Some(attempt_id)) = (&notice, attempt_id) {
+                if let (Some(notice), Some(attempt_id)) = (&notice, &attempt_id) {
                     use agentor_protocol::CommandResult;
                     let (status, reason, next) = match &result {
                         Ok(CommandResult::WaitingForAnswer(_)) => ("needs_input", "worker saved a question", "answer the worker's saved question"),
@@ -272,14 +275,14 @@ pub struct AgentView {
     pub task_labels: std::collections::HashMap<agentor_protocol::TaskIdentity, String>,
     pub snapshot: SessionSnapshot,
     pub activity: crate::WorkerActivity,
-    pub pending: Vec<agentor_journal::PendingMessage>,
+    pub pending: Vec<crate::session::PendingMessage>,
     pub coding: bool,
     pub live_tools: Vec<(String, [String; 2])>,
 }
 
 /// Views share the team's registry and receipts. Dropping one view leaves
 /// work running; dropping the last runtime owner requests cancellation of all
-/// turns. The owner is the foreground session whose journal scopes the workers.
+/// turns. The owner is the foreground session whose tape records the workers.
 #[derive(Clone)]
 pub struct Coordination(
     Arc<TeamState>,
@@ -330,14 +333,21 @@ impl TeamState {
 pub type WeakTeamState = Weak<TeamState>;
 
 impl Coordination {
-    pub fn with_journal(mut self, scope: Option<ExternalActions>) -> Self {
-        self.1 = scope;
+    /// Binds the view to the owner conversation's tape: worker turns and
+    /// publications are recorded there and read back from it.
+    pub fn with_tape(mut self, tape: Option<SessionTape>) -> Self {
+        self.1 = tape.map(ExternalActions::new);
         self
     }
 
     pub fn with_owner(mut self, owner: Arc<dyn WorkerSession>) -> Self {
         self.2 = Some(owner);
         self
+    }
+
+    /// The owner conversation's operation scope, for a saved owner.
+    pub fn scope(&self) -> Option<&ExternalActions> {
+        self.1.as_ref()
     }
 
     /// The team's host, for runtimes that need their typed delegation back.
@@ -353,6 +363,7 @@ impl Coordination {
     ) -> ModelDelegation {
         ModelDelegation {
             state: self.0.weak(),
+            tape: self.1.as_ref().map(|scope| scope.tape().clone()),
             home,
             config,
             profile,
@@ -388,7 +399,7 @@ impl Coordination {
     }
 
     /// Open a read-only worker, restoring its conversation and its recorded
-    /// identity, if any, for a journaled owner. New workers have no identity.
+    /// identity, if any, for a saved owner. New workers have no identity.
     pub fn open<'a>(
         &self,
         id: AgentInstanceId,
@@ -443,14 +454,16 @@ impl Coordination {
             policy: bootstrap.policy.with_mode(PermissionMode::ReadOnly),
             ..bootstrap
         };
+        // A saved owner keeps its workers' conversations: opening one rejoins
+        // the team as the same member instead of adding a duplicate.
+        let persisted = self.1.is_some();
         self.open_managed(
             id,
             bootstrap.profile,
             identity,
             None,
             |host, team, member, id| {
-                let (id, journal_path) = worker_journal(self.1.as_ref(), &member, id)?;
-                AgentHandle::open(host, team, member, bootstrap, id, journal_path)
+                AgentHandle::open(host, team, member, bootstrap, id, persisted)
             },
         )
     }
@@ -487,7 +500,7 @@ impl Coordination {
             profile_id: AgentProfileId(profile.unwrap_or("default").into()),
             identity_id,
         };
-        let session_id = SessionId::new(format!("background-agent/{}", id.0))?;
+        let session_id = worker_session_id(&id)?;
         let handle = open(self.host(), &team, member.clone(), session_id)?;
         let phase = handle.phase();
         let mut coding = None;
@@ -501,9 +514,17 @@ impl Coordination {
                     handle.close()?;
                     return Err(LocalTeamError::from(error).into());
                 }
+                // The worker's conversation is open now: the owner records it so a
+                // restarted owner finds the worker's saved question and outcome.
+                let conversation = handle
+                    .session()
+                    .tape()
+                    .map(|tape| tape.conversation_id().to_owned());
                 let attempt = match kickoff
-                    .journal
-                    .map(|(scope, call)| scope.begin_agent(&id.0, Some(call)))
+                    .scope
+                    .map(|(scope, call)| {
+                        scope.begin_agent(&id.0, Some(call), conversation.as_deref())
+                    })
                     .transpose()
                 {
                     Ok(attempt) => attempt,
@@ -526,14 +547,14 @@ impl Coordination {
                 };
                 match handle.start(command) {
                     Ok(turn) => {
-                        let journaled = attempt.is_some();
+                        let recorded = attempt.is_some();
                         let freeze = coding.as_ref().map(|work| work.freeze_result(&id));
                         let notice = kickoff
-                            .journal
+                            .scope
                             .filter(|(scope, _)| scope.goal_reference().is_some())
                             .map(|_| WorkerNotice::new(&handle, &team, coding.as_ref()));
                         let turn = TrackedTurn::observe(turn, attempt, freeze, notice);
-                        if journaled {
+                        if recorded {
                             turn.monitor();
                         }
                         Some(turn)
@@ -635,7 +656,8 @@ impl Coordination {
         let mut agents = self.agents()?;
         let agent = lookup(&mut agents, id)?;
         let session = agent.handle.session();
-        let ((snapshot, activity), (_, pending)) = session.worker_snapshot();
+        let (snapshot, activity) = session.worker_snapshot();
+        let (_, pending) = session.queued_input();
         let (context_window, last_context) = session.context_status().unwrap_or_default();
         let context = (*session.subscribe_context().borrow()).or(last_context);
         let task_labels = snapshot
@@ -750,7 +772,7 @@ impl Coordination {
             .map_err(AgentError::from)?
             .ok_or(CoordinationError::UntrustedWorkspace)?;
         let agent = (|| -> Result<_, CoordinationError> {
-            let (coding, session, database, question, selection) =
+            let (coding, session, question, selection) =
                 coding::CodingWork::restore(&workspace, policy, scope, id, &team)
                     .map_err(|error| WorkerError::Persistence(error.to_string()))?;
             if number != question.id {
@@ -768,14 +790,17 @@ impl Coordination {
             let setup = settings
                 .prepare_setup(coding.checkout(), profile, policy, model)
                 .map_err(CoordinationError::from)?;
+            // The worker's conversation is saved: it rejoins the team as the
+            // same member and continues from its recorded question.
             let handle = AgentHandle::open_prepared(
                 self.host(),
                 &team,
                 member,
-                (session, Some(database)),
+                (session, true),
                 setup,
                 policy,
                 Some(workspace.root()),
+                Some(scope.tape().storage().clone()),
             )?;
             Ok(ManagedAgent {
                 handle,
@@ -863,7 +888,7 @@ impl Coordination {
             .map(|scope| -> Result<_, CoordinationError> {
                 if let Some(question) = question {
                     // The actor saves its question before publishing its phase. Drive
-                    // the observer once before consulting the owner journal.
+                    // the observer once before consulting the owner tape.
                     if agent
                         .turn
                         .as_ref()
@@ -890,7 +915,12 @@ impl Coordination {
                             agentor_core::GoalRevision(goal.revision),
                         );
                     }
-                    scope.begin_agent(&id.0, None)
+                    let conversation = agent
+                        .handle
+                        .session()
+                        .tape()
+                        .map(|tape| tape.conversation_id().to_owned());
+                    scope.begin_agent(&id.0, None, conversation.as_deref())
                 }
                 .map_err(|error| WorkerError::Persistence(error.to_string()).into())
             })
@@ -900,12 +930,11 @@ impl Coordination {
             None => agent
                 .handle
                 .session()
-                .pending_input()
-                .take_next()
-                .map_err(|err| WorkerError::Persistence(err.to_string()))
-                .and_then(|item| {
-                    let item = item.ok_or(WorkerError::Busy)?;
-                    agent.handle.start_pending(item.id)
+                .take_queued_input()
+                .map(|item| item.map(|item| item.id))
+                .and_then(|id| {
+                    let id = id.ok_or(WorkerError::Busy)?;
+                    agent.handle.start_pending(id)
                 }),
         };
         let turn = match started {
@@ -917,7 +946,7 @@ impl Coordination {
                 return Err(error.into());
             }
         };
-        let journaled = attempt.is_some();
+        let recorded = attempt.is_some();
         let notice = if attempt.is_some() {
             team.shared_team().ok().and_then(|team| {
                 team.current_goal()
@@ -930,7 +959,7 @@ impl Coordination {
         };
         let freeze = agent.coding.as_ref().map(|work| work.freeze_result(id));
         let turn = TrackedTurn::observe(turn, attempt, freeze, notice);
-        if journaled || agent.coding.is_some() {
+        if recorded || agent.coding.is_some() {
             turn.monitor();
         }
         agent.turn = Some(turn);
@@ -1084,6 +1113,9 @@ impl Coordination {
 /// Children never receive a delegate.
 pub struct ModelDelegation {
     state: WeakTeamState,
+    /// The owner conversation's tape, when the delegation was created from a
+    /// saved owner's view: worker turns and publications are recorded there.
+    tape: Option<SessionTape>,
     pub(crate) home: Option<PathBuf>,
     pub(crate) config: Option<PathBuf>,
     profile: Option<String>,
@@ -1094,21 +1126,15 @@ pub(crate) struct DelegatedPrompt<'a> {
     images: Vec<agentor_model::ImageRef>,
     text: String,
     coding: Option<coding::CodingWork>,
-    journal: Option<(&'a ExternalActions, &'a str)>,
+    /// The owner conversation's operation scope and the tool call that
+    /// delegated, for a saved owner.
+    scope: Option<(&'a ExternalActions, &'a str)>,
 }
 
-fn worker_journal(
-    scope: Option<&ExternalActions>,
-    member: &Member,
-    fallback: SessionId,
-) -> Result<(SessionId, Option<PathBuf>), WorkerError> {
-    match scope {
-        Some(scope) => scope
-            .worker_journal(&member.instance_id.0)
-            .map(|(id, path)| (id, Some(path)))
-            .map_err(|error| WorkerError::Persistence(error.to_string())),
-        None => Ok((fallback, None)),
-    }
+/// The runtime key of a worker's session, derived from its instance ID so a
+/// reopened worker is the same session.
+pub(crate) fn worker_session_id(id: &AgentInstanceId) -> Result<SessionId, CoordinationError> {
+    Ok(SessionId::new(format!("background-agent/{}", id.0))?)
 }
 
 /// Automatic delegation requires a workspace the operator trusts for
@@ -1125,6 +1151,11 @@ pub fn authorize_automatic(policy: PermissionPolicy) -> Result<(), CoordinationE
 }
 
 impl ModelDelegation {
+    /// The owner conversation's operation scope, for a saved owner.
+    pub(crate) fn owner_scope(&self) -> Option<ExternalActions> {
+        self.tape.clone().map(ExternalActions::new)
+    }
+
     pub fn project_journal(&self) -> bool {
         self.automatic
             .as_ref()
@@ -1159,12 +1190,15 @@ impl ModelDelegation {
             .ok_or(WorkerError::Closed)
     }
 
+    /// Starts a worker for `args`. `scope` is the owner conversation's
+    /// operation scope with the delegating tool call, for a saved owner:
+    /// implementation work and goal-bound research require it.
     pub fn start(
         &self,
         workspace: &agentor_tools::Workspace,
         policy: PermissionPolicy,
         args: agentor_tools::builtin::delegation::Start,
-        journal: Option<(&ExternalActions, &str)>,
+        scope: Option<(&ExternalActions, &str)>,
     ) -> Result<(), CoordinationError> {
         let root = workspace.root();
         let agentor_tools::builtin::delegation::Start {
@@ -1190,12 +1224,10 @@ impl ModelDelegation {
         if prompt.trim().is_empty() {
             return Err(CoordinationError::InvalidPrompt);
         }
-        let prompt = match journal {
+        let prompt = match scope {
             Some((scope, _)) if scope.goal_reference().is_some() => {
-                let workspace = agentor_workspace::WorkspaceRoot::new(root)
-                    .map_err(|error| WorkerError::Persistence(error.to_string()))?;
                 let goal = scope
-                    .owner_goal(&workspace)
+                    .owner_goal()
                     .map_err(|error| WorkerError::Persistence(error.to_string()))?
                     .filter(|goal| {
                         goal.status == agentor_core::GoalStatus::Active
@@ -1247,7 +1279,7 @@ impl ModelDelegation {
             };
             let coding = item
                 .map(|item| {
-                    let (scope, _) = journal.ok_or_else(|| {
+                    let (scope, _) = scope.ok_or_else(|| {
                         WorkerError::Persistence("coding requires a saved conversation".into())
                     })?;
                     let team = coordination.team().shared_team()?;
@@ -1279,50 +1311,52 @@ impl ModelDelegation {
             let directory = coding
                 .as_ref()
                 .map_or_else(|| root.to_owned(), |work| work.checkout().to_owned());
+            // A saved owner keeps its workers' conversations; the worker
+            // rejoins the team as the same member when it is reopened.
+            let persisted = scope.is_some();
             let kickoff = DelegatedPrompt {
                 images,
                 text: prompt,
                 coding,
-                journal,
+                scope,
             };
             coordination.open_managed(
                 id,
                 profile,
                 None,
                 Some(kickoff),
-                |host, team, member, id| {
+                |host, team, member, session_id| {
                     let setup = settings
                         .prepare_setup(&directory, profile, policy, &selection.model)
                         .map_err(AgentError::from)?;
-                    let journal = worker_journal(journal.map(|(scope, _)| scope), &member, id)?;
                     AgentHandle::open_prepared(
                         host,
                         team,
                         member,
-                        journal,
+                        (session_id, persisted),
                         setup,
                         policy,
                         is_coding.then_some(root),
+                        self.tape.as_ref().map(|tape| tape.storage().clone()),
                     )
                 },
             )?;
         } else {
             let policy = policy.with_mode(PermissionMode::ReadOnly);
             let profile = profile.or(self.profile.as_deref());
+            let persisted = scope.is_some();
             let kickoff = DelegatedPrompt {
                 images,
                 text: prompt,
                 coding: None,
-                journal,
+                scope,
             };
             coordination.open_managed(
                 id,
                 profile,
                 None,
                 Some(kickoff),
-                |host, team, member, id| {
-                    let (id, journal_path) =
-                        worker_journal(journal.map(|(scope, _)| scope), &member, id)?;
+                |host, team, member, session_id| {
                     AgentHandle::open(
                         host,
                         team,
@@ -1333,9 +1367,10 @@ impl ModelDelegation {
                             config_path: self.config.as_deref(),
                             profile,
                             policy,
+                            environment: self.tape.as_ref().map(|tape| tape.storage().clone()),
                         },
-                        id,
-                        journal_path,
+                        session_id,
+                        persisted,
                     )
                 },
             )?;
@@ -1378,15 +1413,23 @@ pub mod testing {
                 &Arc<crate::team::Team>,
                 Member,
                 SessionId,
+                Option<crate::tape::SharedEnvironment>,
             ) -> Result<AgentHandle, AgentError>,
         ) -> Result<AgentSummary, CoordinationError> {
             let kickoff = kickoff.map(|kickoff| DelegatedPrompt {
                 images: kickoff.images,
                 text: kickoff.text,
                 coding: kickoff.coding,
-                journal: kickoff.journal,
+                scope: kickoff.scope,
             });
-            self.open_managed(id, profile, identity_id, kickoff, open)
+            let tape = self.1.as_ref().map(|scope| scope.tape().storage().clone());
+            self.open_managed(
+                id,
+                profile,
+                identity_id,
+                kickoff,
+                |host, team, member, session_id| open(host, team, member, session_id, tape.clone()),
+            )
         }
     }
 
@@ -1395,6 +1438,15 @@ pub mod testing {
         pub images: Vec<agentor_model::ImageRef>,
         pub text: String,
         pub coding: Option<crate::coordination::coding::CodingWork>,
-        pub journal: Option<(&'a ExternalActions, &'a str)>,
+        /// The owner conversation's operation scope and the delegating tool
+        /// call, for a saved owner.
+        pub scope: Option<(&'a ExternalActions, &'a str)>,
+    }
+}
+
+impl Coordination {
+    /// Лента владельца: воркеры пишут свои попытки в ту же среду.
+    pub fn owner_tape(&self) -> Option<crate::tape::SessionTape> {
+        self.1.as_ref().map(|scope| scope.tape().clone())
     }
 }

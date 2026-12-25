@@ -5,7 +5,7 @@ use agentor_protocol::{PathAccess, PathRule, PathScope, PermissionOperation, Per
 use agentor_tools::Workspace;
 use rusqlite::{Connection, params};
 
-use agentor_journal::project_local::{database_path, ensure_directory};
+use agentor_storage::project_local::{database_path, ensure_directory};
 
 use super::{CancellationToken, PermissionError, PermissionRequests};
 

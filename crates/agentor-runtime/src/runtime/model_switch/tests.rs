@@ -209,6 +209,7 @@ context_window=128
             config_path: Some(Path::new("config.toml")),
             profile: None,
             policy: read_only_policy(),
+            environment: None,
         },
         SessionServices {
             journal: Some(JournalOptions {
@@ -258,6 +259,7 @@ context_window=100000
             config_path: Some(Path::new("config.toml")),
             profile: None,
             policy: read_only_policy(),
+            environment: None,
         },
         SessionServices {
             journal: Some(JournalOptions {

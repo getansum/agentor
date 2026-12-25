@@ -24,7 +24,6 @@ mod dialogue;
 mod external_actions;
 pub use dialogue::SavedDialoguePage;
 mod pending_input;
-pub mod project_local;
 pub mod quality;
 pub mod saved_sessions;
 pub use agentor_protocol::{

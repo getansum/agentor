@@ -89,20 +89,19 @@ impl Coordination {
             return Err(WorkerError::ReopenRequired.into());
         }
         let snapshot = agent.handle.snapshot();
-        let pending = agent.handle.session().pending_input();
+        let session = agent.handle.session();
+        let (paused, _) = session.queued_input();
         if busy
             && phase == SessionPhase::Running
             && snapshot.active_command == agent.turn.as_ref().map(|turn| turn.id)
             && snapshot.queued_commands.is_empty()
             && agent.queue.is_empty()
-            && !pending.is_paused()
+            && !paused
         {
-            pending
-                .push_with_images(
-                    agentor_journal::InputKind::Steer,
-                    message.text,
-                    message.images,
-                )
+            // Подсказка на границе пакета: рантайм пишет steering_admitted
+            // в ленту сессии и исполняет без нового хода.
+            session
+                .steer(message.text, message.images)
                 .map_err(|error| WorkerError::Persistence(error.to_string()))?;
             agent.queue.guidance_scope = self.1.clone();
             self.watch_agent_queue(id, agent);
@@ -190,7 +189,7 @@ impl Coordination {
     }
 
     pub(super) fn worker_has_queued_input(agent: &ManagedAgent) -> bool {
-        let (paused, pending) = agent.handle.session().pending_input().snapshot();
+        let (paused, pending) = agent.handle.session().queued_input();
         !agent.queue.is_empty() || (!paused && !pending.is_empty())
     }
 
@@ -204,20 +203,23 @@ impl Coordination {
         let mut agents = self.agents()?;
         let agent = lookup_instance(&mut agents, id, instance)?;
         Self::check_follow_up(agent)?;
-        let pending = agent.handle.session().pending_input();
+        let session = agent.handle.session();
         let changed = match text {
             Some(text) => {
-                let (_, items) = pending.snapshot();
+                let (_, items) = session.queued_input();
                 let item = items
                     .iter()
                     .find(|item| item.id == sequence)
                     .ok_or(CoordinationError::UnknownWorkerMessage(sequence))?;
                 Message::validate(&text, &item.images)?;
-                pending.edit(sequence, text)
+                session
+                    .edit_queued_input(sequence, text)
+                    .map_err(|error| WorkerError::Persistence(error.to_string()))?
             }
-            None => pending.remove(sequence).map(|item| item.is_some()),
-        }
-        .map_err(|error| WorkerError::Persistence(error.to_string()))?;
+            None => session
+                .remove_queued_input(sequence)
+                .map_err(|error| WorkerError::Persistence(error.to_string()))?,
+        };
         if changed {
             Ok(())
         } else {
@@ -278,7 +280,7 @@ impl Coordination {
         id: &AgentInstanceId,
         agent: &mut ManagedAgent,
     ) -> Result<(), CoordinationError> {
-        let (paused, pending) = agent.handle.session().pending_input().snapshot();
+        let (paused, pending) = agent.handle.session().queued_input();
         if !paused && !pending.is_empty() {
             let scope = agent.queue.guidance_scope.clone();
             return Self::start_tracked(team, scope.as_ref(), agent, id, None);

@@ -767,7 +767,14 @@ where
             });
         }
         if let Some(tape) = self.timeline.as_deref_mut() {
-            tape.tool_result(&call.id, ok, &content, started.elapsed().as_millis() as u64);
+            // В ленту — проводная форма результата (та же, что в историю модели):
+            // JSON `data`, сериализованный в текст.
+            tape.tool_result(
+                &call.id,
+                ok,
+                &data.to_string(),
+                started.elapsed().as_millis() as u64,
+            );
         }
         Ok(ToolOutcome::Result { ok, content })
     }

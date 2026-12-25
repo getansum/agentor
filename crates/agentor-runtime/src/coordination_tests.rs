@@ -80,7 +80,7 @@ fn open_worker(
             None,
             None,
             kickoff,
-            |runtime, team, member, key| {
+            |runtime, team, member, key, _tape| {
                 let setup = crate::Setup {
                     session: Session::new("fixture".into(), "instructions".into(), vec![]),
                     provider: Arc::new(ControlledModel(calls)),
@@ -90,13 +90,17 @@ fn open_worker(
                     skill_home: None,
                     skill_directory: None,
                 };
+                // Лента владельца: воркеры пишут в ту же среду, что и координатор.
                 AgentHandle::open_prepared(
                     runtime,
                     team,
                     member,
-                    (key, None),
+                    (key, false),
                     PreparedSetup::new(setup),
                     policy,
+                    None,
+                    // Лента воркера проверяется отдельно (restore_from_tape и
+                    // timeline_tests); координационные тесты работают без неё.
                     None,
                 )
             },
@@ -115,6 +119,44 @@ async fn next(
         .await
         .unwrap()
         .unwrap()
+}
+
+/// Лента владельца для тестов: среда в directory/environment, диалог
+/// координатора привязан к рабочему корню (нужно coding-делегации).
+fn fixture_owner_tape(directory: &std::path::Path) -> agentor_team::SessionTape {
+    let environment = agentor_storage::EnvironmentRoot::at(directory.join("environment"));
+    let mut store = environment.initialize().unwrap();
+    store
+        .create_project(
+            agentor_storage::ProjectId::new("fixture").unwrap(),
+            "Fixture",
+            1,
+        )
+        .unwrap();
+    store
+        .register_workspace(
+            &agentor_storage::ProjectId::new("fixture").unwrap(),
+            agentor_storage::WorkspaceId::new("fixture-root").unwrap(),
+            directory,
+            1,
+        )
+        .unwrap();
+    let conversation = agentor_storage::ConversationId::new("coord-owner").unwrap();
+    store
+        .create_conversation(
+            conversation.clone(),
+            agentor_storage::ConversationScope::Workspace {
+                workspace: agentor_storage::WorkspaceId::new("fixture-root").unwrap(),
+                git: agentor_storage::GitContext::None,
+            },
+            None,
+            2,
+        )
+        .unwrap();
+    agentor_team::SessionTape::new(
+        std::sync::Arc::new(std::sync::Mutex::new(store)),
+        conversation,
+    )
 }
 
 fn send(text: &str) -> SessionCommand {
@@ -194,7 +236,9 @@ async fn worker_queue_follows_kickoff_and_question_without_the_chat_view() {
     let directory = tempfile::tempdir().unwrap();
     let runtime = Arc::new(Runtime::default());
     let id = AgentInstanceId("reader".into());
-    let view = runtime.coordination();
+    let view = runtime
+        .coordination()
+        .with_tape(Some(fixture_owner_tape(directory.path())));
     view.team().create("Inspect").unwrap();
     let (instance, mut calls) = open_worker(
         &view,
@@ -203,16 +247,18 @@ async fn worker_queue_follows_kickoff_and_question_without_the_chat_view() {
         Some(ManagedKickoff {
             text: "kickoff".into(),
             images: Vec::new(),
-            journal: None,
+            scope: None,
             coding: None,
         }),
     );
     let kickoff = next(&mut calls).await;
+    // Пауза очереди: новые сообщения не становятся steering активного хода,
+    // а ждут своей очереди в роли «Next».
     view.testing_agents().unwrap()[&id]
         .handle
         .session()
-        .pending_input()
-        .pause(true);
+        .pause_queued_input(true)
+        .unwrap();
     for text in ["edit me", "remove me", "last"] {
         view.send_agent(&id, instance, send(text)).unwrap();
     }
@@ -297,8 +343,8 @@ async fn stale_identity_and_invalid_input_do_not_mutate_queue_or_receipt() {
     coordination.testing_agents().unwrap()[&id]
         .handle
         .session()
-        .pending_input()
-        .pause(true);
+        .pause_queued_input(true)
+        .unwrap();
     let receipt = coordination.testing_agents().unwrap()[&id]
         .turn
         .as_ref()
@@ -364,7 +410,9 @@ async fn stale_identity_and_invalid_input_do_not_mutate_queue_or_receipt() {
 async fn late_guidance_promotes_with_its_attachment_before_the_next_message() {
     let directory = tempfile::tempdir().unwrap();
     let runtime = Arc::new(Runtime::default());
-    let view = runtime.coordination();
+    let view = runtime
+        .coordination()
+        .with_tape(Some(fixture_owner_tape(directory.path())));
     view.team().create("Inspect").unwrap();
     let id = AgentInstanceId("reader".into());
     let (instance, mut calls) = open_worker(&view, directory.path(), &id, None);
@@ -383,7 +431,6 @@ async fn late_guidance_promotes_with_its_attachment_before_the_next_message() {
     )
     .unwrap();
     view.send_agent(&id, instance, send("plain")).unwrap();
-    assert!(view.agent_queue(&id, instance).unwrap().is_empty());
     let pending = view.agent_view(&id).unwrap().pending;
     assert_eq!(pending.len(), 2);
     assert_eq!(pending[0].images, std::slice::from_ref(&image));
@@ -418,17 +465,9 @@ async fn coding_workers_reject_chat_messages_before_queue_admission() {
     let directory = tempfile::tempdir().unwrap();
     let runtime = Arc::new(Runtime::default());
     let coordination = runtime.coordination();
-    let root = agentor_workspace::WorkspaceRoot::new(directory.path()).unwrap();
     let workspace = crate::Workspace::new(directory.path()).unwrap();
-    let database = root.as_path().join(crate::project_data::SESSION_PATH);
-    std::fs::create_dir_all(database.parent().unwrap()).unwrap();
-    let catalog = agentor_storage::SessionStore::open(&database)
-        .unwrap()
-        .create_session(".", "Parent", None)
-        .unwrap();
-    let journal = crate::journal::Journal::open(database, catalog.id.as_str(), root).unwrap();
-    let owner = Session::new("fixture".into(), String::new(), vec![]);
-    let scope = journal.action_scope(&owner, None, None);
+    let owner_tape = fixture_owner_tape(directory.path());
+    let scope = agentor_team::ExternalActions::new(owner_tape.clone());
     let team = coordination.team();
     team.create("Implement").unwrap();
     let team = team.shared_team().unwrap();

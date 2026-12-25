@@ -7,7 +7,6 @@ use std::{any::Any, future::Future, path::Path, path::PathBuf, pin::Pin, sync::A
 
 use agentor_agents::AgentInstanceId;
 use agentor_core::{PermissionAction, PermissionDecision, PermissionPolicy};
-use agentor_journal::ExternalActions;
 use agentor_model::CancellationToken;
 use agentor_protocol::SessionPhase;
 use agentor_tools::Workspace;
@@ -29,6 +28,17 @@ type DelegatedFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, DelegationEr
 fn delegated(error: impl std::fmt::Display) -> DelegationError {
     DelegationError(error.to_string())
 }
+
+const NO_SAVED_CONVERSATION: &str =
+    "delegation requires a saved conversation: start the session with its environment tape";
+
+/// The tool host's `HostDelegation` trait still names the snapshot journal's
+/// scope in its signatures (it is defined in `agentor-tools-host`; the
+/// executor re-exports the type). The team reads nothing from that scope: the
+/// owner conversation's tape, carried by the delegation itself, is the
+/// operation scope. Until the trait passes the tape, the journal parameter
+/// only carries the delegating tool call.
+type JournalScope<'a> = &'a agentor_executor::ExternalActions;
 
 fn board(owner: &Coordination, request: BoardRequest<'_>) -> Result<Value, DelegationError> {
     let local = owner.team();
@@ -107,9 +117,12 @@ impl HostDelegation for ModelDelegation {
         workspace: &Workspace,
         policy: PermissionPolicy,
         request: agentor_tools::builtin::delegation::Start,
-        journal: Option<(&ExternalActions, &str)>,
+        journal: Option<(JournalScope<'_>, &str)>,
     ) -> Result<(), DelegationError> {
-        ModelDelegation::start(self, workspace, policy, request, journal).map_err(delegated)
+        let call = journal.map(|(_, call)| call);
+        let scope = self.owner_scope();
+        let scope = scope.as_ref().map(|scope| (scope, call.unwrap_or("")));
+        ModelDelegation::start(self, workspace, policy, request, scope).map_err(delegated)
     }
 
     fn worker_work(&self, id: &AgentInstanceId) -> Option<Value> {
@@ -225,11 +238,14 @@ impl HostDelegation for ModelDelegation {
         id: &AgentInstanceId,
         workspace: &Workspace,
         policy: PermissionPolicy,
-        scope: &ExternalActions,
+        _scope: JournalScope<'_>,
         path: &str,
         offset: usize,
     ) -> Result<Value, DelegationError> {
-        super::worker_diff(id, workspace, policy, scope, path, offset).map_err(delegated)
+        let scope = self
+            .owner_scope()
+            .ok_or_else(|| delegated(NO_SAVED_CONVERSATION))?;
+        super::worker_diff(id, workspace, policy, &scope, path, offset).map_err(delegated)
     }
 
     fn publish<'a>(&'a self, request: PublishRequest<'a>) -> DelegatedFuture<'a, Value> {
@@ -242,18 +258,21 @@ impl HostDelegation for ModelDelegation {
                 id,
                 workspace,
                 policy,
-                scope,
+                scope: _,
                 additional_paths,
                 resolutions,
                 permissions,
                 cancellation,
             } = request;
+            let scope = self
+                .owner_scope()
+                .ok_or_else(|| delegated(NO_SAVED_CONVERSATION))?;
             let transfer = owner
                 .prepare_worker_publication(
                     id,
                     workspace,
                     policy,
-                    scope,
+                    &scope,
                     additional_paths,
                     resolutions,
                 )
@@ -287,7 +306,7 @@ impl HostDelegation for ModelDelegation {
                     workspace,
                     policy,
                     &CancellationToken::new(),
-                    scope,
+                    &scope,
                     transfer,
                 )
                 .map_err(delegated)
@@ -299,16 +318,19 @@ impl HostDelegation for ModelDelegation {
         id: &AgentInstanceId,
         workspace: &Workspace,
         policy: PermissionPolicy,
-        scope: &ExternalActions,
+        _scope: JournalScope<'_>,
         reviewed_revision: Option<&str>,
         additional_paths: Vec<String>,
     ) -> Result<Value, DelegationError> {
+        let scope = self
+            .owner_scope()
+            .ok_or_else(|| delegated(NO_SAVED_CONVERSATION))?;
         self.coordination()
             .map_err(delegated)?
             .accept_worker(
                 id,
                 policy,
-                scope,
+                &scope,
                 workspace,
                 reviewed_revision,
                 additional_paths,
@@ -322,11 +344,14 @@ impl HostDelegation for ModelDelegation {
         id: &AgentInstanceId,
         workspace: &Workspace,
         policy: PermissionPolicy,
-        scope: &ExternalActions,
+        _scope: JournalScope<'_>,
     ) -> Result<Value, DelegationError> {
+        let scope = self
+            .owner_scope()
+            .ok_or_else(|| delegated(NO_SAVED_CONVERSATION))?;
         self.coordination()
             .map_err(delegated)?
-            .rework(&WorkItemId(item.to_owned()), id, workspace, policy, scope)
+            .rework(&WorkItemId(item.to_owned()), id, workspace, policy, &scope)
             .map_err(delegated)
     }
 
@@ -335,11 +360,12 @@ impl HostDelegation for ModelDelegation {
         id: &AgentInstanceId,
         workspace: &Workspace,
         policy: PermissionPolicy,
-        scope: &ExternalActions,
+        _scope: JournalScope<'_>,
     ) -> Option<Value> {
+        let scope = self.owner_scope()?;
         self.coordination()
             .ok()?
-            .saved_worker(id, workspace, scope, policy)
+            .saved_worker(id, workspace, &scope, policy)
     }
 
     fn cleanup_target(
@@ -347,11 +373,14 @@ impl HostDelegation for ModelDelegation {
         id: &AgentInstanceId,
         workspace: &Workspace,
         policy: PermissionPolicy,
-        scope: &ExternalActions,
+        _scope: JournalScope<'_>,
     ) -> Result<PathBuf, DelegationError> {
+        let scope = self
+            .owner_scope()
+            .ok_or_else(|| delegated(NO_SAVED_CONVERSATION))?;
         self.coordination()
             .map_err(delegated)?
-            .cleanup_target(id, workspace, policy, scope)
+            .cleanup_target(id, workspace, policy, &scope)
             .map_err(delegated)
     }
 
@@ -360,12 +389,15 @@ impl HostDelegation for ModelDelegation {
         id: &AgentInstanceId,
         workspace: &Workspace,
         policy: PermissionPolicy,
-        scope: &ExternalActions,
+        _scope: JournalScope<'_>,
         checkout: &Path,
     ) -> Result<Value, DelegationError> {
+        let scope = self
+            .owner_scope()
+            .ok_or_else(|| delegated(NO_SAVED_CONVERSATION))?;
         self.coordination()
             .map_err(delegated)?
-            .cleanup_worker(id, workspace, policy, scope, checkout)
+            .cleanup_worker(id, workspace, policy, &scope, checkout)
             .map_err(delegated)
     }
 

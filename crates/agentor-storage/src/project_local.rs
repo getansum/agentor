@@ -1,15 +1,23 @@
-//! Layout of the project-local `.agentor/local` area that every store shares:
-//! checked directories, SQLite file names and the two history stores that
-//! publication reads. Nothing here opens or creates a database implicitly;
-//! a path is only accepted when it is a real directory or a regular file.
+//! Layout of the project-local `.agentor/local` area shared by the stores that
+//! are not session state: file versions (`versions.sqlite3`) and the Undo
+//! history (`history.sqlite3`). Nothing here opens or creates a database
+//! implicitly; a path is only accepted when it is a real directory or a
+//! regular file at its canonical location.
+//!
+//! The session state itself no longer lives in the project: conversations and
+//! their records are in the Agentor Environment store.
+
 use std::{
     error::Error,
     fs, io,
     path::{Path, PathBuf},
 };
 
-use agentor_storage::{ChangeSetId, FileVersionStore, HistoryWorkspaceId, RecordedFileChange};
 use agentor_workspace::WorkspaceRoot;
+
+use crate::{
+    ChangeSetId, FileHistoryStore, FileVersionStore, HistoryWorkspaceId, RecordedFileChange,
+};
 
 /// Creates `path` with owner-only permissions when it is missing, then checks
 /// that it is a real directory at its canonical location.
@@ -61,6 +69,31 @@ pub fn database_path(directory: &Path, name: &str) -> io::Result<PathBuf> {
     Ok(directory.join(format!("{name}.sqlite3")))
 }
 
+/// `<root>/.agentor/local`, created when missing and ignored by Git.
+pub fn prepare_local_directory(root: &WorkspaceRoot) -> io::Result<PathBuf> {
+    let project = root.as_path().join(".agentor");
+    ensure_directory(&project)?;
+    let local = project.join("local");
+    ensure_directory(&local)?;
+    let ignore = local.join(".gitignore");
+    check_file(&ignore)?;
+    match fs::File::create_new(&ignore) {
+        Ok(mut file) => io::Write::write_all(&mut file, b"*\\n")?,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    Ok(local)
+}
+
+/// The existing project-local directory, without creating it.
+pub fn local_directory(root: &WorkspaceRoot) -> io::Result<PathBuf> {
+    let project = root.as_path().join(".agentor");
+    check_directory(&project)?;
+    let local = project.join("local");
+    check_directory(&local)?;
+    Ok(local)
+}
+
 /// The project-local store of recorded file versions, without creating it.
 pub fn open_versions(root: &WorkspaceRoot) -> Result<FileVersionStore, Box<dyn Error>> {
     let local = local_directory(root)?;
@@ -73,17 +106,9 @@ pub fn recorded_publication(
     change_set: &ChangeSetId,
 ) -> Result<Vec<RecordedFileChange>, Box<dyn Error>> {
     let local = local_directory(root)?;
-    Ok(agentor_storage::FileHistoryStore::read_existing_change_set(
+    Ok(FileHistoryStore::read_existing_change_set(
         &database_path(&local, "history")?,
         &HistoryWorkspaceId::new("project")?,
         change_set,
     )?)
-}
-
-fn local_directory(root: &WorkspaceRoot) -> io::Result<PathBuf> {
-    let project = root.as_path().join(".agentor");
-    check_directory(&project)?;
-    let local = project.join("local");
-    check_directory(&local)?;
-    Ok(local)
 }

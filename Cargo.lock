@@ -407,7 +407,6 @@ dependencies = [
  "agentor-diagnostics",
  "agentor-executor",
  "agentor-git",
- "agentor-journal",
  "agentor-mcp",
  "agentor-model",
  "agentor-protocol",

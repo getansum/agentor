@@ -8,11 +8,13 @@ use std::{
 };
 
 use agentor_git::{CommitOid, Repository, WorktreeHead};
+use agentor_protocol::{AttemptId, ExternalActionStatus};
 use agentor_tools::Workspace;
 use serde_json::{Value, json};
 
 use super::{AgentInstanceId, Coordination, ExternalActions};
 use crate::host::WorkerSelection;
+use agentor_storage::project_local;
 use agentor_core::{PermissionMode, PermissionPolicy, WorkspaceTrust};
 use agentor_model::CancellationToken;
 use agentor_workspace::{SnapshotPath, WorkspaceRoot};
@@ -98,11 +100,8 @@ impl CodingWork {
             }
         }
         let root = WorkspaceRoot::new(workspace.root())?;
-        if dispatch
-            .project_owner(&root.as_path().join(agentor_journal::SESSION_PATH))
-            .is_none()
-        {
-            return Err("coding delegation requires the project-local session journal".into());
+        if !dispatch.project_owner(&root)? {
+            return Err("coding delegation requires a conversation saved for this project".into());
         }
         let lease = checkout_lease(&root, dispatch, id)?;
         let ownership = record_path(&root, dispatch, id, "checkout")?;
@@ -118,7 +117,7 @@ impl CodingWork {
             return Err("coding delegation needs the Git worktree root as its workspace".into());
         }
         let mut selected = changes::select(workspace, repository.as_ref(), paths)?;
-        let (session, _) = dispatch.worker_journal(&id.0)?;
+        let session = super::worker_session_id(id)?;
         let mut saved = SavedBaseline {
             selected: Vec::new(),
             empty_initial: false,
@@ -158,7 +157,7 @@ impl CodingWork {
         saved.initial = baseline.saved_initial();
         saved
             .initial
-            .save_versions(&mut agentor_journal::project_local::open_versions(&root)?)?;
+            .save_versions(&mut project_local::open_versions(&root)?)?;
         save_record(&record_path(&root, dispatch, id, "baseline")?, &saved)?;
         Ok(Self {
             team,
@@ -184,7 +183,6 @@ impl CodingWork {
     ) -> Result<(
         Self,
         agentor_storage::SessionId,
-        PathBuf,
         agentor_protocol::Question,
         Option<WorkerSelection>,
     )> {
@@ -194,7 +192,7 @@ impl CodingWork {
         let lease = checkout_lease(&root, scope, id)?;
         let mut saved: SavedBaseline = load_record(&baseline_path)?;
         let assigned = team.work_item(&saved.item)?;
-        let goal = scope.owner_goal(&root)?;
+        let goal = scope.owner_goal()?;
         if assigned.status != crate::team::WorkStatus::Assigned(id.clone())
             || assigned.goal.map(|goal| (goal.id, goal.revision))
                 != saved.goal.map(|(id, revision)| (id.0, revision.0))
@@ -227,18 +225,17 @@ impl CodingWork {
             (None, Some(plain)) => plain.check_root(&checkout)?,
             _ => return Err("no verified checkout identity".into()),
         }
-        let database = root.as_path().join(agentor_journal::SESSION_PATH);
         let session = agentor_storage::SessionId::new(saved.session)?;
-        let question =
-            agentor_journal::Journal::open_question(&database, &session, &checkout_root)?
-                .ok_or("worker has no unanswered saved question")?;
+        let question = scope
+            .worker_question(&id.0)?
+            .ok_or("worker has no unanswered saved question")?;
         let attempt = scope.unanswered_worker(&id.0, question.id)?;
         if attempt.goal != saved.goal {
             return Err("worker question belongs to another goal revision".into());
         }
         saved
             .initial
-            .load_versions(&agentor_journal::project_local::open_versions(&root)?)?;
+            .load_versions(&project_local::open_versions(&root)?)?;
         let baseline =
             SnapshotBaseline::restore(checkout_root, saved.initial, saved.empty_initial)?;
         Ok((
@@ -256,7 +253,6 @@ impl CodingWork {
                 publication: None,
             },
             session,
-            database,
             question,
             saved.selection,
         ))
@@ -464,7 +460,7 @@ impl Coordination {
         let unresolved = scope.unresolved_workers(id.0.as_str(), reference)?;
         if let Some(action) = unresolved
             .iter()
-            .find(|action| action.status != agentor_journal::ExternalActionStatus::NeedsInput)
+            .find(|action| action.status != ExternalActionStatus::NeedsInput)
         {
             return Err(format!("attempt #{}: {}", action.id, action.reconciliation_hint()).into());
         }
@@ -550,7 +546,7 @@ impl Coordination {
                     .is_some_and(|p| p.work_item == work.item.0)
         });
         let change_set = action
-            .filter(|a| a.status == agentor_journal::ExternalActionStatus::Completed)
+            .filter(|a| a.status == ExternalActionStatus::Completed)
             .and_then(|a| a.publication.as_ref())
             .map(|p| p.change_set.as_str());
         let mut details = work.details(change_set);
@@ -586,8 +582,7 @@ impl Coordination {
         if let Some(action) = action.filter(|a| {
             matches!(
                 a.status,
-                agentor_journal::ExternalActionStatus::OutcomeUnknown
-                    | agentor_journal::ExternalActionStatus::Failed
+                ExternalActionStatus::OutcomeUnknown | ExternalActionStatus::Failed
             )
         }) && let Some(publication) = &action.publication
         {
@@ -599,7 +594,7 @@ impl Coordination {
                         unknown_paths =
                             crate::work_item::recover_publication(&root, &id)?.unknown_paths;
                     }
-                    agentor_journal::project_local::recorded_publication(&root, &id)
+                    project_local::recorded_publication(&root, &id)
                 });
             details["publication_history"] = match result {
                 Ok(entries) if entries.is_empty() => {
@@ -715,7 +710,7 @@ impl Coordination {
         authorize(policy)?;
         let root = WorkspaceRoot::new(workspace.root())?;
         let work = SavedWork::load_for_review(&root, scope, id)?;
-        let goal = scope.owner_goal(&root)?;
+        let goal = scope.owner_goal()?;
         let revised = work
             .goal
             .zip(scope.goal_reference())
@@ -733,12 +728,14 @@ impl Coordination {
                 .is_some_and(|p| p.work_item == work.item.0)
         });
         let publication = publications.next();
+        // The publication must belong to the worker and follow its recorded turn.
+        let turn_seq = actions.iter().find(|a| a.id == work.attempt).map(|a| a.seq);
         if publications.next().is_some()
             || publication.is_some_and(|action| {
                 action.executor.as_deref() != Some(&id.0)
                     || action.goal != work.goal
-                    || action.id <= work.attempt
-                    || action.status != agentor_journal::ExternalActionStatus::Completed
+                    || turn_seq.is_none_or(|seq| action.seq <= seq)
+                    || action.status != ExternalActionStatus::Completed
             })
         {
             return Err(
@@ -837,7 +834,7 @@ struct SavedWork {
     #[serde(default)]
     additional: Vec<String>,
     version: u8,
-    attempt: i64,
+    attempt: AttemptId,
     item: WorkItemId,
     checkout: PathBuf,
     goal: Option<(agentor_core::GoalId, agentor_core::GoalRevision)>,
@@ -865,7 +862,7 @@ impl FreezeResult {
         Ok(())
     }
 
-    pub(super) fn save(&self, attempt: i64, ready: bool) -> Result<()> {
+    pub(super) fn save(&self, attempt: &AttemptId, ready: bool) -> Result<()> {
         let kind = if ready {
             "result".to_owned()
         } else {
@@ -891,9 +888,7 @@ impl FreezeResult {
             return Err("worker checkout or assignment changed".into());
         }
         let mut snapshot = changes::freeze(&self.root, &owned, &self.baseline)?;
-        snapshot.save_versions(&mut agentor_journal::project_local::open_versions(
-            &self.root,
-        )?)?;
+        snapshot.save_versions(&mut project_local::open_versions(&self.root)?)?;
         let additional = saved.additional(&snapshot);
         agentor_diagnostics::info!(
             event = "worker_change_scope",
@@ -902,7 +897,7 @@ impl FreezeResult {
         );
         let data = SavedWork {
             version: 1,
-            attempt,
+            attempt: attempt.clone(),
             item: self.item.clone(),
             checkout: self.checkout.clone(),
             goal: self.dispatch.goal_reference(),
@@ -944,7 +939,7 @@ impl SavedWork {
         }
         Ok(())
     }
-    // A crash or upgrade may leave the completed journal entry ahead of the
+    // A crash or upgrade may leave the completed tape record ahead of the
     // board. Only a result verified by load() can finish this transition.
     fn ensure_submitted(&self, team: &Team, id: &AgentInstanceId) -> Result<()> {
         use crate::team::WorkStatus;
@@ -983,14 +978,19 @@ impl SavedWork {
             {
                 return Err(format!("saved coding result belongs to a different goal: saved={:?}, current={current:?}; create a new work item", result.goal).into());
             }
-            if !scope.actions()?.iter().any(|a| {
+            let actions = scope.actions()?;
+            let turn_seq = actions
+                .iter()
+                .find(|a| a.id == result.attempt)
+                .map(|a| a.seq);
+            if !actions.iter().any(|a| {
                 a.goal == result.goal
-                    && a.id > result.attempt
+                    && turn_seq.is_none_or(|seq| a.seq > seq)
                     && a.executor.as_deref() == Some(id.0.as_str())
                     && a.publication
                         .as_ref()
                         .is_some_and(|p| p.work_item == result.item.0)
-                    && a.status == agentor_journal::ExternalActionStatus::Completed
+                    && a.status == ExternalActionStatus::Completed
             }) {
                 return Err(format!("goal revision changed: saved={:?}, current={current:?}; only completed publications can be reviewed. Create a new work item",result.goal).into());
             }
@@ -1000,21 +1000,21 @@ impl SavedWork {
         if owned.checkout != result.checkout
             || baseline.item != result.item
             || baseline.goal != result.goal
-            || baseline.session != scope.worker_journal(&id.0)?.0.as_str()
+            || baseline.session != super::worker_session_id(id)?.as_str()
         {
             return Err("saved result does not match the worker checkout and assignment".into());
         }
         if scope.latest_agent(&id.0)?.is_none_or(|action| {
             action.id != result.attempt
                 || action.goal != result.goal
-                || action.status != agentor_journal::ExternalActionStatus::Completed
+                || action.status != ExternalActionStatus::Completed
         }) || !scope.unresolved_workers(&id.0, result.goal)?.is_empty()
         {
-            return Err("coding completion was not committed to the journal".into());
+            return Err("coding completion was not recorded on the owner tape".into());
         }
         result
             .snapshot
-            .load_versions(&agentor_journal::project_local::open_versions(root)?)?;
+            .load_versions(&project_local::open_versions(root)?)?;
         Ok(result)
     }
 
@@ -1085,20 +1085,21 @@ fn checkout_lease(
     Ok(CheckoutLease(file))
 }
 
+/// A coding record of one worker of one owner conversation, under the
+/// project-local directory: `<root>/.agentor/local/coding-<kind>-<hash>.json`.
+/// Only a conversation bound to this project owns records here; the key is the
+/// owner conversation and the worker instance, so a new conversation starts
+/// clean.
 fn record_path(
     root: &WorkspaceRoot,
     scope: &ExternalActions,
     id: &AgentInstanceId,
     kind: &str,
 ) -> Result<PathBuf> {
-    let database = root.as_path().join(agentor_journal::SESSION_PATH);
-    let owner = scope
-        .project_owner(&database)
-        .ok_or("coding delegation requires the project-local journal")?;
-    let parent = database.parent().ok_or("missing project data directory")?;
-    if parent.canonicalize()? != parent || database.canonicalize()? != database {
-        return Err("project journal path changed".into());
+    if !scope.project_owner(root)? {
+        return Err("coding records require a conversation saved for this project".into());
     }
-    let key = serde_json::to_vec(&(owner.as_str(), &id.0))?;
+    let parent = project_local::prepare_local_directory(root)?;
+    let key = serde_json::to_vec(&(scope.tape().conversation_id(), &id.0))?;
     Ok(parent.join(format!("coding-{kind}-{}.json", blake3::hash(&key))))
 }

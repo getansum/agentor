@@ -32,6 +32,7 @@ pub(crate) async fn run(
             config_path,
             profile,
             session_id: &session_id,
+            environment: None,
         },
         command,
         cancellation,

@@ -8,7 +8,7 @@ use cap_std::{
 };
 
 use super::{Result, SnapshotPath, WorkspaceRoot};
-use agentor_journal::project_local;
+use agentor_storage::project_local;
 
 pub(super) fn revision(root: &WorkspaceRoot, work: &super::SavedWork) -> Result<String> {
     let mut paths: Vec<_> = work.snapshot.paths().map(str::to_owned).collect();
@@ -17,7 +17,7 @@ pub(super) fn revision(root: &WorkspaceRoot, work: &super::SavedWork) -> Result<
     }
     paths.sort_unstable();
     let mut digest = blake3::Hasher::new();
-    digest.update(&work.attempt.to_le_bytes());
+    digest.update(work.attempt.as_str().as_bytes());
     digest.update(inputs_version(root, &paths)?.as_bytes());
     Ok(digest.finalize().to_hex().to_string())
 }

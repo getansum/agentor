@@ -332,6 +332,7 @@ impl Project {
                 config_path: None,
                 profile: None,
                 policy,
+                environment: None,
             },
             SessionServices::default(),
             None,
@@ -1708,6 +1709,7 @@ mod tests {
                     config_path: None,
                     profile: None,
                     policy: agentor_runtime::read_only_policy(),
+                    environment: None,
                 },
                 SessionServices::default(),
                 mode,
@@ -1785,6 +1787,7 @@ mod tests {
                         config_path: None,
                         profile: None,
                         policy: agentor_runtime::read_only_policy(),
+                        environment: None,
                     },
                     Some("reviewer"),
                 )

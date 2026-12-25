@@ -1748,6 +1748,7 @@ async fn task_updates_follow_the_bound_mailbox_not_the_session_name() {
             config_path: Some(&config),
             profile: None,
             policy: tools::read_only_policy(),
+            environment: None,
         },
         id: SessionId::new("unrelated-session").unwrap(),
         journal_path: None,

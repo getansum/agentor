@@ -313,6 +313,7 @@ reasoning_efforts = ["low", "high"]
                 config_path: Some(Path::new("config.toml")),
                 profile: None,
                 policy: read_only_policy(),
+                environment: None,
             },
             SessionServices::default(),
             None,

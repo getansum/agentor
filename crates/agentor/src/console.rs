@@ -807,6 +807,7 @@ async fn run_loop(
                                 config_path: agents.config,
                                 profile: agents.sessions.as_ref().and_then(|s| s.profile()),
                                 policy: session.permission_policy()?,
+                                environment: None,
                             },
                             &mut output,
                         )

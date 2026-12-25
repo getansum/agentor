@@ -1,17 +1,20 @@
 //! Persistent checkout placement and conservative reclamation. Assignment
-//! records and frozen results stay in the project journal after reclamation.
+//! records and frozen results stay in the project data directory after
+//! reclamation; the worker's completion is read from the owner's tape.
 use std::{
     collections::BTreeSet,
     fs, io,
     path::{Path, PathBuf},
 };
 
+use agentor_protocol::{ExternalActionKind, ExternalActionStatus};
+
 use super::{
     AgentInstanceId, CodingWork, Coordination, ExternalActions, OwnedCheckout, PermissionPolicy,
     Repository, Result, SavedWork, WorkspaceRoot, authorize, checkout_lease, load_record,
     record_path,
 };
-use agentor_journal::{ExternalActionKind, ExternalActionStatus};
+use agentor_storage::project_local;
 
 pub(super) const GIT_PREFIX: &str = "agentor-work-";
 
@@ -55,7 +58,7 @@ pub(super) fn storage(root: &WorkspaceRoot, home: Option<&Path>) -> Result<PathB
         match path.symlink_metadata() {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 ensure(path.parent().ok_or(error)?)?;
-                agentor_journal::project_local::ensure_directory(path)
+                project_local::ensure_directory(path)
             }
             result => {
                 if !result?.is_dir() || path.canonicalize()? != path {
@@ -190,9 +193,12 @@ impl Coordination {
         let Ok(agents) = self.agents() else {
             return;
         };
+        let Ok(Some(root)) = scope.tape().project_root() else {
+            return;
+        };
         for id in completed_worker_ids(scope).unwrap_or_default() {
             if !agents.contains_key(&id) {
-                let _ = collect(scope.workspace_root(), scope, &id);
+                let _ = collect(&root, scope, &id);
             }
         }
     }
@@ -209,7 +215,10 @@ impl Coordination {
                 .1
                 .as_ref()
                 .ok_or("checkout listing requires a saved session")?;
-            let root = scope.workspace_root();
+            let root = scope
+                .tape()
+                .project_root()?
+                .ok_or("checkout listing requires a conversation saved for a project")?;
             let mut ids = worker_ids(scope)?;
             if let Ok(team) = self.team().shared_team() {
                 ids.extend(team.members()?.into_iter().map(|member| member.instance_id));
@@ -219,14 +228,14 @@ impl Coordination {
                 .into_iter()
                 .filter_map(|id| {
                     let owned: OwnedCheckout =
-                        load_record(&record_path(root, scope, &id, "checkout").ok()?).ok()?;
+                        load_record(&record_path(&root, scope, &id, "checkout").ok()?).ok()?;
                     if matches!(owned.exists(), Ok(false)) {
                         return None;
                     }
                     let reason = if agents.contains_key(&id) {
                         "worker session is open".to_owned()
                     } else {
-                        checkout_reason(root, scope, &id, &owned)
+                        checkout_reason(&root, scope, &id, &owned)
                     };
                     Some(WorkerCheckoutStatus {
                         id: id.0,

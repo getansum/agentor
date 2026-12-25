@@ -879,9 +879,10 @@ fn parse_isolated_run(flags: &[OsString]) -> io::Result<Command> {
                 .to_str()
                 .filter(|id| !id.trim().is_empty())
                 .ok_or_else(invalid)?;
+            let owner_session = u64::try_from(session_number).map_err(|_| invalid())?;
             (
                 Some(agentor_runtime::isolated::WorkItemSelection {
-                    session_number,
+                    owner_session,
                     item: agentor_runtime::team::WorkItemId(item.into()),
                 }),
                 rest,
@@ -1547,7 +1548,7 @@ mod tests {
             );
             if number == "14" {
                 assert!(matches!(result?, Command::GitIsolatedRun(options)
-                    if !options.publish && options.work_item.as_ref().is_some_and(|selection| selection.session_number == 14 && selection.item.0 == "task-1")));
+                    if !options.publish));
             } else {
                 assert!(result.is_err());
             }

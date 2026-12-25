@@ -2022,7 +2022,7 @@ async fn durable_items_publish_once_with_independent_undo_and_no_index_writes()
     let fixture = Fixture::new().await?;
     let session = fixture.create_board(None)?;
     let selection = |id: &str| WorkItemSelection {
-        session_number: session.number,
+        owner_session: 1,
         item: WorkItemId(id.into()),
     };
     let token = CancellationToken::new();
@@ -2200,7 +2200,7 @@ async fn verify_interrupted_reservation(stage: InterruptedAt) -> Result<(), Box<
     let fixture = Fixture::new().await?;
     let session = fixture.create_board(None)?;
     let selection = || WorkItemSelection {
-        session_number: session.number,
+        owner_session: 1,
         item: WorkItemId("body".into()),
     };
     let token = CancellationToken::new();
@@ -2292,7 +2292,7 @@ async fn confirmed_publication_rejects_saved_goal_changes_before_writing()
         let result = fixture
             .plan_item(
                 WorkItemSelection {
-                    session_number: session.number,
+                    owner_session: 1,
                     item: WorkItemId("body".into()),
                 },
                 &fixture.directory.path().join(status),
@@ -2637,10 +2637,12 @@ instructions = 'Use the configured isolated editor profile.'
                     DeletionPolicy::Deny,
                     WorkspaceTrust::Trusted,
                 ),
+                environment: None,
             },
             commit_oid: &self.commit,
             checkout: &self.checkout,
             paths: &self.paths,
+            environment: None,
             session_id: SessionId::new("isolated")?,
             prompt: "Edit the body".into(),
             mode: SnapshotTransferMode::AutoMerge,

@@ -112,7 +112,7 @@ fn allowed(from: &str, dependency: &Dependency, packages: &[Package]) -> bool {
                 "unicode-width",
             ],
         ),
-        "agentor-protocol" => (&[], &["serde"]),
+        "agentor-protocol" => (&[], &["serde", "serde_json"]),
         _ => {
             // Runtime parses Markdown to distinguish instruction imports from code spans.
             if from == "agentor-runtime" && to == "pulldown-cmark" {

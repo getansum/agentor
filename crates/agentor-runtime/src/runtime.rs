@@ -146,12 +146,19 @@ use timeline::{TurnRecorder, TurnTimeline};
 
 /// An in-process application. Each opened session has one writer; independent
 /// sessions can run concurrently. Dropping an event receiver does not stop work.
+///
+/// One runtime owns one environment connection (the Agentor Environment
+/// store): the foreground session, its workers and delegation share it, so the
+/// tape of a conversation is written by every view and read from one place.
 #[derive(Clone)]
 pub struct Runtime {
     pub(crate) coordination: Arc<agentor_team::TeamState>,
     pub(crate) team_host: crate::team_host::RuntimeTeamHost,
     sessions: Arc<Mutex<Registry>>,
     permissions: crate::permissions::PermissionRequests,
+    /// Shared environment connection: the single store of tapes for this
+    /// runtime and every session it opens.
+    environment: Arc<std::sync::OnceLock<SharedEnvironment>>,
 }
 
 impl Default for Runtime {
@@ -160,15 +167,20 @@ impl Default for Runtime {
     fn default() -> Self {
         let host = crate::team_host::RuntimeTeamHost::default();
         let coordination = Arc::new(agentor_team::TeamState::new(Arc::new(host.clone())));
-        host.bind(&coordination);
+        let environment = Arc::new(std::sync::OnceLock::new());
+        host.bind(&coordination, Arc::clone(&environment));
         Self {
             coordination,
             team_host: host,
             sessions: Arc::default(),
             permissions: crate::permissions::PermissionRequests::default(),
+            environment,
         }
     }
 }
+
+/// Shared environment connection: the same store the team's tape uses.
+pub(crate) type SharedEnvironment = Arc<std::sync::Mutex<EnvironmentStore>>;
 
 type Registry = HashMap<(PathBuf, SessionId), RegisteredSession>;
 
@@ -176,6 +188,30 @@ impl Runtime {
     /// A view of this runtime's team, without a journal or an owner session.
     pub fn coordination(&self) -> agentor_team::Coordination {
         self.coordination.coordination()
+    }
+
+    /// The conversation catalog of the shared environment (newer first).
+    pub fn conversations(
+        &self,
+        filter: agentor_storage::ConversationFilter<'_>,
+    ) -> Result<Vec<agentor_storage::ConversationRecord>, RuntimeError> {
+        let Some(environment) = self.environment() else {
+            return Ok(Vec::new());
+        };
+        let store = environment.lock().map_err(|_| RuntimeError::Closed)?;
+        store
+            .conversations(filter)
+            .map_err(|error| RuntimeError::Persistence(error.to_string()))
+    }
+
+    /// The tape of a conversation in the shared environment, creating the
+    /// conversation record if it does not exist yet. `None` when this runtime
+    /// has no environment bound.
+    pub fn owner_tape(&self, id: &SessionId) -> Option<agentor_team::SessionTape> {
+        let environment = self.environment()?;
+        ensure_conversation(&environment, id);
+        let conversation = ConversationId::new(id.as_str()).ok()?;
+        Some(agentor_team::SessionTape::new(environment, conversation))
     }
 }
 
@@ -186,6 +222,7 @@ pub(crate) struct WeakRuntime {
     coordination: std::sync::Weak<agentor_team::TeamState>,
     team_host: crate::team_host::RuntimeTeamHost,
     permissions: crate::permissions::PermissionRequests,
+    environment: Arc<std::sync::OnceLock<SharedEnvironment>>,
 }
 
 impl WeakRuntime {
@@ -195,6 +232,7 @@ impl WeakRuntime {
             coordination: self.coordination.upgrade()?,
             team_host: self.team_host.clone(),
             permissions: self.permissions.clone(),
+            environment: Arc::clone(&self.environment),
         })
     }
 }
@@ -295,8 +333,17 @@ pub struct SessionOptions<'a> {
     pub id: SessionId,
     pub journal_path: Option<PathBuf>,
     pub history: Option<FileHistory>,
-    /// Shared Agentor Environment for the session event tape.
-    pub environment: Option<agentor_storage::EnvironmentRoot>,
+    /// Лента сессии: своя среда или разделяемое хранилище (воркер команды).
+    pub environment: Option<TapeSource>,
+}
+
+/// Где живёт лента сессии.
+#[derive(Clone)]
+pub enum TapeSource {
+    /// Среда по пути (владелец сессии; создание — явное).
+    Root(agentor_storage::EnvironmentRoot),
+    /// Разделяемое хранилище уже открытой среды; диалог = id сессии.
+    Shared(Arc<std::sync::Mutex<agentor_storage::EnvironmentStore>>),
 }
 
 impl Runtime {
@@ -306,8 +353,64 @@ impl Runtime {
             coordination: self.coordination.weak(),
             team_host: self.team_host.clone(),
             permissions: self.permissions.clone(),
+            environment: Arc::clone(&self.environment),
         }
     }
+
+    /// The shared environment connection of this runtime, if one is bound.
+    pub fn environment(&self) -> Option<SharedEnvironment> {
+        self.environment.get().cloned()
+    }
+
+    /// Binds an already opened environment when this runtime has none.
+    pub fn bind_environment(&self, store: EnvironmentStore) -> bool {
+        self.environment
+            .set(Arc::new(std::sync::Mutex::new(store)))
+            .is_ok()
+    }
+
+    /// Shares another runtime's environment slot by handle, so binding an
+    /// environment later in the owner also becomes visible here.
+    pub(crate) fn bind_shared_environment_slot(
+        &mut self,
+        slot: Arc<std::sync::OnceLock<SharedEnvironment>>,
+    ) {
+        self.environment = slot;
+    }
+
+    /// Opens and binds the environment at `root` when this runtime has none.
+    /// An existing environment is opened; a missing one is initialized only
+    /// when `create` is set. Returns whether an environment is bound.
+    pub fn ensure_environment(
+        &self,
+        root: &agentor_storage::EnvironmentRoot,
+        create: bool,
+    ) -> bool {
+        if self.environment().is_some() {
+            return true;
+        }
+        let opened = root.open().or_else(|_| {
+            if create {
+                root.initialize()
+            } else {
+                root.open()
+            }
+        });
+        match opened {
+            Ok(store) => self.bind_environment(store),
+            Err(error) => {
+                agentor_diagnostics::warn!(event = "environment_unavailable", %error);
+                false
+            }
+        }
+    }
+
+    /// The shared environment connection of the runtime's registry: every
+    /// session, worker and the team use this one connection.
+    pub fn shared_environment(&self) -> Option<SharedEnvironment> {
+        self.environment()
+    }
+
     /// A fresh foreground registry permits preparing a replacement for the same
     /// session ID without disturbing the workspace team or permission queue.
     pub(crate) fn foreground_scope(&self) -> Self {
@@ -316,12 +419,14 @@ impl Runtime {
             team_host: self.team_host.clone(),
             permissions: self.permissions.clone(),
             sessions: Arc::default(),
+            environment: Arc::clone(&self.environment),
         }
     }
 
     pub(crate) fn conversation_scope(&self) -> Self {
         Self {
             permissions: self.permissions.clone(),
+            environment: Arc::clone(&self.environment),
             ..Self::default()
         }
     }
@@ -360,15 +465,63 @@ impl Runtime {
         let setup = bootstrap(options.bootstrap).map_err(RuntimeError::from)?;
         let dispatcher = session_dispatcher(&setup.workspace, policy, setup.editing);
         let journal_path = options.journal_path.map(|path| directory.join(path));
-        let environment = options
-            .environment
-            .as_ref()
-            .and_then(|root| root.open().ok());
+        // Лента всегда из общей среды рантайма: отдельной среды у сессии
+        // больше нет. Явный `TapeSource` нужен только тестовым фикстурам
+        // (`from_parts_with_environment`) и воркерам со своей средой.
+        let ready_timeline = match options.environment.as_ref() {
+            Some(crate::runtime::TapeSource::Shared(store)) => {
+                ensure_conversation(store, &options.id);
+                ConversationId::new(options.id.as_str())
+                    .ok()
+                    .and_then(|conversation| {
+                        crate::runtime::timeline::TurnTimeline::attach_shared(
+                            store.clone(),
+                            conversation,
+                        )
+                        .ok()
+                    })
+            }
+            Some(crate::runtime::TapeSource::Root(root)) => {
+                let env = match root.open().or_else(|_| root.initialize()) {
+                    Ok(store) => Arc::new(std::sync::Mutex::new(store)),
+                    Err(error) => {
+                        agentor_diagnostics::warn!(event = "timeline_disabled", %error);
+                        return self.register_prepared(
+                            setup,
+                            dispatcher,
+                            options.id,
+                            (journal_path, options.history, None, None),
+                            mailbox,
+                            register,
+                        );
+                    }
+                };
+                ensure_conversation(&env, &options.id);
+                ConversationId::new(options.id.as_str())
+                    .ok()
+                    .and_then(|conversation| {
+                        crate::runtime::timeline::TurnTimeline::attach_shared(
+                            env.clone(),
+                            conversation,
+                        )
+                        .ok()
+                    })
+            }
+            None => self.environment().and_then(|env| {
+                ensure_conversation(&env, &options.id);
+                ConversationId::new(options.id.as_str())
+                    .ok()
+                    .and_then(|conversation| {
+                        crate::runtime::timeline::TurnTimeline::attach_shared(env, conversation)
+                            .ok()
+                    })
+            }),
+        };
         self.register_prepared(
             setup,
             dispatcher,
             options.id,
-            (journal_path, options.history, environment),
+            (journal_path, options.history, None, ready_timeline),
             mailbox,
             register,
         )
@@ -379,10 +532,11 @@ impl Runtime {
         mut setup: crate::Setup,
         mut dispatcher: Dispatcher,
         id: SessionId,
-        (journal_path, history, environment): (
+        (journal_path, history, environment, ready_timeline): (
             Option<PathBuf>,
             Option<FileHistory>,
             Option<EnvironmentStore>,
+            Option<crate::runtime::timeline::TurnTimeline>,
         ),
         mailbox: Option<AgentMailbox>,
         register: impl FnOnce() -> Result<(), E>,
@@ -398,26 +552,43 @@ impl Runtime {
             .transpose()
             .map_err(|error| RuntimeError::Persistence(error.to_string()))?;
         // Лента среды: диалог создаётся при первом открытии этой сессии;
-        // существующий диалог подключается повторно.
-        let timeline = environment.map(|mut store| {
-            let conversation = ConversationId::new(key.1.as_str())
-                .map_err(|error| RuntimeError::Persistence(error.to_string()))?;
-            if store
-                .conversation(&conversation)
-                .map_err(|error| RuntimeError::Persistence(error.to_string()))?
-                .is_none()
-            {
-                store
-                    .create_conversation(
-                        conversation.clone(),
-                        agentor_storage::ConversationScope::System,
-                        None,
-                        timeline::TurnTimeline::now_hint(),
-                    )
+        // существующий диалог подключается повторно. Готовая лента (воркер
+        // команды) или явная среда приходят снаружи; иначе берётся общая
+        // среда рантайма.
+        let explicit = ready_timeline.map(Ok).or_else(|| {
+            environment.map(|mut store| {
+                let conversation = ConversationId::new(key.1.as_str())
                     .map_err(|error| RuntimeError::Persistence(error.to_string()))?;
+                if store
+                    .conversation(&conversation)
+                    .map_err(|error| RuntimeError::Persistence(error.to_string()))?
+                    .is_none()
+                {
+                    store
+                        .create_conversation(
+                            conversation.clone(),
+                            agentor_storage::ConversationScope::System,
+                            None,
+                            timeline::TurnTimeline::now_hint(),
+                        )
+                        .map_err(|error| RuntimeError::Persistence(error.to_string()))?;
+                }
+                timeline::TurnTimeline::attach(store, conversation.clone())
+                    .map_err(|error| RuntimeError::Persistence(error.to_string()))
+            })
+        });
+        let timeline = explicit.or_else(|| {
+            let env = self.environment()?;
+            ensure_conversation(&env, &key.1);
+            let conversation = ConversationId::new(key.1.as_str()).ok()?;
+            let result = timeline::TurnTimeline::attach_shared(env, conversation);
+            match result {
+                Ok(timeline) => Some(Ok(timeline)),
+                Err(error) => {
+                    agentor_diagnostics::warn!(event = "timeline_disabled", reason = %error);
+                    None
+                }
             }
-            timeline::TurnTimeline::attach(store, conversation.clone())
-                .map_err(|error| RuntimeError::Persistence(error.to_string()))
         });
         let timeline = match timeline {
             Some(result) => match result {
@@ -634,9 +805,13 @@ impl SessionHandle {
 
     /// Coordinates agents with this session as the owner of their operation records.
     pub fn coordination(&self) -> agentor_team::Coordination {
+        let tape = self.inner.timeline.as_ref().map(|timeline| {
+            let (store, conversation) = timeline.shared();
+            agentor_team::SessionTape::new(store, conversation)
+        });
         self.runtime()
             .coordination()
-            .with_journal(self.inner.task_journal.clone())
+            .with_tape(tape)
             .with_owner(Arc::new(crate::team_host::Worker(self.clone())))
     }
 
@@ -717,40 +892,51 @@ impl SessionHandle {
         editing: Editing,
         journal: Option<Journal>,
         history: Option<FileHistory>,
-        environment: Option<agentor_storage::EnvironmentRoot>,
+        environment: Option<crate::runtime::TapeSource>,
     ) -> Result<Self, RuntimeError> {
         let mut session = session;
         let dispatcher = session_dispatcher(&workspace, policy, editing);
         dispatcher.install_catalog(&mut session)?;
-        let timeline = environment.and_then(|root| {
-            let mut store = match root.initialize() {
-                Ok(store) => store,
-                Err(error) => {
+        let timeline = environment.and_then(|source| match source {
+            crate::runtime::TapeSource::Shared(store) => {
+                let conversation = agentor_storage::ConversationId::new("fixture").ok()?;
+                crate::runtime::timeline::TurnTimeline::attach_shared(store, conversation)
+                    .map(Some)
+                    .unwrap_or_else(|error| {
+                        agentor_diagnostics::warn!(event = "timeline_disabled", reason = %error);
+                        None
+                    })
+            }
+            crate::runtime::TapeSource::Root(root) => {
+                let mut store = match root.initialize() {
+                    Ok(store) => store,
+                    Err(error) => {
+                        agentor_diagnostics::warn!(event = "timeline_disabled", reason = %error);
+                        return None;
+                    }
+                };
+                let conversation = match agentor_storage::ConversationId::new("fixture") {
+                    Ok(conversation) => conversation,
+                    Err(_) => return None,
+                };
+                if let Ok(None) = store.conversation(&conversation)
+                    && let Err(error) = store.create_conversation(
+                        conversation.clone(),
+                        agentor_storage::ConversationScope::System,
+                        None,
+                        TurnTimeline::now_hint(),
+                    )
+                {
                     agentor_diagnostics::warn!(event = "timeline_disabled", reason = %error);
                     return None;
                 }
-            };
-            let conversation = match agentor_storage::ConversationId::new("fixture") {
-                Ok(conversation) => conversation,
-                Err(_) => return None,
-            };
-            if let Ok(None) = store.conversation(&conversation)
-                && let Err(error) = store.create_conversation(
-                    conversation.clone(),
-                    agentor_storage::ConversationScope::System,
-                    None,
-                    TurnTimeline::now_hint(),
-                )
-            {
-                agentor_diagnostics::warn!(event = "timeline_disabled", reason = %error);
-                return None;
+                TurnTimeline::attach(store, conversation)
+                    .map(Some)
+                    .unwrap_or_else(|error| {
+                        agentor_diagnostics::warn!(event = "timeline_disabled", reason = %error);
+                        None
+                    })
             }
-            TurnTimeline::attach(store, conversation)
-                .map(Some)
-                .unwrap_or_else(|error| {
-                    agentor_diagnostics::warn!(event = "timeline_disabled", reason = %error);
-                    None
-                })
         });
         Self::restore(
             Arc::new(Runtime::default()),
@@ -793,8 +979,19 @@ impl SessionHandle {
             .transpose()
             .map_err(|error| RuntimeError::Persistence(error.to_string()))?
             .unwrap_or_default();
-        let (checkpoints, pending) = Checkpoints::restore_owned(journal, &mut session)
-            .map_err(|error| RuntimeError::Persistence(error.to_string()))?;
+        let timeline = timeline;
+        // Восстановление: лента среды — единственный источник при
+        // подключённой ленте; журнал снимков читается только когда ленты нет
+        // (старые процессы без среды). История, компакция и цель возвращаются
+        // в Session из свёртки записей.
+        let (checkpoints, pending) = match &timeline {
+            Some(timeline) => {
+                let pending = restore_session_from_tape(timeline, &mut session)?;
+                (Checkpoints::default(), pending)
+            }
+            None => Checkpoints::restore_owned(journal, &mut session)
+                .map_err(|error| RuntimeError::Persistence(error.to_string()))?,
+        };
         let (phase, messages) = match &pending {
             Some(checkpoint) => {
                 let question = checkpoint.question.clone();
@@ -867,7 +1064,12 @@ impl SessionHandle {
             notes
         });
         dispatcher.resume_memory(checkpoints.capture_outbox(), &CancellationToken::new());
-        let scope = checkpoints.external_actions(&session, None, None);
+        // Область операций команды — лента владельца. Без ленты область не
+        // создаётся: восстановление воркеров требует записи в ленту.
+        let scope = timeline.as_ref().map(|timeline| {
+            let (store, conversation) = timeline.shared();
+            agentor_team::ExternalActions::new(agentor_team::SessionTape::new(store, conversation))
+        });
         if !dispatcher.is_local_only()
             && let Some(scope) = &scope
         {
@@ -875,7 +1077,7 @@ impl SessionHandle {
             coordination.reconcile_workers(scope, dispatcher.policy());
             coordination.collect_worker_checkouts(scope, dispatcher.policy());
         }
-        let task_journal = scope.map(ExternalActions::without_goal);
+        let task_journal = checkpoints.external_actions(&session, None, None);
         let span = agentor_diagnostics::info_span!("runtime_session", workspace = %workspace.root().display(), session_id = agentor_diagnostics::field::Empty);
         let local_only = dispatcher.is_local_only();
         dispatcher.attach_permissions(runtime.permissions.clone());
@@ -1178,6 +1380,115 @@ impl SessionHandle {
             interrupted: restored.interrupted,
             last_outcome: restored.last_outcome,
         }))
+    }
+
+    /// Разделяемая лента сессии для компонентов, работающих с ней напрямую
+    /// (команда, диагностика).
+    pub(crate) fn tape_shared(
+        &self,
+    ) -> Option<(
+        Arc<std::sync::Mutex<agentor_storage::EnvironmentStore>>,
+        agentor_storage::ConversationId,
+    )> {
+        self.inner
+            .timeline
+            .as_ref()
+            .map(|timeline| timeline.shared())
+    }
+
+    /// Разделяемая лента сессии для компонентов, работающих с ней напрямую
+    /// (команда, диагностика).
+    pub fn owner_tape(&self) -> Option<agentor_team::SessionTape> {
+        self.tape_shared()
+            .map(|(store, conversation)| agentor_team::SessionTape::new(store, conversation))
+    }
+
+    /// Подсказка ходу: при активном ходе — запись в ленту сессии
+    /// (`steering_admitted`); исполнение — на следующей границе пакета
+    /// инструментов.
+    pub fn steer(
+        &self,
+        text: String,
+        images: Vec<agentor_protocol::ImageRef>,
+    ) -> Result<(), RuntimeError> {
+        let busy = self.snapshot().active_command.is_some();
+        if busy {
+            if let Some(timeline) = &self.inner.timeline {
+                timeline.append(
+                    timeline_kind("steering_admitted"),
+                    agentor_protocol::Payload::Dialogue(
+                        agentor_protocol::DialoguePayload::SteeringAdmitted(
+                            agentor_protocol::SteeringAdmitted { text: text.clone() },
+                        ),
+                    ),
+                );
+            }
+            self.pending_input()
+                .push_with_images(crate::InputKind::Steer, text, images)
+                .map_err(|error| RuntimeError::Persistence(error.to_string()))?;
+            return Ok(());
+        }
+        let command = if images.is_empty() {
+            SessionCommand::Send(text)
+        } else {
+            SessionCommand::SendImages { text, images }
+        };
+        self.try_submit(command).map(|_| ())
+    }
+
+    /// Есть ли ожидающий ход и подсказки в очереди. Подсказки при занятом
+    /// ходе живут во внутренней очереди границ пакета (принятие пишет
+    /// `steering_admitted` в ленту); источник содержимого — очередь.
+    /// Первый флаг — очередь на паузе (после отмены или ошибки хода).
+    pub fn queued_input(&self) -> (bool, Vec<agentor_team::PendingMessage>) {
+        let (paused, waiting) = self.pending_input().snapshot();
+        let waiting = waiting
+            .into_iter()
+            .map(|message| agentor_team::PendingMessage {
+                id: message.id,
+                kind: match message.kind {
+                    crate::InputKind::Steer => agentor_team::InputKind::Steer,
+                    crate::InputKind::Next => agentor_team::InputKind::Next,
+                },
+                text: message.text,
+                images: message.images,
+            })
+            .collect();
+        (paused, waiting)
+    }
+
+    /// Берёт первую подсказку из очереди (используется на границе пакета).
+    /// Сообщение переходит в подтверждаемые handoffs: `start_pending` забирает его
+    /// по id и только после успешной отправки подтверждает.
+    pub fn take_queued_input(&self) -> Result<Option<agentor_team::PendingMessage>, RuntimeError> {
+        let taken = self
+            .pending_input()
+            .take_next()
+            .map_err(|error| RuntimeError::Persistence(error.to_string()))?;
+        Ok(taken.map(|message| agentor_team::PendingMessage {
+            id: message.id,
+            kind: match message.kind {
+                crate::InputKind::Steer => agentor_team::InputKind::Steer,
+                crate::InputKind::Next => agentor_team::InputKind::Next,
+            },
+            text: message.text,
+            images: message.images,
+        }))
+    }
+
+    /// Меняет текст подсказки в очереди.
+    pub fn edit_queued_input(&self, id: u64, text: String) -> Result<bool, RuntimeError> {
+        self.pending_input()
+            .edit(id, text)
+            .map_err(|error| RuntimeError::Persistence(error.to_string()))
+    }
+
+    /// Убирает подсказку из очереди.
+    pub fn remove_queued_input(&self, id: u64) -> Result<bool, RuntimeError> {
+        self.pending_input()
+            .remove(id)
+            .map(|removed| removed.is_some())
+            .map_err(|error| RuntimeError::Persistence(error.to_string()))
     }
 
     /// Subscribe before reading a snapshot and ignore events at or below its
@@ -1981,6 +2292,27 @@ fn timeline_kind(name: &str) -> agentor_storage::RecordKind {
         .unwrap_or_else(|_| unreachable!())
 }
 
+/// Создаёт диалог в общей среде, если его ещё нет: одна сессия — один
+/// системный диалог под id сессии.
+pub(crate) fn ensure_conversation(environment: &SharedEnvironment, id: &SessionId) {
+    let Ok(conversation) = ConversationId::new(id.as_str()) else {
+        return;
+    };
+    let Ok(mut store) = environment.lock() else {
+        return;
+    };
+    if store.conversation(&conversation).ok().flatten().is_none()
+        && let Err(error) = store.create_conversation(
+            conversation,
+            agentor_storage::ConversationScope::System,
+            None,
+            timeline::TurnTimeline::now_hint(),
+        )
+    {
+        agentor_diagnostics::warn!(event = "conversation_create_failed", %error);
+    }
+}
+
 /// Проводная запись из хранилища: payload разбирается по группе, вид
 /// записи не влияет на разбор (группа определяет содержимое).
 pub(crate) fn wire_record(
@@ -2021,6 +2353,82 @@ pub(crate) fn wire_record(
         parent_attempt: None,
         payload,
     })
+}
+
+/// Восстановление сессии из ленты: свёртка записей заменяет payload.
+/// История с продолжениями, компакция и цель возвращаются в Session;
+/// возвращает незакрытый вопрос (чекпойнт) для активной сессии.
+fn restore_session_from_tape(
+    timeline: &crate::runtime::timeline::TurnTimeline,
+    session: &mut Session,
+) -> Result<Option<QuestionCheckpoint>, RuntimeError> {
+    let Some(tl) = timeline.timeline(agentor_storage::Seq(0)) else {
+        return Ok(None);
+    };
+    let records: Vec<agentor_protocol::Record> = tl
+        .records
+        .iter()
+        .map(wire_record)
+        .collect::<Result<_, _>>()
+        .map_err(|error| RuntimeError::Persistence(error.to_string()))?;
+    let projection = agentor_core::project(&records)
+        .map_err(|error| RuntimeError::Persistence(error.to_string()))?;
+    let restored = projection.restore();
+    let open_question = restored.open_question.clone();
+    let mut messages = restored.history.messages;
+    let continuations = restored.history.continuations;
+    let pending = open_question.as_ref().map(|question| {
+        // call_id вопроса ищется в записи question_asked ленты.
+        let call_id = records
+            .iter()
+            .rev()
+            .filter_map(|record| match &record.payload {
+                agentor_protocol::Payload::Dialogue(
+                    agentor_protocol::DialoguePayload::QuestionAsked(asked),
+                ) => Some(asked.call_id.clone()),
+                _ => None,
+            })
+            .next()
+            .unwrap_or_default();
+        (question.clone(), call_id)
+    });
+    if let Some((_question, call_id)) = &pending {
+        // Обрезаем историю на вопросе: assistant с question-вызовом —
+        // граница аборта; результаты пакета после неё не пишутся в ленту.
+        let cut = messages
+            .iter()
+            .rposition(|message| matches!(message, agentor_model::Message::Assistant(_)))
+            .map_or(messages.len(), |index| index + 1);
+        let cut_messages: Vec<agentor_model::Message> = messages.drain(..cut).collect();
+        let cut_continuations: Vec<Option<agentor_model::Continuation>> =
+            continuations.into_iter().take(cut_messages.len()).collect();
+        session
+            .restore_at_question_with(cut_messages, cut_continuations, call_id)
+            .map_err(RuntimeError::Session)?;
+    } else {
+        session
+            .restore_history_with(messages, continuations)
+            .map_err(RuntimeError::Session)?;
+    }
+    if let Some(compaction) = &restored.compaction {
+        session
+            .restore_compaction(compaction.clone())
+            .map_err(RuntimeError::Session)?;
+    }
+    if let Some(goal_value) = &restored.goal {
+        let snapshot: agentor_core::GoalSnapshot = serde_json::from_value(goal_value.clone())
+            .map_err(|error| RuntimeError::Persistence(error.to_string()))?;
+        let goal = agentor_core::Goal::from_snapshot(snapshot)
+            .map_err(|error| RuntimeError::Persistence(error.to_string()))?;
+        session.set_goal(goal);
+    }
+    Ok(pending.map(|(question, call_id)| QuestionCheckpoint {
+        question,
+        tool_call_id: call_id,
+        answer: None,
+        assignment_attached: None,
+        skill_activation: None,
+    }))
 }
 
 struct LiveSession {
@@ -2715,23 +3123,26 @@ impl LiveSession {
                 });
                 Ok(completed(result, finish_reason))
             }
-            TurnOutcome::NeedsInput { call_id, question } => {
+            TurnOutcome::NeedsInput {
+                call_id: question_call,
+                question,
+            } => {
                 check_cancellation(token).map_err(|_| RuntimeError::Cancelled)?;
                 let (checkpoint, _) = checkpoint_question(
                     &self.session,
                     &mut self.checkpoints,
-                    call_id,
+                    question_call,
                     question,
                     self.execution.assignment_attached(),
                     self.dispatcher.skill_activation(),
                 )
                 .map_err(|error| RuntimeError::Persistence(error.to_string()))?;
                 let question = checkpoint.question.clone();
-                // Advance already consumed the borrowed recorder; a fresh
-                // one shares the same store and conversation.
+                // Advance уже забрал recorder; вопрос пишется свежим
+                // recorder'ом той же ленты — с call_id для восстановления.
                 if let Some(tape) = timeline_tape.as_ref() {
                     let mut recorder = TurnRecorder::new(tape.clone());
-                    recorder.question_asked(&question);
+                    recorder.question_asked(&checkpoint.tool_call_id, &question);
                 }
                 let messages =
                     dialogue(self.session.history_at_question(&checkpoint.tool_call_id)?);

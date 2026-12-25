@@ -32,6 +32,7 @@ mod environment;
 mod history;
 mod history_store;
 mod observation_index;
+pub mod project_local;
 mod session;
 mod sqlite;
 mod version_store;

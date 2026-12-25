@@ -14,7 +14,7 @@ use std::{
 
 pub use crate::journal::SESSION_PATH;
 pub use agentor_config::project_root;
-pub(crate) use agentor_journal::project_local::{
+pub(crate) use agentor_storage::project_local::{
     check_directory, check_file, database_path, ensure_directory,
 };
 type Result<T> = std::result::Result<T, Box<dyn Error>>;

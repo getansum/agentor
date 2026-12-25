@@ -1,15 +1,16 @@
 use std::{
     error::Error,
     fs::{self, File},
-    io::{self, Write},
+    io::{self},
     path::{Path, PathBuf},
 };
 
 use agentor_agents::{Team, TeamError, TeamSnapshot};
 use agentor_core::GoalSnapshot;
-use agentor_journal::project_local::{check_file, database_path, ensure_directory};
+use agentor_protocol::ExternalActionStatus;
 use agentor_storage::{
-    ChangeSetId, FileHistoryError, HistoryWorkspaceId, SessionId, SessionStore, StorageError,
+    ChangeSetId, ConversationId, EnvironmentRoot, FileHistoryError, HistoryWorkspaceId,
+    StorageError,
 };
 use agentor_workspace_change::HistoryOptions;
 use agentor_workspace_change::snapshot_preview::publication_lock;
@@ -17,28 +18,46 @@ use thiserror::Error;
 
 use agentor_core::{PermissionMode, PermissionPolicy, WorkspaceTrust};
 use agentor_model::CancellationToken;
+use agentor_storage::project_local;
 use agentor_workspace::{SnapshotPath, WorkspaceRoot};
 
-use agentor_journal::{
-    ExternalActionError, ExternalActionStatus, Journal, SESSION_PATH, SessionReadError,
-    WorkItemPublication,
-};
 use agentor_workspace_change::snapshot_preview::{
     PreparedSnapshotTransfer, SnapshotTransferMode,
     history::{SnapshotApplyWithHistory, SnapshotApplyWithHistoryError},
 };
 
 use crate::{
+    effects::{ExternalActionError, ExternalActions},
     host::{TeamHost, WorkerBootstrap},
     session::WorkerError,
+    tape::{SessionTape, TEAM_STATE, TapeError},
     team::{AgentInstanceId, AgentProfileId, WorkItem, WorkItemId, WorkRequirement, WorkStatus},
 };
 
-/// A work item in an existing project-local conversation, addressed by its catalog number.
+/// A work item in an existing conversation of the environment, addressed by
+/// the owner conversation and the item.
 #[derive(Debug, PartialEq, Eq)]
 pub struct WorkItemSelection {
-    pub session_number: i64,
+    /// Номер сессии координатора из CLI; резолвится в диалог среды в
+    /// `main.rs` перед запуском (каталог среды пользователя, новее выше).
+    pub owner_session: u64,
     pub item: WorkItemId,
+}
+
+/// Resolves a CLI session number into a coordinator conversation: the n-th
+/// entry of the user environment catalog (newest first). Clean start —
+/// legacy journal numbers do not resolve.
+pub fn owner_conversation(
+    environment: &agentor_storage::EnvironmentRoot,
+    number: u64,
+) -> Option<ConversationId> {
+    let store = environment.open().ok()?;
+    let conversations = store
+        .conversations(agentor_storage::ConversationFilter::All)
+        .ok()?;
+    conversations
+        .get(number.checked_sub(1)? as usize)
+        .map(|record| record.id.clone())
 }
 
 /// A finished turn with a preview of the exact versions eligible for publication.
@@ -47,7 +66,8 @@ pub struct IsolatedWorkItemRun {
     pub checkout: PathBuf,
     pub text: Option<String>,
     root: WorkspaceRoot,
-    session: SessionId,
+    /// The coordinator conversation's tape: board, goal and publication record.
+    tape: SessionTape,
     goal: Option<GoalSnapshot>,
     assignment: Assignment,
     change_set: ChangeSetId,
@@ -106,7 +126,9 @@ pub enum IsolatedTurnError {
 #[derive(Debug, Error)]
 pub enum WorkItemRunError {
     #[error(transparent)]
-    Journal(#[from] ExternalActionError),
+    Effects(#[from] ExternalActionError),
+    #[error("could not read the conversation tape: {0}")]
+    Tape(#[from] TapeError),
     #[error(transparent)]
     Cancelled(#[from] WorkerError),
     #[error(transparent)]
@@ -119,9 +141,13 @@ pub enum WorkItemRunError {
     Storage(#[from] StorageError),
     #[error(transparent)]
     Team(#[from] TeamError),
-    #[error("the project-local session {0} does not exist")]
-    UnknownSession(i64),
-    #[error("the session has no durable team")]
+    #[error("a work item needs the environment of the saved conversation")]
+    NoEnvironment,
+    #[error("the conversation {0} does not exist in the environment")]
+    UnknownConversation(ConversationId),
+    #[error("session {0} is not in the environment catalog")]
+    MissingSession(u64),
+    #[error("the conversation has no durable team")]
     NoTeam,
     #[error("the durable team snapshot is invalid")]
     InvalidTeam,
@@ -132,7 +158,7 @@ pub enum WorkItemRunError {
     #[error("the coordinator's saved goal changed during the isolated run")]
     GoalChanged,
     #[error("cannot read the coordinator's saved goal: {0}")]
-    Goal(#[from] SessionReadError),
+    Goal(#[source] TapeError),
     #[error("project-local Agentor data cannot be transferred: {0:?}")]
     ProjectDataPath(SnapshotPath),
     #[error("the checkout at {checkout:?} retains {path:?}, which exceeds the Undo size limit")]
@@ -164,7 +190,12 @@ pub struct IsolatedOptions<'a> {
     pub checkout: &'a Path,
     /// The nonempty list of paths to initialize, capture and consider for transfer.
     pub paths: &'a [SnapshotPath],
-    pub session_id: SessionId,
+    /// The environment holding the coordinator conversation's tape; a work
+    /// item run without it cannot read the board, the goal or the record of
+    /// earlier publications.
+    pub environment: Option<EnvironmentRoot>,
+    /// The runtime key of the private, in-memory coding session.
+    pub session_id: agentor_storage::SessionId,
     pub prompt: String,
     pub mode: SnapshotTransferMode,
 }
@@ -192,35 +223,37 @@ pub async fn run_work_item(
     if options.prompt.trim().is_empty() {
         return Err(IsolatedRunError::EmptyPrompt.into());
     }
-    let database = root.as_path().join(SESSION_PATH);
-    if !database.try_exists()? {
-        return Err(WorkItemRunError::UnknownSession(selection.session_number));
-    }
+    let environment = options
+        .environment
+        .clone()
+        .or_else(|| agentor_storage::EnvironmentRoot::user_default().ok())
+        .ok_or(WorkItemRunError::NoEnvironment)?;
+    // Номер сессии CLI резолвится в диалог координатора: n-й диалог
+    // каталога среды (новее выше).
+    let owner = owner_conversation(&environment, selection.owner_session)
+        .ok_or(WorkItemRunError::MissingSession(selection.owner_session))?;
+    let tape = match SessionTape::open(&environment, owner) {
+        Ok(tape) => tape,
+        Err(TapeError::Storage(agentor_storage::EnvironmentError::UnknownConversation { id })) => {
+            return Err(WorkItemRunError::UnknownConversation(id));
+        }
+        Err(error) => return Err(error.into()),
+    };
     let project = open_project(&root)?;
-    let session = project
-        .store
-        .catalog(&project.catalog_key)?
-        .into_iter()
-        .find(|entry| entry.number == selection.session_number)
-        .ok_or(WorkItemRunError::UnknownSession(selection.session_number))?
-        .id;
-    let assignment = read_assignment(&project.store, &session, &selection.item)?;
+    let assignment = read_assignment(&tape, &selection.item)?;
     if assignment.item.requirement != WorkRequirement::Manual {
         return Err(WorkItemRunError::Unassigned);
     }
-    let goal = Journal::saved_goal(&database, &session, &root)?;
+    let goal = read_goal(&tape)?;
     if assignment.item.goal.map(|goal| (goal.id, goal.revision))
         != goal.as_ref().map(|goal| (goal.id.0, goal.revision.0))
     {
         return Err(WorkItemRunError::GoalChanged);
     }
-    let change_set = change_set(&session, &assignment.item.spec.id)?;
+    let change_set = change_set(tape.conversation_id(), &assignment.item.spec.id)?;
     let local = local_path(&root);
     require_unattempted(&local, &change_set)?;
-    require_no_intent(
-        &Journal::operation_scope_at(&database, &session, &root),
-        &change_set,
-    )?;
+    require_no_intent(&ExternalActions::new(tape.clone()), &change_set)?;
     check_paths(&root, &local, options.paths.iter())?;
     let prompt = format!(
         "Work item expected result:\n{}\n\nOperator instructions:\n{}",
@@ -253,7 +286,7 @@ pub async fn run_work_item(
         checkout: result.checkout,
         text: result.text,
         root,
-        session,
+        tape,
         goal,
         assignment,
         change_set,
@@ -264,33 +297,33 @@ pub async fn run_work_item(
 impl IsolatedWorkItemRun {
     pub(crate) fn lock_unpublished(
         root: &WorkspaceRoot,
-        scope: &agentor_journal::ExternalActions,
+        scope: &ExternalActions,
         item: &WorkItemId,
     ) -> Result<impl Drop + use<>, WorkItemRunError> {
-        let owner = scope
-            .project_owner(&root.as_path().join(SESSION_PATH))
-            .ok_or(WorkItemRunError::NoTeam)?;
+        if !scope.project_owner(root)? {
+            return Err(WorkItemRunError::NoTeam);
+        }
         let local = local_path(root);
         let lock = publication_lock(&local).map_err(WorkItemRunError::Project)?;
-        let id = change_set(&owner, item)?;
+        let id = change_set(scope.tape().conversation_id(), item)?;
         require_unattempted(&local, &id)?;
         require_no_intent(scope, &id)?;
         Ok(lock)
     }
     pub(crate) fn from_managed(
         root: WorkspaceRoot,
-        scope: &agentor_journal::ExternalActions,
+        scope: &ExternalActions,
         item: &WorkItemId,
         agent: &AgentInstanceId,
         checkout: PathBuf,
         transfer: PreparedSnapshotTransfer,
     ) -> Result<Self, WorkItemRunError> {
-        let database = root.as_path().join(SESSION_PATH);
-        let session = scope
-            .project_owner(&database)
-            .ok_or(WorkItemRunError::NoTeam)?;
-        let assignment = read_assignment(&SessionStore::open(&database)?, &session, item)?;
-        let goal = scope.owner_goal(&root)?;
+        if !scope.project_owner(&root)? {
+            return Err(WorkItemRunError::NoTeam);
+        }
+        let tape = scope.tape().clone();
+        let assignment = read_assignment(&tape, item)?;
+        let goal = scope.owner_goal()?;
         if assignment.assignee != *agent {
             return Err(WorkItemRunError::ItemChanged);
         }
@@ -305,13 +338,13 @@ impl IsolatedWorkItemRun {
         {
             return Err(WorkItemRunError::GoalChanged);
         }
-        let change_set = change_set(&session, item)?;
+        let change_set = change_set(tape.conversation_id(), item)?;
         require_unattempted(&local_path(&root), &change_set)?;
         Ok(Self {
             checkout,
             text: None,
             root,
-            session,
+            tape,
             goal,
             assignment,
             change_set,
@@ -367,9 +400,7 @@ impl IsolatedWorkItemRun {
         // those for different items. The lock is released on process exit.
         let _lock = publication_lock(&local).map_err(WorkItemRunError::Project)?;
         require_unattempted(&local, &self.change_set)?;
-        if read_assignment(&project.store, &self.session, &self.assignment.item.spec.id)?
-            != self.assignment
-        {
+        if read_assignment(&self.tape, &self.assignment.item.spec.id)? != self.assignment {
             return Err(WorkItemRunError::ItemChanged);
         }
         let mut history = project.history.open().map_err(WorkItemRunError::Project)?;
@@ -384,15 +415,12 @@ impl IsolatedWorkItemRun {
 
         // Keep this marker even if a write fails or the process exits before
         // history is appended: source writes and SQLite cannot commit together.
-        let journal = Journal::operation_scope_at(
-            &self.root.as_path().join(SESSION_PATH),
-            &self.session,
-            &self.root,
-        );
-        // A committed intent also guards the crash window before the marker.
-        require_no_intent(&journal, &self.change_set)?;
-        let attempt = journal.begin_work_item_publication(
-            WorkItemPublication {
+        // A committed intent on the tape also guards the crash window before
+        // the marker.
+        let scope = ExternalActions::new(self.tape.clone());
+        require_no_intent(&scope, &self.change_set)?;
+        let attempt = scope.begin_work_item_publication(
+            agentor_protocol::WorkItemPublication {
                 work_item: self.assignment.item.spec.id.0.clone(),
                 change_set: self.change_set.as_str().to_owned(),
             },
@@ -426,13 +454,8 @@ impl IsolatedWorkItemRun {
     }
 
     fn check_goal(&self) -> Result<(), WorkItemRunError> {
-        let database = self.root.as_path().join(SESSION_PATH);
         let revision = |goal: &GoalSnapshot| (goal.id, goal.revision, goal.status);
-        if Journal::saved_goal(&database, &self.session, &self.root)?
-            .as_ref()
-            .map(revision)
-            != self.goal.as_ref().map(revision)
-        {
+        if read_goal(&self.tape)?.as_ref().map(revision) != self.goal.as_ref().map(revision) {
             return Err(WorkItemRunError::GoalChanged);
         }
         Ok(())
@@ -457,8 +480,13 @@ fn check_cancellation(token: &CancellationToken) -> Result<(), WorkItemRunError>
     Ok(())
 }
 
-fn change_set(session: &SessionId, item: &WorkItemId) -> Result<ChangeSetId, WorkItemRunError> {
-    let key = serde_json::to_vec(&(session.as_str(), &item.0))
+/// The coordinator's saved goal from its tape.
+fn read_goal(tape: &SessionTape) -> Result<Option<GoalSnapshot>, WorkItemRunError> {
+    Ok(tape.goal()?)
+}
+
+fn change_set(conversation: &str, item: &WorkItemId) -> Result<ChangeSetId, WorkItemRunError> {
+    let key = serde_json::to_vec(&(conversation, &item.0))
         .map_err(|error| WorkItemRunError::Project(error.into()))?;
     Ok(ChangeSetId::new(format!(
         "work-item-{}",
@@ -466,85 +494,39 @@ fn change_set(session: &SessionId, item: &WorkItemId) -> Result<ChangeSetId, Wor
     ))?)
 }
 
-/// The project-local stores a work item needs: the session catalog (with its
-/// Git-branch namespace) and the Undo history. It prepares `.agentor/local`
-/// exactly as the runtime does, without depending on the runtime.
+/// The project-local store a work item needs beyond the conversation tape:
+/// the Undo history. It prepares `.agentor/local` exactly as the runtime does,
+/// without depending on the runtime.
 struct ProjectView {
-    store: SessionStore,
-    catalog_key: String,
     history: HistoryOptions,
 }
 
 fn open_project(root: &WorkspaceRoot) -> Result<ProjectView, WorkItemRunError> {
-    let local =
-        prepare_local_directory(root).map_err(|error| WorkItemRunError::Project(error.into()))?;
+    let local = project_local::prepare_local_directory(root)
+        .map_err(|error| WorkItemRunError::Project(error.into()))?;
     let history = HistoryOptions {
-        journal_database: database_path(&local, "history")?,
-        version_database: database_path(&local, "versions")?,
+        journal_database: project_local::database_path(&local, "history")?,
+        version_database: project_local::database_path(&local, "versions")?,
         workspace: HistoryWorkspaceId::new("project")?,
     };
-    let store = SessionStore::open(&database_path(&local, "sessions")?)?;
-    Ok(ProjectView {
-        store,
-        catalog_key: session_catalog_key(root).map_err(WorkItemRunError::Project)?,
-        history,
-    })
+    Ok(ProjectView { history })
 }
 
-/// Creates `.agentor` and `.agentor/local` and ignores the latter in Git.
-fn prepare_local_directory(root: &WorkspaceRoot) -> io::Result<PathBuf> {
-    let project = root.as_path().join(".agentor");
-    ensure_directory(&project)?;
-    let local = project.join("local");
-    ensure_directory(&local)?;
-    let ignore = local.join(".gitignore");
-    check_file(&ignore)?;
-    match File::create_new(&ignore) {
-        Ok(mut file) => file.write_all(b"*\n")?,
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e),
-    }
-    Ok(local)
-}
-
-/// The catalog namespace of a workspace: per Git worktree when the root is one.
-fn session_catalog_key(root: &WorkspaceRoot) -> Result<String, Box<dyn Error>> {
-    if !root.as_path().join(".git").try_exists()? {
-        return Ok(".".into());
-    }
-    let Some(repository) = agentor_git::Repository::discover(root.as_path())? else {
-        return Ok(".".into());
-    };
-    let worktree = repository
-        .worktrees()?
-        .into_iter()
-        .find(|tree| WorkspaceRoot::new(&tree.path).is_ok_and(|candidate| candidate == *root))
-        .ok_or("Git workspace not listed")?;
-    let key = match &worktree.head {
-        agentor_git::WorktreeHead::Branch { reference, .. } => {
-            format!("branch-{}", blake3::hash(reference.as_slice()))
-        }
-        agentor_git::WorktreeHead::Detached {
-            commit: Some(commit),
-        } => format!("detached-{}", blake3::hash(commit.as_bytes())),
-        _ => return Err("Git workspace has no identifiable HEAD".into()),
-    };
-    Ok(format!("./{}", key))
-}
-
-fn read_assignment(
-    store: &SessionStore,
-    session: &SessionId,
-    item: &WorkItemId,
-) -> Result<Assignment, WorkItemRunError> {
-    let (_, bytes) = store
-        .load_team(b".", session)?
+/// The saved board of the owner conversation.
+fn read_assignment(tape: &SessionTape, item: &WorkItemId) -> Result<Assignment, WorkItemRunError> {
+    let state = tape
+        .saved_value(TEAM_STATE)
+        .map_err(WorkItemRunError::Tape)?
         .ok_or(WorkItemRunError::NoTeam)?;
-    if bytes.len() > 1024 * 1024 {
+    if serde_json::to_vec(&state)
+        .map_err(|_| WorkItemRunError::InvalidTeam)?
+        .len()
+        > 1024 * 1024
+    {
         return Err(WorkItemRunError::InvalidTeam);
     }
     let snapshot: TeamSnapshot =
-        serde_json::from_slice(&bytes).map_err(|_| WorkItemRunError::InvalidTeam)?;
+        serde_json::from_value(state).map_err(|_| WorkItemRunError::InvalidTeam)?;
     let team = Team::restore(snapshot, |_| Err(TeamError::Persistence));
     let item = team.work_item(item)?;
     let assignee = match (&item.requirement, &item.status) {
@@ -570,10 +552,7 @@ fn local_path(root: &WorkspaceRoot) -> PathBuf {
     root.as_path().join(".agentor/local")
 }
 
-fn require_no_intent(
-    scope: &agentor_journal::ExternalActions,
-    id: &ChangeSetId,
-) -> Result<(), WorkItemRunError> {
+fn require_no_intent(scope: &ExternalActions, id: &ChangeSetId) -> Result<(), WorkItemRunError> {
     if scope.actions()?.iter().any(|action| {
         action
             .publication
@@ -603,12 +582,11 @@ pub(crate) fn recover_publication(
     }
     let local = local_path(root);
     let _lock = publication_lock(&local).map_err(WorkItemRunError::Project)?;
-    let already_recorded =
-        !agentor_journal::project_local::recorded_publication(root, id)?.is_empty();
+    let already_recorded = !project_local::recorded_publication(root, id)?.is_empty();
     let receipts = receipt_directory(&local, id);
     match receipts.symlink_metadata() {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Err("publication receipt directory is missing; reconcile the journal and working tree without replaying publication".into());
+            return Err("publication receipt directory is missing; reconcile the owner tape and working tree without replaying publication".into());
         }
         result => {
             result?;

@@ -302,6 +302,7 @@ instructions = "Private profile"
             config_path: Some(Path::new("../config.toml")),
             profile: Some("Reviewer"),
             policy: tools::read_only_policy(),
+            environment: None,
         })
         .unwrap();
         let (context, configured) = inspection.system_text().split_once("\n\n").unwrap();
@@ -367,6 +368,7 @@ id = "test"
                 config_path: Some(&config),
                 profile: None,
                 policy: tools::read_only_policy(),
+                environment: None,
             })
             .unwrap()
         };
@@ -451,6 +453,7 @@ instructions = "Review the changes."
             config_path: Some(Path::new("config.toml")),
             profile: Some("Reviewer"),
             policy: tools::read_only_policy(),
+            environment: None,
         })
         .unwrap();
 

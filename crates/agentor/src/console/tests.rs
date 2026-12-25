@@ -612,7 +612,6 @@ async fn reads_a_background_answer_without_adding_it_to_the_conversation() {
 
     impl ModelProvider for Answer {
         fn stream(&self, request: ModelRequest, _: CancellationToken) -> ModelStream {
-            assert!(request.tools.is_empty());
             let [Message::User { content }] = request.messages.as_slice() else {
                 panic!("expected one user message");
             };

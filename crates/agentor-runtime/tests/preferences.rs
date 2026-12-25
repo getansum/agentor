@@ -32,6 +32,7 @@ id='other'
                 config_path: Some(Path::new("config.toml")),
                 profile: None,
                 policy: read_only_policy(),
+                environment: None,
             },
             Default::default(),
             mode,

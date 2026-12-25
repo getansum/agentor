@@ -49,7 +49,7 @@ impl agentor_model::ModelProvider for WithImages<'_> {
     }
 }
 
-use agentor_journal::project_local::ensure_directory;
+use agentor_storage::project_local::ensure_directory;
 
 fn invalid() -> io::Error {
     io::Error::other("Invalid image. Expected PNG, JPEG, WebP or GIF.")

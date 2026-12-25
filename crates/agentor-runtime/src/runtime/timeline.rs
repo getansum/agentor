@@ -64,7 +64,37 @@ pub struct TurnTimeline {
 }
 
 impl TurnTimeline {
-    /// Открывает ленту в существующей среде. `conversation` должен
+    /// Разделяемое хранилище среды и диалог ленты — для компонентов, которые
+    /// работают с лентой напрямую (команда, диагностика).
+    pub fn shared(&self) -> (Arc<std::sync::Mutex<EnvironmentStore>>, ConversationId) {
+        (self.store.clone(), self.conversation.clone())
+    }
+
+    /// Подключает ленту к разделяемому хранилищу среды (например, лента
+    /// воркера команды рядом с лентой владельца).
+    pub fn attach_shared(
+        store: Arc<std::sync::Mutex<EnvironmentStore>>,
+        conversation: ConversationId,
+    ) -> Result<Self, agentor_storage::EnvironmentError> {
+        let head =
+            store
+                .lock()
+                .map_err(|_| agentor_storage::EnvironmentError::IncompleteLayout {
+                    path: std::path::PathBuf::new(),
+                })?;
+        let revision = head.session_head(&conversation)?.0;
+        drop(head);
+        let (notify, _) = watch::channel(None);
+        Ok(Self {
+            store,
+            conversation,
+            revision: Arc::new(AtomicU64::new(revision)),
+            notify,
+            enabled: true,
+        })
+    }
+
+    /// Подключает ленту к существующей среде. `conversation` должен
     /// существовать; включённая лента недоступна даёт отключённую ленту
     /// (запись — наблюдаемые данные, а не источник истины).
     pub fn attach(
@@ -319,7 +349,7 @@ impl TurnRecorder {
     }
 
     /// Вопрос хода: попытка ответа завершает её через `parent_attempt`.
-    pub fn question_asked(&mut self, question: &agentor_protocol::Question) {
+    pub fn question_asked(&mut self, call_id: &str, question: &agentor_protocol::Question) {
         self.open_question = true;
         self.timeline.append_linked(
             kind("question_asked"),
@@ -327,6 +357,7 @@ impl TurnRecorder {
             self.parent_attempt.clone(),
             Payload::Dialogue(DialoguePayload::QuestionAsked(QuestionAsked {
                 question: question.clone(),
+                call_id: call_id.to_owned(),
             })),
         );
     }

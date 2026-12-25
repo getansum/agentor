@@ -47,6 +47,8 @@ pub struct SessionServices {
     pub lsp: Option<PathBuf>,
     pub embeddings: Option<(String, String)>,
     pub embeddings_database: Option<PathBuf>,
+    /// Лента сессии в среде: путь к каталогу среды (создание — явное).
+    pub environment: Option<agentor_storage::EnvironmentRoot>,
 }
 
 /// Cloning a view shares its session and scoped memory connection.
@@ -110,6 +112,16 @@ impl Runtime {
         recall_memory: bool,
         delegation: Option<Arc<dyn agentor_team::DelegationSettings>>,
     ) -> Result<ConfiguredSession, OpenError> {
+        // Лента по умолчанию — среда пользователя; явный путь (tests,
+        // изолированный запуск) переопределяет. Создание среды — явная
+        // операция (initialize в точке входа); здесь только открытие.
+        if services.environment.is_none() {
+            services.environment = agentor_storage::EnvironmentRoot::user_default().ok();
+        }
+        let runtime = Arc::new(self.clone());
+        if let Some(root) = &services.environment {
+            runtime.ensure_environment(root, false);
+        }
         let journal_options = match services.journal.take() {
             Some(options) => options,
             None => {
@@ -185,13 +197,12 @@ impl Runtime {
                 .map_err(RuntimeError::from)?;
         }
         let runtime = Arc::new(self.clone());
-        let coordination = runtime.coordination();
-        if recall_memory {
-            coordination
-                .team()
-                .bind_journal(&journal)
-                .map_err(CoordinationError::from)?;
-        }
+        // The owner conversation's tape: delegation, the team and the session
+        // write their records into it and read outcomes from it.
+        let coordination = runtime
+            .owner_tape(&id)
+            .map(|tape| runtime.coordination().with_tape(Some(tape)))
+            .unwrap_or_else(|| runtime.coordination());
         let agent_id = if let Some(settings) = delegation {
             // Advertising agent_start must not create a board, shadow /team create
             // or write to the journal when the user merely opens a conversation.
@@ -229,6 +240,12 @@ impl Runtime {
             None
         };
         let queue_store = recall_memory.then(|| journal.pending_input_store());
+        // Лента сессии — из общей среды рантайма: та же связь, что у команды
+        // и воркеров. Диалог уже создан выше (`owner_tape`).
+        let tape = runtime.environment().and_then(|env| {
+            let conversation = agentor_storage::ConversationId::new(id.as_str()).ok()?;
+            crate::runtime::timeline::TurnTimeline::attach_shared(env, conversation).ok()
+        });
         let session = SessionHandle::restore(
             runtime,
             state,
@@ -237,13 +254,22 @@ impl Runtime {
             dispatcher,
             Some(journal),
             history,
-            None,
+            tape.clone(),
         )?;
         if let Some(store) = queue_store {
             session
                 .pending_input()
                 .restore_with_store(store, id.clone())
                 .map_err(|error| OpenError::Persistence(Box::new(error)))?;
+        }
+        // Лента сессии уже подключена к общей среде; команда получает ту же
+        // ленту через `session.owner_tape()` при каждом обращении.
+        if recall_memory && let Some(tape) = session.owner_tape() {
+            session
+                .coordination()
+                .team()
+                .bind_tape(tape)
+                .map_err(CoordinationError::from)?;
         }
         let session = self.register_configured(root, id, session, agent_id)?;
         Ok(ConfiguredSession {
@@ -261,6 +287,20 @@ pub enum TrustError {
     Root(#[from] WorkspaceRootError),
     #[error(transparent)]
     Store(#[from] WorkspaceTrustError),
+}
+
+/// The user's Agentor Environment, outside the project. The first launch
+/// initializes it; a later launch opens it without rewriting. A failure is a
+/// missing tape, never a second environment in the checkout.
+pub fn user_environment() -> Option<agentor_storage::EnvironmentRoot> {
+    let root = agentor_storage::EnvironmentRoot::user_default().ok()?;
+    if root.open().is_err()
+        && let Err(error) = root.initialize()
+    {
+        agentor_diagnostics::warn!(event = "environment_unavailable", %error);
+        return None;
+    }
+    Some(root)
 }
 
 /// Shared interactive launch defaults. Only explicit CLI overrides may change the

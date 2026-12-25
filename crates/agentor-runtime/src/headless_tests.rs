@@ -1643,6 +1643,7 @@ id = "default-model"
             config_path: Some(Path::new("config.toml")),
             profile: None,
             session_id: &id,
+            environment: None,
         },
         Command::Resume {
             database: database.clone(),

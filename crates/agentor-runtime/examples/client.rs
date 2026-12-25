@@ -26,6 +26,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         bootstrap: BootstrapOptions {
             directory: &directory,
             home: home.as_deref(),
+            environment: None,
             config_path: None,
             profile: None,
             policy: PermissionPolicy::new(

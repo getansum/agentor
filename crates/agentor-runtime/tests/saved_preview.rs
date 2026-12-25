@@ -20,6 +20,7 @@ fn preview_leaves_focus_alone_and_declines_open_sessions() -> Result<(), Box<dyn
                 config_path: Some(Path::new("config.toml")),
                 profile: None,
                 policy: read_only_policy(),
+                environment: None,
             },
             SessionServices::default(),
             None,

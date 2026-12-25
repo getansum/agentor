@@ -33,6 +33,8 @@ pub struct Options<'a> {
     pub config_path: Option<&'a Path>,
     pub profile: Option<&'a str>,
     pub session_id: &'a SessionId,
+    /// Лента сессии: своя среда или разделяемое хранилище.
+    pub environment: Option<crate::runtime::TapeSource>,
 }
 
 pub enum Command {
@@ -152,6 +154,7 @@ pub async fn run(
         config_path: options.config_path,
         profile: options.profile,
         policy: tools::read_only_policy(),
+        environment: None,
     });
     let setup = match tokio::select! {
         biased;

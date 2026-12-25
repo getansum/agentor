@@ -22,13 +22,21 @@ use crate::{
 
 /// The bootstrap inputs of a worker session, as the host understands them.
 /// They mirror the runtime's bootstrap options without naming the runtime.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone)]
 pub struct WorkerBootstrap<'a> {
     pub directory: &'a Path,
     pub home: Option<&'a Path>,
     pub config_path: Option<&'a Path>,
     pub profile: Option<&'a str>,
     pub policy: PermissionPolicy,
+    /// The owner's tape storage: the worker records its tape there.
+    pub environment: Option<crate::tape::SharedEnvironment>,
+}
+
+impl WorkerBootstrap<'_> {
+    pub fn shared_environment(&self) -> Option<crate::tape::SharedEnvironment> {
+        self.environment.clone()
+    }
 }
 
 /// A worker session the host opens from bootstrap options.
@@ -39,7 +47,6 @@ pub struct WorkerRequest<'a> {
     pub mailbox: AgentMailbox,
     pub session_id: SessionId,
     pub bootstrap: WorkerBootstrap<'a>,
-    pub journal_path: Option<PathBuf>,
     /// Whether the member rejoins an existing team instead of being added.
     pub reopen: bool,
 }
@@ -64,11 +71,12 @@ pub struct PreparedWorker<'a> {
     pub member: Member,
     pub mailbox: AgentMailbox,
     pub session_id: SessionId,
-    pub journal_path: Option<PathBuf>,
     pub setup: PreparedSetup,
     pub policy: PermissionPolicy,
     /// The coordinator project a coding worker's edits refer to.
     pub coding_project: Option<&'a Path>,
+    /// The owner's tape storage: the worker records its tape there.
+    pub environment: Option<crate::tape::SharedEnvironment>,
 }
 
 /// The model and profile a worker runs with.
@@ -87,7 +95,8 @@ pub trait DelegationSettings: Send + Sync {
     fn profile(&self, name: &str) -> Option<WorkerSelection>;
     fn profiles(&self) -> Vec<String>;
     fn knows_model(&self, model: &str) -> bool;
-    /// Whether implementation workers may use the project journal.
+    /// Whether implementation workers may keep project-local state (checkouts,
+    /// Undo history) in this project.
     fn project_journal(&self) -> bool;
     /// The home directory whose skills a worker loads.
     fn instructions_home(&self) -> Option<PathBuf>;

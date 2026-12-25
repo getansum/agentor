@@ -1,17 +1,22 @@
-//! Local team operations and persistence for journaled conversations.
+//! Local team operations and their persistence on the owner conversation's
+//! tape: the board is saved as the `team` state, the goal it dispatches under
+//! is read from the same tape, and a restarted session restores the team from
+//! there.
 
-use std::{
-    path::PathBuf,
-    sync::{Arc, Mutex, OnceLock},
-};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use agentor_agents::TeamSnapshot;
 pub use agentor_agents::{
     AgentIdentityId, AgentInstanceId, AgentProfileId, DirectMessage, Member, Team, TeamError,
     TeamId, WorkItem, WorkItemId, WorkItemSpec, WorkOutcome, WorkRequirement, WorkStatus,
 };
-use agentor_storage::{SessionId, SessionStore};
+use agentor_protocol::{Payload, TeamPayload, TeamSaved};
 use thiserror::Error;
+
+use crate::tape::{SessionTape, TEAM_STATE};
+
+/// Largest serialized team snapshot kept on the tape.
+const MAX_TEAM_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum LocalTeamError {
@@ -58,26 +63,29 @@ pub struct LocalTeam(Arc<Board>);
 #[derive(Default)]
 struct Board {
     team: OnceLock<Arc<Team>>,
-    persistence: OnceLock<TeamJournal>,
+    persistence: OnceLock<TeamTape>,
     setup: Mutex<()>,
 }
 
+/// The owner conversation's tape as the board's persistence.
 #[derive(Clone)]
-struct TeamJournal {
-    database: PathBuf,
-    workspace: Vec<u8>,
-    session: SessionId,
-    root: agentor_workspace::WorkspaceRoot,
+struct TeamTape {
+    tape: SessionTape,
 }
 
-impl TeamJournal {
+impl TeamTape {
+    fn new(tape: SessionTape) -> Self {
+        Self { tape }
+    }
+
+    /// The active goal of the owner conversation, read when work is assigned.
     fn goal_source(
         &self,
     ) -> impl Fn() -> Result<Option<agentor_agents::WorkGoal>, TeamError> + Send + Sync + 'static
     {
-        let journal = self.clone();
+        let tape = self.tape.clone();
         move || {
-            agentor_journal::Journal::saved_goal(&journal.database, &journal.session, &journal.root)
+            tape.goal()
                 .map(|goal| {
                     goal.map(|goal| agentor_agents::WorkGoal {
                         id: goal.id.0,
@@ -87,58 +95,59 @@ impl TeamJournal {
                 .map_err(|_| TeamError::Persistence)
         }
     }
-    fn writer(
-        self,
-        initial: Option<i64>,
-    ) -> impl Fn(&TeamSnapshot) -> Result<(), TeamError> + Send + Sync {
-        let previous = Mutex::new(initial);
+
+    /// Saves every board change as the `team` state of the owner conversation.
+    fn writer(tape: SessionTape) -> impl Fn(&TeamSnapshot) -> Result<(), TeamError> + Send + Sync {
         move |snapshot| {
-            let bytes = serde_json::to_vec(snapshot).map_err(|_| TeamError::Persistence)?;
-            if bytes.len() > 1024 * 1024 {
+            let state = serde_json::to_value(snapshot).map_err(|_| TeamError::Persistence)?;
+            if serde_json::to_vec(&state)
+                .map_err(|_| TeamError::Persistence)?
+                .len()
+                > MAX_TEAM_BYTES
+            {
                 return Err(TeamError::Persistence);
             }
-            let mut previous = previous.lock().map_err(|_| TeamError::Persistence)?;
-            let mut store =
-                SessionStore::open(&self.database).map_err(|_| TeamError::Persistence)?;
-            let revision = store
-                .save_team(&self.workspace, &self.session, *previous, &bytes)
-                .map_err(|_| TeamError::Persistence)?
-                .ok_or(TeamError::Persistence)?;
-            *previous = Some(revision);
-            Ok(())
+            tape.save_state(
+                TEAM_STATE,
+                &Payload::Team(TeamPayload::Saved(TeamSaved { state })),
+            )
+            .map(|_| ())
+            .map_err(|_| TeamError::Persistence)
         }
+    }
+
+    /// The saved board, when the conversation has one.
+    fn restore(&self) -> Result<Option<TeamSnapshot>, TeamError> {
+        let Some(state) = self
+            .tape
+            .saved_value(TEAM_STATE)
+            .map_err(|_| TeamError::Persistence)?
+        else {
+            return Ok(None);
+        };
+        if serde_json::to_vec(&state)
+            .map_err(|_| TeamError::Persistence)?
+            .len()
+            > MAX_TEAM_BYTES
+        {
+            return Err(TeamError::Persistence);
+        }
+        serde_json::from_value(state).map_err(|_| TeamError::Persistence)
     }
 }
 
 impl LocalTeam {
-    pub fn bind(
-        &self,
-        database: PathBuf,
-        workspace: Vec<u8>,
-        session: SessionId,
-        root: agentor_workspace::WorkspaceRoot,
-    ) -> Result<(), LocalTeamError> {
+    /// Binds the board to the owner conversation's tape and restores the saved
+    /// team from it. The first binding wins; later ones share it.
+    pub fn bind_tape(&self, tape: SessionTape) -> Result<(), LocalTeamError> {
         let _setup = self.0.setup.lock().map_err(|_| TeamError::Unavailable)?;
         if self.0.persistence.get().is_some() {
             return Ok(());
         }
-        let journal = TeamJournal {
-            database,
-            workspace,
-            session,
-            root,
-        };
-        let store = SessionStore::open(&journal.database).map_err(|_| TeamError::Persistence)?;
-        if let Some((revision, bytes)) = store
-            .load_team(&journal.workspace, &journal.session)
-            .map_err(|_| TeamError::Persistence)?
-        {
-            if bytes.len() > 1024 * 1024 {
-                return Err(TeamError::Persistence.into());
-            }
-            let snapshot = serde_json::from_slice(&bytes).map_err(|_| TeamError::Persistence)?;
-            let team = Team::restore(snapshot, journal.clone().writer(Some(revision)))
-                .with_goal_source(journal.goal_source());
+        let persistence = TeamTape::new(tape.clone());
+        if let Some(snapshot) = persistence.restore()? {
+            let team = Team::restore(snapshot, TeamTape::writer(tape.clone()))
+                .with_goal_source(persistence.goal_source());
             self.0
                 .team
                 .set(Arc::new(team))
@@ -146,22 +155,17 @@ impl LocalTeam {
         }
         self.0
             .persistence
-            .set(journal)
+            .set(persistence)
             .map_err(|_| TeamError::Persistence)?;
         Ok(())
     }
-    /// Binds the board to an open conversation journal and restores the saved team.
-    pub fn bind_journal(&self, journal: &agentor_journal::Journal) -> Result<(), LocalTeamError> {
-        self.bind(
-            journal.path().to_path_buf(),
-            journal
-                .workspace_binding()
-                .as_os_str()
-                .as_encoded_bytes()
-                .to_vec(),
-            journal.id().clone(),
-            journal.root().clone(),
-        )
+
+    /// The owner conversation's tape the board is bound to, when it is bound.
+    pub fn tape(&self) -> Option<SessionTape> {
+        self.0
+            .persistence
+            .get()
+            .map(|persistence| persistence.tape.clone())
     }
 
     /// Reuse the conversation's local board across foreground replacements.
@@ -193,10 +197,10 @@ impl LocalTeam {
             goal.into(),
             manual_member(AgentInstanceId("local".into())),
         );
-        if let Some(journal) = self.0.persistence.get() {
+        if let Some(persistence) = self.0.persistence.get() {
             team = team
-                .with_persistence(journal.clone().writer(None))?
-                .with_goal_source(journal.goal_source());
+                .with_persistence(TeamTape::writer(persistence.tape.clone()))?
+                .with_goal_source(persistence.goal_source());
         }
         self.0
             .team
@@ -373,5 +377,95 @@ fn manual_member(instance_id: AgentInstanceId) -> Member {
         instance_id,
         profile_id: AgentProfileId("local".into()),
         identity_id: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tape::SharedEnvironment;
+    use agentor_storage::ConversationId;
+
+    fn environment() -> (tempfile::TempDir, SharedEnvironment, ConversationId) {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let mut store = agentor_storage::EnvironmentRoot::at(directory.path().join("environment"))
+            .initialize()
+            .expect("environment");
+        let conversation = ConversationId::new("owner").expect("id");
+        store
+            .create_conversation(
+                conversation.clone(),
+                agentor_storage::ConversationScope::System,
+                None,
+                0,
+            )
+            .expect("conversation");
+        (
+            directory,
+            Arc::new(std::sync::Mutex::new(store)),
+            conversation,
+        )
+    }
+
+    #[test]
+    fn a_team_is_restored_from_the_owner_tape() {
+        let (_directory, store, conversation) = environment();
+        let tape = SessionTape::new(Arc::clone(&store), conversation.clone());
+        let first = LocalTeam::default();
+        first.bind_tape(tape.clone()).expect("bound");
+        first.create("Ship the feature").expect("created");
+        first
+            .add(WorkItemSpec {
+                id: WorkItemId("item".into()),
+                expected_result: "A test".into(),
+                dependencies: std::collections::BTreeSet::new(),
+            })
+            .expect("added");
+        assert!(first.tape().is_some());
+
+        let reopened = LocalTeam::default();
+        reopened.bind_tape(tape.clone()).expect("bound again");
+        let snapshot = reopened.snapshot().expect("snapshot");
+        assert_eq!(snapshot.goal, "Ship the feature");
+        assert_eq!(snapshot.items.len(), 1);
+        assert_eq!(snapshot.items[0].item.spec.id.0, "item");
+        reopened.claim(&WorkItemId("item".into())).expect("claimed");
+        reopened
+            .finish(
+                WorkItemId("item".into()),
+                WorkOutcome::Completed,
+                None,
+                "done",
+            )
+            .expect("finished");
+        assert_eq!(
+            reopened
+                .item(&WorkItemId("item".into()))
+                .expect("item")
+                .item
+                .status,
+            WorkStatus::Completed(snapshot.coordinator.clone())
+        );
+        // Boards bound before the change keep their in-memory state, as
+        // separate runtimes always did; a later binding reads the tape.
+        assert_eq!(
+            first
+                .item(&WorkItemId("item".into()))
+                .expect("item")
+                .item
+                .status,
+            WorkStatus::Open
+        );
+        let third = LocalTeam::default();
+        third.bind_tape(tape).expect("bound");
+        assert_eq!(
+            third
+                .item(&WorkItemId("item".into()))
+                .expect("item")
+                .item
+                .status,
+            WorkStatus::Completed(snapshot.coordinator.clone())
+        );
+        assert!(LocalTeam::default().tape().is_none());
     }
 }

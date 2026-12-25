@@ -108,6 +108,7 @@ fn tool_result(call_id: &str, text: &str) -> Payload {
 
 fn question(text: &str) -> Payload {
     Payload::Dialogue(DialoguePayload::QuestionAsked(QuestionAsked {
+        call_id: "question-call".to_owned(),
         question: Question {
             id: agentor_protocol::QuestionId(7),
             text: text.to_owned(),

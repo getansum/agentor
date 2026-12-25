@@ -1,11 +1,13 @@
 //! Inspection never creates a publishable result. Only the observer can freeze
-//! one, before committing the matching normal completion to the owner journal.
+//! one, before recording the matching normal completion on the owner's tape.
+use agentor_protocol::ExternalActionStatus;
+
 use super::{
     AgentInstanceId, Coordination, ExternalActions, FrozenSnapshot, IsolatedWorkItemRun,
     OwnedCheckout, PermissionPolicy, Result, SavedBaseline, SavedWork, SnapshotBaseline,
     WorkRequirement, WorkspaceRoot, authorize, changes, checkout_lease, load_record, record_path,
 };
-use agentor_journal::ExternalActionStatus;
+use agentor_storage::project_local;
 
 use crate::team::WorkStatus;
 
@@ -27,7 +29,7 @@ pub(super) enum Source {
     Result,
     Checkpoint,
     /// A point-in-time preview. Files may change between pages, even if the
-    /// journal still says OutcomeUnknown. Never infer liveness from that state.
+    /// owner tape still says OutcomeUnknown. Never infer liveness from that state.
     Checkout,
 }
 
@@ -68,7 +70,9 @@ impl Review {
 
         let mut saved: SavedBaseline = load_record(&record_path(root, scope, id, "baseline")?)?;
         let owned: OwnedCheckout = load_record(&record_path(root, scope, id, "checkout")?)?;
-        if saved.goal != attempt.goal || scope.worker_journal(&id.0)?.0.as_str() != saved.session {
+        if saved.goal != attempt.goal
+            || super::super::worker_session_id(id)?.as_str() != saved.session
+        {
             return Err("worker baseline does not match this session".into());
         }
         let checkpoint = record_path(root, scope, id, &format!("checkpoint-{}", attempt.id))?;
@@ -84,7 +88,7 @@ impl Review {
                     return Err("checkpoint does not match this worker attempt".into());
                 }
                 work.snapshot
-                    .load_versions(&agentor_journal::project_local::open_versions(root)?)?;
+                    .load_versions(&project_local::open_versions(root)?)?;
                 return Ok(Self {
                     work,
                     source: Source::Checkpoint,
@@ -99,7 +103,7 @@ impl Review {
         // checkpoint all use the original startup bytes, never the source HEAD.
         saved
             .initial
-            .load_versions(&agentor_journal::project_local::open_versions(root)?)?;
+            .load_versions(&project_local::open_versions(root)?)?;
         let baseline = SnapshotBaseline::restore(
             WorkspaceRoot::new(&owned.checkout)?,
             std::mem::take(&mut saved.initial),
@@ -139,10 +143,13 @@ impl Coordination {
             let mut scope = self
                 .1
                 .clone()
-                .ok_or("worker review requires a saved session")?
+                .ok_or("worker review requires a saved conversation")?
                 .without_goal();
-            let root = scope.workspace_root().clone();
-            if let Some(goal) = scope.owner_goal(&root)? {
+            let root = scope
+                .tape()
+                .project_root()?
+                .ok_or("worker review requires a conversation saved for a project")?;
+            if let Some(goal) = scope.owner_goal()? {
                 scope.set_goal(goal.id, goal.revision);
             }
             let workspace = agentor_tools::Workspace::new(&root)?;
@@ -158,8 +165,9 @@ impl Coordination {
         read().map_err(|error| crate::WorkerError::Persistence(error.to_string()).into())
     }
 
-    /// Repair only the crash window after journal completion and before board
-    /// submission. Neither a quiet worker nor an abandoned lease proves success.
+    /// Repair only the crash window after the recorded completion and before
+    /// board submission. Neither a quiet worker nor an abandoned lease proves
+    /// success.
     pub fn reconcile_workers(&self, scope: &ExternalActions, policy: PermissionPolicy) {
         if authorize(policy).is_err() {
             return;
@@ -170,7 +178,10 @@ impl Coordination {
         let Ok(items) = team.work_items() else {
             return;
         };
-        let root = scope.workspace_root();
+        let Ok(Some(root)) = scope.tape().project_root() else {
+            return;
+        };
+        let root = &root;
         for item in items {
             let WorkStatus::Assigned(id) = item.status else {
                 continue;
@@ -195,7 +206,7 @@ impl Coordination {
                 continue;
             };
             if let Err(error) = work.ensure_submitted(&team, &id) {
-                agentor_diagnostics::warn!(event = "submission_recovery_deferred", %error, attempt=work.attempt);
+                agentor_diagnostics::warn!(event = "submission_recovery_deferred", %error, attempt = work.attempt.as_str());
             }
         }
     }

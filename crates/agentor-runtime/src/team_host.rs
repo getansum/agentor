@@ -34,11 +34,20 @@ use crate::{
 #[derive(Default, Clone)]
 pub struct RuntimeTeamHost {
     team: Arc<OnceLock<Weak<TeamState>>>,
+    /// The runtime's environment slot, shared by handle: a worker opened after
+    /// the runtime bound its environment sees the same connection.
+    environment: Arc<OnceLock<SharedEnvironmentSlot>>,
 }
 
+/// The runtime's environment slot, shared by handle between the runtime and
+/// its team host: a worker opened after the runtime bound its environment sees
+/// the same connection.
+pub(crate) type SharedEnvironmentSlot = Arc<OnceLock<crate::runtime::SharedEnvironment>>;
+
 impl RuntimeTeamHost {
-    pub(crate) fn bind(&self, team: &Arc<TeamState>) {
+    pub(crate) fn bind(&self, team: &Arc<TeamState>, environment: SharedEnvironmentSlot) {
         let _ = self.team.set(Arc::downgrade(team));
+        let _ = self.environment.set(environment);
     }
 
     fn state(&self) -> Result<Arc<TeamState>, RuntimeError> {
@@ -50,9 +59,8 @@ impl RuntimeTeamHost {
 
     /// The runtime whose registry a worker session joins: a fresh registry that
     /// shares the owner's team, so an agent never retains its owning map.
-    /// The runtime whose registry a worker session joins. Like the team it
-    /// belongs to, a worker gets its own empty team state that only shares the
-    /// usage meter, so it never observes its owner's workers.
+    /// Like the team it belongs to, a worker gets its own empty team state that
+    /// only shares the usage meter, so it never observes its owner's workers.
     fn registry(&self) -> Result<Runtime, RuntimeError> {
         let owner = self.state()?;
         let mut registry = Runtime::default();
@@ -61,6 +69,11 @@ impl RuntimeTeamHost {
             &owner,
         ));
         registry.team_host = self.clone();
+        // Workers share the owner's environment connection: the worker's tape
+        // and the owner's operation records live in the same store.
+        if let Some(slot) = self.environment.get().cloned() {
+            registry.bind_shared_environment_slot(slot);
+        }
         Ok(registry)
     }
 }
@@ -90,9 +103,9 @@ impl TeamHost for RuntimeTeamHost {
             mailbox,
             session_id,
             bootstrap,
-            journal_path,
             reopen,
         } = request;
+        let session_key = session_id.as_str().to_owned();
         let directory = bootstrap.directory;
         let options = SessionOptions {
             bootstrap: BootstrapOptions {
@@ -101,12 +114,33 @@ impl TeamHost for RuntimeTeamHost {
                 config_path: bootstrap.config_path,
                 profile: bootstrap.profile,
                 policy: bootstrap.policy,
+                environment: bootstrap.environment.clone(),
             },
             id: session_id,
-            journal_path: journal_path.map(|path| directory.join(path)),
+            journal_path: None,
             history: None,
-            environment: None,
+            environment: bootstrap
+                .shared_environment()
+                .map(crate::runtime::TapeSource::Shared),
         };
+        let session_id_ref = session_key;
+        let tape = options
+            .environment
+            .as_ref()
+            .and_then(|source| match source {
+                crate::runtime::TapeSource::Shared(store) => {
+                    agentor_storage::ConversationId::new(session_id_ref)
+                        .ok()
+                        .and_then(|conversation| {
+                            crate::runtime::timeline::TurnTimeline::attach_shared(
+                                store.clone(),
+                                conversation,
+                            )
+                            .ok()
+                        })
+                }
+                crate::runtime::TapeSource::Root(_) => None,
+            });
         let handle = if let Some(identity) = &member.identity_id {
             // An explicit member identity opens its own persistent project-local
             // memory, independently of the profile, instance ID and journal.
@@ -117,6 +151,7 @@ impl TeamHost for RuntimeTeamHost {
                 team,
                 member.clone(),
                 identity.clone(),
+                tape,
             )?
         } else {
             registry
@@ -124,7 +159,7 @@ impl TeamHost for RuntimeTeamHost {
                     if reopen {
                         team.admit_member(member.clone())
                     } else {
-                        team.add_member(member.clone())
+                        team.add_member(member)
                     }
                 })
                 .map_err(agent_error)?
@@ -142,11 +177,18 @@ impl TeamHost for RuntimeTeamHost {
             member,
             mailbox,
             session_id,
-            journal_path,
             setup,
             policy,
             coding_project,
+            environment,
         } = worker;
+        let tape = environment.and_then(|shared| {
+            agentor_storage::ConversationId::new(session_id.as_str())
+                .ok()
+                .and_then(|conversation| {
+                    crate::runtime::timeline::TurnTimeline::attach_shared(shared, conversation).ok()
+                })
+        });
         let setup: Setup = setup
             .downcast()
             .map_err(|_| AgentError::Runtime(WorkerError::Other("foreign worker setup".into())))?;
@@ -160,7 +202,7 @@ impl TeamHost for RuntimeTeamHost {
                 setup,
                 dispatcher,
                 session_id,
-                (journal_path, None, None),
+                (None, None, None, tape),
                 Some(mailbox),
                 move || {
                     team.admit_member(member.clone())
@@ -260,7 +302,50 @@ impl agentor_team::host::DelegationSettings for RuntimeDelegation {
 /// An open runtime session as the team sees it.
 pub(crate) struct Worker(pub(crate) SessionHandle);
 
+use agentor_protocol::SessionSnapshot;
 impl WorkerSession for Worker {
+    /// Лента воркера в среде: те же store/conversation, что и у сессии.
+    fn tape(&self) -> Option<agentor_team::SessionTape> {
+        let (store, conversation) = self.0.tape_shared()?;
+        Some(agentor_team::SessionTape::new(store, conversation))
+    }
+
+    fn steer(
+        &self,
+        text: String,
+        images: Vec<agentor_protocol::ImageRef>,
+    ) -> Result<(), WorkerError> {
+        self.0
+            .steer(text, images)
+            .map_err(|error| worker_error(&error))
+    }
+
+    fn queued_input(&self) -> (bool, Vec<agentor_team::PendingMessage>) {
+        self.0.queued_input()
+    }
+
+    fn take_queued_input(&self) -> Result<Option<agentor_team::PendingMessage>, WorkerError> {
+        self.0
+            .take_queued_input()
+            .map_err(|error| worker_error(&error))
+    }
+
+    fn edit_queued_input(&self, id: u64, text: String) -> Result<bool, WorkerError> {
+        self.0
+            .edit_queued_input(id, text)
+            .map_err(|error| worker_error(&error))
+    }
+
+    fn remove_queued_input(&self, id: u64) -> Result<bool, WorkerError> {
+        self.0
+            .remove_queued_input(id)
+            .map_err(|error| worker_error(&error))
+    }
+
+    fn pause_queued_input(&self, paused: bool) -> Result<(), WorkerError> {
+        self.0.pending_input().pause(paused);
+        Ok(())
+    }
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -279,17 +364,11 @@ impl WorkerSession for Worker {
     fn watch_worker(&self) -> tokio::sync::watch::Receiver<agentor_protocol::SessionSnapshot> {
         self.0.watch_worker()
     }
-    fn worker_snapshot(
-        &self,
-    ) -> (
-        (
-            agentor_protocol::SessionSnapshot,
-            agentor_team::WorkerActivity,
-        ),
-        (bool, Vec<agentor_journal::PendingMessage>),
-    ) {
-        self.0.worker_snapshot()
+    fn worker_snapshot(&self) -> (SessionSnapshot, agentor_team::WorkerActivity) {
+        let ((snapshot, activity), _queue) = self.0.worker_snapshot();
+        (snapshot, activity)
     }
+
     fn context_status(
         &self,
     ) -> Result<(Option<u64>, Option<agentor_core::ContextReport>), WorkerError> {
@@ -301,9 +380,6 @@ impl WorkerSession for Worker {
         &self,
     ) -> tokio::sync::watch::Receiver<Option<agentor_core::ContextReport>> {
         self.0.subscribe_context()
-    }
-    fn pending_input(&self) -> &agentor_journal::PendingInput {
-        self.0.pending_input()
     }
     fn process_label(&self, id: agentor_protocol::TaskIdentity) -> Option<String> {
         self.0.process_label(id)
@@ -385,6 +461,7 @@ fn open_named(
     team: std::sync::Arc<agentor_agents::Team>,
     member: agentor_agents::Member,
     identity: agentor_team::agents::AgentIdentityId,
+    tape: Option<crate::runtime::timeline::TurnTimeline>,
 ) -> Result<SessionHandle, AgentError> {
     let policy = options.bootstrap.policy;
     let directory = options.bootstrap.directory;
@@ -409,7 +486,7 @@ fn open_named(
             setup,
             dispatcher,
             options.id,
-            (journal, options.history, None),
+            (journal, options.history, None, tape),
             Some(mailbox),
             || {
                 team.admit_member(member)

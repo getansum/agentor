@@ -143,6 +143,7 @@ async fn run(
                 config_path: config.as_deref(),
                 profile: agent.as_deref(),
                 policy: agentor_runtime::read_only_policy(),
+                environment: None,
             })?;
             if show_text {
                 let mut renderer = TerminalRenderer::new(io::stdout().lock());
@@ -464,6 +465,7 @@ async fn run(
                 *selection
             };
             let home = user_home();
+            let environment = agentor_runtime::application::user_environment();
             let (policy, trust_database) = application::interactive_policy(
                 &directory,
                 home.as_deref(),
@@ -494,6 +496,7 @@ async fn run(
                     config_path: config.as_deref(),
                     profile: agent.as_deref(),
                     policy,
+                    environment: None,
                 },
                 SessionServices {
                     journal,
@@ -504,6 +507,7 @@ async fn run(
                     lsp,
                     embeddings,
                     embeddings_database,
+                    environment,
                 },
                 mode,
                 delegate.unwrap_or(trust != WorkspaceTrust::Untrusted),
@@ -711,16 +715,28 @@ async fn run_isolated(options: cli::IsolatedRunOptions) -> Result<ExitCode, Box<
             config_path: options.config.as_deref(),
             profile: options.agent.as_deref(),
             policy: policy(trust),
+            environment: None,
         },
         commit_oid: &options.commit_oid,
         checkout: &options.checkout,
         paths: &options.paths,
+        // Лента координатора резолвится внутри run_work_item по номеру
+        // сессии (n-й диалог каталога среды пользователя, новее выше).
+        environment: None,
         session_id: SessionId::new("isolated")?,
         prompt: options.prompt,
         mode: options.mode,
     };
+    // Номер сессии CLI резолвится внутри run_work_item: n-й диалог каталога
+    // среды (новее выше). Чистый старт: старые номера журнала не читаются.
+    let work_item = options
+        .work_item
+        .map(|item| agentor_runtime::isolated::WorkItemSelection {
+            owner_session: item.owner_session,
+            item: item.item,
+        });
     let run = async {
-        Ok::<_, Box<dyn Error>>(match options.work_item {
+        Ok::<_, Box<dyn Error>>(match work_item {
             Some(item) => Run::WorkItem(Box::new(
                 isolated::run_work_item(run_options, item, &cancellation).await?,
             )),

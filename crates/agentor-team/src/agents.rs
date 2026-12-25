@@ -11,7 +11,7 @@ pub use agentor_tools_host::tools::AgentMailbox;
 /// Team types that callers of `BackgroundAgents` used to import from here.
 pub use agentor_agents::{DirectMessage, WorkItemId, WorkOutcome};
 
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc};
 
 use agentor_agents::{AgentInstanceId, Member, Team, TeamError};
 use agentor_protocol::{
@@ -61,25 +61,21 @@ impl BackgroundAgents {
     }
 
     /// Opens a distinct session and registers its agent instance. The supplied session
-    /// ID and workspace follow the same rules as other sessions; use the same session
-    /// options to restore a journal, and a fresh instance ID to join an existing team.
+    /// ID and workspace follow the same rules as other sessions; a persisted worker
+    /// reopens its saved conversation and rejoins an existing team, a fresh one is
+    /// added.
     pub fn open(
         &mut self,
         member: Member,
         bootstrap: WorkerBootstrap<'_>,
         session_id: SessionId,
-        journal_path: Option<PathBuf>,
+        persisted: bool,
     ) -> Result<AgentHandle, AgentError> {
         if self.agents.contains_key(&member.instance_id) {
             return Err(TeamError::MemberExists(member.instance_id).into());
         }
         let handle = AgentHandle::open(
-            &self.host,
-            &self.team,
-            member,
-            bootstrap,
-            session_id,
-            journal_path,
+            &self.host, &self.team, member, bootstrap, session_id, persisted,
         )?;
         self.agents
             .insert(handle.member.instance_id.clone(), handle.clone());
@@ -117,9 +113,11 @@ impl AgentHandle {
         member: Member,
         bootstrap: WorkerBootstrap<'_>,
         session_id: SessionId,
-        journal_path: Option<PathBuf>,
+        persisted: bool,
     ) -> Result<Self, AgentError> {
-        let reopen = journal_path.is_some() || member.identity_id.is_some();
+        // A worker with a persistent identity or a saved conversation rejoins
+        // the team as the same member instead of being added again.
+        let reopen = persisted || member.identity_id.is_some();
         Self::open_with(
             team,
             member,
@@ -132,25 +130,26 @@ impl AgentHandle {
                     mailbox,
                     session_id,
                     bootstrap,
-                    journal_path,
                     reopen,
                 })
             },
         )
     }
 
+    /// Registers a prepared setup as the worker's session. The pair is the
+    /// worker's session key and whether its conversation is saved.
     #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
     pub fn open_prepared(
         host: &Arc<dyn TeamHost>,
         team: &Arc<Team>,
         member: Member,
-        journal: (SessionId, Option<PathBuf>),
+        (session_id, persisted): (SessionId, bool),
         setup: PreparedSetup,
         policy: agentor_core::PermissionPolicy,
         coding_project: Option<&std::path::Path>,
+        environment: Option<crate::tape::SharedEnvironment>,
     ) -> Result<Self, AgentError> {
-        let (session_id, journal_path) = journal;
-        let persisted = journal_path.is_some();
         Self::open_with(
             team,
             member,
@@ -162,10 +161,10 @@ impl AgentHandle {
                     member,
                     mailbox,
                     session_id,
-                    journal_path,
                     setup,
                     policy,
                     coding_project,
+                    environment,
                 })
             },
         )
