@@ -401,6 +401,47 @@ pub(super) fn shorten(call: &ToolCall, original: &str, shown: &str) -> Option<St
     Some(Value::Object(fields).to_string())
 }
 
+/// The beginning of a `read` page that [`shorten`] had to omit, as an ordinary shorter
+/// page: its cursor continues at the first line left out.
+pub(super) fn first_lines(
+    call: &ToolCall,
+    original: &str,
+    shown: &str,
+    limit: usize,
+) -> Option<String> {
+    if call.name != "read" {
+        return None;
+    }
+    let omitted: Value = serde_json::from_str(shown).ok()?;
+    if omitted["output_omitted"] != true || omitted.get("freshness").is_some() {
+        return None;
+    }
+    let mut page: Value = serde_json::from_str(original).ok()?;
+    let fields = page.as_object_mut()?;
+    let lines = fields.get_mut("lines")?.as_array_mut()?;
+    let next = lines.get(limit)?;
+    let number = next["number"].as_u64().or_else(|| {
+        let (number, _) = next["label"].as_str()?.split_once('#')?;
+        number.parse().ok()
+    })?;
+    lines.truncate(limit);
+    let mut args = Map::new();
+    let path = fields.get("path").or_else(|| call.arguments.get("path"))?;
+    args.insert("path".into(), path.clone());
+    args.insert("start_line".into(), json!(number));
+    if let Some(end) = call.arguments.get("end_line").filter(|end| end.is_u64()) {
+        args.insert("end_line".into(), end.clone());
+    }
+    fields.remove("next_byte");
+    fields.insert("next_line".into(), json!(number));
+    fields.insert("next_args".into(), Value::Object(args));
+    fields.insert(
+        "note".into(),
+        json!("Shortened to fit the context window; continue with next_args."),
+    );
+    render(call, &page.to_string())
+}
+
 fn shorten_payload(shape: Page, fields: &mut Map<String, Value>, omitted: &mut Map<String, Value>) {
     match shape {
         Page::Read => {
@@ -639,8 +680,18 @@ fn lines(
         }
         writeln!(out, "{key}: {value}").ok()?;
     }
+    let rows = fields.get("lines")?.as_array()?;
+    // A bare header reads like a failed search and gets repeated.
+    if grep && rows.is_empty() && fields.get("truncated") != Some(&Value::Bool(true)) {
+        let offset = call.arguments.get("offset").and_then(Value::as_u64);
+        out.push_str(if offset.unwrap_or(0) == 0 {
+            "no matches\n"
+        } else {
+            "no more matches\n"
+        });
+    }
     let mut last_path = None;
-    for row in fields.get("lines")?.as_array()? {
+    for row in rows {
         let row = row.as_object()?;
         if grep {
             let path = row.get("path")?;

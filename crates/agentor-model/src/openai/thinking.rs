@@ -3,27 +3,47 @@
 use crate::{Continuation, Message, ModelError, ModelRequest};
 
 /// Kind of the [`Continuation`] entries written by Chat Completions connections that
-/// replay reasoning: official DeepSeek and Z.ai endpoints, and gateways that implement
-/// the DeepSeek contract.
+/// replay reasoning: official DeepSeek and Z.ai endpoints, gateways that implement
+/// the DeepSeek contract, and other servers that send it.
 pub(super) const KIND: &str = "openai-chat/reasoning/v1";
 
 /// Whether a connection replays provider reasoning and what a missing entry means.
 /// Strict mode (explicit `deepseek_thinking` on third-party gateways) treats a tool
 /// chain without stored reasoning as an error before the request. Lenient mode
 /// (official DeepSeek and Z.ai endpoints, enabled automatically) continues with
-/// portable history alone whenever the conversation holds no state for it.
+/// portable history alone whenever the conversation holds no state for it. Echo mode
+/// is lenient too, but belongs to no contract: the request gains only the reasoning
+/// the server itself sent.
 #[derive(Clone, Copy)]
 pub(super) struct Mode {
     strict: bool,
+    echo: bool,
 }
 
 impl Mode {
     pub(super) fn strict() -> Self {
-        Self { strict: true }
+        Self {
+            strict: true,
+            echo: false,
+        }
     }
 
     pub(super) fn lenient() -> Self {
-        Self { strict: false }
+        Self {
+            strict: false,
+            echo: false,
+        }
+    }
+
+    pub(super) fn echo() -> Self {
+        Self {
+            strict: false,
+            echo: true,
+        }
+    }
+
+    pub(super) fn is_echo(&self) -> bool {
+        self.echo
     }
 
     /// Whether a tool chain without replayed reasoning must fail the request.
@@ -93,6 +113,23 @@ fn stored<'a>(entry: &'a Continuation, model: &str) -> Option<Option<&'a str>> {
             .get("reasoning")
             .and_then(serde_json::Value::as_str)
     })
+}
+
+/// The state of an answer. `plain_field` records that the server streamed `reasoning`
+/// instead of `reasoning_content`, so that it gets back the field it knows.
+pub(super) fn entry(model: &str, reasoning: &str, plain_field: bool) -> Continuation {
+    let mut state = serde_json::json!({ "model": model, "reasoning": reasoning });
+    if plain_field {
+        state["field"] = "reasoning".into();
+    }
+    Continuation {
+        kind: KIND.to_owned(),
+        state,
+    }
+}
+
+pub(super) fn uses_plain_field(entry: &Continuation) -> bool {
+    entry.state.get("field").is_some()
 }
 
 /// Size of the reasoning the adapter sends back with the message.

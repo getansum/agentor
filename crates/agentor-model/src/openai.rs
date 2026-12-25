@@ -212,6 +212,16 @@ impl OpenAiCompatible {
         self
     }
 
+    /// Send the reasoning a Chat Completions server returned back to it in the same
+    /// field, for models whose template expects it within a tool chain. Lenient, and changes nothing else
+    /// in the request. Does nothing on OpenRouter, whose reasoning blocks are replayed.
+    pub fn echo_reasoning(mut self) -> Self {
+        if self.responses.is_none() && !self.llama_cpp && !self.replays_reasoning_details() {
+            self.thinking = Some(thinking::Mode::echo());
+        }
+        self
+    }
+
     /// Whether this adapter replays the reasoning stored with the conversation.
     pub fn replays_reasoning(&self) -> bool {
         self.thinking.is_some()
@@ -485,8 +495,10 @@ impl OpenAiCompatible {
                                 request,
                                 self.llama_cpp,
                                 self.replays_reasoning_details(),
-                                self.thinking.as_ref().map(|_| {
-                                    if Self::is_zai(self.base.as_str()) {
+                                self.thinking.as_ref().map(|mode| {
+                                    if mode.is_echo() {
+                                        wire::Thinking::Echo
+                                    } else if Self::is_zai(self.base.as_str()) {
                                         wire::Thinking::Glm
                                     } else {
                                         wire::Thinking::DeepSeek
@@ -550,7 +562,7 @@ impl ModelProvider for OpenAiCompatible {
             Self::accepts_reasoning_effort(
                 &self.base,
                 self.responses.is_some(),
-                self.thinking.is_some(),
+                self.thinking.is_some_and(|mode| !mode.is_echo()),
                 effort,
             )
         }

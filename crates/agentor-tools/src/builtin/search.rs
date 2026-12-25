@@ -22,7 +22,7 @@ pub(super) fn definitions() -> [Value; 2] {
             "type":"object", "required":["pattern"], "additionalProperties":false,
             "properties":{"pattern":{"type":"string"}, "path":{"type":"string"}, "directory":{"type":"string"}}
         }}),
-        json!({"name":Tool::Grep.name(), "description":format!("Ripgrep regex, alternatives joined with |; path (alias directory) may name a file or directory, also outside the workspace: absolute or ~/. Include/exclude *.rs at any depth, ./*.rs only in directory or file's parent. Default content. Count matching lines per file; resume at next_offset. A line over {GREP_LINE_BYTES} bytes is cut around its match; read the rest with start_line and start_byte."), "parameters":{
+        json!({"name":Tool::Grep.name(), "description":format!("Ripgrep regex, alternatives joined with |; path (alias directory) may name a file or directory, also outside the workspace: absolute or ~/, with * for an unknown part of a name if one path matches (~/.cargo/registry/src/*/serde-1.*/src). Include/exclude *.rs at any depth, ./*.rs only in directory or file's parent. Default content. Count matching lines per file; resume at next_offset. A line over {GREP_LINE_BYTES} bytes is cut around its match; read the rest with start_line and start_byte."), "parameters":{
             "type":"object", "required":["pattern"], "additionalProperties":false,
             "properties":{"pattern":{"type":"string"}, "literal":{"type":"boolean"}, "include":strings,"exclude":strings,
                 "mode":{"type":"string","enum":["content","files","count","files_without_match"]},
@@ -133,7 +133,8 @@ pub(super) fn grep(workspace: &Workspace, args: Value) -> Result<Value, Box<dyn 
     if empty_file_type {
         args.file_type = None;
     }
-    let file_scope = workspace.resolve(&args.directory)?.is_file();
+    let filtered_file = (args.include.is_some() || args.exclude.is_some())
+        && workspace.resolve(&args.directory)?.is_file();
     let max_items = args.limit.unwrap_or(GREP_ROWS);
     if !(1..=MAX_GREP_ROWS).contains(&max_items) {
         return Err(format!("limit must be 1..={MAX_GREP_ROWS}").into());
@@ -192,7 +193,7 @@ pub(super) fn grep(workspace: &Workspace, args: Value) -> Result<Value, Box<dyn 
     if empty_file_type {
         adjustments.push("Ignored empty file type.");
     }
-    if file_scope {
+    if filtered_file {
         adjustments.push("Searched only the selected file; filters are relative to its parent.");
     }
     if !adjustments.is_empty() {
@@ -311,6 +312,9 @@ mod tests {
             json!([{"path":"src/target.rs","number":2,"text":"hit two"}])
         );
         assert_eq!(second["truncated"], false);
+        let plain = json!({"pattern":"hit", "path":"src/target.rs"});
+        let plain = grep(&workspace, plain).unwrap();
+        assert!(plain.get("argument_adjustments").is_none());
         query["exclude"] = json!("*.rs");
         assert_eq!(grep(&workspace, query.clone()).unwrap()["lines"], json!([]));
         query["exclude"] = json!("*.md");

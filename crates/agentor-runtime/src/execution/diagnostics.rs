@@ -16,6 +16,7 @@ pub(super) fn failure(call: &ToolCall, error: &(dyn Error + 'static)) -> Value {
                 Some(io::ErrorKind::NotFound) => "not_found",
                 Some(io::ErrorKind::InvalidInput) => "invalid_input",
                 Some(io::ErrorKind::TimedOut) => "timeout",
+                Some(io::ErrorKind::Unsupported) => "unsupported",
                 _ => "tool_failed",
             };
             json!({"error":error.to_string(), "code":code})
@@ -46,6 +47,7 @@ pub(super) fn enrich(data: &mut Value) {
         Some("goal_dependencies" | "goal_rejected" | "item_blocked") => {
             ("dependency", "after_dependency")
         }
+        Some("unsupported") => ("unsupported", "do_not_retry"),
         Some("blocked" | "timeout") => ("external", "inspect_before_retry"),
         _ => ("unknown", "inspect_before_retry"),
     };
@@ -75,6 +77,9 @@ mod tests {
         let mut invalid = json!({"error":"x","retry_safe":false});
         enrich(&mut invalid);
         assert_eq!(invalid["retry"], "do_not_retry");
+        let mut unsupported = json!({"error":"x","code":"unsupported"});
+        enrich(&mut unsupported);
+        assert_eq!(unsupported["retry"], "do_not_retry");
         let mut command = json!({"success":false,"exit_code":101});
         enrich(&mut command);
         assert!(command.get("retry").is_none());

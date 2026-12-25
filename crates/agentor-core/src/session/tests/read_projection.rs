@@ -536,6 +536,16 @@ async fn labeled_lines_are_shown_without_json_escapes() {
 }
 
 #[tokio::test]
+async fn a_search_without_matches_says_so() {
+    let value = json!({"lines":[],"truncated":false});
+    let shown = projected_observation("grep", json!({"pattern":"x"}), &value, None).await;
+    assert_eq!(shown, "grep\nno matches\n");
+    let next = json!({"pattern":"x","offset":60});
+    let shown = projected_observation("grep", next, &value, None).await;
+    assert_eq!(shown, "grep\nno more matches\n");
+}
+
+#[tokio::test]
 async fn a_directory_is_listed_one_name_per_line() {
     let value = json!({"entries":[
         {"name":"src","kind":"directory"},
@@ -741,4 +751,25 @@ fn a_worker_reply_is_shown_once_per_attempt_and_turn() {
     let mut messages = vec![user()];
     add(&mut messages, "agent_wait", yielded.clone());
     assert!(matches!(&project_results(&messages)[2], Message::Tool(t) if t.content == yielded));
+}
+
+#[tokio::test]
+async fn a_page_too_large_for_the_window_shows_its_beginning_and_continues_there() {
+    let lines: Vec<_> = (1..=1000)
+        .map(|n| json!({"number":n,"text":"    let value = compute(a, b);","truncated":false}))
+        .collect();
+    let value = json!({"lines":lines,"next_line":1001,"total_lines":2000,
+        "next_args":{"path":"a.rs","start_line":1001,"end_line":1500}});
+    let args = json!({"path":"a.rs","end_line":1500});
+    for (window, shown) in [(4096, 128), (8192, 256), (65_536, 1000)] {
+        let page =
+            projected_observation("read", args.clone(), &value, NonZeroU32::new(window)).await;
+        let next = format!(
+            "next_args: {{\"end_line\":1500,\"path\":\"a.rs\",\"start_line\":{}}}\n",
+            shown + 1
+        );
+        assert!(page.contains(&next), "{window}: {}", &page[..200]);
+        assert!(page.contains(&format!("\n{shown} | ")), "{window}");
+        assert!(!page.contains(&format!("\n{} | ", shown + 1)), "{window}");
+    }
 }

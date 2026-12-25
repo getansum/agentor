@@ -242,7 +242,7 @@ fn catalog_for(
             && let Value::String(description) = &mut read["description"]
         {
             description
-                .push_str(" For PNG, JPEG, GIF or WebP pass path alone; use view_image for crops.");
+                .push_str(" To see a PNG, JPEG, GIF or WebP image, pass its path alone; do not decode it with a script. Use view_image for crops.");
         }
         definitions.push(serde_json::json!({
             "name":"view_image",

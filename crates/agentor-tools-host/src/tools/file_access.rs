@@ -14,7 +14,7 @@ impl Dispatcher {
         let Some(paths) = arguments(call, Tool::from_name(&call.name)) else {
             return false;
         };
-        let workspace = self.workspace.for_file_tools();
+        let workspace = self.workspace.for_file_tools().with_path_wildcards();
         paths.into_iter().any(|path| {
             workspace
                 .file_tool_path(path)
@@ -47,6 +47,9 @@ impl Dispatcher {
             && let Some(private) = agentor_executor::permissions::ProjectRules::private_directory()
         {
             workspace = workspace.with_path_filter(move |path| !path.starts_with(&private));
+        }
+        if access == PathAccess::Read {
+            workspace = workspace.with_path_wildcards();
         }
         let external = paths
             .iter()

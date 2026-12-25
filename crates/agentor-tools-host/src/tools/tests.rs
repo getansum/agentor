@@ -1568,22 +1568,25 @@ async fn ranged_edits_record_the_full_versions_in_history() {
 async fn batch_uses_read_limits_for_each_path() {
     let directory = tempfile::tempdir().unwrap();
     let path = "notes.txt";
-    fs::write(directory.path().join(path), "line\n".repeat(205)).unwrap();
+    fs::write(directory.path().join(path), "line\n".repeat(1005)).unwrap();
     let workspace = Workspace::new(directory.path()).unwrap();
     let mut dispatcher = Dispatcher::new(&workspace, policy(PermissionMode::ReadWrite));
 
-    let options = json!({"path":path, "start_line":2, "end_line":204});
+    let options = json!({"path":path, "start_line":2, "end_line":1004});
     let mut reader = Dispatcher::new(&workspace, policy(PermissionMode::ReadOnly));
     let single = invoke(&mut reader, "read", options).await.unwrap();
-    assert_eq!(single["next_line"], 202);
+    assert_eq!(single["next_line"], 1002);
     let batch = invoke(
         &mut dispatcher,
         "read_batch",
-        json!({"paths":[path, path], "start_line":2, "end_line":204}),
+        json!({"paths":[path, path], "start_line":2, "end_line":1004}),
     )
     .await
     .unwrap();
-    let row = json!({"path":path, "result":single});
+    // Each file of a batch gets a smaller share than a single read.
+    let row = batch["results"][0].clone();
+    assert_eq!(row["result"]["next_line"], 202);
+    assert_eq!(row["result"]["next_args"]["end_line"], 1004);
     assert_eq!(batch["partial"], false);
     assert_eq!(batch["failed"], 0);
     assert_eq!(batch["results"], json!([row, row]));

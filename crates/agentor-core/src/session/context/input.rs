@@ -349,6 +349,39 @@ impl Counter {
         if saved != 0 {
             cost = base.saturating_add(self.messages(projected.as_ref())?);
         }
+        // The page just read is the reason for this request. Without its text the model
+        // would skip it or read the same page again, so show as much as fits.
+        for (index, message) in current.iter().enumerate().skip(latest) {
+            if reduced == 0 || cost >= space.high() {
+                break;
+            }
+            let (Message::Tool(result), Message::Tool(shown)) = (message, &projected[index]) else {
+                if let Message::Assistant(assistant) = message {
+                    calls = &assistant.tool_calls;
+                }
+                continue;
+            };
+            let Some(call) = calls.iter().find(|c| c.id == result.tool_call_id) else {
+                continue;
+            };
+            let free = (space.high() - cost).saturating_add(self.count(&shown.content)?);
+            let mut limit = FIRST_LINES;
+            while limit >= MIN_FIRST_LINES {
+                let Some(page) =
+                    presentation::first_lines(call, &result.content, &shown.content, limit)
+                else {
+                    break;
+                };
+                if self.count(&page)? <= free {
+                    if let Message::Tool(tool) = &mut projected.to_mut()[index] {
+                        tool.content = page;
+                    }
+                    cost = base.saturating_add(self.messages(projected.as_ref())?);
+                    break;
+                }
+                limit /= 2;
+            }
+        }
         if reduced > 0 {
             agentor_diagnostics::info!(
                 event = "turn_context_reduced",
@@ -360,6 +393,10 @@ impl Counter {
         Ok((projected, cost))
     }
 }
+
+/// Lines tried first when a page that was just read does not fit, then halved.
+const FIRST_LINES: usize = 512;
+const MIN_FIRST_LINES: usize = 32;
 
 /// Find the largest common edge fitting the patch budget; small images stay intact.
 fn fit_images(messages: &mut [Message], budget: u64) {

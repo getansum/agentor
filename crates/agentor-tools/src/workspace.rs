@@ -8,6 +8,8 @@ use agentor_hooks::{Event, EventOrigin, HookRegistry, ProjectPath, RestrictionDe
 
 use crate::MutationError;
 
+mod wildcard;
+
 /// Корень для чтения, поиска и правки. Пути могут быть абсолютными или относительными к корню.
 /// По умолчанию цели за пределами корня запрещены; файловые инструменты могут расширить область.
 /// Проверка путей не заменяет изоляцию файловой системы при конкурентном изменении ссылок.
@@ -25,6 +27,8 @@ struct FileToolPaths {
     temp: Vec<PathBuf>,
     approved: Vec<(PathBuf, bool)>,
     filter: Option<Arc<PathFilter>>,
+    /// Whether `*` in a path stands for the only existing match.
+    wildcards: bool,
 }
 
 type PathFilter = dyn Fn(&Path) -> bool + Send + Sync;
@@ -74,8 +78,36 @@ impl Workspace {
             temp,
             approved: Vec::new(),
             filter: None,
+            wildcards: false,
         });
         workspace
+    }
+
+    /// Lets paths of read-only file tools use `*` for a part of one component. Each path
+    /// must have exactly one existing match. Never combined with tools that write.
+    pub fn with_path_wildcards(mut self) -> Self {
+        if let Some(scope) = &mut self.file_tools {
+            scope.wildcards = true;
+        }
+        self
+    }
+
+    /// The real name behind a path with `*`, relative to the root when it is inside.
+    /// `None` if the path means itself in this scope.
+    pub(crate) fn wildcard_target(&self, path: &Path) -> io::Result<Option<PathBuf>> {
+        if !wildcard::is_pattern(path)
+            || !self
+                .file_tools
+                .as_ref()
+                .is_some_and(|scope| scope.wildcards)
+        {
+            return Ok(None);
+        }
+        let target = self.absolute(path)?;
+        Ok(Some(match target.strip_prefix(&self.root) {
+            Ok(relative) if !relative.as_os_str().is_empty() => relative.to_path_buf(),
+            _ => target,
+        }))
     }
 
     /// Extends this invocation's scope with the canonical paths approved by the operator.
@@ -283,6 +315,19 @@ impl Workspace {
     }
 
     fn absolute(&self, path: &Path) -> io::Result<PathBuf> {
+        let absolute = self.lexically_absolute(path)?;
+        if wildcard::is_pattern(path)
+            && self
+                .file_tools
+                .as_ref()
+                .is_some_and(|scope| scope.wildcards)
+        {
+            return wildcard::expand(&absolute, &self.root);
+        }
+        Ok(absolute)
+    }
+
+    fn lexically_absolute(&self, path: &Path) -> io::Result<PathBuf> {
         if let Some(scope) = &self.file_tools
             && let Ok(rest) = path.strip_prefix("~")
         {
@@ -407,6 +452,74 @@ fn outside_workspace() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wildcard_path_stands_for_its_only_match_in_reading_tools() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let (root, registry) = (base.join("project"), base.join("registry"));
+        fs::create_dir_all(root.join("src")).unwrap();
+        for path in [
+            "io-1a/ui-1.0/src",
+            "io-1a/ui_render-1.0/src",
+            "git-2b",
+            ".cache",
+        ] {
+            fs::create_dir_all(registry.join(path)).unwrap();
+        }
+        let source = registry.join("io-1a/ui-1.0/src/lib.rs");
+        fs::write(&source, "").unwrap();
+        for name in ["a.rs", "b.rs", "[id].ts"] {
+            fs::write(root.join("src").join(name), "").unwrap();
+        }
+        let mut writing = Workspace::new(&root).unwrap().for_file_tools();
+        writing.file_tools.as_mut().unwrap().temp.clear();
+        let reading = writing.clone().with_path_wildcards();
+
+        // Approval sees the real name; the pattern alone grants nothing.
+        let path = registry.join("*/ui-1*/src/lib.rs");
+        assert_eq!(reading.file_tool_path(&path).unwrap(), source);
+        assert!(reading.resolve(&path).is_err());
+        let approved = reading.clone().with_approved_paths(vec![source.clone()]);
+        assert_eq!(approved.resolve(&path).unwrap(), source);
+        // A match that appears after the approval is not covered by it.
+        fs::create_dir_all(registry.join("io-0/ui-1.1/src")).unwrap();
+        fs::write(registry.join("io-0/ui-1.1/src/lib.rs"), "").unwrap();
+        assert!(approved.resolve(&path).is_err());
+
+        let error = |path: &Path| reading.file_tool_path(path).unwrap_err();
+        // Names outside the workspace are not revealed before approval.
+        let outside = error(&registry.join("*"));
+        assert_eq!(outside.kind(), io::ErrorKind::InvalidInput);
+        assert!(outside.to_string().contains("3 entries;"), "{outside}");
+        let inside = error(Path::new("src/*.rs")).to_string();
+        assert!(
+            inside.contains("src/a.rs") || inside.contains("src\\a.rs"),
+            "{inside}"
+        );
+        assert_eq!(error(Path::new("src/*.py")).kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            error(Path::new("src/**")).kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            reading
+                .wildcard_target(Path::new("s*/[id]*"))
+                .unwrap()
+                .unwrap(),
+            Path::new("src/[id].ts")
+        );
+        assert_eq!(
+            reading.wildcard_target(Path::new("src/a.rs")).unwrap(),
+            None
+        );
+
+        // Writing tools take the star literally.
+        assert_eq!(
+            writing.file_tool_path(Path::new("src/a*")).unwrap(),
+            root.join("src/a*")
+        );
+    }
 
     #[test]
     fn file_tools_expand_the_home_directory_without_widening_the_scope() {

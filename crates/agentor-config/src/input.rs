@@ -363,6 +363,7 @@ struct ProviderInput {
     count_keep_alive: Option<bool>,
     output_limit_field: Option<crate::OutputLimitField>,
     stream_usage: Option<bool>,
+    replay_reasoning: Option<bool>,
     reasoning_summaries: Option<bool>,
     #[serde(default)]
     models: BTreeMap<String, ModelInput>,
@@ -674,6 +675,15 @@ impl ProviderInput {
                 return Err(provider_error(".stream_usage", "requires Chat Completions"));
             }
         }
+        if self.replay_reasoning.is_some()
+            && (self.kind != ProviderKind::OpenAiCompatible
+                || protocol != crate::Protocol::ChatCompletions)
+        {
+            return Err(provider_error(
+                ".replay_reasoning",
+                "requires openai-compatible Chat Completions",
+            ));
+        }
         if self.reasoning_summaries.is_some() && protocol != crate::Protocol::Responses {
             return Err(provider_error(".reasoning_summaries", "requires Responses"));
         }
@@ -685,6 +695,7 @@ impl ProviderInput {
             count_keep_alive: self.count_keep_alive,
             output_limit_field: self.output_limit_field,
             stream_usage: self.stream_usage,
+            replay_reasoning: self.replay_reasoning,
             reasoning_summaries: self.reasoning_summaries,
         };
         for (alias, model) in &self.models {

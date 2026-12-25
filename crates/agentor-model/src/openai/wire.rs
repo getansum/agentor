@@ -19,9 +19,9 @@ impl Reasoning {
     }
 }
 
-/// Wire dialect for connections that replay provider reasoning. The host of the
-/// endpoint decides, not the adapter flag: the same stored reasoning is encoded
-/// differently for official DeepSeek and Z.ai GLM chat endpoints.
+/// Wire dialect for connections that replay provider reasoning. Under a contract the
+/// host of the endpoint decides, not the adapter flag: the same stored reasoning is
+/// encoded differently for official DeepSeek and Z.ai GLM chat endpoints.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Thinking {
     /// DeepSeek Thinking contract: `thinking.type` toggles reasoning, and tool
@@ -30,6 +30,8 @@ pub(super) enum Thinking {
     /// Z.ai GLM contract: thinking is forced on, glm-5 models stream tool
     /// arguments, and earlier reasoning is kept in context only as a whole.
     Glm,
+    /// No contract: earlier reasoning is the only difference from a plain request.
+    Echo,
 }
 
 /// How a host keeps the requests of one conversation on the same prompt cache.
@@ -116,12 +118,22 @@ impl<'a> Request<'a> {
             let mut wire = ChatMessage::from(message);
             if let ChatMessage::Assistant {
                 reasoning_content,
+                reasoning,
                 reasoning_details,
                 ..
             } = &mut wire
                 && let Message::Assistant(answer) = message
             {
-                *reasoning_content = replayable.and_then(|replay| replay.get(index));
+                let earlier = replayable.and_then(|replay| replay.get(index));
+                let plain_field = answer
+                    .continuation
+                    .as_deref()
+                    .is_some_and(super::thinking::uses_plain_field);
+                *(if plain_field {
+                    reasoning
+                } else {
+                    reasoning_content
+                }) = earlier;
                 // OpenRouter expects the reasoning blocks of an answer back unmodified.
                 *reasoning_details = answer
                     .continuation
@@ -181,7 +193,7 @@ impl<'a> Request<'a> {
                 } else {
                     serde_json::json!({"type": "enabled", "clear_thinking": true})
                 }),
-                None => None,
+                Some(Thinking::Echo) | None => None,
             },
             reasoning_effort: request
                 .generation
@@ -316,6 +328,8 @@ enum ChatMessage<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         reasoning_content: Option<&'a str>,
         #[serde(skip_serializing_if = "Option::is_none")]
+        reasoning: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         reasoning_details: Option<&'a Value>,
     },
     Tool {
@@ -372,6 +386,7 @@ impl<'a> From<&'a Message> for ChatMessage<'a> {
             Message::Assistant(message) => Self::Assistant {
                 content: message.content.as_deref(),
                 reasoning_content: None,
+                reasoning: None,
                 reasoning_details: None,
                 tool_calls: message.tool_calls.iter().map(ChatToolCall::from).collect(),
             },

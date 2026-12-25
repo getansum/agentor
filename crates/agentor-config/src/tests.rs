@@ -192,7 +192,7 @@ id = "fixture-model"
     };
     let chat = config(
         "chat-completions",
-        "max_retries = 0\nidle_timeout = 900\ncount_keep_alive = true\noutput_limit_field = \"max_tokens\"\nstream_usage = false",
+        "max_retries = 0\nidle_timeout = 900\ncount_keep_alive = true\noutput_limit_field = \"max_tokens\"\nstream_usage = false\nreplay_reasoning = true",
         "temperature = 0.2\ntop_p = 0.9",
     )
     .unwrap();
@@ -204,6 +204,7 @@ id = "fixture-model"
         Some(crate::OutputLimitField::MaxTokens)
     );
     assert_eq!(transport.stream_usage, Some(false));
+    assert_eq!(transport.replay_reasoning, Some(true));
     assert_eq!(transport.count_keep_alive, Some(true));
     assert_eq!(transport.recovery_window, None);
     let model = chat.default_model().unwrap();
@@ -218,6 +219,12 @@ id = "fixture-model"
     );
     for (protocol, provider, model, field) in [
         ("responses", "stream_usage = false", "", "stream_usage"),
+        (
+            "responses",
+            "replay_reasoning = true",
+            "",
+            "replay_reasoning",
+        ),
         (
             "responses",
             "output_limit_field = \"max_tokens\"",

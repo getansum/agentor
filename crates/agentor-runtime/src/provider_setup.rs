@@ -229,6 +229,11 @@ pub(super) fn connection(
             // alone still works after restore or compaction.
             if !responses && (OpenAiCompatible::is_zai(url) || OpenAiCompatible::is_deepseek(url)) {
                 client = client.reasoning_replay();
+            } else if !responses
+                && p.kind == ProviderKind::OpenAiCompatible
+                && p.transport.replay_reasoning != Some(false)
+            {
+                client = client.echo_reasoning();
             }
             Connection::OpenAi(match (responses, p.transport.reasoning_summaries) {
                 (false, _) => client,
@@ -338,10 +343,9 @@ mod tests {
         ));
     }
 
-    /// Official DeepSeek and Z.ai chat endpoints replay reasoning automatically;
-    /// generic gateways keep portable-only history unless the model opts in.
+    /// Chat endpoints get their reasoning back unless the connection opts out.
     #[test]
-    fn official_reasoning_endpoints_replay_automatically_and_generic_ones_do_not() {
+    fn chat_connections_replay_reasoning_unless_they_opt_out() {
         let provider_for = |url: &str, protocol: Option<&str>| {
             let text = format!(
                 r#"
@@ -369,7 +373,10 @@ mod tests {
             "https://api.z.ai/api/coding/paas/v4",
             None
         )));
-        assert!(!replays(&provider_for("http://localhost:8000/v1", None)));
+        let mut generic = provider_for("http://localhost:8000/v1", None);
+        assert!(replays(&generic));
+        generic.transport.replay_reasoning = Some(false);
+        assert!(!replays(&generic));
         // Responses carries its own continuation state instead.
         assert!(!replays(&provider_for(
             "https://api.deepseek.com/v1",

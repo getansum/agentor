@@ -1049,7 +1049,7 @@ impl Dispatcher {
         let args = Value::Object(call.arguments.clone());
         match Tool::from_name(&call.name) {
             Some(tool) => self.builtins.inspect(
-                &self.workspace.for_file_tools(),
+                &self.workspace.for_file_tools().with_path_wildcards(),
                 tool,
                 args,
                 self.editing.format,

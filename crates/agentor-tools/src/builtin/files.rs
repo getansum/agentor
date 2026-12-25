@@ -21,14 +21,15 @@ mod recovery;
 #[cfg(test)]
 mod tests;
 
-const VIEW_BYTES: usize = 16 * 1024;
-const VIEW_LINES: usize = 200;
+const VIEW_BYTES: usize = 48 * 1024;
+const VIEW_LINES: usize = 1000;
 /// Largest file whose complete version is remembered after a read. Larger files
 /// can still be read and edited, but not replaced, moved or deleted as a whole.
 const TRACKED_BYTES: u64 = 64 * 1024 * 1024;
 /// Budget for the text the model sees, not for the JSON around it.
 const BATCH_PAGE_BYTES: usize = 32 * 1024;
 const BATCH_FILE_BYTES: usize = 8 * 1024;
+const BATCH_FILE_LINES: usize = 200;
 const BATCH_PATH_BYTES: usize = 4 * 1024;
 
 pub(super) fn read_definition(format: EditFormat) -> Value {
@@ -38,7 +39,7 @@ pub(super) fn read_definition(format: EditFormat) -> Value {
     };
     json!({
         "name":Tool::Read.name(),
-        "description":format!("Read a UTF-8 file by inclusive 1-based line range, or list a directory.{labels} If next_args is present, pass it verbatim to read for the next page. Use read_batch for several files. Also reads outside the workspace by absolute or ~/ path, such as dependency sources in ~/.cargo/registry/src; the operator may be asked. Max {VIEW_LINES} lines/{VIEW_BYTES} bytes per page."),
+        "description":format!("Read a UTF-8 file by inclusive 1-based line range, or list a directory.{labels} If next_args is present, pass it verbatim to read for the next page. Use read_batch for several files. Also reads outside the workspace by absolute or ~/ path, the operator may be asked. * stands for an unknown part of a name if one path matches: ~/.cargo/registry/src/*/serde-1.*/src/lib.rs. Max {VIEW_LINES} lines/{VIEW_BYTES} bytes per page."),
         "parameters":{
             "type":"object", "required":["path"], "additionalProperties":false,
             "properties":{"path":{"type":"string"}, "start_line":{"type":"integer","minimum":1}, "end_line":{"type":"integer","minimum":1}, "after":{"type":"string"}, "start_byte":{"type":"integer","minimum":0,"description":"UTF-8 byte offset within start_line; use next_args."}}
@@ -49,7 +50,7 @@ pub(super) fn read_definition(format: EditFormat) -> Value {
 pub(super) fn read_batch_definition() -> Value {
     json!({
         "name":Tool::ReadBatch.name(),
-        "description":format!("Read UTF-8 files in order, also outside the workspace by absolute or ~/ path, same 1-based inclusive range, up to {VIEW_LINES} lines/{BATCH_FILE_BYTES} bytes each. Continue the batch at next_offset using the same paths and range. Use result.next_args with read for one file. partial:true indicates per-path errors; successful rows remain usable."),
+        "description":format!("Read UTF-8 files in order, also outside the workspace by absolute or ~/ path, same 1-based inclusive range, up to {BATCH_FILE_LINES} lines/{BATCH_FILE_BYTES} bytes each; read shows more of one file. Continue the batch at next_offset using the same paths and range. Use result.next_args with read for one file. partial:true indicates per-path errors; successful rows remain usable."),
         "parameters":{
             "type":"object", "required":["paths"], "additionalProperties":false,
             "properties":{
@@ -327,6 +328,13 @@ impl Files {
         if args.start_byte.is_some() && args.start_line.is_none() {
             return Err(invalid_read_options().into());
         }
+        // Results, cursors and later edits name the real file.
+        let target = workspace
+            .wildcard_target(Path::new(&args.path))
+            .map_err(|error| recovery::missing(workspace, &args.path, error.into()))?;
+        if let Some(target) = &target {
+            args.path = target.to_string_lossy().into_owned();
+        }
         let mut output = if let Some(directory) = read_directory(workspace, &args)
             .map_err(|error| recovery::missing(workspace, &args.path, error.into()))?
         {
@@ -350,6 +358,9 @@ impl Files {
                 next["end_line"] = json!(end);
             }
             output["next_args"] = next;
+        }
+        if target.is_some() {
+            output["path"] = json!(args.path);
         }
         if !adjustments.is_empty() {
             output["argument_adjustments"] = json!(adjustments);
@@ -844,6 +855,12 @@ pub(super) async fn read_batch(workspace: &Workspace, args: Value) -> io::Result
         start_line = args.start_line,
         end_line = args.end_line
     );
+    // A path without a single match keeps its spelling and fails in its own row.
+    for path in &mut args.paths {
+        if let Ok(Some(target)) = workspace.wildcard_target(Path::new(&*path)) {
+            *path = target.to_string_lossy().into_owned();
+        }
+    }
     // Coalesce identical spellings only within this call. Later reads must see edits.
     let mut seen = HashSet::new();
     let pending = &args.paths[args.offset..];
@@ -855,7 +872,7 @@ pub(super) async fn read_batch(workspace: &Workspace, args: Value) -> io::Result
         start_line: args.start_line,
         end_line: args.end_line,
         limits: OutputLimits {
-            max_items: VIEW_LINES,
+            max_items: BATCH_FILE_LINES,
             max_bytes: BATCH_FILE_BYTES,
         },
         count_lines: true,

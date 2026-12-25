@@ -55,6 +55,7 @@ pub(super) fn read<'a>(
             .eventsource();
         let mut completion = Completion::new(history_len);
         let mut reasoning = String::new();
+        let mut plain_field = true;
         let mut details = super::reasoning_details::Details::default();
         let mut first_event = true;
         let mut first_text = true;
@@ -100,14 +101,17 @@ pub(super) fn read<'a>(
                 });
                 // Display only: never appended to the message content or the transcript.
                 let thought = choice.delta.as_ref().and_then(|delta| {
-                    delta.reasoning_content.as_deref().or_else(|| delta.reasoning.as_ref().and_then(serde_json::Value::as_str))
+                    delta.reasoning_content.as_deref().filter(|s| !s.is_empty()).or_else(|| delta.reasoning.as_ref().and_then(serde_json::Value::as_str))
                 }).filter(|fragment| !fragment.is_empty()).map(str::to_owned);
-                // The stored continuation keeps reading `reasoning_content` only.
-                if thinking.is_some() && let Some(fragment) = choice.delta.as_ref().and_then(|d| d.reasoning_content.as_deref()).filter(|s| !s.is_empty()) {
+                // The contracts name `reasoning_content`; other servers may stream `reasoning`.
+                if let Some((mode, _)) = thinking && let Some(fragment) = choice.delta.as_ref()
+                    .and_then(|d| if mode.is_echo() { thought.as_deref() } else { d.reasoning_content.as_deref() })
+                    .filter(|s| !s.is_empty()) {
                     if reasoning.len().saturating_add(fragment.len()) > 1024 * 1024 {
                         Err(ModelError::InvalidStream)?;
                     }
                     reasoning.push_str(fragment);
+                    plain_field &= choice.delta.as_ref().is_some_and(|d| d.reasoning_content.as_deref().is_none_or(str::is_empty));
                 }
                 let mut choice = choice;
                 let mut progress = progress;
@@ -149,10 +153,11 @@ pub(super) fn read<'a>(
                 Err(ModelError::ContinuationUnavailable)?;
             }
             // The conversation keeps the reasoning; the adapter holds none of its own.
-            yield Some(ModelEvent::Continuation(crate::Continuation {
-                kind: super::thinking::KIND.to_owned(),
-                state: serde_json::json!({ "model": model, "reasoning": reasoning }),
-            }));
+            // Without a contract, an answer without reasoning leaves nothing to send back.
+            if !mode.is_echo() || !reasoning.is_empty() {
+                let plain_field = plain_field && !reasoning.is_empty();
+                yield Some(ModelEvent::Continuation(super::thinking::entry(model, &reasoning, plain_field)));
+            }
         }
         if let Some(continuation) = details_for.and_then(|model| details.into_continuation(model)) {
             yield Some(ModelEvent::Continuation(continuation));

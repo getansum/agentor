@@ -46,6 +46,9 @@ pub struct TransportConfig {
     pub output_limit_field: Option<OutputLimitField>,
     /// Whether Chat Completions requests ask for usage in the stream.
     pub stream_usage: Option<bool>,
+    /// Whether Chat Completions requests carry the reasoning the server returned earlier;
+    /// absent means yes for `openai-compatible` connections.
+    pub replay_reasoning: Option<bool>,
     /// Whether Responses requests ask for reasoning summaries.
     pub reasoning_summaries: Option<bool>,
 }

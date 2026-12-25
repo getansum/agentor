@@ -987,6 +987,57 @@ async fn deepseek_thinking_replays_private_fragments_and_rejects_restored_tool_h
     );
 }
 
+/// A plain gateway gets back the reasoning it sent, in either field, and nothing else.
+#[tokio::test]
+async fn echoed_reasoning_is_the_only_change_to_a_plain_request() {
+    for field in ["reasoning_content", "reasoning"] {
+        let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let seen = bodies.clone();
+        let url = serve(Router::new().route("/v1/chat/completions", post(move |Json(body): Json<Value>| async move {
+            let step = body["messages"].as_array().unwrap().len();
+            seen.lock().unwrap().push(body);
+            // The second answer comes without reasoning.
+            let thought = if step == 2 { format!("\"{field}\":\"plan\",") } else { String::new() };
+            fixture_response(format!(
+                "data: {{\"choices\":[{{\"index\":0,\"delta\":{{{thought}\"tool_calls\":[{{\"index\":0,\"id\":\"c{step}\",\"type\":\"function\",\"function\":{{\"name\":\"lookup\",\"arguments\":\"{{}}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"
+            ).leak())
+        }))).await;
+        let plain = OpenAiCompatible::new(&url, None).unwrap();
+        let echo = plain.clone().echo_reasoning();
+        let mut req = request();
+        for _ in 0..2 {
+            let mut events = collect(&echo, req.clone()).await;
+            let response = completed(events.pop());
+            let continuation = events.into_iter().find_map(|event| match event {
+                Ok(ModelEvent::Continuation(entry)) => Some(std::sync::Arc::new(entry)),
+                _ => None,
+            });
+            let id = response.message.tool_calls[0].id.clone();
+            req.messages
+                .push(Message::Assistant(crate::AssistantMessage {
+                    continuation,
+                    ..response.message
+                }));
+            req.messages.push(Message::Tool(ToolResult {
+                tool_call_id: id,
+                content: "ok".into(),
+                images: vec![],
+            }));
+        }
+        collect(&echo, req.clone()).await;
+        collect(&plain, req).await;
+        let mut bodies = bodies.lock().unwrap();
+        let plain = bodies.pop().unwrap();
+        let mut echoed = bodies.pop().unwrap();
+        assert_eq!(echoed["messages"][2][field], "plan");
+        assert!(echoed["messages"][4].get(field).is_none());
+        echoed["messages"][2].as_object_mut().unwrap().remove(field);
+        assert_eq!(echoed, plain, "{field}");
+    }
+    let openrouter = OpenAiCompatible::new("https://openrouter.ai/api/v1", None).unwrap();
+    assert!(!openrouter.echo_reasoning().replays_reasoning());
+}
+
 /// Official DeepSeek and Z.ai hosts enable reasoning replay automatically and
 /// leniently: a restored tool chain continues without reasoning instead of
 /// failing, while streamed tool arguments assemble into executable calls.

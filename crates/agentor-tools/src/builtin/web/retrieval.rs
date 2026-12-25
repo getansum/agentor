@@ -21,7 +21,7 @@ const PAGE_BYTES: usize = 16 * 1024;
 const FRAGMENT_BYTES: usize = 2048;
 
 pub(in crate::builtin) fn fetch_definition() -> Value {
-    json!({"name":Tool::WebFetch.name(),"description":"Read a public web page as text, optionally filtering lines by a phrase. Continue with next_offset as offset and next_start_byte as start_byte (if returned); keep the same URL and query.","parameters":{
+    json!({"name":Tool::WebFetch.name(),"description":"Read a public web page or text file (SVG, JSON, source code) as text, optionally filtering lines by a phrase. Continue with next_offset as offset and next_start_byte as start_byte (if returned); keep the same URL and query.","parameters":{
         "type":"object","required":["url"],"additionalProperties":false,"properties":{
             "url":{"type":"string"},"offset":{"type":"integer","minimum":0},"start_byte":{"type":"integer","minimum":0},"query":{"type":"string"}
         }
@@ -148,19 +148,7 @@ fn invalid_byte_cursor() -> io::Error {
 async fn load_page(url: Url) -> Result<FetchedPage, Box<dyn Error>> {
     let requested_url = url.clone();
     let (url, media, bytes) = retrieve(url, FETCH_LIMIT).await?;
-    let source = std::str::from_utf8(&bytes)?;
-    let (title, text) = match media.as_str() {
-        "text/html" | "application/xhtml+xml" => page_text(source)?,
-        "application/json" | "application/xml" => (None, source.to_owned()),
-        media if media.starts_with("text/") => (None, source.to_owned()),
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "response is not a supported text media type",
-            )
-            .into());
-        }
-    };
+    let (title, text) = readable(&media, &bytes)?;
     Ok(FetchedPage {
         requested_url,
         final_url: url,
@@ -168,6 +156,24 @@ async fn load_page(url: Url) -> Result<FetchedPage, Box<dyn Error>> {
         title,
         text,
     })
+}
+
+/// The content decides whether a response is text: servers label SVG, YAML, scripts
+/// and lock files with many types, often `application/octet-stream`.
+fn readable(media: &str, bytes: &[u8]) -> io::Result<(Option<String>, String)> {
+    let source = std::str::from_utf8(bytes)
+        .ok()
+        .filter(|source| !source.contains('\0') && !source.starts_with("%PDF-"))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("response is not UTF-8 text ({media}); save it with web_download"),
+            )
+        })?;
+    match media {
+        "text/html" | "application/xhtml+xml" => page_text(source),
+        _ => Ok((None, source.to_owned())),
+    }
 }
 
 fn page_text(source: &str) -> io::Result<(Option<String>, String)> {
@@ -561,6 +567,24 @@ mod tests {
         let result = page(&cached, &args).unwrap();
         assert_eq!(result["next_offset"], PAGE_LINES);
         assert_eq!(result["lines"][0], json!({"line":1,"text":"line"}));
+    }
+
+    #[test]
+    fn text_is_recognized_by_content_and_binary_points_to_download() {
+        for media in [
+            "image/svg+xml",
+            "application/yaml",
+            "application/octet-stream",
+        ] {
+            let (title, text) = readable(media, b"<svg/>\n").unwrap();
+            assert_eq!((title, text.as_str()), (None, "<svg/>\n"), "{media}");
+        }
+        for bytes in [&b"\x89PNG\r\n"[..], b"a\0b", b"%PDF-1.7\n"] {
+            let error = readable("image/png", bytes).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+            assert!(error.to_string().contains("image/png"));
+            assert!(error.to_string().contains("web_download"));
+        }
     }
 
     #[test]

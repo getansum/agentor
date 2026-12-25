@@ -166,22 +166,22 @@ async fn batch_pages_original_request_order_and_keeps_each_file_cursor() {
 
 #[test]
 fn a_partial_page_reports_the_length_of_the_file() {
-    let (_dir, workspace, mut state) = fixture(&"line\n".repeat(900));
+    let (_dir, workspace, mut state) = fixture(&"line\n".repeat(1900));
     for format in [EditFormat::Exact, EditFormat::Hashline] {
         let mut page = |args| state.read(&workspace, args, true, format).unwrap();
-        assert_eq!(page(json!({"path":"file"}))["total_lines"], 900);
+        assert_eq!(page(json!({"path":"file"}))["total_lines"], 1900);
         let middle = page(json!({"path":"file","start_line":5,"end_line":6}));
-        assert_eq!(middle["total_lines"], 900);
-        let past = page(json!({"path":"file","start_line":901}));
+        assert_eq!(middle["total_lines"], 1900);
+        let past = page(json!({"path":"file","start_line":1901}));
         assert_eq!(
             (&past["lines"], &past["total_lines"]),
-            (&json!([]), &json!(900))
+            (&json!([]), &json!(1900))
         );
         assert_eq!(
             page(json!({"path":"file","start_line":2_000}))["total_lines"],
-            900
+            1900
         );
-        let tail = page(json!({"path":"file","start_line":890}));
+        let tail = page(json!({"path":"file","start_line":1890}));
         assert!(tail.get("total_lines").is_none());
     }
 }
@@ -604,4 +604,36 @@ fn stale_edits_point_back_to_read_without_edit_options() {
         data["next_call"],
         json!({"name":"read", "arguments":{"path":"src/lib.rs"}})
     );
+}
+
+#[tokio::test]
+async fn a_wildcard_read_names_the_real_file_and_its_next_page() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("dep-1a")).unwrap();
+    std::fs::write(
+        dir.path().join("dep-1a/lib.rs"),
+        "line\n".repeat(VIEW_LINES + 1),
+    )
+    .unwrap();
+    let workspace = Workspace::new(dir.path())
+        .unwrap()
+        .for_file_tools()
+        .with_path_wildcards();
+    let real = Path::new("dep-1a").join("lib.rs");
+    let real = real.to_str().unwrap();
+    let mut state = Files::default();
+    let page = read(&mut state, &workspace, json!({"path":"dep-*/lib.rs"}));
+    assert_eq!(page["path"], real);
+    assert_eq!(page["next_args"]["path"], real);
+    assert_eq!(page["next_args"]["start_line"], VIEW_LINES + 1);
+
+    let batch = read_batch(
+        &workspace,
+        json!({"paths":["dep-*/lib.rs", "none-*/lib.rs"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(batch["failed"], 1);
+    assert_eq!(batch["results"][0]["path"], real);
+    assert_eq!(batch["results"][1]["path"], "none-*/lib.rs");
 }
