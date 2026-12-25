@@ -431,15 +431,20 @@ pub(super) fn install_catalog(
     goal_tool: Option<&dyn crate::host::HostGoalTool>,
 ) -> Result<(), SetPermissionModeError> {
     let definitions = session_definitions(policy, format, &extensions, goal_tool)?;
+    let has_shell = definitions.iter().any(|tool| tool.name == "shell");
     // Keep direct execution visible if the session cannot discover it or lacks a shell.
-    let defer_exec = definitions.iter().any(|tool| tool.name == "tool_search")
-        && definitions.iter().any(|tool| tool.name == "shell");
+    let defer_exec = definitions.iter().any(|tool| tool.name == "tool_search") && has_shell;
     let (mut core, deferred): (Vec<_>, Vec<_>) = definitions.into_iter().partition(|tool| {
         if let Some(builtin) = Tool::from_name(&tool.name) {
             return builtin.is_eager() || matches!(builtin, Tool::SkillRead | Tool::SkillsList);
         }
         if tool.name == "exec" {
             return !defer_exec;
+        }
+        // Every finished command would load it, and a new schema makes the provider
+        // read the whole conversation again.
+        if tool.name == agentor_executor::command::PROCESS_LOG {
+            return has_shell;
         }
         matches!(
             tool.name.as_str(),
@@ -513,9 +518,15 @@ pub(crate) fn guide_tool_discovery(core: &mut [ToolDefinition], deferred: &[Tool
             "For public GitHub repositories, load github_search_repos.",
         ),
         (
-            "web_search",
-            "For sources on the public web, load web_search.",
+            "web_download",
+            "To save a file from a URL, load web_download.",
         ),
+        ("move", "To move or rename a file, load move."),
+        (
+            "mkdir",
+            "For an empty directory, load mkdir; write creates parents itself.",
+        ),
+        ("delete", "To delete a file, load delete."),
         (
             "semantic_search",
             "For related code when keywords are unknown, load semantic_search.",

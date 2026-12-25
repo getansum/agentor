@@ -10,10 +10,12 @@ use crate::{Goal, GoalStatus};
 use super::{SessionError, compaction::InstalledSummary, last_turn_start, turns};
 pub(super) mod attribution;
 mod input;
+mod pins;
 mod plan;
 mod scale;
 use input::Counter;
-pub(super) use input::{Reduction, freshness::outdated};
+pub(super) use input::Reduction;
+pub(super) use pins::Pins;
 pub(super) use plan::{CompactionPoint, compaction_point, share};
 pub(super) use scale::InputScale;
 
@@ -148,6 +150,8 @@ pub(super) struct Source<'a> {
     pub notes: &'a [String],
     /// Place the goal after completed turns, for providers that accept a system message there.
     pub late_goal: bool,
+    /// Notes on live state delivered with earlier messages and the last one.
+    pub pins: &'a Pins,
     /// Start of the active turn in the full history; the last user message when absent.
     pub turn_start: Option<usize>,
     /// Tokens of provider state replayed with each message of the full history.
@@ -201,19 +205,22 @@ impl<'a> Source<'a> {
         let counter = Counter::new(&self.full.model);
         let covered = self.covered();
         let active = self.active_start().saturating_sub(covered);
-        let (messages, cost) = counter.fit(
+        let (mut messages, cost) = counter.fit(
             envelope,
             &self.full.messages[covered..],
             input::Space {
                 available,
                 reduce_at: self.policy.reduce_at,
-                fixed: counter.messages(&self.mission())?,
+                fixed: counter
+                    .messages(&self.mission())?
+                    .saturating_add(counter.count(&self.pins.since(covered))?),
                 replay: self.replay.get(covered..).unwrap_or_default(),
             },
             active,
             covered,
             reduction,
         )?;
+        self.pins.apply(&mut messages, covered);
         Ok(Projection {
             counter,
             messages,
@@ -249,6 +256,7 @@ pub(super) fn build_request(
             summary,
             notes,
             late_goal: false,
+            pins: &Pins::default(),
             turn_start: None,
             replay: &[],
         },
@@ -287,7 +295,8 @@ pub(super) fn build_projected_request(
     let max_output_tokens = request.generation.max_output_tokens;
 
     let Some(budget) = budget else {
-        let view = input::presentation::project(tail, tail.into());
+        let mut view = input::presentation::project(tail, tail.into());
+        source.pins.apply(&mut view, covered_messages);
         let (history, current) = view.split_at(active);
         let current = &with_mission(&mission, current)[..];
         let required = required_cost(&request, current);
@@ -335,7 +344,8 @@ pub(super) fn build_projected_request(
     if summary.is_some() {
         let counter = Counter::new(&request.model);
         let current = &tail[active..];
-        let view = input::presentation::project(current, current.into());
+        let mut view = input::presentation::project(current, current.into());
+        source.pins.apply(&mut view, covered_messages + active);
         let required = counter
             .required(&request, &with_mission(&mission, &view))?
             .saturating_add(active_replay);
@@ -768,6 +778,7 @@ mod tests {
                     summary: None,
                     notes: &[],
                     late_goal: true,
+                    pins: &Pins::default(),
                     turn_start: None,
                     replay: &[],
                 },

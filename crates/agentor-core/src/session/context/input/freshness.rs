@@ -7,6 +7,10 @@ use std::{
 use agentor_model::{Message, ToolCall};
 use serde_json::Value;
 
+use super::super::pins;
+
+const OUTDATED_PATHS_LIMIT: usize = 16;
+
 pub(super) const STALE: &str = "Historical read (file changed later): ";
 
 pub(super) fn path_key(path: &str) -> &str {
@@ -121,13 +125,13 @@ pub(super) fn annotate(messages: &[Message], view: &mut Cow<'_, [Message]>) {
     }
 }
 
-/// Paths whose latest successful read precedes a later confirmed change, ordered by
-/// that change. Unlike [`annotate`], this leaves the earlier messages untouched.
-pub(in crate::session) fn outdated(messages: &[Message]) -> Vec<String> {
+/// Tells the model at a confirmed change that its earlier reads of the file are outdated.
+/// The note depends only on earlier messages, so it stays the same in later requests.
+/// Unlike [`annotate`], this leaves the reads themselves untouched.
+pub(super) fn note_changes(messages: &[Message], view: &mut Cow<'_, [Message]>) {
     let mut calls = &[][..];
     let mut read = HashSet::new();
-    let mut outdated: Vec<String> = Vec::new();
-    for message in messages {
+    for (index, message) in messages.iter().enumerate() {
         let result = match message {
             Message::Assistant(a) => {
                 calls = &a.tool_calls;
@@ -140,20 +144,30 @@ pub(in crate::session) fn outdated(messages: &[Message]) -> Vec<String> {
             continue;
         };
         if matches!(call.name.as_str(), "read" | "read_batch") {
-            for path in read_paths(call, &result.content) {
-                outdated.retain(|p| *p != path);
-                read.insert(path);
-            }
+            read.extend(read_paths(call, &result.content));
             continue;
         }
-        for path in changed_paths(call, &result.content) {
-            if read.contains(&path) {
-                outdated.retain(|p| *p != path);
-                outdated.push(path);
-            }
+        let mut outdated = changed_paths(call, &result.content);
+        // Until the file is read again, the first note still holds.
+        outdated.retain(|path| read.remove(path));
+        if !outdated.is_empty()
+            && let Message::Tool(shown) = &mut view.to_mut()[index]
+        {
+            pins::append(&mut shown.content, &outdated_note(&outdated));
         }
     }
-    outdated
+}
+
+fn outdated_note(paths: &[String]) -> String {
+    let shown = &paths[..paths.len().min(OUTDATED_PATHS_LIMIT)];
+    let more = match paths.len() - shown.len() {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    format!(
+        "Files changed after you last read them: {}{more}. Do not use the earlier reads as current content or for editing; re-read if needed.",
+        serde_json::json!(shown)
+    )
 }
 
 fn read_paths(call: &ToolCall, content: &str) -> Vec<String> {
@@ -190,6 +204,14 @@ fn has_content(page: &Value) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn an_outdated_note_is_bounded() {
+        let paths: Vec<_> = (0..20).map(|n| format!("{n}.rs")).collect();
+        let note = outdated_note(&paths);
+        assert!(note.contains("\"15.rs\"] and 4 more"));
+        assert!(!note.contains("\"16.rs\""));
+    }
 
     #[test]
     fn moves_invalidate_both_paths_and_partial_patches_only_written_paths() {

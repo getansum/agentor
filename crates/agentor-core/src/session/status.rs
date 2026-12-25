@@ -9,7 +9,6 @@ use super::TeamWorkCounts;
 
 /// Bytes of droppable notes in one request. Whole notes only.
 const NOTES_LIMIT: usize = 4096;
-const OUTDATED_PATHS_LIMIT: usize = 16;
 
 /// Marks where the message ends for providers that receive the status inside it.
 const HEADER: &str = "[Agentor status for this request, not part of the content above]";
@@ -54,30 +53,9 @@ impl Status {
         append(&mut self.control, text);
     }
 
-    /// Adds reference notes in order while whole notes fit the limit.
-    pub(super) fn notes(&mut self, notes: impl IntoIterator<Item = String>) {
-        for note in notes {
-            if self.notes.len() + note.len() <= NOTES_LIMIT {
-                append(&mut self.notes, &note);
-            }
-        }
-    }
-
-    /// Names files whose latest read precedes a later change made in the session.
-    pub(super) fn outdated_reads(&mut self, paths: &[String]) {
-        if paths.is_empty() {
-            return;
-        }
-        // The most recent changes matter most.
-        let shown = &paths[paths.len().saturating_sub(OUTDATED_PATHS_LIMIT)..];
-        let more = match paths.len() - shown.len() {
-            0 => String::new(),
-            more => format!(" and {more} more"),
-        };
-        self.notes([format!(
-            "Files changed after you last read them: {}{more}. Do not use the earlier reads as current content or for editing; re-read if needed.",
-            serde_json::json!(shown)
-        )]);
+    /// Reference notes from [`bounded`].
+    pub(super) fn notes(&mut self, notes: String) {
+        self.notes = notes;
     }
 
     pub(super) fn has_notes(&self) -> bool {
@@ -111,6 +89,17 @@ impl Status {
             }
         })
     }
+}
+
+/// Joins reference notes in order while whole notes fit the limit.
+pub(super) fn bounded(notes: impl IntoIterator<Item = String>) -> String {
+    let mut out = String::new();
+    for note in notes {
+        if out.len() + note.len() <= NOTES_LIMIT {
+            append(&mut out, &note);
+        }
+    }
+    out
 }
 
 fn append(out: &mut String, text: &str) {
@@ -157,21 +146,11 @@ mod tests {
     fn notes_are_whole_and_bounded_and_the_status_is_absent_without_content() {
         let mut status = Status::new(TeamWorkCounts::default(), 0);
         assert!(status.message(true).is_none());
-        status.notes(["a".repeat(NOTES_LIMIT + 1), "kept".into()]);
+        status.notes(bounded(["a".repeat(NOTES_LIMIT + 1), "kept".into()]));
         assert!(
             matches!(status.message(true), Some(Message::System { content }) if content == "kept")
         );
         status.drop_notes();
         assert!(status.message(false).is_none());
-    }
-
-    #[test]
-    fn outdated_reads_name_the_latest_changes_first_to_fit() {
-        let mut status = Status::default();
-        let paths: Vec<_> = (0..20).map(|n| format!("{n}.rs")).collect();
-        status.outdated_reads(&paths);
-        assert!(!status.notes.contains("\"3.rs\""));
-        assert!(status.notes.contains("\"4.rs\""));
-        assert!(status.notes.contains("\"19.rs\"] and 4 more"));
     }
 }

@@ -20,6 +20,8 @@ pub struct Workspace {
 
 #[derive(Clone)]
 struct FileToolPaths {
+    /// What a leading `~` stands for.
+    home: Option<PathBuf>,
     temp: Vec<PathBuf>,
     approved: Vec<(PathBuf, bool)>,
     filter: Option<Arc<PathFilter>>,
@@ -53,6 +55,7 @@ impl Workspace {
     }
 
     /// Creates a scope for ordinary file tools without changing internal project consumers.
+    /// In this scope a leading `~` is the user's home, as in a shell; `./~` is a literal name.
     pub fn for_file_tools(&self) -> Self {
         let mut workspace = self.clone();
         let candidates = [std::env::temp_dir()];
@@ -67,6 +70,7 @@ impl Workspace {
             .filter(|path| path.parent().is_some() && path.is_dir())
             .collect();
         workspace.file_tools = Some(FileToolPaths {
+            home: std::env::home_dir().filter(|path| path.is_absolute()),
             temp,
             approved: Vec::new(),
             filter: None,
@@ -279,6 +283,14 @@ impl Workspace {
     }
 
     fn absolute(&self, path: &Path) -> io::Result<PathBuf> {
+        if let Some(scope) = &self.file_tools
+            && let Ok(rest) = path.strip_prefix("~")
+        {
+            let home = scope.home.as_ref().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "home directory is unknown")
+            })?;
+            return Ok(home.join(rest));
+        }
         if path.is_absolute() {
             Ok(path.to_path_buf())
         } else if path
@@ -390,4 +402,54 @@ fn outside_workspace() -> io::Error {
         io::ErrorKind::PermissionDenied,
         "path is outside the workspace",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_tools_expand_the_home_directory_without_widening_the_scope() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let (root, home) = (base.join("project"), base.join("home"));
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir(&home).unwrap();
+        fs::write(home.join("source.rs"), "").unwrap();
+
+        let internal = Workspace::new(&root).unwrap();
+        let mut workspace = internal.for_file_tools();
+        let scope = workspace.file_tools.as_mut().unwrap();
+        scope.home = Some(home.clone());
+        scope.temp.clear();
+
+        let path = Path::new("~/source.rs");
+        let target = home.join("source.rs");
+        assert_eq!(workspace.file_tool_path(path).unwrap(), target);
+        assert_eq!(workspace.file_tool_path(Path::new("~")).unwrap(), home);
+        assert_eq!(
+            workspace.resolve(path).unwrap_err().kind(),
+            outside_workspace().kind()
+        );
+        let approved = workspace.clone().with_approved_paths(vec![target.clone()]);
+        assert_eq!(approved.resolve(path).unwrap(), target);
+
+        // Only a whole leading component is the home; internal consumers never expand it.
+        for literal in ["./~/source.rs", "~other/source.rs"] {
+            assert_eq!(
+                workspace.file_tool_path(Path::new(literal)).unwrap(),
+                root.join(literal.trim_start_matches("./"))
+            );
+        }
+        assert_eq!(
+            internal.resolve(path).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+
+        workspace.file_tools.as_mut().unwrap().home = None;
+        assert_eq!(
+            workspace.file_tool_path(path).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
 }

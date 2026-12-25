@@ -5,7 +5,7 @@ use agentor_model::{Message, ModelRequest};
 use serde::Serialize;
 
 mod duplicates;
-pub(in crate::session) mod freshness;
+mod freshness;
 mod reads;
 
 pub(super) mod presentation;

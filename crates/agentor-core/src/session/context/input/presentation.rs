@@ -39,6 +39,7 @@ pub(in crate::session::context) fn project<'a>(
             _ => {}
         }
     }
+    super::freshness::note_changes(messages, &mut view);
     view
 }
 

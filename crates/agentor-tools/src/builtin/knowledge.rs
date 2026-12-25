@@ -17,7 +17,7 @@ const SEARCH_LIMIT: usize = 6;
 
 pub(super) fn definitions() -> [Value; 7] {
     [
-        json!({"name":Tool::ToolSearch.name(),"description":"Load up to six tool schemas. Pass exact names from tool_list in names, a query to search names and descriptions, or both. Exact names come first; duplicate results are omitted. At least one must be nonempty.","parameters":{
+        json!({"name":Tool::ToolSearch.name(),"description":"Load up to six tool schemas. Pass exact names from tool_list in names, a query to search names and descriptions, or both. Exact names come first; duplicate results are omitted. At least one must be nonempty. Load everything the task needs in one call: each load makes the provider re-read the conversation.","parameters":{
             "type":"object","additionalProperties":false,"properties":{
                 "query":{"type":"string","maxLength":256},
                 "names":{"type":"array","maxItems":SEARCH_LIMIT,"items":{"type":"string"}}

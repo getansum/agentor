@@ -315,6 +315,7 @@ impl Session {
             summary,
             notes: &[],
             late_goal: false,
+            pins: &self.pins,
             // Between turns there is no required turn after the history.
             turn_start: Some(if self.abort_boundary.is_some() {
                 self.active_turn_start()

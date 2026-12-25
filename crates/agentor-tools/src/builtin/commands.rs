@@ -12,11 +12,11 @@ fn launch_definitions(foreground_only: bool) -> [Value; 2] {
         "Background independent work; process_wait only when blocked."
     };
     let mut tools = [
-        json!({"name":"exec","description":format!("Run an absolute executable without a shell. Starts in the session workspace. Not sandboxed. Use file tools for access outside the workspace. Avoid prompts; use git --no-pager. {guidance} May need approval."),"parameters":{
+        json!({"name":"exec","description":format!("Run an absolute executable without a shell. Starts in the session workspace. Not sandboxed. Read and search files with read, grep and glob instead, also outside the workspace. Avoid prompts; use git --no-pager. {guidance} May need approval."),"parameters":{
             "type":"object","required":["program","args"],"additionalProperties":false,
             "properties":{"program":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"background":{"type":"boolean"},"pty":{"type":"boolean","description":"Defaults to false. Set true only when the command needs a terminal."}}
         }}),
-        json!({"name":"shell","description":format!("Run commands (default {}) starting in the session workspace. Not sandboxed. Use file tools for access outside the workspace and for inspection. Avoid prompts and pagers. {guidance} May need approval.", default_shell_name()),"parameters":{
+        json!({"name":"shell","description":format!("Run commands (default {}) starting in the session workspace. Not sandboxed. Read and search files with read, grep and glob instead, also outside the workspace. Avoid prompts and pagers. {guidance} May need approval.", default_shell_name()),"parameters":{
             "type":"object","required":["script"],"additionalProperties":false,
             "properties":{"shell":{"type":"string","description":"Optional absolute path to a supported shell executable."},"script":{"type":"string"},"background":{"type":"boolean"},"pty":{"type":"boolean","description":"Defaults to false. Set true only when the command needs a terminal."}}
         }}),

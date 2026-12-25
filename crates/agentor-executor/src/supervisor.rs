@@ -107,11 +107,12 @@ impl Supervisor {
     }
 
     /// Passive context is metadata only. It never consumes a review event:
-    /// context building can be retried or omit an optional note.
+    /// context building can be retried or omit an optional note. Output counters stay
+    /// in process_output: the note is repeated whenever its text changes.
     pub fn context(&self) -> Vec<String> {
         self.0.lock().values().filter(|e| e.next_review <= Instant::now())
             .filter_map(|e| e.output.as_ref()).map(|output|format!(
-                "Background work due for review: {}. Compare activity against expected progress; use process_output to diagnose before stopping or waiting again.", output.summary(false)
+                "Background work due for review: process {}. Compare activity against expected progress; use process_output to diagnose before stopping or waiting again.", output.summary(false)["process_id"]
             )).collect()
     }
 

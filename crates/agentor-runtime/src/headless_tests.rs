@@ -262,11 +262,23 @@ async fn tool_discovery_guidance_tracks_the_installed_catalog() {
         let guidance = search.description.as_deref().unwrap();
         assert_eq!(guidance.contains("load apply_patch"), can_edit);
         assert_eq!(guidance.contains("load exec"), can_edit);
+        assert_eq!(guidance.contains("load move"), can_edit);
+        assert_eq!(guidance.contains("load mkdir"), can_edit);
+        assert!(guidance.contains("load web_download"));
+        for name in ["web_search", "web_fetch"] {
+            assert!(request.tools.iter().any(|tool| tool.name == name));
+        }
+        assert!(!request.tools.iter().any(|tool| tool.name == "web_download"));
         assert_eq!(
             request.tools.iter().any(|tool| tool.name == "shell"),
             can_edit
         );
         assert!(!request.tools.iter().any(|tool| tool.name == "exec"));
+        // Every command would load it later and change the start of the request.
+        assert_eq!(
+            request.tools.iter().any(|tool| tool.name == "process_log"),
+            can_edit
+        );
         let status = request
             .tools
             .iter()
@@ -560,6 +572,8 @@ async fn reports_progress_and_reuses_the_read_only_dispatcher() {
             "tool_list",
             "skills_list",
             "skill_read",
+            "web_search",
+            "web_fetch",
             "question",
             "session_goal"
         ]

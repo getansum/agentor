@@ -38,7 +38,7 @@ pub(super) fn read_definition(format: EditFormat) -> Value {
     };
     json!({
         "name":Tool::Read.name(),
-        "description":format!("Read a UTF-8 file by inclusive 1-based line range, or list a directory.{labels} If next_args is present, pass it verbatim to read for the next page. Use read_batch for several files. Max {VIEW_LINES} lines/{VIEW_BYTES} bytes per page."),
+        "description":format!("Read a UTF-8 file by inclusive 1-based line range, or list a directory.{labels} If next_args is present, pass it verbatim to read for the next page. Use read_batch for several files. Also reads outside the workspace by absolute or ~/ path, such as dependency sources in ~/.cargo/registry/src; the operator may be asked. Max {VIEW_LINES} lines/{VIEW_BYTES} bytes per page."),
         "parameters":{
             "type":"object", "required":["path"], "additionalProperties":false,
             "properties":{"path":{"type":"string"}, "start_line":{"type":"integer","minimum":1}, "end_line":{"type":"integer","minimum":1}, "after":{"type":"string"}, "start_byte":{"type":"integer","minimum":0,"description":"UTF-8 byte offset within start_line; use next_args."}}
@@ -49,7 +49,7 @@ pub(super) fn read_definition(format: EditFormat) -> Value {
 pub(super) fn read_batch_definition() -> Value {
     json!({
         "name":Tool::ReadBatch.name(),
-        "description":format!("Read UTF-8 files in order, same 1-based inclusive range, up to {VIEW_LINES} lines/{BATCH_FILE_BYTES} bytes each. Continue the batch at next_offset using the same paths and range. Use result.next_args with read for one file. partial:true indicates per-path errors; successful rows remain usable."),
+        "description":format!("Read UTF-8 files in order, also outside the workspace by absolute or ~/ path, same 1-based inclusive range, up to {VIEW_LINES} lines/{BATCH_FILE_BYTES} bytes each. Continue the batch at next_offset using the same paths and range. Use result.next_args with read for one file. partial:true indicates per-path errors; successful rows remain usable."),
         "parameters":{
             "type":"object", "required":["paths"], "additionalProperties":false,
             "properties":{

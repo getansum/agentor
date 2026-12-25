@@ -8,6 +8,7 @@ use crate::session_store::{ExternalActionAttempt, ExternalActionStatus};
 use crate::tasks::{TaskProjection, TaskState};
 
 /// Only send bounded status metadata; output stays available via process_output.
+/// The notes are repeated when they change, so a live process has no running time.
 pub(super) fn process_context(registry: &crate::tasks::ProcessRegistry) -> Vec<String> {
     let mut tasks: Vec<_> = registry
         .list()
@@ -26,7 +27,13 @@ pub(super) fn process_context(registry: &crate::tasks::ProcessRegistry) -> Vec<S
                 continue;
             }
         }
-        rows.push(crate::process::process_summary(id, &snapshot).to_string());
+        let mut row = crate::process::process_summary(id, &snapshot);
+        if snapshot.outcome.is_none()
+            && let Some(fields) = row.as_object_mut()
+        {
+            fields.remove("elapsed_ms");
+        }
+        rows.push(row.to_string());
     }
     rows.chunks(6).map(|chunk| format!(
         "Background processes: recent completions and active tasks (do not poll; process_wait when blocked, process_output for details): [{}]",

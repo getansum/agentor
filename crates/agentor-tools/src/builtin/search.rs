@@ -13,16 +13,18 @@ const GREP_BYTES: usize = 16 * 1024;
 const GREP_LINE_BYTES: usize = 500;
 
 pub(super) fn definitions() -> [Value; 2] {
+    // A pattern is advertised only as a string: offered an array too, some models and
+    // providers turn a regex that starts with `[` into a JSON array and lose its brackets.
     let strings = json!({"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"},"minItems":1}]});
     let context = json!({"type":"integer","minimum":0});
     [
-        json!({"name":Tool::Glob.name(), "description":"Find files: *.rs or Cargo.toml at any depth; ./*.rs only in directory. Scope with path (directory is an alias).", "parameters":{
+        json!({"name":Tool::Glob.name(), "description":"Find files: *.rs or Cargo.toml at any depth; ./*.rs only in directory. Scope with path (directory is an alias), also outside the workspace: absolute or ~/.", "parameters":{
             "type":"object", "required":["pattern"], "additionalProperties":false,
             "properties":{"pattern":{"type":"string"}, "path":{"type":"string"}, "directory":{"type":"string"}}
         }}),
-        json!({"name":Tool::Grep.name(), "description":format!("Ripgrep: OR patterns; path (alias directory) may name a file or directory. Include/exclude *.rs at any depth, ./*.rs only in directory or file's parent. Default content. Count matching lines per file; resume at next_offset. A line over {GREP_LINE_BYTES} bytes is cut around its match; read the rest with start_line and start_byte."), "parameters":{
+        json!({"name":Tool::Grep.name(), "description":format!("Ripgrep regex, alternatives joined with |; path (alias directory) may name a file or directory, also outside the workspace: absolute or ~/. Include/exclude *.rs at any depth, ./*.rs only in directory or file's parent. Default content. Count matching lines per file; resume at next_offset. A line over {GREP_LINE_BYTES} bytes is cut around its match; read the rest with start_line and start_byte."), "parameters":{
             "type":"object", "required":["pattern"], "additionalProperties":false,
-            "properties":{"pattern":strings, "literal":{"type":"boolean"}, "include":strings,"exclude":strings,
+            "properties":{"pattern":{"type":"string"}, "literal":{"type":"boolean"}, "include":strings,"exclude":strings,
                 "mode":{"type":"string","enum":["content","files","count","files_without_match"]},
                 "file_type":{"type":"string"},
                 "smart_case":{"type":"boolean"},"word":{"type":"boolean"},"multiline":{"type":"boolean"},"pcre2":{"type":"boolean"},
@@ -60,6 +62,7 @@ impl Strings {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GrepArgs {
+    /// A list of alternatives is accepted although the schema offers only a string.
     pattern: Strings,
     include: Option<Strings>,
     exclude: Option<Strings>,
@@ -220,6 +223,15 @@ fn render(row: GrepRow, with_context: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grep_advertises_its_pattern_only_as_a_string() {
+        let [_, grep] = definitions();
+        assert_eq!(
+            grep["parameters"]["properties"]["pattern"],
+            json!({"type":"string"})
+        );
+    }
 
     #[test]
     fn search_path_alias_respects_scope_and_rejects_conflicts() {

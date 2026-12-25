@@ -116,6 +116,8 @@ impl Tool {
                 | Self::ToolSearch
                 | Self::ToolList
                 | Self::Question
+                | Self::WebSearch
+                | Self::WebFetch
                 | Self::Write
                 | Self::Edit
         )
