@@ -163,7 +163,7 @@ pub(super) fn open(
             format!("Session #{number}")
         };
         let phase = owner.phase();
-        if !turns.owns_question(owner.snapshot().instance_id, &phase)
+        if !turns.owns_question(owner.instance_id(), &phase)
             && let SessionPhase::WaitingForAnswer(q) = phase
         {
             pending.push((

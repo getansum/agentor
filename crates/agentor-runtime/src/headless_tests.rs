@@ -1,12 +1,15 @@
 use std::{collections::VecDeque, fs, sync::Mutex};
 
-use crate::journal::{ExistingJournal, QuestionCheckpoint};
+use crate::{
+    session_store::SessionTape,
+    test_support::{fixture_tape, refuse_records},
+};
 use agentor_model::{
     AssistantMessage, FinishReason, Message, ModelError, ModelEvent, ModelRequest, ModelResponse,
     ModelStream, ToolCall,
 };
-use agentor_protocol::{Question, QuestionAnswer, QuestionId};
-use agentor_storage::{SessionId, SessionPayload, SessionStore};
+use agentor_protocol::QuestionId;
+use agentor_storage::SessionId;
 use agentor_workspace::WorkspaceRoot;
 use futures_util::stream;
 use serde_json::{Value, json};
@@ -41,9 +44,11 @@ impl ModelProvider for FakeModel {
         if let Some(action) = action {
             action();
         }
-        Box::pin(stream::iter(
-            self.responses.lock().unwrap().pop_front().unwrap(),
-        ))
+        // A model without a scripted answer keeps the turn waiting.
+        match self.responses.lock().unwrap().pop_front() {
+            Some(events) => Box::pin(stream::iter(events)),
+            None => Box::pin(stream::pending()),
+        }
     }
 }
 
@@ -60,6 +65,7 @@ fn response(text: &str, finish_reason: FinishReason, tool_calls: Vec<ToolCall>) 
         message: AssistantMessage {
             content: Some(text.into()),
             tool_calls,
+            continuation: None,
         },
         finish_reason,
         usage: None,
@@ -131,11 +137,13 @@ async fn skills_are_discovered_before_activation_and_nested_skills_follow_file_a
         fixture_session(),
         &provider,
         (&workspace, Some(home.path().to_owned())),
-        OneShot::Send {
-            images: vec![],
-            prompt: "Inspect".into(),
-            journal: None,
-        },
+        (
+            OneShot::Send {
+                images: vec![],
+                prompt: "Inspect".into(),
+            },
+            None,
+        ),
         &CancellationToken::new(),
         |_| Ok(()),
     )
@@ -192,11 +200,13 @@ async fn inspect_lines(provider: &FakeModel, notes: &str) -> (Vec<Value>, Outcom
         fixture_session(),
         provider,
         (&workspace, None),
-        OneShot::Send {
-            images: vec![],
-            prompt: "Inspect".into(),
-            journal: None,
-        },
+        (
+            OneShot::Send {
+                images: vec![],
+                prompt: "Inspect".into(),
+            },
+            None,
+        ),
         &CancellationToken::new(),
         |event| {
             records.push(serde_json::to_value(event).unwrap());
@@ -223,8 +233,12 @@ async fn tool_discovery_guidance_tracks_the_installed_catalog() {
     let workspace = Workspace::new(directory.path()).unwrap();
     let mut session = fixture_session();
     let policy = tools::read_only_policy().with_workspace_trust(crate::WorkspaceTrust::Trusted);
-    let mut dispatcher =
-        crate::runtime::session_dispatcher(&workspace, policy, tools::Editing::default());
+    let mut dispatcher = crate::runtime::session_dispatcher(
+        &workspace,
+        policy,
+        tools::Editing::default(),
+        Default::default(),
+    );
     dispatcher.install_catalog(&mut session).unwrap();
     for mode in [
         crate::PermissionMode::ReadOnly,
@@ -353,8 +367,8 @@ async fn independent_reads_start_as_one_batch_and_return_in_call_order() {
     assert_eq!(
         kinds,
         [
-            "tool_started",
-            "tool_started",
+            "tool_called",
+            "tool_called",
             "tool_finished",
             "tool_finished"
         ]
@@ -371,9 +385,9 @@ async fn independent_reads_start_as_one_batch_and_return_in_call_order() {
     assert_eq!(ids, ["first", "second"]);
 }
 
-async fn execute_with_journal(
+async fn execute_saved(
     workspace: &Workspace,
-    journal: &mut Journal,
+    tape: SessionTape,
     provider: &FakeModel,
     prompt: &str,
 ) -> Outcome {
@@ -381,11 +395,13 @@ async fn execute_with_journal(
         fixture_session(),
         provider,
         (workspace, None),
-        OneShot::Send {
-            images: vec![],
-            prompt: prompt.into(),
-            journal: Some(journal),
-        },
+        (
+            OneShot::Send {
+                images: vec![],
+                prompt: prompt.into(),
+            },
+            Some(tape),
+        ),
         &CancellationToken::new(),
         |_| Ok(()),
     )
@@ -393,23 +409,26 @@ async fn execute_with_journal(
     .unwrap()
 }
 
-fn assert_prompt_saved(previous: Option<&SessionPayload>, saved: &SessionPayload, prompt: &str) {
-    let mut expected = previous.map_or_else(
-        || json!([]),
-        |p| serde_json::from_slice::<Value>(&p.bytes).unwrap()["messages"].take(),
-    );
-    expected
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"role":"user", "content":prompt}));
-    let snapshot: Value = serde_json::from_slice(&saved.bytes).unwrap();
-    assert_eq!(snapshot["messages"], expected);
-    assert!(snapshot["question"].is_null());
+/// The dialogue on the tape, with the step of an open question.
+fn dialogue(tape: &SessionTape) -> Vec<Message> {
+    let restored = tape.restore().unwrap();
+    restored
+        .question_history
+        .unwrap_or(restored.history)
+        .messages
+}
+
+fn assert_prompt_saved(mut previous: Vec<Message>, tape: &SessionTape, prompt: &str) {
+    previous.push(Message::User {
+        content: prompt.into(),
+    });
+    assert!(dialogue(tape) == previous);
+    assert!(tape.restore().unwrap().question.is_none());
 }
 
 #[tokio::test]
 async fn tool_batch_is_saved_before_a_failing_next_model_request() {
-    let mut fixture = ResumeFixture::new();
+    let fixture = ResumeFixture::new();
     let provider = FakeModel::new(vec![
         vec![Ok(response(
             "",
@@ -421,13 +440,7 @@ async fn tool_batch_is_saved_before_a_failing_next_model_request() {
         ))],
         vec![Err(ModelError::Network)],
     ]);
-    let outcome = execute_with_journal(
-        &fixture.workspace,
-        &mut fixture.journal,
-        &provider,
-        "Inspect",
-    )
-    .await;
+    let outcome = execute_saved(&fixture.workspace, fixture.tape(), &provider, "Inspect").await;
     assert!(matches!(
         outcome,
         Outcome::Failed {
@@ -437,45 +450,41 @@ async fn tool_batch_is_saved_before_a_failing_next_model_request() {
     ));
     assert_eq!(provider.requests.lock().unwrap().len(), 2);
 
-    let mut restored = fixture_session();
-    assert!(fixture.journal.restore(&mut restored).unwrap().is_none());
-    assert!(matches!(restored.history().unwrap(), [
+    assert!(matches!(dialogue(&fixture.tape()).as_slice(), [
         Message::User { content }, Message::Assistant(call), Message::Tool(first), Message::Tool(second),
     ] if content == "Inspect" && call.tool_calls.len() == 2
         && first.tool_call_id == "first" && second.tool_call_id == "second"));
 }
 
 #[tokio::test]
-async fn progress_failure_preserves_only_the_prompt() {
-    let mut fixture = ResumeFixture::new();
-    let provider = FakeModel::new(vec![vec![
-        Ok(ModelEvent::TextDelta("partial".into())),
-        Ok(response("complete", FinishReason::Stop, vec![])),
-    ]]);
+async fn a_failed_delivery_stops_the_turn_and_keeps_the_prompt() {
+    let fixture = ResumeFixture::new();
+    let provider = FakeModel::new(vec![vec![Ok(response(
+        "",
+        FinishReason::ToolCalls,
+        vec![call("search", "tool_list", json!({}))],
+    ))]]);
     let error = execute(
         fixture_session(),
         &provider,
         (&fixture.workspace, None),
-        OneShot::Send {
-            images: vec![],
-            prompt: "Inspect".into(),
-            journal: Some(&mut fixture.journal),
-        },
+        (
+            OneShot::Send {
+                images: vec![],
+                prompt: "Inspect".into(),
+            },
+            Some(fixture.tape()),
+        ),
         &CancellationToken::new(),
         |_| Err(io::ErrorKind::BrokenPipe.into()),
     )
     .await
     .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
-    assert_prompt_saved(
-        None,
-        &SessionStore::open(fixture.database())
-            .unwrap()
-            .load(&fixture.id)
-            .unwrap()
-            .unwrap(),
-        "Inspect",
+    assert!(
+        matches!(&dialogue(&fixture.tape())[0], Message::User { content } if content == "Inspect")
     );
+    assert_eq!(provider.requests.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]
@@ -525,11 +534,11 @@ async fn reports_progress_and_reuses_the_read_only_dispatcher() {
         records,
         [
             json!({"type":"text_delta", "text":"Checking\n"}),
-            json!({"type":"tool_started", "tool_call_id":"r", "name":"read"}),
+            json!({"type":"tool_called", "tool_call_id":"r", "name":"read"}),
+            json!({"type":"tool_called", "tool_call_id":"b", "name":"read_batch"}),
+            json!({"type":"tool_called", "tool_call_id":"s", "name":"shell"}),
             json!({"type":"tool_finished", "tool_call_id":"r", "name":"read", "ok":true}),
-            json!({"type":"tool_started", "tool_call_id":"b", "name":"read_batch"}),
             json!({"type":"tool_finished", "tool_call_id":"b", "name":"read_batch", "ok":true}),
-            json!({"type":"tool_started", "tool_call_id":"s", "name":"shell"}),
             json!({"type":"tool_finished", "tool_call_id":"s", "name":"shell", "ok":false}),
         ]
     );
@@ -607,7 +616,10 @@ async fn question_returns_immediately_with_options() {
     let (records, outcome) = inspect(&provider).await;
     assert_eq!(
         records,
-        [json!({"type":"tool_started", "tool_call_id":"q", "name":"question"}),]
+        [
+            json!({"type":"tool_called", "tool_call_id":"q", "name":"question"}),
+            json!({"type":"tool_called", "tool_call_id":"r", "name":"read"}),
+        ]
     );
     assert_eq!(
         serde_json::to_value(outcome).unwrap(),
@@ -685,38 +697,19 @@ async fn repeated_reads_pause_headless_without_an_assignment() {
 
 #[tokio::test]
 async fn restores_completed_turns_and_keeps_the_prompt_on_model_failure() {
-    let directory = tempfile::tempdir().unwrap();
-    let workspace = Workspace::new(directory.path()).unwrap();
-    let root = WorkspaceRoot::new(directory.path()).unwrap();
-    let database = directory.path().join("sessions.sqlite3");
-    let id = SessionId::new("fixture").unwrap();
-    let open_journal = || Journal::open(database.clone(), id.as_str(), root.clone()).unwrap();
-
-    let provider = FakeModel::new(vec![vec![Ok(response(
-        "First answer",
-        FinishReason::Stop,
-        vec![],
-    ))]]);
-    let outcome = execute_with_journal(&workspace, &mut open_journal(), &provider, "First").await;
+    let fixture = ResumeFixture::new();
+    let answer = |text| FakeModel::new(vec![vec![Ok(response(text, FinishReason::Stop, vec![]))]]);
+    let provider = answer("First answer");
+    let outcome = execute_saved(&fixture.workspace, fixture.tape(), &provider, "First").await;
     assert!(matches!(outcome, Outcome::Completed { .. }));
 
-    let provider = FakeModel::new(vec![vec![Ok(response(
-        "Second answer",
-        FinishReason::Stop,
-        vec![],
-    ))]]);
-    let outcome = execute_with_journal(&workspace, &mut open_journal(), &provider, "Second").await;
+    let provider = answer("Second answer");
+    let outcome = execute_saved(&fixture.workspace, fixture.tape(), &provider, "Second").await;
     assert!(matches!(outcome, Outcome::Completed { .. }));
-    let mut restored = fixture_session();
-    assert!(open_journal().restore(&mut restored).unwrap().is_none());
-    let history = restored.history().unwrap();
-    assert_eq!(history.len(), 4);
+    let saved = dialogue(&fixture.tape());
+    assert!(provider.requests.lock().unwrap()[0].messages == saved[..3]);
     assert_eq!(
-        serde_json::to_value(&provider.requests.lock().unwrap()[0].messages).unwrap(),
-        serde_json::to_value(&history[..3]).unwrap(),
-    );
-    assert_eq!(
-        serde_json::to_value(history).unwrap(),
+        serde_json::to_value(&saved).unwrap(),
         json!([
             {"role":"user", "content":"First"},
             {"role":"assistant", "content":"First answer", "tool_calls":[]},
@@ -725,10 +718,8 @@ async fn restores_completed_turns_and_keeps_the_prompt_on_model_failure() {
         ]),
     );
 
-    let store = SessionStore::open(&database).unwrap();
-    let saved = store.load(&id).unwrap().unwrap();
     let provider = FakeModel::new(vec![vec![Err(ModelError::Network)]]);
-    let outcome = execute_with_journal(&workspace, &mut open_journal(), &provider, "Failed").await;
+    let outcome = execute_saved(&fixture.workspace, fixture.tape(), &provider, "Failed").await;
     assert!(matches!(
         outcome,
         Outcome::Failed {
@@ -736,59 +727,14 @@ async fn restores_completed_turns_and_keeps_the_prompt_on_model_failure() {
             ..
         }
     ));
-    assert_prompt_saved(Some(&saved), &store.load(&id).unwrap().unwrap(), "Failed");
+    assert_prompt_saved(saved, &fixture.tape(), "Failed");
 }
 
 #[tokio::test]
-async fn run_does_not_overwrite_a_concurrent_save() {
-    for (previous_prompt, event) in [
-        (None, response("Done", FinishReason::Stop, vec![])),
-        (
-            Some("Previous prompt"),
-            response(
-                "Need a decision",
-                FinishReason::ToolCalls,
-                vec![call("ask", "question", json!({"question":"Which?"}))],
-            ),
-        ),
-    ] {
-        let directory = tempfile::tempdir().unwrap();
-        let workspace = Workspace::new(directory.path()).unwrap();
-        let root = WorkspaceRoot::new(directory.path()).unwrap();
-        let database = directory.path().join("sessions.sqlite3");
-        let id = SessionId::new("fixture").unwrap();
-        let mut journal = Journal::open(database.clone(), id.as_str(), root.clone()).unwrap();
-        if let Some(prompt) = previous_prompt {
-            let provider = FakeModel::new(vec![vec![Ok(response(
-                "Previous answer",
-                FinishReason::Stop,
-                vec![],
-            ))]]);
-            let outcome = execute_with_journal(&workspace, &mut journal, &provider, prompt).await;
-            assert!(matches!(outcome, Outcome::Completed { .. }));
-        }
-
-        let competing_history = vec![
-            Message::User {
-                content: "Competing prompt".into(),
-            },
-            Message::Assistant(AssistantMessage {
-                content: Some("Competing answer".into()),
-                tool_calls: vec![],
-            }),
-        ];
-        let mut competing_session = fixture_session();
-        competing_session
-            .restore_history(competing_history.clone())
-            .unwrap();
-        // The first model request happens after restore and before either kind of save.
-        let provider = FakeModel::new(vec![vec![Ok(event)]]).on_first_request(move || {
-            let mut competing_journal = Journal::open(database, id.as_str(), root).unwrap();
-            competing_journal.save(&competing_session).unwrap();
-        });
-
-        let outcome =
-            execute_with_journal(&workspace, &mut journal, &provider, "Losing prompt").await;
+async fn a_session_in_use_refuses_other_turns_before_contacting_the_model() {
+    let fixture = ResumeFixture::new();
+    let provider = FakeModel::new(vec![]);
+    let in_use = |outcome: Outcome| {
         assert!(matches!(
             outcome,
             Outcome::Failed {
@@ -798,28 +744,29 @@ async fn run_does_not_overwrite_a_concurrent_save() {
         ));
         assert_eq!(
             outcome.diagnostic(),
-            Some("saved session changed while running")
+            Some("the session is in use by another client")
         );
-        assert_eq!(provider.requests.lock().unwrap().len(), 1);
+        assert!(provider.requests.lock().unwrap().is_empty());
+    };
+    let other_client = fixture.tape();
+    let owner = other_client.acquire().unwrap();
+    in_use(execute_saved(&fixture.workspace, fixture.tape(), &provider, "Second").await);
+    drop(owner);
+    assert!(dialogue(&fixture.tape()).is_empty());
 
-        let mut restored = fixture_session();
-        assert!(journal.restore(&mut restored).unwrap().is_none());
-        assert_eq!(
-            serde_json::to_value(restored.history().unwrap()).unwrap(),
-            serde_json::to_value(competing_history).unwrap(),
-        );
-    }
+    fixture.ask().await;
+    fixture.answer("Use A");
+    let saved = dialogue(&fixture.tape());
+    let owner = other_client.acquire().unwrap();
+    in_use(fixture.resume(&provider).await);
+    drop(owner);
+    assert!(dialogue(&fixture.tape()) == saved);
 }
 
 #[tokio::test]
 async fn saves_the_pending_question_and_earlier_tool_result_before_reporting_needs_input() {
-    let directory = tempfile::tempdir().unwrap();
-    std::fs::write(directory.path().join("notes.txt"), "notes").unwrap();
-    let workspace = Workspace::new(directory.path()).unwrap();
-    let root = WorkspaceRoot::new(directory.path()).unwrap();
-    let database = directory.path().join("sessions.sqlite3");
-    let id = SessionId::new("fixture").unwrap();
-    let mut journal = Journal::open(database.clone(), id.as_str(), root.clone()).unwrap();
+    let fixture = ResumeFixture::new();
+    std::fs::write(fixture.directory.path().join("notes.txt"), "notes").unwrap();
     let provider = FakeModel::new(vec![vec![Ok(response(
         "Need a decision",
         FinishReason::ToolCalls,
@@ -837,12 +784,14 @@ async fn saves_the_pending_question_and_earlier_tool_result_before_reporting_nee
     let outcome = execute(
         fixture_session(),
         &provider,
-        (&workspace, None),
-        OneShot::Send {
-            images: vec![],
-            prompt: "Inspect".into(),
-            journal: Some(&mut journal),
-        },
+        (&fixture.workspace, None),
+        (
+            OneShot::Send {
+                images: vec![],
+                prompt: "Inspect".into(),
+            },
+            Some(fixture.tape()),
+        ),
         &CancellationToken::new(),
         |event| {
             records.push(serde_json::to_value(event).unwrap());
@@ -856,10 +805,10 @@ async fn saves_the_pending_question_and_earlier_tool_result_before_reporting_nee
     };
     assert_eq!(provider.requests.lock().unwrap().len(), 1);
 
-    drop(journal);
     let mut restored = fixture_session();
-    let journal = Journal::open(database, id.as_str(), root).unwrap();
-    let checkpoint = journal.restore(&mut restored).unwrap().unwrap();
+    let (_, checkpoint) =
+        crate::execution::SessionLog::restore(fixture.tape(), &mut restored).unwrap();
+    let checkpoint = checkpoint.unwrap();
     assert_eq!(checkpoint.tool_call_id, "ask");
     assert!(checkpoint.answer.is_none());
     assert_eq!(restored.next_tool().unwrap().id, "ask");
@@ -880,29 +829,19 @@ async fn saves_the_pending_question_and_earlier_tool_result_before_reporting_nee
     assert_eq!(
         records,
         [
-            json!({"type":"tool_started", "tool_call_id":"read-first", "name":"read"}),
+            json!({"type":"tool_called", "tool_call_id":"read-first", "name":"read"}),
+            json!({"type":"tool_called", "tool_call_id":"ask", "name":"question"}),
+            json!({"type":"tool_called", "tool_call_id":"read-later", "name":"read"}),
             json!({"type":"tool_finished", "tool_call_id":"read-first", "name":"read", "ok":true}),
-            json!({"type":"tool_started", "tool_call_id":"ask", "name":"question"}),
         ]
     );
     assert_eq!(checkpoint.question, question);
 }
 
 #[tokio::test]
-async fn question_save_failure_returns_a_session_failure_and_preserves_the_previous_snapshot() {
-    let directory = tempfile::tempdir().unwrap();
-    let workspace = Workspace::new(directory.path()).unwrap();
-    let root = WorkspaceRoot::new(directory.path()).unwrap();
-    let database = directory.path().join("sessions.sqlite3");
-    let rollback_journal = directory.path().join("sessions.sqlite3-journal");
-    let id = SessionId::new("fixture").unwrap();
-    let mut journal = Journal::open(database.clone(), id.as_str(), root).unwrap();
-    let store = SessionStore::open(database).unwrap();
-    let provider = FakeModel::new(vec![vec![Ok(response("Done", FinishReason::Stop, vec![]))]]);
-    let outcome = execute_with_journal(&workspace, &mut journal, &provider, "First").await;
-    assert!(matches!(outcome, Outcome::Completed { .. }));
-    let saved = store.load(&id).unwrap().unwrap();
-
+async fn a_record_that_was_not_saved_fails_the_turn_without_a_question() {
+    let fixture = ResumeFixture::new();
+    refuse_records(fixture.directory.path(), "question_asked");
     let provider = FakeModel::new(vec![vec![Ok(response(
         "Need a decision",
         FinishReason::ToolCalls,
@@ -912,23 +851,7 @@ async fn question_save_failure_returns_a_session_failure_and_preserves_the_previ
             json!({"question":"Private question"}),
         )],
     ))]]);
-    // Block SQLite's rollback journal on the first progress event, after restore.
-    let outcome = execute(
-        fixture_session(),
-        &provider,
-        (&workspace, None),
-        OneShot::Send {
-            images: vec![],
-            prompt: "Second".into(),
-            journal: Some(&mut journal),
-        },
-        &CancellationToken::new(),
-        |_| std::fs::create_dir_all(&rollback_journal),
-    )
-    .await
-    .unwrap();
-    std::fs::remove_dir(rollback_journal).unwrap();
-
+    let outcome = execute_saved(&fixture.workspace, fixture.tape(), &provider, "Second").await;
     assert!(matches!(
         outcome,
         Outcome::Failed {
@@ -936,100 +859,22 @@ async fn question_save_failure_returns_a_session_failure_and_preserves_the_previ
             ..
         }
     ));
-    assert_eq!(
-        outcome.diagnostic(),
-        Some("could not save session question checkpoint")
-    );
+    assert!(!outcome.diagnostic().unwrap().contains("Private question"));
     assert_eq!(provider.requests.lock().unwrap().len(), 1);
-    assert_prompt_saved(Some(&saved), &store.load(&id).unwrap().unwrap(), "Second");
+    let restored = fixture.tape().restore().unwrap();
+    assert!(restored.question.is_none());
+    assert!(
+        matches!(&restored.history.messages[0], Message::User { content } if content == "Second")
+    );
 }
 
 #[tokio::test]
 async fn new_prompt_requires_and_preserves_the_saved_answer() {
-    let directory = tempfile::tempdir().unwrap();
-    let workspace = Workspace::new(directory.path()).unwrap();
-    let database = directory.path().join("sessions.sqlite3");
-    let id = SessionId::new("fixture").unwrap();
-    let root = WorkspaceRoot::new(directory.path()).unwrap();
-    let mut journal = Journal::open(database.clone(), id.as_str(), root).unwrap();
-    let store = SessionStore::open(database).unwrap();
-    let mut session = fixture_session();
-    session
-        .restore_at_question(
-            vec![
-                Message::User {
-                    content: "Previous prompt".into(),
-                },
-                Message::Assistant(AssistantMessage {
-                    content: None,
-                    tool_calls: vec![call("pending", "question", json!({}))],
-                }),
-            ],
-            "pending",
-        )
-        .unwrap();
-
-    for answer in [
-        None,
-        Some(QuestionAnswer::Text("Previous answer".into()).into()),
-    ] {
-        let checkpoint = QuestionCheckpoint {
-            tool_call_id: "pending".into(),
-            question: Question {
-                id: QuestionId(1),
-                text: "Private question".into(),
-                options: vec![],
-                multiple: false,
-            },
-            assignment_attached: None,
-            skill_activation: None,
-            answer,
-        };
-        journal.save_question(&session, &checkpoint).unwrap();
-        let saved = store.load(&id).unwrap().unwrap();
-        let provider = FakeModel::new(vec![vec![Ok(response("Done", FinishReason::Stop, vec![]))]]);
-        let outcome = execute_with_journal(&workspace, &mut journal, &provider, "New prompt").await;
-        if checkpoint.answer.is_some() {
-            assert!(matches!(outcome, Outcome::Completed { .. }));
-            let requests = provider.requests.lock().unwrap();
-            assert!(
-                matches!(requests[0].messages.as_slice(), [Message::User {..}, Message::Assistant(_), Message::Tool(answer), Message::User {..}] if answer.content.contains("Previous answer"))
-            );
-            continue;
-        }
-        assert!(matches!(
-            outcome,
-            Outcome::Failed {
-                error: FailureCode::Session,
-                ..
-            }
-        ));
-        assert_eq!(
-            outcome.diagnostic(),
-            Some("saved session is awaiting interactive question resolution")
-        );
-        assert!(provider.requests.lock().unwrap().is_empty());
-        assert_eq!(store.load(&id).unwrap().as_ref(), Some(&saved));
-    }
-}
-
-#[tokio::test]
-async fn restore_failure_is_a_session_outcome_with_a_generic_diagnostic() {
-    let directory = tempfile::tempdir().unwrap();
-    let workspace = Workspace::new(directory.path()).unwrap();
-    let database = directory.path().join("sessions.sqlite3");
-    let id = SessionId::new("fixture").unwrap();
-    let root = WorkspaceRoot::new(directory.path()).unwrap();
-    let mut journal = Journal::open(database.clone(), id.as_str(), root).unwrap();
-    let mut store = SessionStore::open(database).unwrap();
-    let saved = SessionPayload {
-        version: u32::MAX,
-        bytes: b"private stored data".to_vec(),
-    };
-    store.save(&id, &saved).unwrap();
-
+    let fixture = ResumeFixture::new();
+    fixture.ask().await;
+    let saved = dialogue(&fixture.tape());
     let provider = FakeModel::new(vec![]);
-    let outcome = execute_with_journal(&workspace, &mut journal, &provider, "New prompt").await;
+    let outcome = execute_saved(&fixture.workspace, fixture.tape(), &provider, "New prompt").await;
     assert!(matches!(
         outcome,
         Outcome::Failed {
@@ -1039,10 +884,55 @@ async fn restore_failure_is_a_session_outcome_with_a_generic_diagnostic() {
     ));
     assert_eq!(
         outcome.diagnostic(),
-        Some("could not restore saved session")
+        Some("saved session is awaiting interactive question resolution")
     );
     assert!(provider.requests.lock().unwrap().is_empty());
-    assert_eq!(store.load(&id).unwrap().as_ref(), Some(&saved));
+    assert!(dialogue(&fixture.tape()) == saved);
+
+    fixture.answer("Previous answer");
+    let provider = FakeModel::new(vec![vec![Ok(response("Done", FinishReason::Stop, vec![]))]]);
+    let outcome = execute_saved(&fixture.workspace, fixture.tape(), &provider, "New prompt").await;
+    assert!(matches!(outcome, Outcome::Completed { .. }));
+    let requests = provider.requests.lock().unwrap();
+    assert!(matches!(
+        requests[0].messages.as_slice(),
+        [
+            Message::User { .. },
+            Message::Assistant(_),
+            Message::Tool(answer),
+            Message::Tool(_),
+            Message::User { .. }
+        ] if answer.content.contains("Previous answer")
+    ));
+}
+
+#[tokio::test]
+async fn restore_failure_is_a_session_outcome_without_the_saved_text() {
+    let fixture = ResumeFixture::new();
+    let provider = FakeModel::new(vec![vec![Ok(response("Done", FinishReason::Stop, vec![]))]]);
+    execute_saved(&fixture.workspace, fixture.tape(), &provider, "First").await;
+    crate::test_support::replace_payloads(
+        fixture.directory.path(),
+        "user_message",
+        r#"{"private stored data":1}"#,
+    );
+
+    let provider = FakeModel::new(vec![]);
+    let outcome = execute_saved(&fixture.workspace, fixture.tape(), &provider, "New prompt").await;
+    assert!(matches!(
+        outcome,
+        Outcome::Failed {
+            error: FailureCode::Session,
+            ..
+        }
+    ));
+    assert!(
+        !outcome
+            .diagnostic()
+            .unwrap()
+            .contains("private stored data")
+    );
+    assert!(provider.requests.lock().unwrap().is_empty());
 }
 
 struct ResumeFixture {
@@ -1050,35 +940,28 @@ struct ResumeFixture {
     workspace: Workspace,
     root: WorkspaceRoot,
     id: SessionId,
-    journal: Journal,
 }
 
 impl ResumeFixture {
     fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
-        let workspace = Workspace::new(directory.path()).unwrap();
-        let root = WorkspaceRoot::new(directory.path()).unwrap();
-        let id = SessionId::new("fixture").unwrap();
-        let journal = Journal::open(
-            directory.path().join("sessions.sqlite3"),
-            id.as_str(),
-            root.clone(),
-        )
-        .unwrap();
         Self {
+            workspace: Workspace::new(directory.path()).unwrap(),
+            root: WorkspaceRoot::new(directory.path()).unwrap(),
+            id: SessionId::new("fixture").unwrap(),
             directory,
-            workspace,
-            root,
-            id,
-            journal,
         }
     }
 
-    fn database(&self) -> std::path::PathBuf {
-        self.directory.path().join("sessions.sqlite3")
+    fn saved(&self) -> crate::saved_sessions::SavedSessions {
+        crate::saved_sessions::SavedSessions::new(
+            self.directory.path(),
+            crate::test_support::fixture_environment(self.directory.path()),
+        )
+        .unwrap()
     }
 
-    async fn ask(&mut self) {
+    async fn ask(&self) {
         let provider = FakeModel::new(vec![vec![Ok(response(
             "Need a decision",
             FinishReason::ToolCalls,
@@ -1087,20 +970,14 @@ impl ResumeFixture {
                 call("read-later", "read", json!({"path":"notes.txt"})),
             ],
         ))]]);
-        let outcome =
-            execute_with_journal(&self.workspace, &mut self.journal, &provider, "Inspect").await;
+        let outcome = execute_saved(&self.workspace, self.tape(), &provider, "Inspect").await;
         assert!(matches!(outcome, Outcome::NeedsInput { .. }));
     }
 
     fn answer(&self, answer: &str) {
-        Journal::answer_question(
-            &self.database(),
-            &self.id,
-            &self.root,
-            QuestionId(1),
-            answer,
-        )
-        .unwrap();
+        self.saved()
+            .answer_text(&self.id, QuestionId(1), answer)
+            .unwrap();
     }
 
     async fn resume(&self, provider: &FakeModel) -> Outcome {
@@ -1108,7 +985,7 @@ impl ResumeFixture {
             fixture_session(),
             provider,
             (&self.workspace, None),
-            OneShot::Resume(&self.existing_journal()),
+            (OneShot::Resume, Some(self.tape())),
             &CancellationToken::new(),
             |_| Ok(()),
         )
@@ -1116,8 +993,13 @@ impl ResumeFixture {
         .unwrap()
     }
 
-    fn existing_journal(&self) -> ExistingJournal {
-        Journal::open_existing(self.database(), self.id.as_str(), self.root.clone()).unwrap()
+    /// The session's tape over a connection of its own, as another client.
+    fn tape(&self) -> SessionTape {
+        fixture_tape(self.directory.path())
+    }
+
+    fn actions(&self) -> Vec<crate::session_store::ExternalAction> {
+        self.saved().external_actions(&self.id).unwrap()
     }
 }
 
@@ -1125,7 +1007,7 @@ impl ResumeFixture {
 async fn project_memory_is_scoped_request_context_for_run_and_resume() {
     use crate::memory::{MemoryId, MemoryScope, ScopeId};
 
-    let mut fixture = ResumeFixture::new();
+    let fixture = ResumeFixture::new();
     let local = fixture.root.as_path().join(".agentor/local");
     fs::create_dir_all(&local).unwrap();
     let options = project_data::project_memory_options(fixture.root.as_path()).unwrap();
@@ -1158,13 +1040,7 @@ async fn project_memory_is_scoped_request_context_for_run_and_resume() {
         FinishReason::ToolCalls,
         vec![call("ask", "question", json!({"question":"Which?"}))],
     ))]]);
-    let outcome = execute_with_journal(
-        &fixture.workspace,
-        &mut fixture.journal,
-        &provider,
-        "Inspect",
-    )
-    .await;
+    let outcome = execute_saved(&fixture.workspace, fixture.tape(), &provider, "Inspect").await;
     assert!(matches!(outcome, Outcome::NeedsInput { .. }));
     assert_project_context(&provider, "Inspect project cedar");
 
@@ -1180,9 +1056,7 @@ async fn project_memory_is_scoped_request_context_for_run_and_resume() {
         Outcome::Completed { .. }
     ));
     assert_project_context(&provider, "Inspect updated project cedar");
-    let mut restored = fixture_session();
-    assert!(fixture.journal.restore(&mut restored).unwrap().is_none());
-    assert_eq!(restored.history().unwrap().len(), 4);
+    assert!(dialogue(&fixture.tape()).len() == 4);
     assert_eq!(fs::read_dir(local).unwrap().count(), 1);
 
     let nested = fixture.root.as_path().join("nested");
@@ -1214,7 +1088,7 @@ fn assert_project_context(provider: &FakeModel, expected: &str) {
 
 #[tokio::test]
 async fn shared_markdown_memory_is_refreshed_on_resume_without_sqlite() {
-    let mut fixture = ResumeFixture::new();
+    let fixture = ResumeFixture::new();
     let root = fixture.root.as_path().to_owned();
     let memory = root.join(".agentor/memory/decisions");
     fs::create_dir_all(&memory).unwrap();
@@ -1234,13 +1108,7 @@ async fn shared_markdown_memory_is_refreshed_on_resume_without_sqlite() {
         FinishReason::ToolCalls,
         vec![call("ask", "question", json!({"question":"Which?"}))],
     ))]]);
-    let outcome = execute_with_journal(
-        &fixture.workspace,
-        &mut fixture.journal,
-        &provider,
-        "Inspect",
-    )
-    .await;
+    let outcome = execute_saved(&fixture.workspace, fixture.tape(), &provider, "Inspect").await;
     assert!(matches!(outcome, Outcome::NeedsInput { .. }));
     {
         let requests = provider.requests.lock().unwrap();
@@ -1269,9 +1137,7 @@ async fn shared_markdown_memory_is_refreshed_on_resume_without_sqlite() {
         assert_eq!(note["reference"], ".agentor/memory/decisions/release.md");
     }
 
-    let mut restored = fixture_session();
-    assert!(fixture.journal.restore(&mut restored).unwrap().is_none());
-    assert_eq!(restored.history().unwrap().len(), 4);
+    assert_eq!(dialogue(&fixture.tape()).len(), 4);
     assert!(!root.join(".agentor/local").exists());
     let nested = root.join("nested");
     fs::create_dir(&nested).unwrap();
@@ -1303,11 +1169,13 @@ async fn assert_no_project_context(workspace: &Workspace) {
         fixture_session(),
         &provider,
         (workspace, None),
-        OneShot::Send {
-            images: vec![],
-            prompt: "Inspect".into(),
-            journal: None,
-        },
+        (
+            OneShot::Send {
+                images: vec![],
+                prompt: "Inspect".into(),
+            },
+            None,
+        ),
         &CancellationToken::new(),
         |_| Ok(()),
     )
@@ -1330,13 +1198,10 @@ fn assert_cancelled(outcome: &Outcome) {
 
 #[tokio::test]
 async fn cancelled_run_preserves_only_admitted_prompts() {
-    let mut fixture = ResumeFixture::new();
-    let store = SessionStore::open(fixture.database()).unwrap();
+    let fixture = ResumeFixture::new();
     let provider = FakeModel::new(vec![vec![Ok(response("Done", FinishReason::Stop, vec![]))]]);
-    let outcome =
-        execute_with_journal(&fixture.workspace, &mut fixture.journal, &provider, "First").await;
+    let outcome = execute_saved(&fixture.workspace, fixture.tape(), &provider, "First").await;
     assert!(matches!(outcome, Outcome::Completed { .. }));
-    let mut saved = store.load(&fixture.id).unwrap().unwrap();
 
     for event in [
         None,
@@ -1347,6 +1212,7 @@ async fn cancelled_run_preserves_only_admitted_prompts() {
             vec![call("ask", "question", json!({"question":"Which?"}))],
         )),
     ] {
+        let saved = dialogue(&fixture.tape());
         let expected_requests = usize::from(event.is_some());
         let cancellation = CancellationToken::new();
         if event.is_none() {
@@ -1359,110 +1225,68 @@ async fn cancelled_run_preserves_only_admitted_prompts() {
             fixture_session(),
             &provider,
             (&fixture.workspace, None),
-            OneShot::Send {
-                images: vec![],
-                prompt: "Second".into(),
-                journal: Some(&mut fixture.journal),
-            },
+            (
+                OneShot::Send {
+                    images: vec![],
+                    prompt: "Second".into(),
+                },
+                Some(fixture.tape()),
+            ),
             &cancellation,
-            |_| panic!("unexpected progress"),
+            |_| Ok(()),
         )
         .await
         .unwrap();
 
         assert_cancelled(&outcome);
         assert_eq!(provider.requests.lock().unwrap().len(), expected_requests);
-        let current = store.load(&fixture.id).unwrap().unwrap();
         if expected_requests == 0 {
-            assert_eq!(current, saved);
+            assert!(dialogue(&fixture.tape()) == saved);
         } else {
-            assert_prompt_saved(Some(&saved), &current, "Second");
+            // An answer that arrived before the turn noticed the cancellation
+            // stays in the dialogue; its question does not wait for anyone.
+            let current = dialogue(&fixture.tape());
+            assert!(current.starts_with(&saved));
+            assert!(
+                matches!(&current[saved.len()], Message::User { content } if content == "Second")
+            );
+            assert!(fixture.tape().restore().unwrap().question.is_none());
         }
-        saved = current;
     }
-}
-
-#[tokio::test]
-async fn cancellation_on_tool_start_prevents_saving_the_question() {
-    let mut fixture = ResumeFixture::new();
-    let store = SessionStore::open(fixture.database()).unwrap();
-    let cancellation = CancellationToken::new();
-    let provider = FakeModel::new(vec![vec![Ok(response(
-        "Need a decision",
-        FinishReason::ToolCalls,
-        vec![call("ask", "question", json!({"question":"Which?"}))],
-    ))]]);
-    let outcome = execute(
-        fixture_session(),
-        &provider,
-        (&fixture.workspace, None),
-        OneShot::Send {
-            images: vec![],
-            prompt: "Inspect".into(),
-            journal: Some(&mut fixture.journal),
-        },
-        &cancellation,
-        |_| {
-            cancellation.cancel();
-            Ok(())
-        },
-    )
-    .await
-    .unwrap();
-
-    assert_cancelled(&outcome);
-    assert_prompt_saved(None, &store.load(&fixture.id).unwrap().unwrap(), "Inspect");
 }
 
 #[tokio::test]
 async fn live_continuation_excludes_competitors_but_interrupted_attempt_accepts_new_message() {
     use crate::saved_sessions::{ExternalActionKind, ExternalActionStatus};
-    let mut fixture = ResumeFixture::new();
+    let fixture = ResumeFixture::new();
     fixture.ask().await;
     fixture.answer("yes");
-    let journal = fixture.existing_journal();
     let mut session = fixture_session();
-    let (checkpoints, checkpoint) = crate::execution::Checkpoints::resume(&journal, &mut session)
-        .unwrap()
-        .unwrap();
-    let mut actions = checkpoints.external_actions(&session, None, None).unwrap();
-    let attempt = checkpoints
-        .begin_turn_attempt(&mut actions, Some(checkpoint.question.id))
-        .unwrap();
-    let id = attempt.id();
-    let mut competing = checkpoints.external_actions(&session, None, None).unwrap();
-    assert!(matches!(
-        checkpoints.begin_turn_attempt(&mut competing, Some(checkpoint.question.id)),
-        Err(crate::journal::ExternalActionError::Lease(_))
-    ));
+    let (mut log, checkpoint) =
+        crate::execution::SessionLog::restore(fixture.tape(), &mut session).unwrap();
+    let question = checkpoint.unwrap().question.id;
+    log.claim().unwrap();
+    let actions = log.external_actions(&session, None, None);
+    log.begin_turn(actions, Some(question), false).unwrap();
+    let id = log.attempt().unwrap();
     let provider = std::sync::Arc::new(FakeModel::new(vec![vec![Ok(response(
         "Done",
         FinishReason::Stop,
         vec![],
     ))]]));
-    assert!(
-        fixture
-            .resume(&provider)
-            .await
-            .diagnostic()
-            .unwrap()
-            .contains("exclusive continuation")
+    assert_eq!(
+        fixture.resume(&provider).await.diagnostic(),
+        Some("the session is in use by another client")
     );
-    drop(attempt);
+    // The client is gone without an outcome.
+    drop(log);
     let handle = crate::SessionHandle::from_parts(
         fixture_session(),
         provider.clone(),
         fixture.workspace.clone(),
         crate::tools::read_only_policy(),
         crate::tools::Editing::default(),
-        Some(
-            Journal::open(
-                fixture.database(),
-                fixture.id.as_str(),
-                fixture.root.clone(),
-            )
-            .unwrap(),
-        ),
+        Some(fixture.tape()),
         None,
     )
     .unwrap();
@@ -1490,11 +1314,10 @@ async fn live_continuation_excludes_competitors_but_interrupted_attempt_accepts_
     };
     assert!(answer.content.contains("yes") && answer.content.contains(&format!("#{id}")));
     assert!(skipped.content.contains("interrupted"));
-    let records =
-        Journal::external_actions(&fixture.database(), &fixture.id, &fixture.root).unwrap();
+    let records = fixture.actions();
     let [record] = records
         .iter()
-        .filter(|record| record.id == id && record.kind == ExternalActionKind::ContinueTurn)
+        .filter(|record| record.number() == id && record.kind == ExternalActionKind::ContinueTurn)
         .collect::<Vec<_>>()[..]
     else {
         panic!("expected one continuation attempt")
@@ -1506,7 +1329,7 @@ async fn live_continuation_excludes_competitors_but_interrupted_attempt_accepts_
 #[tokio::test]
 async fn continuation_cancelled_after_a_tool_is_not_replayed() {
     use crate::saved_sessions::ExternalActionStatus;
-    let mut fixture = ResumeFixture::new();
+    let fixture = ResumeFixture::new();
     fixture.ask().await;
     fixture.answer("yes");
     fs::write(fixture.root.as_path().join("notes.txt"), "fixture notes").unwrap();
@@ -1524,7 +1347,7 @@ async fn continuation_cancelled_after_a_tool_is_not_replayed() {
         fixture_session(),
         &provider,
         (&fixture.workspace, None),
-        OneShot::Resume(&fixture.existing_journal()),
+        (OneShot::Resume, Some(fixture.tape())),
         &cancel,
         |event| {
             if let Event::ToolFinished {
@@ -1540,24 +1363,36 @@ async fn continuation_cancelled_after_a_tool_is_not_replayed() {
     .await
     .unwrap();
     assert_cancelled(&outcome);
-    let records =
-        Journal::external_actions(&fixture.database(), &fixture.id, &fixture.root).unwrap();
+    let records = fixture.actions();
     assert_eq!(
         records.last().unwrap().status,
         ExternalActionStatus::EffectsUnconfirmed
     );
+    // The model has already acted on the answer, so the question is closed. The
+    // finished batch was handed to the model and stays in the dialogue; that
+    // the turn's effects are unconfirmed stays with the attempt.
     let provider = FakeModel::new(vec![vec![Ok(response("Done", FinishReason::Stop, vec![]))]]);
+    assert_eq!(
+        fixture.resume(&provider).await.diagnostic(),
+        Some("saved session has no question checkpoint")
+    );
+    assert!(provider.requests.lock().unwrap().is_empty());
     assert!(matches!(
-        fixture.resume(&provider).await,
+        execute_saved(&fixture.workspace, fixture.tape(), &provider, "Go on").await,
         Outcome::Completed { .. }
     ));
     let requests = provider.requests.lock().unwrap();
+    let results: Vec<_> = requests[0]
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::Tool(result) => Some(result.tool_call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results, ["ask", "read-later", "read-after-answer"]);
+    // Replayed work would ask the provider for the same call again.
     assert_eq!(requests.len(), 1);
-    assert!(
-        requests[0].messages.iter().any(
-            |m| matches!(m, Message::Tool(result) if result.content.contains("do not repeat"))
-        )
-    );
 }
 
 #[tokio::test]
@@ -1579,22 +1414,20 @@ async fn cancelling_resume_wakes_a_pending_model_and_keeps_the_recorded_skip() {
         }
     }
 
-    let mut fixture = ResumeFixture::new();
+    let fixture = ResumeFixture::new();
     fixture.ask().await;
     fixture.answer("");
-    let store = SessionStore::open(fixture.database()).unwrap();
-    let saved = store.load(&fixture.id).unwrap().unwrap();
+    let saved = dialogue(&fixture.tape());
     let cancellation = CancellationToken::new();
     let (started, request_token) = oneshot::channel();
     let provider = PendingModel(Mutex::new(Some(started)));
-    let journal = fixture.existing_journal();
     let (outcome, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         tokio::join!(
             execute(
                 fixture_session(),
                 &provider,
                 (&fixture.workspace, None),
-                OneShot::Resume(&journal),
+                (OneShot::Resume, Some(fixture.tape())),
                 &cancellation,
                 |_| Ok(()),
             ),
@@ -1610,7 +1443,7 @@ async fn cancelling_resume_wakes_a_pending_model_and_keeps_the_recorded_skip() {
     .expect("resume should stop while the model stream is pending");
 
     assert_cancelled(&outcome.unwrap());
-    assert_eq!(store.load(&fixture.id).unwrap().as_ref(), Some(&saved));
+    assert!(dialogue(&fixture.tape()) == saved);
 
     let provider = FakeModel::new(vec![vec![Ok(response("Done", FinishReason::Stop, vec![]))]]);
     let outcome = fixture.resume(&provider).await;
@@ -1618,9 +1451,9 @@ async fn cancelling_resume_wakes_a_pending_model_and_keeps_the_recorded_skip() {
 }
 
 #[tokio::test]
-async fn resume_does_not_create_a_missing_database() {
+async fn resume_does_not_create_a_missing_session() {
     let directory = tempfile::tempdir().unwrap();
-    let database = directory.path().join("sessions.sqlite3");
+    let environment = crate::test_support::fixture_environment(directory.path());
     std::fs::write(
         directory.path().join("config.toml"),
         r#"
@@ -1642,27 +1475,32 @@ id = "default-model"
             home: None,
             config_path: Some(Path::new("config.toml")),
             profile: None,
-            session_id: &id,
-            environment: None,
+            session: Some(SavedSession {
+                environment: environment.clone(),
+                id,
+            }),
         },
-        Command::Resume {
-            database: database.clone(),
-        },
+        Command::Resume,
         &CancellationToken::new(),
         |_| panic!("unexpected progress"),
     )
     .await
     .unwrap();
-    assert_eq!(
-        outcome.diagnostic(),
-        Some("could not restore saved session")
-    );
-    assert!(!database.exists());
+    assert!(matches!(
+        outcome,
+        Outcome::Failed {
+            error: FailureCode::Session,
+            ..
+        }
+    ));
+    let root = WorkspaceRoot::new(directory.path()).unwrap();
+    let (_, sessions) = project_data::sessions(&environment, root.as_path()).unwrap();
+    assert!(sessions.is_empty());
 }
 
 #[tokio::test]
 async fn resume_applies_the_saved_answer_and_interrupts_later_calls_without_a_new_prompt() {
-    let mut fixture = ResumeFixture::new();
+    let fixture = ResumeFixture::new();
     let provider = FakeModel::new(vec![]);
     let outcome = fixture.resume(&provider).await;
     assert!(matches!(
@@ -1674,8 +1512,7 @@ async fn resume_applies_the_saved_answer_and_interrupts_later_calls_without_a_ne
     ));
 
     fixture.ask().await;
-    let store = SessionStore::open(fixture.database()).unwrap();
-    let original = store.load(&fixture.id).unwrap();
+    let original = dialogue(&fixture.tape());
     let outcome = fixture.resume(&provider).await;
     assert!(matches!(
         outcome,
@@ -1684,7 +1521,7 @@ async fn resume_applies_the_saved_answer_and_interrupts_later_calls_without_a_ne
             ..
         }
     ));
-    assert_eq!(store.load(&fixture.id).unwrap(), original);
+    assert!(dialogue(&fixture.tape()) == original);
     assert!(provider.requests.lock().unwrap().is_empty());
 
     fixture.answer("Use A");
@@ -1713,9 +1550,7 @@ async fn resume_applies_the_saved_answer_and_interrupts_later_calls_without_a_ne
         json!({"error":"interrupted"})
     );
 
-    let mut restored = fixture_session();
-    assert!(fixture.journal.restore(&mut restored).unwrap().is_none());
-    assert_eq!(restored.history().unwrap().len(), 5);
+    assert!(dialogue(&fixture.tape()).len() == 5);
     let provider = FakeModel::new(vec![]);
     let outcome = fixture.resume(&provider).await;
     assert!(matches!(
@@ -1730,11 +1565,10 @@ async fn resume_applies_the_saved_answer_and_interrupts_later_calls_without_a_ne
 
 #[tokio::test]
 async fn resume_keeps_the_answer_on_model_failure_and_saves_the_next_question_on_retry() {
-    let mut fixture = ResumeFixture::new();
+    let fixture = ResumeFixture::new();
     fixture.ask().await;
     fixture.answer("");
-    let store = SessionStore::open(fixture.database()).unwrap();
-    let original = store.load(&fixture.id).unwrap();
+    let original = dialogue(&fixture.tape());
     let provider = FakeModel::new(vec![vec![Err(ModelError::Network)]]);
     let outcome = fixture.resume(&provider).await;
     assert!(matches!(
@@ -1744,7 +1578,7 @@ async fn resume_keeps_the_answer_on_model_failure_and_saves_the_next_question_on
             ..
         }
     ));
-    assert_eq!(store.load(&fixture.id).unwrap(), original);
+    assert!(dialogue(&fixture.tape()) == original);
 
     let provider = FakeModel::new(vec![vec![Ok(response(
         "Another decision",
@@ -1756,7 +1590,9 @@ async fn resume_keeps_the_answer_on_model_failure_and_saves_the_next_question_on
         panic!("expected another question");
     };
     let mut restored = fixture_session();
-    let checkpoint = fixture.journal.restore(&mut restored).unwrap().unwrap();
+    let (_, checkpoint) =
+        crate::execution::SessionLog::restore(fixture.tape(), &mut restored).unwrap();
+    let checkpoint = checkpoint.unwrap();
     assert_eq!(checkpoint.question.id, QuestionId(2));
     assert_eq!(checkpoint.tool_call_id, "next");
     assert!(checkpoint.answer.is_none());
@@ -1772,45 +1608,4 @@ async fn resume_keeps_the_answer_on_model_failure_and_saves_the_next_question_on
         serde_json::from_str::<Value>(&skipped.content).unwrap(),
         json!({"status":"skipped"})
     );
-}
-
-#[tokio::test]
-async fn resume_does_not_overwrite_a_concurrent_save() {
-    let mut fixture = ResumeFixture::new();
-    fixture.ask().await;
-    fixture.answer("Use A");
-    let competing_journal = Journal::open(
-        fixture.database(),
-        fixture.id.as_str(),
-        fixture.root.clone(),
-    )
-    .unwrap();
-    let provider = FakeModel::new(vec![vec![
-        Ok(ModelEvent::TextDelta("Done".into())),
-        Ok(response("Done", FinishReason::Stop, vec![])),
-    ]]);
-    let mut competing = Some(competing_journal);
-    let outcome = execute(
-        fixture_session(),
-        &provider,
-        (&fixture.workspace, None),
-        OneShot::Resume(&fixture.existing_journal()),
-        &CancellationToken::new(),
-        |_| {
-            if let Some(mut journal) = competing.take() {
-                journal.save(&fixture_session()).unwrap();
-            }
-            Ok(())
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        outcome.diagnostic(),
-        Some("saved session changed while resuming")
-    );
-
-    let mut restored = fixture_session();
-    assert!(fixture.journal.restore(&mut restored).unwrap().is_none());
-    assert!(restored.history().unwrap().is_empty());
 }

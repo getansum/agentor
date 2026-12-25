@@ -1,207 +1,67 @@
-use super::{Conversation, Role, Row, ViewModel};
+use super::{Conversation, PAGE_ENTRIES, Row};
+use agentor_desktop_model::fixtures::{Conversation as Script, result};
 use agentor_protocol::{
-    DialogueMessage, Question, QuestionId, QuestionOption, SessionInstanceId, SessionPhase,
-    SessionSnapshot,
+    Question, QuestionId, QuestionOption, RecordSeq, SessionInstanceId, SessionPhase, SessionView,
+    ToolResultRecord,
 };
 use gpui::{AppContext, TestAppContext};
 use gpui_component::Root;
-use std::sync::Arc;
+use serde_json::json;
+
+fn idle(script: &Script) -> SessionView {
+    script.view(SessionPhase::Idle)
+}
 
 #[gpui::test]
 fn tool_details_toggle_on_click(cx: &mut TestAppContext) {
-    use agentor_desktop_model::activity::{Activity, Cursor};
-    use agentor_protocol::Progress;
     use gpui::{Modifiers, MouseButton};
     cx.update(gpui_component::init);
     let view = cx.new(|cx| {
         let mut view = Conversation::default();
-        let mut activity = Activity::default();
-        let mut cursor = Cursor::default();
-        for event in [
-            Progress::ToolStarted {
-                id: "edit",
-                name: "edit",
-                arguments_json: "{}",
-            },
-            Progress::ToolDetail {
-                id: "edit",
-                result: "{}",
-                diff: Some("File: src/main.rs\n@@ -2,1 +2,1 @@\n-let old = 1;\n+let new = 2;"),
-            },
-        ] {
-            cursor.record_at(&mut activity, event, 0, crate::activity::label);
-        }
-        for id in ["first", "second"] {
-            for event in [
-                Progress::ToolStarted {
-                    id,
-                    name: "read",
-                    arguments_json: r#"{"path":"src/main.rs"}"#,
-                },
-                Progress::ToolDetail {
-                    id,
-                    result: r#"{"lines":[{"number":3,"text":"fn main() {}"}]}"#,
-                    diff: None,
-                },
-                Progress::ToolFinished {
-                    id,
-                    name: "read",
-                    ok: true,
-                },
-            ] {
-                cursor.record_at(&mut activity, event, 0, crate::activity::label);
-            }
-        }
-        let mut data = snapshot();
-        data.messages = vec![DialogueMessage::User("Edit a file".into())].into();
-        data.phase = SessionPhase::Idle;
-        data.partial_answer.clear();
-        view.activity(activity);
-        view.sync(Some(1), Some(data), false, cx);
+        let script = Script::default()
+            .call("edit", "edit", json!({}))
+            .outcome(ToolResultRecord {
+                diff: Some(
+                    "File: src/main.rs\n@@ -2,1 +2,1 @@\n-let old = 1;\n+let new = 2;".into(),
+                ),
+                ..result("edit", true, "{}")
+            })
+            .read("first", "src/main.rs")
+            .read("second", "src/main.rs");
+        view.sync(Some(1), Some(idle(&script)), false, cx);
         view
     });
-    struct Column(gpui::Entity<Conversation>);
-    impl gpui::Render for Column {
-        fn render(
-            &mut self,
-            _: &mut gpui::Window,
-            _: &mut gpui::Context<Self>,
-        ) -> impl gpui::IntoElement {
-            use gpui::prelude::*;
-            gpui::div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .child(self.0.clone())
-        }
-    }
-    let column = cx.new(|_| Column(view.clone()));
+    let column = cx.new(|_| TranscriptColumn(view.clone()));
     let (_, cx) = cx.add_window_view(|w, cx| Root::new(column, w, cx));
     cx.simulate_resize(gpui::size(gpui::px(640.), gpui::px(480.)));
     cx.run_until_parked();
+    // Rows are named by the record that opened them.
     for expanded in [true, false] {
-        let point = cx.debug_bounds("tool-toggle-0").unwrap().center();
+        let point = cx.debug_bounds("tool-toggle-1").unwrap().center();
         cx.simulate_mouse_down(point, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(point, MouseButton::Left, Modifiers::default());
         cx.run_until_parked();
         view.update(cx, |v, _| {
-            assert_eq!(v.expanded_tools.contains(&0), expanded);
+            assert_eq!(v.expanded.contains(&RecordSeq(1)), expanded);
         });
-        let row = cx.debug_bounds("tool-row-0").unwrap();
-        let header = cx.debug_bounds("tool-toggle-0").unwrap();
+        let row = cx.debug_bounds("tool-row-1").unwrap();
+        let header = cx.debug_bounds("tool-toggle-1").unwrap();
         assert_eq!(row.size.height > header.size.height, expanded);
     }
     cx.simulate_resize(gpui::size(gpui::px(340.), gpui::px(480.)));
     cx.run_until_parked();
-    for selector in ["read-group-1", "tool-toggle-2", "read-group-1"] {
+    for selector in ["read-group-3", "tool-toggle-5", "read-group-3"] {
         let point = cx.debug_bounds(selector).unwrap().center();
         cx.simulate_mouse_down(point, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(point, MouseButton::Left, Modifiers::default());
         cx.run_until_parked();
-        if selector == "tool-toggle-2" {
-            view.update(cx, |v, _| assert!(v.expanded_tools.contains(&2)));
+        if selector == "tool-toggle-5" {
+            view.update(cx, |v, _| assert!(v.expanded.contains(&RecordSeq(5))));
         }
     }
     view.update(cx, |v, _| {
-        assert!(v.expanded_tools.is_empty() && v.expanded_reads.is_empty())
+        assert!(v.expanded.is_empty() && v.expanded_reads.is_empty())
     });
-}
-
-#[test]
-fn process_status_stays_at_launch_across_turns() {
-    use agentor_desktop_model::activity::{Activity, Cursor, Status};
-    use agentor_protocol::{
-        Progress, TaskIdentity, TaskProjection, TaskState, TaskType, ToolSummary,
-    };
-    let mut data = snapshot();
-    data.partial_answer.clear();
-    data.phase = SessionPhase::Idle;
-    data.tasks = (0..18)
-        .map(|local_number| TaskProjection {
-            id: TaskIdentity {
-                service: 1,
-                task_type: TaskType::Process,
-                local_number,
-            },
-            status: TaskState::Completed,
-        })
-        .collect();
-    let mut vm = ViewModel::default();
-    vm.sync(Some(1), Some(data.clone()), false, 0.);
-    assert_eq!(vm.rows.len(), 2, "restored tasks are not new chat events");
-    let mut log = Activity::default();
-    let mut cursor = Cursor::default();
-    for event in [
-        Progress::ToolStarted {
-            id: "call",
-            name: "shell",
-            arguments_json: r#"{"script":"cargo test"}"#,
-        },
-        Progress::ToolFinished {
-            id: "call",
-            name: "shell",
-            ok: true,
-        },
-        Progress::ToolSummary {
-            id: "call",
-            name: "shell",
-            summary: ToolSummary::Process {
-                id: Some(17),
-                elapsed_ms: 1,
-            },
-        },
-    ] {
-        cursor.record(&mut log, event, || 1, crate::activity::label);
-    }
-    log.end_turn();
-    for (state, expected) in [
-        (TaskState::Running, Status::Running),
-        (TaskState::Failed, Status::Failed),
-    ] {
-        data.tasks[17].status = state;
-        vm.activity = log.clone();
-        vm.sync(Some(1), Some(data.clone()), false, 0.);
-        assert!(
-            matches!(&vm.rows[1], Row::Tool(status, text, _) if *status == expected && text.contains("cargo test") && !text.contains("#17"))
-        );
-        assert!(matches!(
-            vm.rows.last(),
-            Some(Row::Message(_, Role::Agent, _))
-        ));
-        assert_eq!(
-            vm.rows
-                .iter()
-                .filter(|row| matches!(row, Row::Tool(_, text, _) | Row::Progress(_, text) if text.contains("cargo test")))
-                .count(),
-            1
-        );
-        Arc::make_mut(&mut data.messages).extend([
-            DialogueMessage::User("Next".into()),
-            DialogueMessage::Agent("Done".into()),
-        ]);
-    }
-    vm.activity = Activity::from_restored([(
-        1,
-        "shell  cargo test · Process #17".into(),
-        Some(true),
-        Some(agentor_desktop_model::activity::ToolDetail {
-            key: 0,
-            id: "17".into(),
-            summary: None,
-            name: "shell".into(),
-            arguments: "{}".into(),
-            result: None,
-            diff: None,
-            images: Vec::new(),
-        }),
-    )]);
-    data.tasks[17].status = TaskState::Running;
-    vm.sync(Some(1), Some(data), false, 0.);
-    assert!(matches!(vm.rows[1], Row::Tool(Status::Done, _, _)));
-    assert!(matches!(
-        vm.rows.last(),
-        Some(Row::Progress(Status::Running, _))
-    ));
 }
 
 #[test]
@@ -214,16 +74,15 @@ fn lists_use_separate_paragraphs_without_rewriting_code() {
     assert!(rendered.ends_with("3\\. Первый\n\n4\\. Второй"));
 }
 
-fn snapshot() -> SessionSnapshot {
-    SessionSnapshot {
-        instance_id: SessionInstanceId(1),
-        session_id: None,
-        agent_id: None,
-        tasks: vec![],
-        active_command: None,
-        queued_commands: vec![],
-        revision: 1,
-        phase: SessionPhase::WaitingForAnswer(Question {
+/// A question asked while the model was writing.
+fn asking() -> SessionView {
+    Script::default()
+        .turn()
+        .user("Example?")
+        .reply("```rust\nlet n = 1;\n```")
+        .step()
+        .writing("More...")
+        .view(SessionPhase::WaitingForAnswer(Question {
             id: QuestionId(1),
             text: "Continue?".into(),
             multiple: false,
@@ -231,78 +90,13 @@ fn snapshot() -> SessionSnapshot {
                 id: "y".into(),
                 label: "Yes".into(),
             }],
-        }),
-        messages: vec![
-            DialogueMessage::User("Example?".into()),
-            DialogueMessage::Agent("```rust\nlet n = 1;\n```".into()),
-        ]
-        .into(),
-        partial_answer: "More...".into(),
-        active_tool: None,
-    }
+        }))
 }
 
-#[test]
-fn progress_survives_stream_commit_and_queue_drains() {
-    use agentor_desktop_model::activity::{Cursor, Status};
-    use agentor_protocol::Progress;
-    let mut vm = ViewModel::default();
-    let mut data = snapshot();
-    Arc::make_mut(&mut data.messages).truncate(1);
-    data.phase = SessionPhase::Running;
-    data.partial_answer = "ДоПосле".into();
-    let mut cursor = Cursor::default();
-    for event in [
-        Progress::TextDelta("До"),
-        Progress::ModelStepEnded,
-        Progress::ToolStarted {
-            id: "1",
-            name: "read",
-            arguments_json: r#"{"path":"Cargo.toml"}"#,
-        },
-        Progress::ToolFinished {
-            id: "1",
-            name: "read",
-            ok: true,
-        },
-        Progress::TextDelta("После"),
-    ] {
-        cursor.record(&mut vm.activity, event, || 1, crate::activity::label);
-    }
-    let mut log = vm.activity.clone();
-    let queued = agentor_desktop_model::activity::QueuedMessage {
-        id: agentor_desktop_model::activity::QueueId::Input(42),
-        text: "next".into(),
-        images: 1,
-    };
-    vm.activity.queued.push(queued.clone());
-    vm.sync(Some(1), Some(data.clone()), false, 0.);
-    assert!(
-        matches!(&vm.rows[2], Row::Tool(Status::Done, label, detail) if label == "read  Cargo.toml" && detail.id == "1")
-    );
-    assert!(matches!(vm.rows[4], Row::Progress(Status::Running, _)));
-    assert_eq!(vm.rows[5], Row::Queued(1, queued));
-    let live = std::mem::take(&mut vm.rows);
-    log.end_turn();
-    vm.activity = log;
-    data.phase = SessionPhase::Idle;
-    data.partial_answer.clear();
-    Arc::make_mut(&mut data.messages).extend([
-        DialogueMessage::Agent("До".into()),
-        DialogueMessage::Agent("После".into()),
-    ]);
-    vm.sync(Some(1), Some(data), false, 0.);
-    assert_eq!(vm.rows, live[..4]);
-}
-
-#[test]
-fn follow_only_near_bottom_or_on_switch_or_submission() {
-    let mut vm = ViewModel::default();
-    assert!(vm.sync(Some(1), None, false, 95.));
-    assert!(!vm.sync(Some(1), Some(snapshot()), false, 5.));
-    assert!(vm.sync(Some(1), None, false, 4.));
-    assert!(vm.sync(Some(1), None, true, 95.));
-    assert!(vm.sync(Some(2), None, false, 95.));
+fn answered() -> Script {
+    Script::default()
+        .user("Example?")
+        .reply("```rust\nlet n = 1;\n```")
 }
 
 #[gpui::test]
@@ -310,28 +104,12 @@ fn follows_late_layout_and_activity_unless_scrolled_up(cx: &mut TestAppContext) 
     use gpui::{ListOffset, px};
     cx.update(gpui_component::init);
     let view = cx.new(|_| Conversation::default());
-    let mut data = snapshot();
-    data.messages = vec![DialogueMessage::Agent("Длинная строка ".repeat(200)); 30].into();
-    data.phase = SessionPhase::Idle;
-    data.partial_answer.clear();
-    view.update(cx, |v, cx| v.sync(Some(1), Some(data.clone()), false, cx));
+    let mut script = (0..30).fold(Script::default(), |script, _| {
+        script.reply("Длинная строка ".repeat(200))
+    });
+    view.update(cx, |v, cx| v.sync(Some(1), Some(idle(&script)), false, cx));
     let scroll = cx.update(|cx| view.read(cx).scroll.clone());
-    struct Column(gpui::Entity<Conversation>);
-    impl gpui::Render for Column {
-        fn render(
-            &mut self,
-            _: &mut gpui::Window,
-            _: &mut gpui::Context<Self>,
-        ) -> impl gpui::IntoElement {
-            use gpui::prelude::*;
-            gpui::div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .child(self.0.clone())
-        }
-    }
-    let column = cx.new(|_| Column(view.clone()));
+    let column = cx.new(|_| TranscriptColumn(view.clone()));
     let (_, cx) = cx.add_window_view(|w, cx| Root::new(column, w, cx));
     cx.simulate_resize(gpui::size(gpui::px(640.), gpui::px(300.)));
     cx.run_until_parked();
@@ -340,8 +118,8 @@ fn follows_late_layout_and_activity_unless_scrolled_up(cx: &mut TestAppContext) 
     cx.simulate_resize(gpui::size(px(360.), px(300.)));
     cx.run_until_parked();
     assert_eq!(scroll.logical_scroll_top().item_ix, 30);
-    Arc::make_mut(&mut data.messages).push(DialogueMessage::User("Next".into()));
-    view.update(cx, |v, cx| v.sync(Some(1), Some(data.clone()), false, cx));
+    script = script.user("Next");
+    view.update(cx, |v, cx| v.sync(Some(1), Some(idle(&script)), false, cx));
     cx.run_until_parked();
     assert_eq!(scroll.logical_scroll_top().item_ix, 31);
 
@@ -349,48 +127,20 @@ fn follows_late_layout_and_activity_unless_scrolled_up(cx: &mut TestAppContext) 
         item_ix: 28,
         offset_in_item: px(120.),
     });
-    Arc::make_mut(&mut data.messages).push(DialogueMessage::Agent("Done".into()));
-    view.update(cx, |v, cx| v.sync(Some(1), Some(data.clone()), false, cx));
+    script = script.reply("Done");
+    view.update(cx, |v, cx| v.sync(Some(1), Some(idle(&script)), false, cx));
     cx.run_until_parked();
     let anchor = scroll.logical_scroll_top();
     assert_eq!(anchor.item_ix, 28);
     assert_eq!(anchor.offset_in_item, px(120.));
 
-    view.update(cx, |v, cx| v.sync(Some(1), Some(data.clone()), true, cx));
+    view.update(cx, |v, cx| v.sync(Some(1), Some(idle(&script)), true, cx));
     cx.run_until_parked();
     assert_eq!(scroll.logical_scroll_top().item_ix, 32);
 
-    view.update(cx, |v, cx| v.sync(Some(2), Some(data), false, cx));
+    view.update(cx, |v, cx| v.sync(Some(2), Some(idle(&script)), false, cx));
     cx.run_until_parked();
     assert_eq!(scroll.logical_scroll_top().item_ix, 32);
-}
-
-#[test]
-fn transcript_replaces_stream_and_removes_resolved_question() {
-    let mut vm = ViewModel::default();
-    let mut data = snapshot();
-    vm.sync(Some(1), Some(data.clone()), false, 0.);
-    assert_eq!(
-        vm.rows,
-        [
-            Row::Message(0, Role::User, "Example?".into()),
-            Row::Message(1, Role::Agent, "```rust\nlet n = 1;\n```".into()),
-            Row::Message(2, Role::Agent, "More...".into()),
-            Row::Message(3, Role::Question, "Continue?".into()),
-            Row::OptionLabel("Yes".into()),
-        ]
-    );
-    data.partial_answer.clear();
-    data.phase = SessionPhase::Idle;
-    Arc::make_mut(&mut data.messages).push(DialogueMessage::Agent("More examples".into()));
-    vm.sync(Some(1), Some(data), false, 0.);
-    assert_eq!(vm.rows.len(), 3);
-    assert_eq!(
-        vm.rows[2],
-        Row::Message(2, Role::Agent, "More examples".into())
-    );
-    vm.sync(None, None, false, 0.);
-    assert!(vm.rows.is_empty());
 }
 
 struct TranscriptColumn(gpui::Entity<Conversation>);
@@ -412,8 +162,6 @@ impl gpui::Render for TranscriptColumn {
 
 #[gpui::test]
 fn chat_images_open_originals(cx: &mut TestAppContext) {
-    use agentor_desktop_model::activity::{Activity, Cursor};
-    use agentor_protocol::Progress;
     use agentor_runtime::media::MediaStore;
     use gpui::{Modifiers, MouseButton};
 
@@ -421,7 +169,7 @@ fn chat_images_open_originals(cx: &mut TestAppContext) {
     let root = dir.path().canonicalize().unwrap();
     let store = MediaStore::new(&root);
     let attachment = store.rgba(64, 48, vec![255; 64 * 48 * 4]).unwrap();
-    let result = store.rgba(100, 64, vec![220; 100 * 64 * 4]).unwrap();
+    let shown = store.rgba(100, 64, vec![220; 100 * 64 * 4]).unwrap();
     cx.update(|app| {
         gpui_component::init(app);
         app.set_global(super::images::OpenProbe(Default::default()));
@@ -431,42 +179,21 @@ fn chat_images_open_originals(cx: &mut TestAppContext) {
             media_root: Some(root.clone()),
             ..Default::default()
         };
-        let mut data = snapshot();
-        data.phase = SessionPhase::Idle;
-        data.messages = vec![DialogueMessage::UserMedia {
-            text: String::new(),
-            images: vec![attachment.clone()],
-        }]
-        .into();
-        let mut activity = Activity::default();
-        let mut cursor = Cursor::default();
-        for event in [
-            Progress::ToolStarted {
-                id: "image",
-                name: "view_image",
-                arguments_json: "{}",
-            },
-            Progress::ToolImages {
-                id: "image",
-                images: std::slice::from_ref(&result),
-            },
-            Progress::ToolFinished {
-                id: "image",
-                name: "view_image",
-                ok: true,
-            },
-        ] {
-            cursor.record_at(&mut activity, event, 1, crate::activity::label);
-        }
-        view.activity(activity);
-        view.sync(Some(1), Some(data), false, cx);
+        let script = Script::default()
+            .media("", vec![attachment.clone()])
+            .call("image", "view_image", json!({}))
+            .outcome(ToolResultRecord {
+                images: vec![shown.clone()],
+                ..result("image", true, "{}")
+            });
+        view.sync(Some(1), Some(idle(&script)), false, cx);
         view
     });
     let column = cx.new(|_| TranscriptColumn(view));
     let (_, cx) = cx.add_window_view(|w, cx| Root::new(column, w, cx));
     cx.simulate_resize(gpui::size(gpui::px(640.), gpui::px(480.)));
     cx.run_until_parked();
-    for image in [&attachment, &result] {
+    for image in [&attachment, &shown] {
         let selector = format!("chat-image-{}", image.digest).leak();
         let point = cx.debug_bounds(selector).unwrap().center();
         cx.simulate_mouse_down(point, MouseButton::Left, Modifiers::default());
@@ -483,7 +210,7 @@ fn chat_images_open_originals(cx: &mut TestAppContext) {
                 std::fs::read(path).unwrap()
             })
             .collect();
-        for image in [attachment, result] {
+        for image in [attachment, shown] {
             assert!(bytes.contains(&store.load(&image).unwrap()));
         }
     });
@@ -493,26 +220,20 @@ fn chat_images_open_originals(cx: &mut TestAppContext) {
 fn long_heading_and_table_reflow_with_the_column(cx: &mut TestAppContext) {
     cx.update(gpui_component::init);
     let view = cx.new(|_| Conversation::default());
-    let mut data = snapshot();
-    data.phase = SessionPhase::Idle;
-    data.partial_answer.clear();
     let heading =
         "## Важный момент — безопасное изменение настроек собственной среды после запуска\n\n";
     let table = "Момент | Пример\n---|---\nСо следующего пользовательского хода | Совместимое изменение представления контекста после запуска\n\n";
-    data.messages = vec![DialogueMessage::Agent(format!(
-        "{heading}{table}Продолжение"
-    ))]
-    .into();
-    view.update(cx, |v, cx| v.sync(Some(1), Some(data), false, cx));
+    let script = Script::default().reply(format!("{heading}{table}Продолжение"));
+    view.update(cx, |v, cx| v.sync(Some(1), Some(idle(&script)), false, cx));
     let column = cx.new(|_| TranscriptColumn(view));
     let (_, cx) = cx.add_window_view(|w, cx| Root::new(column, w, cx));
     let mut wide = None;
     for width in [740., 360.] {
         cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(900.)));
         cx.run_until_parked();
-        let h = cx.debug_bounds("md-0-0").unwrap();
-        let grid = cx.debug_bounds("md-0-1").unwrap();
-        let tail = cx.debug_bounds("md-0-2").unwrap();
+        let h = cx.debug_bounds("md-1-0").unwrap();
+        let grid = cx.debug_bounds("md-1-1").unwrap();
+        let tail = cx.debug_bounds("md-1-2").unwrap();
         assert!(h.bottom() < grid.top() && grid.bottom() < tail.top());
         if let Some((title, table)) = wide {
             assert!(
@@ -528,22 +249,21 @@ fn long_heading_and_table_reflow_with_the_column(cx: &mut TestAppContext) {
 fn prompts_align_right_and_do_not_overlap_replies(cx: &mut TestAppContext) {
     cx.update(gpui_component::init);
     let view = cx.new(|_| Conversation::default());
-    let mut data = snapshot();
-    data.messages = vec![
-        DialogueMessage::User("Да".into()),
-        DialogueMessage::Agent("Проверяю.".into()),
-        DialogueMessage::User("Длинное сообщение с переносами. ".repeat(6)),
-    ]
-    .into();
-    view.update(cx, |view, cx| view.sync(Some(1), Some(data), false, cx));
+    let script = Script::default()
+        .user("Да")
+        .reply("Проверяю.")
+        .user("Длинное сообщение с переносами. ".repeat(6));
+    view.update(cx, |view, cx| {
+        view.sync(Some(1), Some(idle(&script)), false, cx)
+    });
     let column = cx.new(|_| TranscriptColumn(view));
     let (_, cx) = cx.add_window_view(|w, cx| Root::new(column, w, cx));
     for width in [720., 360.] {
         cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(1000.)));
         cx.run_until_parked();
-        let short = cx.debug_bounds("chat-block-0").unwrap();
-        let reply = cx.debug_bounds("chat-block-1").unwrap();
-        let long = cx.debug_bounds("chat-block-2").unwrap();
+        let short = cx.debug_bounds("chat-block-1").unwrap();
+        let reply = cx.debug_bounds("chat-block-2").unwrap();
+        let long = cx.debug_bounds("chat-block-3").unwrap();
         assert!(short.bottom() < reply.top() && reply.bottom() < long.top());
         assert!(short.left() > reply.left() && long.left() > reply.left());
         assert_eq!(long.right(), reply.right());
@@ -555,25 +275,26 @@ fn prompts_align_right_and_do_not_overlap_replies(cx: &mut TestAppContext) {
 fn list_items_reserve_space_before_the_next_paragraph(cx: &mut TestAppContext) {
     cx.update(gpui_component::init);
     let view = cx.new(|_| Conversation::default());
-    let mut data = snapshot();
     let paragraph = "Проверил ещё и Desktop. ".repeat(18);
-    data.messages = vec![
-        DialogueMessage::Agent("До\n\nПосле".into()),
-        DialogueMessage::Agent(format!(
+    let replies = [
+        "До\n\nПосле".to_owned(),
+        format!(
             "До\n\n- {}\n- **Второй**\n- `третий`\n\nПосле",
             "длинный пункт ".repeat(24)
-        )),
-        DialogueMessage::Agent(format!("{paragraph}\n\n{paragraph}")),
-        DialogueMessage::Agent(format!("- {paragraph}\n\n  {paragraph}")),
-        DialogueMessage::Agent(format!("1. Коротко\n\n   {paragraph}\n\n   {paragraph}")),
-        DialogueMessage::Agent(format!("> {paragraph}\n>\n> {paragraph}")),
-        DialogueMessage::Agent(format!(
+        ),
+        format!("{paragraph}\n\n{paragraph}"),
+        format!("- {paragraph}\n\n  {paragraph}"),
+        format!("1. Коротко\n\n   {paragraph}\n\n   {paragraph}"),
+        format!("> {paragraph}\n>\n> {paragraph}"),
+        format!(
             "- **Tasks** — {paragraph}\n- **Agents** — {paragraph}\n- **Context** — {paragraph}"
-        )),
-        DialogueMessage::Agent("Следующее сообщение".into()),
-    ]
-    .into();
-    view.update(cx, |view, cx| view.sync(Some(1), Some(data), false, cx));
+        ),
+        "Следующее сообщение".to_owned(),
+    ];
+    let script = replies.into_iter().fold(Script::default(), Script::reply);
+    view.update(cx, |view, cx| {
+        view.sync(Some(1), Some(idle(&script)), false, cx)
+    });
     let column = cx.new(|_| TranscriptColumn(view.clone()));
     let (_, cx) = cx.add_window_view(|w, cx| Root::new(column, w, cx));
     let mut heights = Vec::new();
@@ -617,9 +338,7 @@ fn list_items_reserve_space_before_the_next_paragraph(cx: &mut TestAppContext) {
 fn renders_markdown_stream_and_question_in_isolation(cx: &mut TestAppContext) {
     cx.update(gpui_component::init);
     let view = cx.new(|_| Conversation::default());
-    view.update(cx, |view, cx| {
-        view.sync(Some(1), Some(snapshot()), false, cx)
-    });
+    view.update(cx, |view, cx| view.sync(Some(1), Some(asking()), false, cx));
     let column = cx.new(|_| TranscriptColumn(view.clone()));
     let (_, cx) = cx.add_window_view(|window, cx| Root::new(column, window, cx));
     cx.simulate_resize(gpui::size(gpui::px(640.), gpui::px(900.)));
@@ -635,9 +354,7 @@ fn renders_markdown_stream_and_question_in_isolation(cx: &mut TestAppContext) {
 fn shows_recovery_only_for_the_focused_saved_session(cx: &mut TestAppContext) {
     cx.update(gpui_component::init);
     let view = cx.new(|_| Conversation::default());
-    let mut data = snapshot();
-    data.phase = SessionPhase::Idle;
-    data.partial_answer.clear();
+    let mut data = idle(&answered());
     view.update(cx, |view, cx| {
         view.set_recovery(super::RecoveryNotice {
             interrupted_turns: 1,
@@ -656,7 +373,7 @@ fn shows_recovery_only_for_the_focused_saved_session(cx: &mut TestAppContext) {
     view.update(cx, |view, cx| {
         view.set_recovery(super::RecoveryNotice::default());
         view.set_error(None);
-        data.instance_id = SessionInstanceId(2);
+        data.state.instance_id = SessionInstanceId(2);
         view.sync(Some(2), Some(data), false, cx);
     });
     cx.run_until_parked();
@@ -672,9 +389,7 @@ fn recovery_notice_emits_its_session_when_dismissed(cx: &mut TestAppContext) {
 
     cx.update(gpui_component::init);
     let view = cx.new(|_| Conversation::default());
-    let mut data = snapshot();
-    data.phase = SessionPhase::Idle;
-    data.partial_answer.clear();
+    let data = idle(&answered());
     view.update(cx, |view, cx| {
         view.set_recovery(super::RecoveryNotice {
             interrupted_turns: 1,
@@ -718,24 +433,24 @@ fn recovery_notice_emits_its_session_when_dismissed(cx: &mut TestAppContext) {
 fn renders_only_a_window_of_a_long_transcript(cx: &mut TestAppContext) {
     cx.update(gpui_component::init);
     let view = cx.new(|_| Conversation::default());
-    let mut data = snapshot();
-    data.phase = SessionPhase::Idle;
-    data.partial_answer.clear();
     const COUNT: usize = 100_000;
-    data.messages = (0..COUNT)
-        .map(|i| DialogueMessage::Agent(format!("Message {i}\n\n```rust\nlet n = {i};\n```")))
-        .collect::<Vec<_>>()
-        .into();
-    view.update(cx, |v, cx| v.sync(Some(1), Some(data), false, cx));
+    let script = (0..COUNT).fold(Script::default(), |script, i| {
+        script.reply(format!("Message {i}\n\n```rust\nlet n = {i};\n```"))
+    });
+    view.update(cx, |v, cx| v.sync(Some(1), Some(idle(&script)), false, cx));
+    let first = |v: &Conversation| match &v.vm.rows[0] {
+        Row::Message(entry) => entry.seq,
+        row => panic!("not a message: {row:?}"),
+    };
+    let nth = |index: usize| RecordSeq(index as u64 + 1);
     let column = cx.new(|_| TranscriptColumn(view.clone()));
     let (_, cx) = cx.add_window_view(|w, cx| Root::new(column, w, cx));
     cx.simulate_resize(gpui::size(gpui::px(640.), gpui::px(360.)));
     cx.run_until_parked();
-    use super::PAGE_MESSAGES;
     view.update(cx, |v, cx| {
-        assert_eq!(v.scroll.item_count(), PAGE_MESSAGES);
-        assert_eq!(v.scroll.logical_scroll_top().item_ix, PAGE_MESSAGES);
-        assert_eq!(v.message_row(COUNT - PAGE_MESSAGES), Some(0));
+        assert_eq!(v.scroll.item_count(), PAGE_ENTRIES);
+        assert_eq!(v.scroll.logical_scroll_top().item_ix, PAGE_ENTRIES);
+        assert_eq!(first(v), nth(COUNT - PAGE_ENTRIES));
         assert!((1..100).contains(&v.rendered_rows), "{}", v.rendered_rows);
         v.rendered_rows = 0;
         v.scroll.scroll_to(gpui::ListOffset {
@@ -751,9 +466,8 @@ fn renders_only_a_window_of_a_long_transcript(cx: &mut TestAppContext) {
         v.rendered_rows = 0;
         v.load_older(cx);
         let anchor = v.scroll.logical_scroll_top();
-        assert_eq!(anchor.item_ix, PAGE_MESSAGES + 2);
+        assert_eq!(anchor.item_ix, PAGE_ENTRIES + 2);
         assert_eq!(anchor.offset_in_item, gpui::px(12.));
-        assert_eq!(v.message_row(COUNT - PAGE_MESSAGES), Some(PAGE_MESSAGES));
         v.scroll.scroll_to(gpui::ListOffset::default());
         cx.notify();
     });
@@ -762,7 +476,43 @@ fn renders_only_a_window_of_a_long_transcript(cx: &mut TestAppContext) {
         let v = view.read(cx);
         assert_eq!(v.scroll.logical_scroll_top().item_ix, 0);
         assert!(v.scroll.bounds_for_item(0).is_some());
-        assert_eq!(v.message_row(COUNT - 2 * PAGE_MESSAGES), Some(0));
+        assert_eq!(first(v), nth(COUNT - 2 * PAGE_ENTRIES));
         assert!((1..100).contains(&v.rendered_rows), "{}", v.rendered_rows);
     });
+}
+
+/// Only a message of the history can end a copy; the copy ends at its last
+/// record.
+#[gpui::test]
+fn a_fork_names_the_last_record_of_a_message(cx: &mut TestAppContext) {
+    use std::{cell::RefCell, rc::Rc};
+    cx.update(gpui_component::init);
+    let view = cx.new(|_| Conversation::default());
+    let script = Script::default()
+        .turn()
+        .step()
+        .writing("Answ")
+        .writing("er")
+        .reply("Answer")
+        .step()
+        .writing("cut off")
+        .end(agentor_protocol::TurnOutcome::Cancelled);
+    view.update(cx, |v, cx| v.sync(Some(7), Some(idle(&script)), false, cx));
+    let forks = Rc::new(RefCell::new(Vec::new()));
+    let seen = forks.clone();
+    cx.update(|cx| {
+        cx.subscribe(&view, move |_, event: &super::Fork, _| {
+            seen.borrow_mut().push((event.session, event.through));
+        })
+        .detach();
+    });
+    let column = cx.new(|_| TranscriptColumn(view));
+    let (_, cx) = cx.add_window_view(|w, cx| Root::new(column, w, cx));
+    cx.simulate_resize(gpui::size(gpui::px(640.), gpui::px(480.)));
+    cx.run_until_parked();
+    let fork = cx.debug_bounds("fork-3").expect("fork button");
+    cx.simulate_click(fork.center(), Default::default());
+    assert_eq!(*forks.borrow(), [(7, RecordSeq(5))]);
+    assert!(cx.debug_bounds("chat-block-7").is_some());
+    assert!(cx.debug_bounds("fork-7").is_none());
 }

@@ -1,17 +1,17 @@
-//! Process-local diagnostic recorder. Metadata and optional, private content travel
-//! separately. The product journal is never needed to construct a report.
+//! Process-local diagnostic recorder, always on: a mirror of every session record
+//! and the technical trace around them. Metadata is readable; content travels
+//! separately and is stored encrypted. Only a person reads a report: nothing is
+//! ever restored from it, and a failure here never reaches the caller.
 mod capture;
 mod layer;
-pub mod preference;
 mod recording;
 mod store;
 #[cfg(test)]
 mod test_support;
 
-pub use capture::{ArtifactKind, capture, capture_json};
+pub use capture::{ArtifactKind, SessionRecord, capture, capture_json, session_record};
 use recording::Record;
-pub use recording::{Guard, Mode, directory, start};
-use store::AppendError;
+pub use recording::{Guard, directory, start};
 pub use store::{clear, inspection, report};
 #[doc(hidden)]
 pub use tracing::{self, Event, Metadata, Subscriber, span, subscriber};

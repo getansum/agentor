@@ -8,7 +8,7 @@ use std::{
 
 use agentor_core::{PermissionMode, PermissionPolicy};
 use agentor_diagnostics::Instrument;
-use agentor_protocol::{AnswerQuestion, CommandId, SessionCommand, SessionSnapshot};
+use agentor_protocol::{AnswerQuestion, CommandId, SessionCommand, SessionState};
 use agentor_protocol::{AttemptId, QuestionId, SessionPhase};
 use agentor_storage::SessionId;
 use futures_util::{
@@ -19,8 +19,8 @@ use futures_util::{
 pub use crate::effects::{ExternalAction, ExternalActionError};
 use crate::{
     agents::{AgentError, AgentHandle, AgentIdentityId, AgentTurn},
-    effects::{self, ExternalActionAttempt, ExternalActionStatus, ExternalActions},
-    host::{DelegationSettings, TeamHost, WorkerBootstrap},
+    effects::{ExternalActionAttempt, ExternalActionStatus, ExternalActions},
+    host::{DelegationSettings, PreparedSession, TeamHost, WorkerBootstrap},
     session::{DelegationContext, WorkerError, WorkerSession},
     tape::SessionTape,
     team::{AgentInstanceId, AgentProfileId, LocalTeam, LocalTeamError, Member},
@@ -158,7 +158,7 @@ impl TrackedTurn {
                         let reply = match &result {
                             Ok(CommandResult::Completed { text, .. }) => text
                                 .as_ref()
-                                .map(|text| effects::retain_reply(text)),
+                                .map(|text| agentor_executor::command::retain_worker_reply(&attempt, text)),
                             _ => None,
                         };
                         agentor_diagnostics::info!(
@@ -236,7 +236,7 @@ pub enum CoordinationError {
     #[error(transparent)]
     Worker(#[from] Arc<WorkerError>),
     #[error(transparent)]
-    InvalidSessionId(#[from] agentor_storage::StorageError),
+    InvalidSessionId(#[from] agentor_storage::InvalidSessionId),
     #[error(transparent)]
     Answer(#[from] ParseAnswerError),
     #[error("Agent {:?} is not waiting for an answer.", .0.0)]
@@ -266,15 +266,16 @@ pub struct AgentSummary {
 
 pub struct AgentStatus {
     pub member: Member,
-    pub snapshot: SessionSnapshot,
+    pub phase: SessionPhase,
+    /// The worker's latest accepted reply.
+    pub reply: Option<String>,
 }
 
 pub struct AgentView {
     pub context_window: Option<u64>,
     pub context: Option<agentor_core::ContextReport>,
     pub task_labels: std::collections::HashMap<agentor_protocol::TaskIdentity, String>,
-    pub snapshot: SessionSnapshot,
-    pub activity: crate::WorkerActivity,
+    pub state: SessionState,
     pub pending: Vec<crate::session::PendingMessage>,
     pub coding: bool,
     pub live_tools: Vec<(String, [String; 2])>,
@@ -421,6 +422,12 @@ impl Coordination {
         self.open_explicit(id, bootstrap, profile, Some(identity))
     }
 
+    /// The tape of worker `id`, for a saved owner: the worker's conversation
+    /// belongs to this owner's conversation.
+    fn worker_tape(&self, id: &AgentInstanceId) -> Result<Option<SessionTape>, CoordinationError> {
+        worker_tape(self.1.as_ref().map(ExternalActions::tape), id)
+    }
+
     fn open_explicit<'a>(
         &self,
         id: AgentInstanceId,
@@ -456,15 +463,13 @@ impl Coordination {
         };
         // A saved owner keeps its workers' conversations: opening one rejoins
         // the team as the same member instead of adding a duplicate.
-        let persisted = self.1.is_some();
+        let tape = self.worker_tape(&id)?;
         self.open_managed(
             id,
             bootstrap.profile,
             identity,
             None,
-            |host, team, member, id| {
-                AgentHandle::open(host, team, member, bootstrap, id, persisted)
-            },
+            |host, team, member, id| AgentHandle::open(host, team, member, bootstrap, id, tape),
         )
     }
 
@@ -632,35 +637,37 @@ impl Coordination {
             .collect())
     }
 
-    /// Read the live transcript without consuming the worker's completion receipt.
-    pub fn agent_snapshot(
+    /// Follow a worker's conversation without consuming its command receipt.
+    pub fn subscribe_agent(
         &self,
         id: &AgentInstanceId,
-    ) -> Result<SessionSnapshot, CoordinationError> {
-        let mut agents = self.agents()?;
-        Ok(lookup(&mut agents, id)?.handle.snapshot())
-    }
-
-    /// Observe worker changes without consuming its command receipt.
-    pub fn watch_agent(
-        &self,
-        id: &AgentInstanceId,
-    ) -> Result<tokio::sync::watch::Receiver<SessionSnapshot>, CoordinationError> {
+    ) -> Result<agentor_session_store::SessionSubscription, CoordinationError> {
         Ok(lookup(&mut *self.agents()?, id)?
             .handle
             .session()
-            .watch_worker())
+            .subscribe()?)
+    }
+
+    /// The worker's dialogue and tools now, without consuming its receipt.
+    pub fn agent_transcript(
+        &self,
+        id: &AgentInstanceId,
+    ) -> Result<agentor_protocol::Transcript, CoordinationError> {
+        Ok(lookup(&mut *self.agents()?, id)?
+            .handle
+            .session()
+            .transcript()?)
     }
 
     pub fn agent_view(&self, id: &AgentInstanceId) -> Result<AgentView, CoordinationError> {
         let mut agents = self.agents()?;
         let agent = lookup(&mut agents, id)?;
         let session = agent.handle.session();
-        let (snapshot, activity) = session.worker_snapshot();
+        let state = session.state();
         let (_, pending) = session.queued_input();
         let (context_window, last_context) = session.context_status().unwrap_or_default();
         let context = (*session.subscribe_context().borrow()).or(last_context);
-        let task_labels = snapshot
+        let task_labels = state
             .tasks
             .iter()
             .filter_map(|task| session.process_label(task.id).map(|label| (task.id, label)))
@@ -669,8 +676,7 @@ impl Coordination {
             context_window,
             context,
             task_labels,
-            snapshot,
-            activity,
+            state,
             pending,
             coding: agent.coding.is_some(),
             live_tools: session.live_tool_output(),
@@ -686,7 +692,7 @@ impl Coordination {
     ) -> Result<(), CoordinationError> {
         let mut agents = self.agents()?;
         let agent = lookup(&mut agents, id)?;
-        if agent.handle.snapshot().instance_id != instance {
+        if agent.handle.session().instance_id() != instance {
             return Err(WorkerError::Closed.into());
         }
         if !matches!(command, SessionCommand::Answer(_) | SessionCommand::Resume) {
@@ -717,7 +723,8 @@ impl Coordination {
         }
         Ok(AgentStatus {
             member: handle.member().clone(),
-            snapshot: handle.snapshot(),
+            phase: handle.phase(),
+            reply: handle.session().transcript()?.last_reply().map(Into::into),
         })
     }
 
@@ -796,11 +803,13 @@ impl Coordination {
                 self.host(),
                 &team,
                 member,
-                (session, true),
-                setup,
-                policy,
-                Some(workspace.root()),
-                Some(scope.tape().storage().clone()),
+                session,
+                PreparedSession {
+                    setup,
+                    policy,
+                    coding_project: Some(workspace.root()),
+                    tape: self.worker_tape(id)?,
+                },
             )?;
             Ok(ManagedAgent {
                 handle,
@@ -980,7 +989,7 @@ impl Coordination {
         let turn = {
             let mut agents = self.agents()?;
             let agent = lookup(&mut agents, id)?;
-            if instance.is_some_and(|expected| agent.handle.snapshot().instance_id != expected) {
+            if instance.is_some_and(|expected| agent.handle.session().instance_id() != expected) {
                 return Err(WorkerError::Closed.into());
             }
             if agent
@@ -1048,7 +1057,8 @@ impl Coordination {
         }
         Ok(AgentStatus {
             member: handle.member().clone(),
-            snapshot: handle.snapshot(),
+            phase: handle.phase(),
+            reply: handle.session().transcript()?.last_reply().map(Into::into),
         })
     }
 
@@ -1131,8 +1141,21 @@ pub(crate) struct DelegatedPrompt<'a> {
     scope: Option<(&'a ExternalActions, &'a str)>,
 }
 
+/// The worker's own tape under the `owner` conversation, when the owner is
+/// saved.
+fn worker_tape(
+    owner: Option<&SessionTape>,
+    id: &AgentInstanceId,
+) -> Result<Option<SessionTape>, CoordinationError> {
+    owner
+        .map(|owner| owner.worker(&id.0))
+        .transpose()
+        .map_err(|error| WorkerError::Persistence(error.to_string()).into())
+}
+
 /// The runtime key of a worker's session, derived from its instance ID so a
-/// reopened worker is the same session.
+/// reopened worker is the same session. The worker's conversation in the
+/// environment is a different identity: see [`Coordination::worker_tape`].
 pub(crate) fn worker_session_id(id: &AgentInstanceId) -> Result<SessionId, CoordinationError> {
     Ok(SessionId::new(format!("background-agent/{}", id.0))?)
 }
@@ -1156,10 +1179,10 @@ impl ModelDelegation {
         self.tape.clone().map(ExternalActions::new)
     }
 
-    pub fn project_journal(&self) -> bool {
+    pub fn project_services(&self) -> bool {
         self.automatic
             .as_ref()
-            .is_some_and(|settings| settings.project_journal())
+            .is_some_and(|settings| settings.project_services())
     }
 
     pub fn is_automatic(&self) -> bool {
@@ -1181,6 +1204,11 @@ impl ModelDelegation {
             .as_ref()
             .map(|settings| settings.profiles())
             .unwrap_or_default()
+    }
+
+    /// The tape of worker `id`, for a saved owner.
+    fn worker_tape(&self, id: &AgentInstanceId) -> Result<Option<SessionTape>, CoordinationError> {
+        worker_tape(self.tape.as_ref(), id)
     }
 
     pub(crate) fn coordination(&self) -> Result<Coordination, WorkerError> {
@@ -1313,7 +1341,7 @@ impl ModelDelegation {
                 .map_or_else(|| root.to_owned(), |work| work.checkout().to_owned());
             // A saved owner keeps its workers' conversations; the worker
             // rejoins the team as the same member when it is reopened.
-            let persisted = scope.is_some();
+            let tape = self.worker_tape(&id)?;
             let kickoff = DelegatedPrompt {
                 images,
                 text: prompt,
@@ -1333,18 +1361,20 @@ impl ModelDelegation {
                         host,
                         team,
                         member,
-                        (session_id, persisted),
-                        setup,
-                        policy,
-                        is_coding.then_some(root),
-                        self.tape.as_ref().map(|tape| tape.storage().clone()),
+                        session_id,
+                        PreparedSession {
+                            setup,
+                            policy,
+                            coding_project: is_coding.then_some(root),
+                            tape,
+                        },
                     )
                 },
             )?;
         } else {
             let policy = policy.with_mode(PermissionMode::ReadOnly);
             let profile = profile.or(self.profile.as_deref());
-            let persisted = scope.is_some();
+            let tape = self.worker_tape(&id)?;
             let kickoff = DelegatedPrompt {
                 images,
                 text: prompt,
@@ -1367,10 +1397,9 @@ impl ModelDelegation {
                             config_path: self.config.as_deref(),
                             profile,
                             policy,
-                            environment: self.tape.as_ref().map(|tape| tape.storage().clone()),
                         },
                         session_id,
-                        persisted,
+                        tape,
                     )
                 },
             )?;

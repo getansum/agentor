@@ -1,5 +1,6 @@
 use std::io::{self, Write};
 
+use agentor_protocol::{Transcript, TranscriptItem};
 use agentor_runtime::ContextReport;
 use agentor_tui::{TerminalEvent, TerminalRenderer};
 
@@ -13,9 +14,9 @@ pub(super) fn tool_output(
     let id = words.next();
     let offset = words.next().unwrap_or("0").parse::<usize>();
     match (id, offset, words.next()) {
-        (Some(id), Ok(offset), None) => match session.recorded_tool_output(id, offset)? {
+        (Some(id), Ok(offset), None) => match page(&session.transcript()?, id, offset) {
             Some((text, end, total)) => {
-                renderer.render(TerminalEvent::Result(&text))?;
+                renderer.render(TerminalEvent::Result(text))?;
                 renderer.render(TerminalEvent::Result(&format!(
                     "Bytes {offset}–{end} of {total}"
                 )))?;
@@ -29,6 +30,30 @@ pub(super) fn tool_output(
         ))?,
     }
     Ok(())
+}
+
+/// Up to 4 KiB of the latest result of the call `id`, with the end of the page
+/// and the size of the whole result.
+fn page<'a>(
+    transcript: &'a Transcript,
+    id: &str,
+    offset: usize,
+) -> Option<(&'a str, usize, usize)> {
+    let text = transcript
+        .entries()
+        .iter()
+        .rev()
+        .find_map(|entry| match &entry.item {
+            TranscriptItem::Tool(tool) if tool.call_id == id && tool.result.is_some() => {
+                Some(tool.output())
+            }
+            _ => None,
+        })?;
+    let mut end = offset.saturating_add(4096).min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some((text.get(offset..end)?, end, text.len()))
 }
 
 pub(super) fn status_label(window: Option<u64>, report: Option<ContextReport>) -> String {
@@ -195,6 +220,7 @@ mod tests {
             included_history_turns: 0,
             omitted_history_turns: 0,
             summarized_history_turns: 0,
+            summarized_messages: 0,
             automatic_summary_failed: false,
             max_output_tokens: None,
             budget: None,

@@ -315,13 +315,6 @@ impl SessionHandle {
     }
 
     pub fn try_submit_wakeup(&self) -> Result<RunningTurn, RuntimeError> {
-        self.try_submit_wakeup_with_progress(|_| Ok(()))
-    }
-
-    pub fn try_submit_wakeup_with_progress(
-        &self,
-        progress: impl for<'a> FnMut(Progress<'a>) -> io::Result<()> + Send + 'static,
-    ) -> Result<RunningTurn, RuntimeError> {
         let wake = self
             .inner
             .view
@@ -335,7 +328,6 @@ impl SessionHandle {
             false,
             CancelRecovery::Abort,
             (None, None),
-            progress,
         )
     }
 }

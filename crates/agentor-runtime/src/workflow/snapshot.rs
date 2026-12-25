@@ -11,7 +11,7 @@ use agentor_workflows::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use super::JournaledRun;
+use super::journal::JournaledRun;
 
 const FORMAT: &str = "agentor-workflow-run";
 const VERSION: u32 = 1;

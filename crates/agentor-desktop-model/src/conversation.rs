@@ -1,30 +1,51 @@
 //! Transcript projection and scroll policy. No window or runtime state.
-use crate::activity::{Activity, Reasoning, Status, Step};
+use crate::activity::{Activity, QueuedMessage, Status};
 use agentor_protocol::{
-    DialogueMessage, SessionInstanceId, SessionPhase, SessionSnapshot, TaskProjection, TaskState,
-    TaskType,
+    ExternalActionStatus, RecordSeq, SessionPhase, SessionState, SessionView, TaskState, TaskType,
+    ToolEntry, ToolStatus, ToolSummary, TranscriptEntry, TranscriptItem, TurnActivity,
 };
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, ops::Deref, sync::Arc};
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum Role {
-    User,
-    Agent,
-    Question,
-}
-
-#[derive(Debug, PartialEq, Eq)]
+/// Rows share the transcript's entries: projecting again copies no text.
+#[derive(Clone, Debug, PartialEq)]
 pub enum Row {
-    Queued(usize, crate::activity::QueuedMessage),
-    Message(usize, Role, String),
-    Media(usize, String, Vec<agentor_protocol::ImageRef>),
-    OptionLabel(String),
+    /// A message of the user or the agent.
+    Message(Arc<TranscriptEntry>),
+    /// The provider's reasoning.
+    Thinking(Arc<TranscriptEntry>),
+    Tool(Status, Tool),
+    Reads(Vec<Tool>),
     Progress(Status, String),
     Subagent(Status, String, String),
-    Tool(Status, String, Arc<crate::activity::ToolDetail>),
-    Reads(Vec<Arc<crate::activity::ToolDetail>>),
-    /// Provider reasoning for the assistant message at the dialogue index `after`.
-    Thinking(Arc<Reasoning>),
+    Question(String),
+    OptionLabel(String),
+    Queued(usize, QueuedMessage),
+}
+
+/// A transcript entry known to be a tool call.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tool(Arc<TranscriptEntry>);
+
+impl Tool {
+    pub fn new(entry: &Arc<TranscriptEntry>) -> Option<Self> {
+        matches!(entry.item, TranscriptItem::Tool(_)).then(|| Self(entry.clone()))
+    }
+
+    /// Stable within the conversation, for what the user expanded.
+    pub fn key(&self) -> RecordSeq {
+        self.0.seq
+    }
+}
+
+impl Deref for Tool {
+    type Target = ToolEntry;
+
+    fn deref(&self) -> &ToolEntry {
+        match &self.0.item {
+            TranscriptItem::Tool(tool) => tool,
+            _ => unreachable!("checked when the tool was made"),
+        }
+    }
 }
 
 /// Saved attempts observed when the session opened, independent of live activity.
@@ -58,22 +79,6 @@ pub struct ViewModel {
     pub session: Option<i64>,
     pub rows: Vec<Row>,
     pub activity: Activity,
-    committed: Option<Committed>,
-}
-
-/// Inputs and projection state at the boundary between committed and live rows.
-struct Committed {
-    instance: SessionInstanceId,
-    message_start: usize,
-    messages: Arc<Vec<DialogueMessage>>,
-    steps: Arc<Vec<Step>>,
-    tasks: Vec<TaskProjection>,
-    row_count: usize,
-    step_count: usize,
-    /// Reasoning blocks already projected into the committed rows.
-    reasoning_count: usize,
-    running: bool,
-    remaining_processes: HashMap<usize, TaskState>,
 }
 
 impl ViewModel {
@@ -81,34 +86,28 @@ impl ViewModel {
     pub fn sync(
         &mut self,
         session: Option<i64>,
-        snapshot: Option<SessionSnapshot>,
+        view: Option<&SessionView>,
         submitted: bool,
         distance_from_bottom: f32,
     ) -> bool {
-        self.sync_window(session, snapshot, submitted, distance_from_bottom, 0)
+        self.sync_window(session, view, submitted, distance_from_bottom, 0)
     }
 
-    /// Project a suffix of the full snapshot, keeping absolute message indices.
-    /// Activity anchored before the window is hidden until its messages are loaded.
+    /// Projects the entries from `first` on; earlier ones stay hidden.
     pub fn sync_window(
         &mut self,
         session: Option<i64>,
-        snapshot: Option<SessionSnapshot>,
+        view: Option<&SessionView>,
         submitted: bool,
         distance_from_bottom: f32,
-        message_start: usize,
+        first: usize,
     ) -> bool {
         let switched = self.session != session;
         let follow = switched || submitted || Self::near_bottom(distance_from_bottom);
         self.session = session;
-        if switched {
-            self.committed = None;
-        }
-        if let Some(snapshot) = snapshot {
-            self.project(snapshot, message_start);
-        } else {
-            self.rows.clear();
-            self.committed = None;
+        self.rows.clear();
+        if let Some(view) = view {
+            self.project(view, first);
         }
         follow
     }
@@ -117,66 +116,66 @@ impl ViewModel {
         distance <= 4.
     }
 
-    fn project(&mut self, snapshot: SessionSnapshot, message_start: usize) {
-        let log = std::mem::take(&mut self.activity);
-        let message_start = message_start.min(snapshot.messages.len());
-        let prefix = self
-            .committed
-            .take()
-            .filter(|prefix| {
-                prefix.instance == snapshot.instance_id
-                    && prefix.message_start == message_start
-                    && Arc::ptr_eq(&prefix.messages, &snapshot.messages)
-                    && Arc::ptr_eq(&prefix.steps, &log.steps)
-                    && prefix.tasks == snapshot.tasks
-                    && prefix.row_count <= self.rows.len()
-            })
-            .unwrap_or_else(|| self.rebuild_committed(&snapshot, &log, message_start));
-        self.rows.truncate(prefix.row_count);
-
-        let mut processes = prefix.remaining_processes.clone();
-        let mut active = prefix.running;
-        let step_count = prefix.step_count;
-        let reasoning_count = prefix.reasoning_count;
-        self.committed = Some(prefix);
-        let mut steps = log.steps[step_count..]
+    fn project(&mut self, view: &SessionView, first: usize) {
+        let state = &view.state;
+        // A background process shows its status where it was launched, not as
+        // a new event at the bottom.
+        let mut processes = state
+            .tasks
             .iter()
-            .filter(|step| step.after >= message_start)
-            .peekable();
-        // Reasoning and steps share one anchor per model step and one arrival
-        // sequence; their merged order is the order the events arrived in.
-        let mut reasoning = log.reasoning[reasoning_count..]
-            .iter()
-            .filter(|block| block.after >= message_start)
-            .peekable();
-        let mut next = snapshot.messages.len();
-        let mut start = 0;
-        // The trailing element closes the text that is still streaming.
-        let streaming = std::iter::once(snapshot.partial_answer.len());
-        for end in log.boundaries.iter().copied().chain(streaming) {
-            // Blank prose is not a reply: providers sometimes emit an empty agent
-            // message next to tool calls, and a bubble of whitespace is noise.
-            if let Some(text) = snapshot.partial_answer.get(start..end)
-                && !text.trim().is_empty()
-            {
-                // Reasoning and tools of a step are anchored to the message they precede.
-                while let Some(entry) = take_entry(&mut reasoning, &mut steps, next) {
-                    active |= push_entry(&mut self.rows, &mut processes, entry);
+            .filter(|task| task.id.task_type == TaskType::Process)
+            .map(|task| (task.id.local_number, task.status))
+            .collect();
+        let entries = view.transcript.entries();
+        for entry in &entries[first.min(entries.len())..] {
+            match &entry.item {
+                // Providers sometimes write blank text next to tool calls: a
+                // bubble of whitespace is noise, not a reply.
+                TranscriptItem::Agent { text, .. } if text.trim().is_empty() => {}
+                TranscriptItem::User { .. } | TranscriptItem::Agent { .. } => {
+                    self.rows.push(Row::Message(entry.clone()));
                 }
-                self.rows
-                    .push(Row::Message(next, Role::Agent, text.to_owned()));
-                next += 1;
-                start = end;
+                TranscriptItem::Reasoning { .. } => self.rows.push(Row::Thinking(entry.clone())),
+                TranscriptItem::Tool(tool) => {
+                    let status = tool_status(tool, entry.seq > state.opened_at, &mut processes);
+                    self.push_tool(status, Tool(entry.clone()));
+                }
+                TranscriptItem::Compacted => self.rows.push(Row::Progress(
+                    Status::Info,
+                    "Earlier messages were summarized for the model".into(),
+                )),
             }
         }
-        // Entries the streamed text has not consumed yet, in arrival order.
-        while let Some(entry) = take_entry(&mut reasoning, &mut steps, usize::MAX) {
-            active |= push_entry(&mut self.rows, &mut processes, entry);
+        self.push_background(state, &processes);
+        self.push_turn(state);
+        for (index, item) in self.activity.queued.iter().enumerate() {
+            self.rows.push(Row::Queued(index + 1, item.clone()));
         }
-        if !active && let Some(tool) = snapshot.active_tool {
-            self.rows.push(Row::Progress(Status::Running, tool.name));
+    }
+
+    fn push_tool(&mut self, status: Status, tool: Tool) {
+        // Keep groups bounded: each group occupies a single virtual list row.
+        let readable = |tool: &Tool| tool.name == "read" && tool.images().is_empty();
+        if status == Status::Done && readable(&tool) {
+            match self.rows.last_mut() {
+                Some(Row::Reads(group)) if group.len() < 12 => return group.push(tool),
+                Some(last) => {
+                    if let Row::Tool(Status::Done, previous) = last
+                        && readable(previous)
+                    {
+                        *last = Row::Reads(vec![previous.clone(), tool]);
+                        return;
+                    }
+                }
+                None => {}
+            }
         }
-        for agent in log.agents.agents {
+        self.rows.push(Row::Tool(status, tool));
+    }
+
+    /// Workers and tasks that run now without a visible launch.
+    fn push_background(&mut self, state: &SessionState, processes: &HashMap<usize, TaskState>) {
+        for agent in &self.activity.agents.agents {
             let status = match agent.phase {
                 SessionPhase::Running => Status::Running,
                 SessionPhase::Idle | SessionPhase::Failed => continue,
@@ -188,10 +187,10 @@ impl ViewModel {
                 agent.profile,
                 agent.status()
             );
-            self.rows.push(Row::Subagent(status, agent.id, label));
+            self.rows
+                .push(Row::Subagent(status, agent.id.clone(), label));
         }
-        for task in snapshot.tasks {
-            // Only live work without a visible launch needs a temporary row.
+        for task in &state.tasks {
             if task.id.task_type == TaskType::Turn
                 || task.status.is_terminal()
                 || (task.id.task_type == TaskType::Process
@@ -204,179 +203,73 @@ impl ViewModel {
                 format!("{} · {:?}", crate::tasks::title(task.id), task.status),
             ));
         }
-        if let SessionPhase::WaitingForAnswer(question) = snapshot.phase {
-            self.rows
-                .push(Row::Message(next, Role::Question, question.text));
+    }
+
+    fn push_turn(&mut self, state: &SessionState) {
+        match &state.activity {
+            Some(TurnActivity::Compacting) => self
+                .rows
+                .push(Row::Progress(Status::Running, "Compacting context…".into())),
+            Some(TurnActivity::McpProgress { message }) => self.rows.push(Row::Progress(
+                Status::Info,
+                message.chars().take(200).collect(),
+            )),
+            None => {}
+        }
+        if let SessionPhase::WaitingForAnswer(question) = &state.phase {
+            self.rows.push(Row::Question(question.text.clone()));
             self.rows.extend(
                 question
                     .options
-                    .into_iter()
-                    .map(|option| Row::OptionLabel(option.label)),
+                    .iter()
+                    .map(|option| Row::OptionLabel(option.label.clone())),
             );
-        } else if log.waiting_permission {
+        } else if self.activity.waiting_permission {
             self.rows
                 .push(Row::Progress(Status::Info, "Waiting for permission".into()));
-        } else if log.working || snapshot.phase == SessionPhase::Running {
+        } else if self.activity.working || state.phase == SessionPhase::Running {
             self.rows
                 .push(Row::Progress(Status::Running, "Agentor is working…".into()));
         }
-        for (index, item) in log.queued.into_iter().enumerate() {
-            self.rows.push(Row::Queued(index + 1, item));
-        }
-    }
-
-    fn rebuild_committed(
-        &mut self,
-        snapshot: &SessionSnapshot,
-        log: &Activity,
-        message_start: usize,
-    ) -> Committed {
-        self.rows.clear();
-        // Update the original process launch row rather than replaying a task at
-        // the bottom. Cache the consumption of process statuses by prefix rows.
-        let mut processes = snapshot
-            .tasks
-            .iter()
-            .filter(|task| task.id.task_type == TaskType::Process)
-            .map(|task| (task.id.local_number, task.status))
-            .collect();
-        let mut steps = log.steps.iter().peekable();
-        let mut reasoning = log.reasoning.iter().peekable();
-        let mut running = false;
-        for (index, item) in snapshot.messages.iter().enumerate().skip(message_start) {
-            // Reasoning is display only; it is anchored like steps and never
-            // journaled, so restored sessions simply have none. Entries anchored
-            // inside the window appear above the message they precede; anchors
-            // outside it are consumed silently.
-            while let Some(entry) = take_entry(&mut reasoning, &mut steps, index) {
-                if entry.anchor() >= message_start {
-                    running |= push_entry(&mut self.rows, &mut processes, entry);
-                }
-            }
-            // Committed messages are shown as recorded. A blank agent bubble is
-            // noise, not a reply: providers sometimes emit empty messages.
-            if matches!(item, DialogueMessage::Agent(text) if text.trim().is_empty()) {
-                continue;
-            }
-            self.rows.push(match item {
-                DialogueMessage::User(text) => Row::Message(index, Role::User, text.clone()),
-                DialogueMessage::Agent(text) => Row::Message(index, Role::Agent, text.clone()),
-                DialogueMessage::UserMedia { text, images } => {
-                    Row::Media(index, text.clone(), images.clone())
-                }
-            });
-        }
-        Committed {
-            instance: snapshot.instance_id,
-            message_start,
-            messages: snapshot.messages.clone(),
-            steps: log.steps.clone(),
-            reasoning_count: log.reasoning.len() - reasoning.by_ref().count(),
-            tasks: snapshot.tasks.clone(),
-            row_count: self.rows.len(),
-            step_count: log.steps.len() - steps.by_ref().count(),
-            running,
-            remaining_processes: processes,
-        }
     }
 }
 
-/// One activity entry in merged recording order.
-enum Entry<'a> {
-    Thinking(&'a Reasoning),
-    Step(&'a Step),
-}
-
-impl Entry<'_> {
-    fn anchor(&self) -> usize {
-        match self {
-            Entry::Thinking(block) => block.after,
-            Entry::Step(step) => step.after,
-        }
+/// The status of a call, or of the background process it left running. Only a
+/// process launched since this opening (`live`) is one of the session's tasks.
+fn tool_status(tool: &ToolEntry, live: bool, processes: &mut HashMap<usize, TaskState>) -> Status {
+    if let Some(ToolSummary::Process { id: Some(id), .. }) = tool.summary() {
+        let task = usize::try_from(*id)
+            .ok()
+            .filter(|_| live)
+            .and_then(|id| processes.remove(&id));
+        return match (tool.process, task) {
+            (Some(ended), _) => process_status(ended),
+            (None, Some(task)) => task_status(task),
+            (None, None) => Status::Info,
+        };
+    }
+    match tool.status {
+        ToolStatus::Running => Status::Running,
+        ToolStatus::Done => Status::Done,
+        ToolStatus::Failed => Status::Failed,
+        ToolStatus::Stopped => Status::Stopped,
+        ToolStatus::Unknown => Status::Info,
     }
 }
 
-/// Pop the next reasoning block or step anchored at or before `limit`. Entries
-/// merge in recording order; the anchor only bounds how far a flush may reach,
-/// so late replays with a lower anchor never jump ahead of earlier events.
-fn take_entry<'a, R, S>(
-    reasoning: &mut std::iter::Peekable<R>,
-    steps: &mut std::iter::Peekable<S>,
-    limit: usize,
-) -> Option<Entry<'a>>
-where
-    R: Iterator<Item = &'a Reasoning>,
-    S: Iterator<Item = &'a Step>,
-{
-    let block = reasoning.peek().map(|block| (block.order, block.after));
-    let step = steps.peek().map(|step| (step.order, step.after));
-    let (_, after) = match (block, step) {
-        (Some(block), Some(step)) => {
-            if block <= step {
-                block
-            } else {
-                step
-            }
+fn process_status(status: ExternalActionStatus) -> Status {
+    match status {
+        ExternalActionStatus::Completed | ExternalActionStatus::Exited { success: true, .. } => {
+            Status::Done
         }
-        (Some(block), None) => block,
-        (None, Some(step)) => step,
-        (None, None) => return None,
-    };
-    if after > limit {
-        return None;
+        ExternalActionStatus::Failed
+        | ExternalActionStatus::TimedOut
+        | ExternalActionStatus::Exited { success: false, .. } => Status::Failed,
+        ExternalActionStatus::Cancelled => Status::Stopped,
+        ExternalActionStatus::OutcomeUnknown
+        | ExternalActionStatus::EffectsUnconfirmed
+        | ExternalActionStatus::NeedsInput => Status::Info,
     }
-    if block.is_some_and(|entry| step.is_none_or(|other| entry <= other)) {
-        Some(Entry::Thinking(reasoning.next()?))
-    } else {
-        Some(Entry::Step(steps.next()?))
-    }
-}
-
-/// Append one entry to the transcript; returns whether a step is still running.
-fn push_entry(
-    rows: &mut Vec<Row>,
-    processes: &mut HashMap<usize, TaskState>,
-    entry: Entry<'_>,
-) -> bool {
-    match entry {
-        Entry::Thinking(block) => {
-            rows.push(Row::Thinking(Arc::new(block.clone())));
-            false
-        }
-        Entry::Step(step) => push_step(rows, processes, step),
-    }
-}
-
-fn push_step(rows: &mut Vec<Row>, processes: &mut HashMap<usize, TaskState>, step: &Step) -> bool {
-    let status = step
-        .process
-        .and_then(|id| processes.remove(&id))
-        .map(task_status)
-        .unwrap_or(step.status);
-    // Keep groups bounded: each group occupies a single virtual list row.
-    let readable =
-        |tool: &crate::activity::ToolDetail| tool.name == "read" && tool.images.is_empty();
-    if status == Status::Done
-        && let Some(tool) = step.tool.as_ref().filter(|tool| readable(tool))
-        && let Some(last) = rows.last_mut()
-    {
-        match last {
-            Row::Tool(Status::Done, _, prev) if readable(prev) => {
-                *last = Row::Reads(vec![prev.clone(), tool.clone()]);
-                return false;
-            }
-            Row::Reads(group) if group.len() < 12 => {
-                group.push(tool.clone());
-                return false;
-            }
-            _ => {}
-        }
-    }
-    rows.push(match &step.tool {
-        Some(tool) => Row::Tool(status, step.label.clone(), tool.clone()),
-        None => Row::Progress(status, step.label.clone()),
-    });
-    step.status == Status::Running
 }
 
 fn task_status(state: TaskState) -> Status {

@@ -18,7 +18,6 @@ use agentor_team::{
     work_item::{IsolatedOptions, IsolatedRun, IsolatedRunError},
 };
 use futures_util::FutureExt;
-use tokio::sync::broadcast;
 
 use crate::{
     BootstrapOptions, Runtime, RuntimeError, SessionHandle, SessionOptions,
@@ -104,8 +103,8 @@ impl TeamHost for RuntimeTeamHost {
             session_id,
             bootstrap,
             reopen,
+            tape,
         } = request;
-        let session_key = session_id.as_str().to_owned();
         let directory = bootstrap.directory;
         let options = SessionOptions {
             bootstrap: BootstrapOptions {
@@ -114,36 +113,19 @@ impl TeamHost for RuntimeTeamHost {
                 config_path: bootstrap.config_path,
                 profile: bootstrap.profile,
                 policy: bootstrap.policy,
-                environment: bootstrap.environment.clone(),
             },
             id: session_id,
-            journal_path: None,
             history: None,
-            environment: bootstrap
-                .shared_environment()
-                .map(crate::runtime::TapeSource::Shared),
+            environment: tape.as_ref().map(|tape| {
+                crate::runtime::TapeSource::Conversation(
+                    tape.storage().clone(),
+                    tape.conversation().clone(),
+                )
+            }),
         };
-        let session_id_ref = session_key;
-        let tape = options
-            .environment
-            .as_ref()
-            .and_then(|source| match source {
-                crate::runtime::TapeSource::Shared(store) => {
-                    agentor_storage::ConversationId::new(session_id_ref)
-                        .ok()
-                        .and_then(|conversation| {
-                            crate::runtime::timeline::TurnTimeline::attach_shared(
-                                store.clone(),
-                                conversation,
-                            )
-                            .ok()
-                        })
-                }
-                crate::runtime::TapeSource::Root(_) => None,
-            });
         let handle = if let Some(identity) = &member.identity_id {
             // An explicit member identity opens its own persistent project-local
-            // memory, independently of the profile, instance ID and journal.
+            // memory, independently of the profile, instance ID and session.
             open_named(
                 &registry,
                 options,
@@ -180,20 +162,17 @@ impl TeamHost for RuntimeTeamHost {
             setup,
             policy,
             coding_project,
-            environment,
+            tape,
         } = worker;
-        let tape = environment.and_then(|shared| {
-            agentor_storage::ConversationId::new(session_id.as_str())
-                .ok()
-                .and_then(|conversation| {
-                    crate::runtime::timeline::TurnTimeline::attach_shared(shared, conversation).ok()
-                })
-        });
         let setup: Setup = setup
             .downcast()
             .map_err(|_| AgentError::Runtime(WorkerError::Other("foreign worker setup".into())))?;
-        let mut dispatcher =
-            super::runtime::session_dispatcher(&setup.workspace, policy, setup.editing);
+        let mut dispatcher = super::runtime::session_dispatcher(
+            &setup.workspace,
+            policy,
+            setup.editing,
+            registry.origin(setup.origin.clone()),
+        );
         if let Some(project) = coding_project {
             dispatcher = dispatcher.for_coding_worker(project);
         }
@@ -202,7 +181,7 @@ impl TeamHost for RuntimeTeamHost {
                 setup,
                 dispatcher,
                 session_id,
-                (None, None, None, tape),
+                (None, tape),
                 Some(mailbox),
                 move || {
                     team.admit_member(member.clone())
@@ -233,7 +212,7 @@ fn agent_error(error: RuntimeError) -> AgentError {
 /// The delegation settings of a session whose dispatcher delegates manually
 /// (explicit home/config paths) — automatic delegation wraps these.
 pub(crate) struct RuntimeDelegation {
-    pub project_journal: bool,
+    pub project_services: bool,
     pub config: Arc<agentor_config::Config>,
     pub instructions: Arc<WorkspaceInstructions>,
     pub model: String,
@@ -271,8 +250,8 @@ impl agentor_team::host::DelegationSettings for RuntimeDelegation {
         self.config.model(model).is_some()
     }
 
-    fn project_journal(&self) -> bool {
-        self.project_journal
+    fn project_services(&self) -> bool {
+        self.project_services
     }
 
     fn instructions_home(&self) -> Option<PathBuf> {
@@ -291,7 +270,8 @@ impl agentor_team::host::DelegationSettings for RuntimeDelegation {
             &self.config,
             profile,
             policy,
-            Some(model),
+            // A delegated worker runs on the coordinator's model.
+            Some((model, agentor_protocol::ModelSource::Inherited)),
             &self.instructions,
         )
         .map(PreparedSetup::new)
@@ -302,12 +282,10 @@ impl agentor_team::host::DelegationSettings for RuntimeDelegation {
 /// An open runtime session as the team sees it.
 pub(crate) struct Worker(pub(crate) SessionHandle);
 
-use agentor_protocol::SessionSnapshot;
 impl WorkerSession for Worker {
     /// Лента воркера в среде: те же store/conversation, что и у сессии.
     fn tape(&self) -> Option<agentor_team::SessionTape> {
-        let (store, conversation) = self.0.tape_shared()?;
-        Some(agentor_team::SessionTape::new(store, conversation))
+        self.0.owner_tape()
     }
 
     fn steer(
@@ -355,18 +333,14 @@ impl WorkerSession for Worker {
     fn phase(&self) -> agentor_protocol::SessionPhase {
         self.0.phase()
     }
-    fn snapshot(&self) -> agentor_protocol::SessionSnapshot {
-        self.0.snapshot()
+    fn state(&self) -> agentor_protocol::SessionState {
+        self.0.state()
     }
-    fn subscribe(&self) -> broadcast::Receiver<agentor_protocol::SessionEvent> {
-        self.0.subscribe()
+    fn subscribe(&self) -> Result<crate::SessionSubscription, WorkerError> {
+        self.0.subscribe().map_err(|error| worker_error(&error))
     }
-    fn watch_worker(&self) -> tokio::sync::watch::Receiver<agentor_protocol::SessionSnapshot> {
-        self.0.watch_worker()
-    }
-    fn worker_snapshot(&self) -> (SessionSnapshot, agentor_team::WorkerActivity) {
-        let ((snapshot, activity), _queue) = self.0.worker_snapshot();
-        (snapshot, activity)
+    fn transcript(&self) -> Result<agentor_protocol::Transcript, WorkerError> {
+        self.0.transcript().map_err(|error| worker_error(&error))
     }
 
     fn context_status(
@@ -461,13 +435,16 @@ fn open_named(
     team: std::sync::Arc<agentor_agents::Team>,
     member: agentor_agents::Member,
     identity: agentor_team::agents::AgentIdentityId,
-    tape: Option<crate::runtime::timeline::TurnTimeline>,
+    tape: Option<agentor_team::SessionTape>,
 ) -> Result<SessionHandle, AgentError> {
     let policy = options.bootstrap.policy;
-    let directory = options.bootstrap.directory;
     let mut setup = bootstrap(options.bootstrap).map_err(|error| agent_error(error.into()))?;
-    let mut dispatcher =
-        super::runtime::session_dispatcher(&setup.workspace, policy, setup.editing);
+    let mut dispatcher = super::runtime::session_dispatcher(
+        &setup.workspace,
+        policy,
+        setup.editing,
+        registry.origin(setup.origin.clone()),
+    );
     let scope = named_memory_scope(&setup.root, &identity)?;
     let database = crate::project_data::prepare_project_memory_database(&setup.root)
         .map_err(|error| agent_error(RuntimeError::Persistence(error.to_string())))?;
@@ -480,13 +457,12 @@ fn open_named(
         setup.root.as_path().to_owned(),
         Some(memory),
     );
-    let journal = options.journal_path.map(|path| directory.join(path));
     registry
         .register_prepared(
             setup,
             dispatcher,
             options.id,
-            (journal, options.history, None, tape),
+            (options.history, tape),
             Some(mailbox),
             || {
                 team.admit_member(member)

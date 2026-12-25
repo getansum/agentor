@@ -110,14 +110,18 @@ fn oversized_diff_stops_git_including_the_windows_launcher()
     });
     let result = rx.recv_timeout(std::time::Duration::from_secs(10))?;
     worker.join().map_err(|_| "Git worker panicked")?;
-    assert!(matches!(
-        result,
-        Err(GitError::InvalidOutput {
-            operation: GitOperation::Diff,
-            reason: "stdout exceeded its byte limit",
-            ..
-        })
-    ));
+    assert!(
+        matches!(
+            &result,
+            Err(GitError::InvalidOutput {
+                operation: GitOperation::Diff,
+                reason: "stdout exceeded its byte limit",
+                ..
+            })
+        ),
+        "{:?}",
+        result.err()
+    );
     assert!(!token.is_cancelled());
     Ok(())
 }

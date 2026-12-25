@@ -1,7 +1,7 @@
 //! Event selection for read-only waits. Dropping these futures never cancels a
 //! worker or a command. Only the regular model boundary claims pending input.
 use agentor_executor::supervisor::Supervisor;
-use agentor_journal::PendingInput;
+use agentor_session_store::PendingInput;
 
 use super::{AgentMailbox, Dispatcher, ProcessTask};
 use futures_util::{StreamExt, stream::FuturesUnordered};

@@ -4,7 +4,7 @@ use super::{
     catalog::{Availability, COMMANDS, Source, Spec},
     mode, task_commands,
 };
-use agentor_protocol::ReasoningEffort;
+use agentor_protocol::{ReasoningEffort, TextState, Transcript, TranscriptItem};
 use agentor_runtime::{SessionHandle, interactive::InteractiveSessions, tasks::TaskStatus};
 use agentor_tui::{Candidate, Completions, Suggest};
 
@@ -85,6 +85,36 @@ pub(super) fn provider(
         Box::new(move |line, running| data.complete(&session, line, running)),
         label,
     )
+}
+
+/// The messages a copy of the conversation can end at, latest first.
+fn messages(transcript: &Transcript) -> Vec<Candidate> {
+    transcript
+        .entries()
+        .iter()
+        .rev()
+        .filter_map(|entry| {
+            let (who, text) = match &entry.item {
+                TranscriptItem::User { text, .. } => ("You", text),
+                TranscriptItem::Agent {
+                    text,
+                    state: TextState::Complete,
+                } => ("Agentor", text),
+                _ => return None,
+            };
+            let excerpt: String = text
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(160)
+                .collect();
+            Some(searchable(
+                entry.last.0.to_string(),
+                format!("{who}: {excerpt}"),
+            ))
+        })
+        .collect()
 }
 
 fn searchable(value: String, detail: String) -> Candidate {
@@ -235,6 +265,9 @@ impl Data {
             Source::Efforts => self.efforts.clone(),
             Source::Profiles => self.profiles.clone(),
             Source::Sessions => self.sessions.clone(),
+            Source::Messages => session
+                .transcript()
+                .map_or_else(|_| Vec::new(), |transcript| messages(&transcript)),
             Source::Queue => session
                 .pending_input()
                 .snapshot()
@@ -283,15 +316,18 @@ impl Data {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agentor_runtime::{BootstrapOptions, application::SessionServices, read_only_policy};
+    use agentor_runtime::{
+        BootstrapOptions,
+        application::{ConfiguredSession, SessionServices},
+        read_only_policy,
+    };
     use std::path::Path;
 
-    #[test]
-    fn effort_completion_uses_the_current_models_levels() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let dir = tempfile::tempdir()?;
+    fn open(
+        dir: &Path,
+    ) -> Result<(InteractiveSessions, ConfiguredSession), Box<dyn std::error::Error>> {
         std::fs::write(
-            dir.path().join("config.toml"),
+            dir.join("config.toml"),
             r#"
 [defaults]
 model = "fixture/default"
@@ -306,18 +342,27 @@ reasoning_effort = "low"
 reasoning_efforts = ["low", "high"]
 "#,
         )?;
-        let (manager, view) = InteractiveSessions::open(
+        InteractiveSessions::open(
             BootstrapOptions {
-                directory: dir.path(),
-                home: Some(dir.path()),
+                directory: dir,
+                home: Some(dir),
                 config_path: Some(Path::new("config.toml")),
                 profile: None,
                 policy: read_only_policy(),
-                environment: None,
             },
-            SessionServices::default(),
+            SessionServices {
+                environment: Some(crate::tools::fixture_environment(dir)),
+                ..SessionServices::default()
+            },
             None,
-        )?;
+        )
+    }
+
+    #[test]
+    fn effort_completion_uses_the_current_models_levels() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let (manager, view) = open(dir.path())?;
         let turns = BackgroundTurns::new(Default::default());
         let (suggest, _) = provider(&view.session, Some(&manager), &turns, &[]);
         let completion = suggest("/effort ", true).ok_or("missing effort completion")?;
@@ -335,6 +380,50 @@ reasoning_efforts = ["low", "high"]
                 .hint
                 .contains("Choose when to apply")
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_copy_ends_at_the_suggested_message() -> Result<(), Box<dyn std::error::Error>> {
+        use agentor_protocol::DialogueMessage;
+        let dir = tempfile::tempdir()?;
+        let (mut manager, view) = open(dir.path())?;
+        // The provider does not answer: only the prompts are recorded.
+        for text in ["First", "Second"] {
+            let mut timeline = view.session.follow()?;
+            let turn = view.session.send_message(text.into())?;
+            while view.session.transcript()?.messages().last()
+                != Some(&DialogueMessage::User(text.into()))
+            {
+                timeline.recv().await?;
+            }
+            turn.cancel();
+            let _ = turn.wait().await;
+        }
+        let turns = BackgroundTurns::new(Default::default());
+        let (suggest, _) = provider(&view.session, Some(&manager), &turns, &[]);
+        let items = suggest("/fork ", false).ok_or("no messages")?.items;
+        let details: Vec<_> = items.iter().map(|item| item.detail.as_str()).collect();
+        assert_eq!(details, ["You: Second", "You: First"]);
+
+        let mut run = async |argument: &str| {
+            let mut output = Vec::new();
+            super::super::sessions::handle(
+                "/fork",
+                argument,
+                &mut manager,
+                &mut std::io::empty(),
+                &mut output,
+            )
+            .await
+        };
+        assert!(run("1").await.is_err(), "not the position of a message");
+        let copy = run(&items[1].value).await?.ok_or("no copy")?;
+        assert_eq!(
+            copy.session.transcript()?.messages(),
+            [DialogueMessage::User("First".into())]
+        );
+        assert_eq!(view.session.transcript()?.messages().len(), 2);
         Ok(())
     }
 }

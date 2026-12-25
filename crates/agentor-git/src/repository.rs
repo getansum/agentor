@@ -7,7 +7,7 @@ use std::process::{Command, ExitStatus, Output, Stdio};
 use agentor_process::CancellationToken;
 use thiserror::Error;
 
-use crate::oid::CommitOid;
+use crate::oid::{CommitOid, CommitPrefix};
 use crate::path::{git_path, worktree_argument};
 use crate::status::RepositoryStatus;
 use crate::worktree::Worktree;
@@ -110,12 +110,13 @@ pub enum GitRead {
     Status,
     Diff { staged: bool },
     Log { count: u32 },
-    Show(CommitOid),
+    Show(CommitPrefix),
     Worktrees,
 }
 
 impl Repository {
-    /// Returns bounded porcelain output for a trusted caller.
+    /// Returns bounded `git status --short` output for a trusted caller. A wholly
+    /// untracked directory is one line; [`Self::status`] lists its files.
     pub fn status_text(&self, max_bytes: usize) -> Result<Vec<u8>, GitError> {
         self.read_text(GitRead::Status, max_bytes, &CancellationToken::new())
     }
@@ -132,7 +133,7 @@ impl Repository {
         self.read_text(GitRead::Log { count }, max_bytes, &CancellationToken::new())
     }
 
-    pub fn show_text(&self, commit: &CommitOid, max_bytes: usize) -> Result<Vec<u8>, GitError> {
+    pub fn show_text(&self, commit: &CommitPrefix, max_bytes: usize) -> Result<Vec<u8>, GitError> {
         self.read_text(
             GitRead::Show(commit.clone()),
             max_bytes,
@@ -195,9 +196,9 @@ impl Repository {
                     "-c",
                     "core.fsmonitor=false",
                     "status",
-                    "--porcelain=v2",
+                    "--porcelain=v1",
                     "--branch",
-                    "--untracked-files=all",
+                    "--untracked-files=normal",
                 ]);
                 GitOperation::Status
             }
@@ -225,7 +226,7 @@ impl Repository {
                 command.args([
                     "--no-replace-objects",
                     "log",
-                    "--format=%H %aI %s",
+                    "--format=%h %as %s",
                     "--no-color",
                     "--max-count",
                     &count.to_string(),

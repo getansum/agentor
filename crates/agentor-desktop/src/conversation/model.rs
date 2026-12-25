@@ -1,6 +1,15 @@
 //! Map transcript roles to GPUI labels and glyphs without coupling the projection to GPUI.
-pub(super) use agentor_desktop_model::conversation::{Role, Row, ViewModel};
+pub(super) use agentor_desktop_model::conversation::{Row, ViewModel};
 use gpui_component::IconName;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Role {
+    User,
+    Agent,
+    /// Text of the agent that a stop or a failure cut off.
+    Interrupted,
+    Question,
+}
 
 /// GPUI Component 0.5 lays out tight Markdown list items as horizontal
 /// children. Give each item a paragraph, preserving inline markup and source
@@ -52,10 +61,11 @@ pub(super) fn markdown(source: &str) -> gpui::SharedString {
     output.into()
 }
 
-pub(super) fn author(role: &Role) -> (&'static str, IconName) {
+pub(super) fn author(role: Role) -> (&'static str, IconName) {
     match role {
         Role::User => ("You", IconName::User),
         Role::Agent => ("Agentor", IconName::Bot),
+        Role::Interrupted => ("Agentor · interrupted", IconName::Bot),
         Role::Question => ("Question", IconName::Bot),
     }
 }

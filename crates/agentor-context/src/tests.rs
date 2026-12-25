@@ -16,6 +16,7 @@ fn budget(window: u64) -> ContextBudget {
         window,
         response_reserve: 4,
         protocol_reserve: 2,
+        max_input: None,
     }
 }
 
@@ -36,6 +37,7 @@ fn calls(ids: &[&str]) -> Message {
                 arguments: Default::default(),
             })
             .collect(),
+        continuation: None,
     })
 }
 
@@ -97,6 +99,7 @@ fn distinguishes_invalid_reserves_from_required_context_overflow() {
             window: u64::MAX,
             response_reserve: u64::MAX,
             protocol_reserve: 1,
+            max_input: None,
         }
         .select(REQUIRED, &[])
         .err(),
@@ -163,6 +166,7 @@ fn reply(text: &str) -> Message {
     Message::Assistant(AssistantMessage {
         content: Some(text.into()),
         tool_calls: vec![],
+        continuation: None,
     })
 }
 
@@ -243,6 +247,24 @@ fn rejects_empty_or_out_of_range_compaction_prefix() {
         Some(CompactionError::TooFewGroups {
             required: 1,
             available: 0,
+        })
+    );
+}
+
+#[test]
+fn a_working_limit_below_the_window_bounds_the_input() {
+    let limited = |max_input| ContextBudget {
+        max_input,
+        ..budget(100)
+    };
+    assert_eq!(limited(None).available_input(), Ok(94));
+    assert_eq!(limited(Some(200)).available_input(), Ok(94));
+    assert_eq!(limited(Some(20)).available_input(), Ok(20));
+    assert_eq!(
+        limited(Some(9)).select(REQUIRED, &[]).err(),
+        Some(BudgetError::RequiredContextTooLarge {
+            required: 10,
+            available: 9
         })
     );
 }

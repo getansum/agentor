@@ -9,7 +9,7 @@ agentor-diagnostics.workspace = true
 agentor-context.workspace = true
 agentor-model.workspace = true
 agentor-protocol.workspace = true
-agentor-tools.workspace = true
+getrandom = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

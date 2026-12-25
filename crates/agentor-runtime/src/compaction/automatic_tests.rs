@@ -44,6 +44,7 @@ fn assistant(text: &str) -> AssistantMessage {
     AssistantMessage {
         content: Some(text.into()),
         tool_calls: vec![],
+        continuation: None,
     }
 }
 
@@ -71,15 +72,21 @@ fn refresh_session() -> (Session, Vec<Message>, CompactionSnapshot) {
     let (_, mut history) = turn_session(8192, 5800, 5500);
     history.extend([
         Message::User {
-            content: "latest ".repeat(5500),
+            content: "latest ".repeat(4900),
         },
         Message::Assistant(assistant("latest reply")),
     ]);
     let mut session = Session::new("fixture".into(), "instructions".into(), vec![])
-        .with_model_limits(NonZeroU32::new(8192), None);
+        .with_model_limits(NonZeroU32::new(8192), None)
+        // Keep the latest turn next to the summary instead of freeing half of the window.
+        .with_context_policy(agentor_protocol::ContextPolicy {
+            compact_at: 100,
+            compact_to: 99,
+            ..Default::default()
+        });
     session.restore_history(history.clone()).unwrap();
     let previous = CompactionSnapshot {
-        covered_turns: 1,
+        covered_messages: 2,
         summary: "Earlier decision: preserve verified settings.".into(),
     };
     session.restore_compaction(previous.clone()).unwrap();
@@ -91,18 +98,18 @@ fn refresh_session() -> (Session, Vec<Message>, CompactionSnapshot) {
 async fn runtime_attempts_compaction_before_sending_the_turn()
 -> Result<(), Box<dyn std::error::Error>> {
     let (_, original) = turn_session(8192, 5800, 230);
-    let mut session = Session::new("fixture".into(), "instructions".into(), vec![])
+    let session = Session::new("fixture".into(), "instructions".into(), vec![])
         .with_model_limits(NonZeroU32::new(8192), None);
-    session.restore_history(original)?;
     let provider = std::sync::Arc::new(Fixture::new(Ok("summary fixture")));
     let dir = tempfile::tempdir()?;
+    crate::test_support::save_dialogue(dir.path(), &original);
     let handle = crate::SessionHandle::from_parts(
         session,
         provider.clone(),
         crate::Workspace::new(dir.path())?,
         crate::read_only_policy(),
         crate::tools::Editing::default(),
-        None,
+        Some(crate::test_support::fixture_tape(dir.path())),
         None,
     )?;
     handle.send_message("current ".repeat(50))?.wait().await?;
@@ -132,7 +139,7 @@ async fn summarizes_only_the_omitted_prefix_and_uses_it_in_the_next_request() {
     );
 
     let snapshot = session.compaction_snapshot().unwrap();
-    assert_eq!(snapshot.covered_turns, 1);
+    assert_eq!(snapshot.covered_messages, 2);
     assert_eq!(snapshot.summary, "previous work");
     assert!(session.last_context_report().is_none());
     let outcome = session.step(&provider, token, |_| Ok(())).await.unwrap();
@@ -184,7 +191,7 @@ async fn skips_unknown_window_unpressured_cancelled_and_already_summarized_turns
     // The installed summary already covers every turn that would be omitted.
     let (mut session, _) = turn_session(8192, 5800, 230);
     let summary = CompactionSnapshot {
-        covered_turns: 1,
+        covered_messages: 2,
         summary: "already installed".into(),
     };
     session.restore_compaction(summary.clone()).unwrap();
@@ -211,7 +218,7 @@ async fn refreshes_from_previous_summary_and_newly_omitted_turns_without_losing_
     assert_eq!(
         session.compaction_snapshot(),
         Some(CompactionSnapshot {
-            covered_turns: 2,
+            covered_messages: 4,
             summary: refreshed.into(),
         })
     );
@@ -254,7 +261,7 @@ async fn refreshes_from_previous_summary_and_newly_omitted_turns_without_losing_
 async fn failed_refresh_preserves_previous_summary_and_recent_context() {
     let oversized = Fixture {
         requests: Mutex::default(),
-        reply: Ok("extra details ".repeat(90)),
+        reply: Ok("extra details ".repeat(500)),
     };
     let failed = Fixture::new(Err(ModelError::Network));
     let token = CancellationToken::new();

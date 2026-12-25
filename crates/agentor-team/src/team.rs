@@ -11,6 +11,7 @@ pub use agentor_agents::{
     TeamId, WorkItem, WorkItemId, WorkItemSpec, WorkOutcome, WorkRequirement, WorkStatus,
 };
 use agentor_protocol::{Payload, TeamPayload, TeamSaved};
+use agentor_storage::Seq;
 use thiserror::Error;
 
 use crate::tape::{SessionTape, TEAM_STATE};
@@ -67,15 +68,23 @@ struct Board {
     setup: Mutex<()>,
 }
 
-/// The owner conversation's tape as the board's persistence.
+/// The owner conversation's tape as the board's persistence. The board is
+/// one state of the conversation with one writer at a time: a holder replaces
+/// only the version it has seen, so a session left open while another one
+/// changed the board cannot overwrite that change.
 #[derive(Clone)]
 struct TeamTape {
     tape: SessionTape,
+    /// Position of the board version this holder read or wrote last.
+    seen: Arc<Mutex<Option<Seq>>>,
 }
 
 impl TeamTape {
     fn new(tape: SessionTape) -> Self {
-        Self { tape }
+        Self {
+            tape,
+            seen: Arc::default(),
+        }
     }
 
     /// The active goal of the owner conversation, read when work is assigned.
@@ -97,7 +106,8 @@ impl TeamTape {
     }
 
     /// Saves every board change as the `team` state of the owner conversation.
-    fn writer(tape: SessionTape) -> impl Fn(&TeamSnapshot) -> Result<(), TeamError> + Send + Sync {
+    fn writer(&self) -> impl Fn(&TeamSnapshot) -> Result<(), TeamError> + Send + Sync + 'static {
+        let persistence = self.clone();
         move |snapshot| {
             let state = serde_json::to_value(snapshot).map_err(|_| TeamError::Persistence)?;
             if serde_json::to_vec(&state)
@@ -107,23 +117,39 @@ impl TeamTape {
             {
                 return Err(TeamError::Persistence);
             }
-            tape.save_state(
-                TEAM_STATE,
-                &Payload::Team(TeamPayload::Saved(TeamSaved { state })),
-            )
-            .map(|_| ())
-            .map_err(|_| TeamError::Persistence)
+            let mut seen = persistence
+                .seen
+                .lock()
+                .map_err(|_| TeamError::Unavailable)?;
+            let saved = persistence
+                .tape
+                .replace_state(
+                    TEAM_STATE,
+                    *seen,
+                    &Payload::Team(TeamPayload::Saved(TeamSaved { state })),
+                )
+                .map_err(|_| TeamError::Persistence)?;
+            *seen = Some(saved);
+            Ok(())
         }
     }
 
-    /// The saved board, when the conversation has one.
+    /// The saved board, when the conversation has one. The holder has now
+    /// seen this version.
     fn restore(&self) -> Result<Option<TeamSnapshot>, TeamError> {
-        let Some(state) = self
+        let mut seen = self.seen.lock().map_err(|_| TeamError::Unavailable)?;
+        let saved = self
             .tape
-            .saved_value(TEAM_STATE)
-            .map_err(|_| TeamError::Persistence)?
-        else {
+            .state_at(TEAM_STATE)
+            .map_err(|_| TeamError::Persistence)?;
+        *seen = saved.as_ref().map(|(position, _)| *position);
+        let Some((_, payload)) = saved else {
             return Ok(None);
+        };
+        let Payload::Team(TeamPayload::Saved(TeamSaved { state })) =
+            serde_json::from_value(payload).map_err(|_| TeamError::Persistence)?
+        else {
+            return Err(TeamError::Persistence);
         };
         if serde_json::to_vec(&state)
             .map_err(|_| TeamError::Persistence)?
@@ -146,7 +172,7 @@ impl LocalTeam {
         }
         let persistence = TeamTape::new(tape.clone());
         if let Some(snapshot) = persistence.restore()? {
-            let team = Team::restore(snapshot, TeamTape::writer(tape.clone()))
+            let team = Team::restore(snapshot, persistence.writer())
                 .with_goal_source(persistence.goal_source());
             self.0
                 .team
@@ -199,7 +225,7 @@ impl LocalTeam {
         );
         if let Some(persistence) = self.0.persistence.get() {
             team = team
-                .with_persistence(TeamTape::writer(persistence.tape.clone()))?
+                .with_persistence(persistence.writer())?
                 .with_goal_source(persistence.goal_source());
         }
         self.0
@@ -400,17 +426,13 @@ mod tests {
                 0,
             )
             .expect("conversation");
-        (
-            directory,
-            Arc::new(std::sync::Mutex::new(store)),
-            conversation,
-        )
+        (directory, SharedEnvironment::new(store), conversation)
     }
 
     #[test]
     fn a_team_is_restored_from_the_owner_tape() {
         let (_directory, store, conversation) = environment();
-        let tape = SessionTape::new(Arc::clone(&store), conversation.clone());
+        let tape = SessionTape::new(store.clone(), conversation.clone());
         let first = LocalTeam::default();
         first.bind_tape(tape.clone()).expect("bound");
         first.create("Ship the feature").expect("created");

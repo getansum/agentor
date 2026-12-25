@@ -3,11 +3,14 @@ use crate::{
     theme::{ACCENT, MUTED, RAISED, row},
     ui::icon,
 };
-use agentor_desktop_model::composer::{ModelOption, ModelSelection};
+use agentor_desktop_model::{
+    composer::{ModelOption, ModelSelection},
+    default_model,
+};
 use gpui::{prelude::*, *};
 use gpui_component::{
     Disableable, IconName, Sizable,
-    button::Button,
+    button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
     popover::Popover,
 };
@@ -17,6 +20,8 @@ pub(super) struct Picker {
     models: Vec<ModelOption>,
     selected: ModelSelection,
     label: String,
+    /// The model of new chats, below the choices for this one.
+    default_model: Option<default_model::Props>,
     disabled: bool,
     open: bool,
     submenu: Option<usize>,
@@ -24,6 +29,7 @@ pub(super) struct Picker {
     scroll: ScrollHandle,
 }
 impl EventEmitter<ModelSelection> for Picker {}
+impl EventEmitter<default_model::Change> for Picker {}
 
 impl Picker {
     pub(super) fn create(
@@ -50,6 +56,7 @@ impl Picker {
                     effort: None,
                 },
                 label: props.model_label(),
+                default_model: None,
                 disabled: true,
                 open: false,
                 submenu: None,
@@ -61,6 +68,13 @@ impl Picker {
             let p = &this.vm.props;
             if p.enabled && !p.fixed_configuration && p.current.is_some() {
                 cx.emit(Event::Model(value.clone()));
+            }
+        })
+        .detach();
+        cx.subscribe(&view, |this, _, change: &default_model::Change, cx| {
+            let p = &this.vm.props;
+            if p.enabled && !p.fixed_configuration && p.current.is_some() {
+                cx.emit(Event::DefaultModel(change.clone()));
             }
         })
         .detach();
@@ -78,6 +92,7 @@ impl Picker {
             effort: p.effort,
         };
         self.label = p.model_label();
+        self.default_model.clone_from(&p.default_model);
         cx.notify();
     }
     fn choose(&mut self, item: &Choice, cx: &mut Context<Self>) {
@@ -93,6 +108,44 @@ impl Picker {
             }
         }
         cx.notify();
+    }
+    /// What new chats use and how to change it. It never changes this chat.
+    fn default_footer(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let props = self.default_model.as_ref()?;
+        let (status, actions) = (props.status(), props.actions());
+        if status.is_none() && actions.is_empty() {
+            return None;
+        }
+        let mut footer = div()
+            .debug_selector(|| "default-model-menu".into())
+            .mt_1()
+            .pt_1()
+            .border_t_1()
+            .border_color(rgb(RAISED))
+            .text_size(px(12.));
+        if let Some(status) = status {
+            footer = footer.child(div().px_2().min_w_0().text_color(rgb(MUTED)).child(status));
+        }
+        for (index, (label, change)) in actions.into_iter().enumerate() {
+            footer = footer.child(
+                div()
+                    .debug_selector(move || format!("default-model-action-{index}"))
+                    .child(
+                        Button::new(("default-model-action", index))
+                            .xsmall()
+                            .w_full()
+                            .ghost()
+                            .justify_start()
+                            .child(div().min_w_0().truncate().child(label))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open = false;
+                                cx.emit(change.clone());
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        Some(footer)
     }
     fn menu(&mut self, cx: &mut Context<Self>) -> Div {
         let items = choices(&self.models, self.submenu, &self.search.read(cx).value());
@@ -146,7 +199,13 @@ impl Picker {
                     .on_click(cx.listener(move |this, _, _, cx| this.choose(&choice, cx))),
             );
         }
+        let footer = self
+            .submenu
+            .is_none()
+            .then(|| self.default_footer(cx))
+            .flatten();
         menu.child(list)
+            .children(footer)
             .capture_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
                 match e.keystroke.key.as_str() {
                     "up" => this.cursor = this.cursor.saturating_sub(1),
@@ -233,6 +292,7 @@ impl Render for Picker {
             }))
             .trigger(
                 Button::new("choose-model")
+                    .debug_selector(|| "choose-model".into())
                     .xsmall()
                     .w_full()
                     .disabled(self.disabled)

@@ -252,7 +252,7 @@ impl Wizard {
     }
 }
 
-pub(crate) fn option_card(
+fn option_card(
     title: &'static str,
     description: &'static str,
     symbol: IconName,
@@ -317,7 +317,7 @@ pub(crate) fn option_card(
         )
 }
 
-pub fn frame(id: &'static str, step: &'static str, title: &'static str) -> (Stateful<Div>, Div) {
+fn frame(id: &'static str, step: &'static str, title: &'static str) -> (Stateful<Div>, Div) {
     (
         div()
             .id(id)
@@ -363,7 +363,7 @@ pub fn frame(id: &'static str, step: &'static str, title: &'static str) -> (Stat
     )
 }
 
-pub fn center(card: Div) -> Div {
+fn center(card: Div) -> Div {
     div()
         .min_h_full()
         .flex()
@@ -390,11 +390,7 @@ pub fn center(card: Div) -> Div {
 
 impl Render for Wizard {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (page, card) = frame(
-            "provider-startup",
-            "STEP 2 OF 2  ·  AI CONNECTION",
-            "Connect to AI",
-        );
+        let (page, card) = frame("provider-startup", "AI CONNECTION", "Connect to AI");
         let busy = self.state.busy;
         let card = card
             .child(div().text_color(rgb(MUTED)).child("Connect a provider and choose the model Agentor will use by default."))

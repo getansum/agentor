@@ -1,23 +1,38 @@
-use std::{future::Future, io};
+use std::{
+    future::Future,
+    io,
+    time::{Duration, Instant},
+};
 
 use agentor_diagnostics::Instrument;
 use agentor_model::{
-    CancellationToken, FinishReason, ModelError, ModelProvider, ToolCall, ToolResult,
+    AssistantMessage, CancellationToken, FinishReason, Message, ModelError, ModelProvider,
+    TokenUsage, ToolCall, ToolResult,
 };
 use agentor_protocol::Question;
 
 use crate::{Session, SessionError, SessionProgress};
-use agentor_model::Continuation;
 
 pub(crate) enum ModelStepEvent<'a> {
     Compacting,
+    /// A summary of the omitted history was installed.
+    Compacted(&'a crate::CompactionSnapshot),
     Text(&'a str),
     /// Provider reasoning for display only; never stored in the session.
     Reasoning(&'a str),
-    /// Provider continuation state for the next assistant message; taped
-    /// separately and restored by position.
-    Continuation(&'a Continuation),
     Context(&'a crate::ContextReport),
+    /// The response passed validation and is now part of the conversation.
+    Accepted(AcceptedStep<'a>),
+}
+
+/// A model step the session accepted.
+#[derive(Clone, Copy)]
+pub struct AcceptedStep<'a> {
+    /// The answer with every tool call it requests.
+    pub message: &'a AssistantMessage,
+    /// Provider state that belongs to this message.
+    pub finish_reason: FinishReason,
+    pub usage: Option<TokenUsage>,
 }
 
 /// Observations from a running turn, independent of the client's output format.
@@ -25,17 +40,23 @@ pub enum TurnEvent<'a> {
     TextDelta(&'a str),
     /// Provider reasoning for display only. Not part of the dialogue or history.
     ReasoningDelta(&'a str),
-    /// Provider continuation state; the tape records it for restore-by-position.
-    Continuation {
-        kind: &'a str,
-        state: &'a serde_json::Value,
-    },
     Compacting,
+    /// The history before this turn is now represented by a new summary.
+    Compacted(&'a crate::CompactionSnapshot),
     ModelStepEnded,
+    /// A model step became part of the conversation. A host that records the
+    /// dialogue saves the whole step here, before any of its tools runs.
+    StepAccepted(AcceptedStep<'a>),
     ToolStarted(&'a ToolCall),
     ToolFinished {
         call: &'a ToolCall,
         ok: bool,
+    },
+    /// A tool result entered the conversation, after [`Self::ToolFinished`].
+    ResultSubmitted {
+        result: &'a ToolResult,
+        ok: bool,
+        elapsed: Duration,
     },
 }
 
@@ -82,17 +103,6 @@ pub trait TurnHost {
     /// Only independent read-only invocations may be dispatched in a batch.
     fn can_batch(&self, _call: &ToolCall) -> bool {
         false
-    }
-
-    /// Called before dispatching any tools from the pending response.
-    fn before_tools(&mut self) -> Result<(), SessionError> {
-        Ok(())
-    }
-
-    /// Called after the results for every call in a model response were submitted.
-    /// Failure stops the turn before it can request another response.
-    fn tool_batch_completed(&mut self, _session: &Session) -> Result<(), SessionError> {
-        Ok(())
     }
 
     /// Called at a consistent boundary, before the next model request.
@@ -154,10 +164,6 @@ impl Turn {
         cancellation: &CancellationToken,
     ) -> Result<TurnOutcome, SessionError> {
         loop {
-            if session.next_tool().is_some() {
-                check_cancellation(cancellation)?;
-                host.before_tools()?;
-            }
             while let Some(call) = session.next_tool().cloned() {
                 check_cancellation(cancellation)?;
                 let batch: Vec<_> = session
@@ -170,6 +176,7 @@ impl Turn {
                     for call in &batch {
                         host.event(TurnEvent::ToolStarted(call))?;
                     }
+                    let started = Instant::now();
                     let outcomes = tokio::select! {
                         biased;
                         () = cancellation.cancelled() => return Err(ModelError::Cancelled.into()),
@@ -187,18 +194,22 @@ impl Turn {
                         };
                         record_step_tool(self.requests, call, ok, content.len());
                         host.event(TurnEvent::ToolFinished { call, ok })?;
-                        session.submit_result(ToolResult {
-                            images: vec![],
-                            tool_call_id: call.id.clone(),
-                            content,
-                        })?;
-                    }
-                    if session.next_tool().is_none() {
-                        host.tool_batch_completed(session)?;
+                        submit(
+                            session,
+                            host,
+                            ToolResult {
+                                images: vec![],
+                                tool_call_id: call.id.clone(),
+                                content,
+                            },
+                            ok,
+                            started.elapsed(),
+                        )?;
                     }
                     continue;
                 }
                 host.event(TurnEvent::ToolStarted(&call))?;
+                let started = Instant::now();
                 let batch =
                     agentor_diagnostics::info_span!("tool_batch", request_index = self.requests);
                 let waits_for_cleanup = host.waits_for_cleanup(&call);
@@ -240,14 +251,17 @@ impl Turn {
                     && ok
                     && serde_json::from_str::<serde_json::Value>(&content)
                         .is_ok_and(|result| result["status"] == "armed");
-                session.submit_result(ToolResult {
-                    images,
-                    tool_call_id: call.id.clone(),
-                    content,
-                })?;
-                if session.next_tool().is_none() {
-                    host.tool_batch_completed(session)?;
-                }
+                submit(
+                    session,
+                    host,
+                    ToolResult {
+                        images,
+                        tool_call_id: call.id.clone(),
+                        content,
+                    },
+                    ok,
+                    started.elapsed(),
+                )?;
                 if armed {
                     session.finish_turn();
                     return Ok(TurnOutcome::Finished(FinishReason::Stop));
@@ -272,13 +286,13 @@ impl Turn {
                 progress = session.step_observed(provider, cancellation.clone(), &mut self.prefix, |event| {
                     match event {
                         ModelStepEvent::Compacting => host.event(TurnEvent::Compacting),
+                        ModelStepEvent::Compacted(summary) => {
+                            host.event(TurnEvent::Compacted(summary))
+                        }
                         ModelStepEvent::Text(text) => host.event(TurnEvent::TextDelta(text)),
                         ModelStepEvent::Reasoning(text) => host.event(TurnEvent::ReasoningDelta(text)),
-                        ModelStepEvent::Continuation(continuation) => host.event(TurnEvent::Continuation {
-                            kind: &continuation.kind,
-                            state: &continuation.state,
-                        }),
                         ModelStepEvent::Context(report) => { host.context_report(*report); Ok(()) }
+                        ModelStepEvent::Accepted(step) => host.event(TurnEvent::StepAccepted(step)),
                     }
                 }).instrument(span.clone()) => progress,
             };
@@ -298,6 +312,25 @@ impl Turn {
             }
         }
     }
+}
+
+/// Puts a tool result into the conversation and tells the host about it.
+fn submit(
+    session: &mut Session,
+    host: &mut impl TurnHost,
+    result: ToolResult,
+    ok: bool,
+    elapsed: Duration,
+) -> Result<(), SessionError> {
+    session.submit_result(result)?;
+    if let Some(Message::Tool(result)) = session.last_message() {
+        host.event(TurnEvent::ResultSubmitted {
+            result,
+            ok,
+            elapsed,
+        })?;
+    }
+    Ok(())
 }
 
 // Emit in submission order, including parallel batches and host-managed goal calls.

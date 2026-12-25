@@ -84,6 +84,23 @@ impl Composer {
         {
             input.update(cx, |input, cx| input.set_value("", window, cx));
         }
+        if let Some(unsent) = self.vm.take_unsent() {
+            let input = self
+                .drafts
+                .entry(unsent.session)
+                .or_insert_with(|| Self::editor(window, cx))
+                .clone();
+            let draft = input.read(cx).value();
+            // Text typed since then stays, after the message it followed.
+            let text = match draft.as_ref() {
+                draft if draft == unsent.text => None,
+                draft if draft.trim().is_empty() => Some(unsent.text),
+                draft => Some(format!("{}\n\n{draft}", unsent.text)),
+            };
+            if let Some(text) = text {
+                input.update(cx, |input, cx| input.set_value(text, window, cx));
+            }
+        }
         cx.notify();
     }
 

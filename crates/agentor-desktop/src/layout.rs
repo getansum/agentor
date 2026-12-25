@@ -9,8 +9,6 @@ use tempfile::NamedTempFile;
 
 use crate::theme::{ACTIVITY, SIDE};
 
-const MAX_RECENT: usize = 12;
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Layout {
@@ -67,7 +65,6 @@ impl Default for Layout {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Settings {
-    recent: Vec<PathBuf>,
     layouts: BTreeMap<PathBuf, Layout>,
 }
 
@@ -85,16 +82,11 @@ impl Settings {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(error) => return Err(error),
         };
-        let mut settings: Self = serde_json::from_slice(&bytes).unwrap_or_default();
-        settings.recent.truncate(MAX_RECENT);
-        Ok(settings)
+        Ok(serde_json::from_slice(&bytes).unwrap_or_default())
     }
 
     fn save(dir: &Path, project: &Path, layout: &Layout) -> io::Result<()> {
         let mut settings = Self::read(dir)?;
-        settings.recent.retain(|path| path != project);
-        settings.recent.insert(0, project.to_owned());
-        settings.recent.truncate(MAX_RECENT);
         settings.layouts.insert(project.to_owned(), layout.clone());
 
         fs::create_dir_all(dir)?;
@@ -103,18 +95,6 @@ impl Settings {
         file.persist(dir.join("desktop.json"))?;
         Ok(())
     }
-}
-
-/// Previous releases tracked folders only as a side effect of saving layouts.
-pub(crate) fn legacy_folders(dir: &Path) -> io::Result<Vec<PathBuf>> {
-    let settings = Settings::read(dir)?;
-    let mut folders = settings.recent;
-    for path in settings.layouts.into_keys() {
-        if !folders.contains(&path) {
-            folders.push(path);
-        }
-    }
-    Ok(folders)
 }
 
 fn settings() -> Settings {
@@ -128,7 +108,7 @@ pub fn load(project: &Path) -> Layout {
     settings().layouts.remove(project).unwrap_or_default()
 }
 
-/// Обновляет список недавних проектов, сохраняя раскладки и за пределами списка.
+/// Сохраняет раскладку проекта, не меняя раскладки остальных.
 pub fn save(project: &Path, layout: &Layout) -> io::Result<()> {
     Settings::save(&directory()?, project, layout)
 }
@@ -138,10 +118,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn layouts_survive_recent_limit_and_reopening() -> io::Result<()> {
+    fn each_project_keeps_its_own_layout() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
         let dir = temp.path().join("config");
         let first = temp.path().join("проект");
+        let second = temp.path().join("second");
         let layout = Layout {
             sidebar: false,
             activity: Some(true),
@@ -149,21 +130,10 @@ mod tests {
             right: 420.,
         };
         Settings::save(&dir, &first, &layout)?;
-        for index in 0..MAX_RECENT {
-            let project = temp.path().join(index.to_string());
-            Settings::save(&dir, &project, &Layout::default())?;
-        }
+        Settings::save(&dir, &second, &Layout::default())?;
         let saved = Settings::read(&dir)?;
-        assert_eq!(saved.recent.len(), MAX_RECENT);
-        assert!(!saved.recent.contains(&first));
         assert_eq!(saved.layouts.get(&first), Some(&layout));
-
-        let reopened = temp.path().join("1");
-        Settings::save(&dir, &reopened, &layout)?;
-        let saved = Settings::read(&dir)?;
-        assert_eq!(saved.recent.first(), Some(&reopened));
-        assert!(!saved.recent[1..].contains(&reopened));
-        assert_eq!(saved.layouts.get(&reopened), Some(&layout));
+        assert_eq!(saved.layouts.get(&second), Some(&Layout::default()));
         Ok(())
     }
 
@@ -171,7 +141,7 @@ mod tests {
     fn missing_and_corrupt_files_do_not_prevent_saving() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
         let dir = temp.path();
-        assert!(Settings::read(dir)?.recent.is_empty());
+        assert!(Settings::read(dir)?.layouts.is_empty());
         fs::write(dir.join("desktop.json"), b"{")?;
         assert!(Settings::read(dir)?.layouts.is_empty());
         Settings::save(dir, dir, &Layout::default())?;

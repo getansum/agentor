@@ -3,21 +3,20 @@
 use std::{collections::HashMap, error::Error, path::PathBuf, sync::Arc};
 
 use agentor_config::Config;
-pub use agentor_storage::DialogueCursor;
-use agentor_storage::{DialoguePageStart, SessionEntry, SessionStore};
+use agentor_protocol::ModelSource;
+use agentor_storage::{Seq, SessionEntry, SessionPreferences, TitleSource};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    BootstrapOptions, PermissionMode, PermissionPolicy, Runtime, SessionId,
-    application::{ConfiguredSession, JournalOptions, SessionServices},
+    BootstrapOptions, PermissionMode, PermissionPolicy, Runtime,
+    application::{ConfiguredSession, OpenError, ProjectHosts, SessionServices},
     bootstrap_configured,
-    journal::Journal,
-    project_data::{self, ModeKey, ProjectData},
-    saved_sessions::SessionReadError,
+    project_data::{self, ModeKey},
+    session_store::SessionCatalog,
+    settings::{NewModel, ProjectSettings},
 };
 
 mod desktop_queue;
-pub use crate::journal::SavedDialoguePage;
 pub use desktop_queue::{DesktopFollowUp, TurnChoices};
 
 #[derive(Serialize, Deserialize)]
@@ -35,28 +34,67 @@ struct Choices {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mode_tag: Option<String>,
     model: Option<String>,
+    /// Why `model` was selected. Absent for a conversation saved before the
+    /// reason was recorded: then it is reported as unknown, never guessed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model_source: Option<ModelSource>,
+    /// The revision of the project setting that gave `model` to this
+    /// conversation; present only while the setting is its reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    setting_revision: Option<u64>,
     profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<agentor_protocol::ReasoningEffort>,
 }
 
 impl Choices {
-    fn encode(&self, key: Option<&ModeKey>, id: &str) -> Result<String> {
+    /// The settings of a conversation nobody has configured yet.
+    fn initial() -> Self {
+        Self {
+            mode: PermissionMode::ReadOnly,
+            mode_tag: None,
+            model: None,
+            model_source: None,
+            setting_revision: None,
+            profile: None,
+            reasoning_effort: None,
+        }
+    }
+
+    /// Leaves the model to be resolved again.
+    fn forget_model(&mut self) {
+        self.model = None;
+        self.model_source = None;
+        self.reasoning_effort = None;
+    }
+
+    fn encode(&self, key: Option<&ModeKey>, id: &str) -> Result<serde_json::Value> {
         let mut saved = self.clone();
+        saved.setting_revision = saved
+            .setting_revision
+            .filter(|_| saved.model_source == Some(ModelSource::Project));
         saved.mode_tag = match key {
             Some(key) if self.mode != PermissionMode::ReadOnly => {
                 key.tag(id, &format!("{:?}", self.mode), true)?
             }
             _ => None,
         };
-        Ok(serde_json::to_string(&saved)?)
+        Ok(serde_json::to_value(&saved)?)
     }
     fn restore(config: &Config, entry: &SessionEntry, key: Option<&ModeKey>) -> Result<Self> {
-        Self::decode(config, &entry.settings, entry.id.as_str(), key)
+        match &entry.settings {
+            Some((_, settings)) => Self::decode(config, settings.clone(), entry.id.as_str(), key),
+            None => Ok(Self::initial()),
+        }
     }
 
-    fn decode(config: &Config, settings: &str, id: &str, key: Option<&ModeKey>) -> Result<Self> {
-        let mut choices: Self = serde_json::from_str(settings)?;
+    fn decode(
+        config: &Config,
+        settings: serde_json::Value,
+        id: &str,
+        key: Option<&ModeKey>,
+    ) -> Result<Self> {
+        let mut choices: Self = serde_json::from_value(settings)?;
         if let Some(key) = key
             && choices.mode != PermissionMode::ReadOnly
         {
@@ -82,6 +120,10 @@ impl Choices {
             choices.model = None;
             choices.reasoning_effort = None;
         }
+        if choices.model.is_none() {
+            choices.model_source = None;
+            choices.setting_revision = None;
+        }
         Ok(choices)
     }
 }
@@ -92,21 +134,35 @@ fn read_only() -> PermissionMode {
 
 struct Catalog {
     mode_key: Option<ModeKey>,
-    store: SessionStore,
-    database: PathBuf,
-    key: String,
+    sessions: SessionCatalog,
 }
 
 impl Catalog {
-    fn new_choices(&self, config: &Config, mut fallback: Choices) -> Result<Choices> {
+    /// The settings of a new conversation started from `fallback`. Fails when
+    /// the project's default model wins but cannot be used.
+    fn new_choices(
+        &self,
+        config: &Config,
+        settings: &ProjectSettings,
+        mut fallback: Choices,
+    ) -> Result<Choices> {
         fallback.reasoning_effort = None;
-        let (model, mode) = self.store.session_preferences(&self.key)?;
-        if let Some(model) = model {
+        fallback.setting_revision = None;
+        if fallback.model_source == Some(ModelSource::Project) {
+            // The setting is read again, not carried over: it may be gone.
+            fallback.forget_model();
+        }
+        let SessionPreferences { model, mode } = self.sessions.preferences()?;
+        if !apply_default_model(settings, &mut fallback)?
+            && let Some(model) = model
+        {
             fallback.model = config.model(&model).map(|_| model);
+            // The last model selected by hand in this Git area.
+            fallback.model_source = fallback.model.as_ref().map(|_| ModelSource::Default);
         }
         if let Some(settings) = mode {
             // Empty IDs aren't valid session IDs: session tags cannot authorize defaults.
-            fallback.mode = Choices::decode(config, &settings, "", self.mode_key.as_ref())
+            fallback.mode = Choices::decode(config, settings.parse()?, "", self.mode_key.as_ref())
                 .map_or(PermissionMode::ReadOnly, |choices| choices.mode);
         }
         Ok(fallback)
@@ -117,25 +173,55 @@ impl Catalog {
             .map(|mode| {
                 Choices {
                     mode,
-                    mode_tag: None,
-                    model: None,
-                    profile: None,
-                    reasoning_effort: None,
+                    ..Choices::initial()
                 }
                 .encode(self.mode_key.as_ref(), "")
             })
             .transpose()?;
+        Ok(self.sessions.remember(&SessionPreferences {
+            model: model.map(str::to_owned),
+            mode: settings.map(|settings| settings.to_string()),
+        })?)
+    }
+
+    fn entry(&self, number: i64) -> Result<SessionEntry> {
         Ok(self
-            .store
-            .remember_preferences(&self.key, model, settings.as_deref())?)
+            .sessions
+            .entry(number)?
+            .ok_or("Session no longer exists")?)
+    }
+}
+
+/// Gives a new conversation the model its profile or the project setting
+/// names. `false` when neither does.
+fn apply_default_model(settings: &ProjectSettings, choices: &mut Choices) -> Result<bool> {
+    match settings.new_model(choices.profile.as_deref())? {
+        // The bootstrap takes the model from the profile, with that reason.
+        NewModel::Profile(_) => choices.forget_model(),
+        NewModel::Project { model, revision } => {
+            choices.model = Some(model);
+            choices.model_source = Some(ModelSource::Project);
+            choices.setting_revision = Some(revision);
+        }
+        NewModel::Ordinary => return Ok(false),
+    }
+    Ok(true)
+}
+
+/// A title the user left blank is taken from the conversation later.
+fn title_source(title: &str) -> TitleSource<'_> {
+    if title.trim().is_empty() {
+        TitleSource::Automatic(None)
+    } else {
+        TitleSource::User(title)
     }
 }
 
 /// Controls the foreground session. Prepare a replacement before changing focus,
-/// so a failed provider or journal restore leaves the previous session usable.
+/// so a failed provider or session restore leaves the previous session usable.
 pub struct InteractiveSessions {
     runtime: Runtime,
-    // Changing focus must not drop the task service or the manual workflow.
+    // Changing focus must not drop the task service.
     open: HashMap<i64, (ConfiguredSession, CachedSettings)>,
     directory: PathBuf,
     launch_directory: PathBuf,
@@ -143,6 +229,7 @@ pub struct InteractiveSessions {
     project_instructions: Arc<crate::instructions::WorkspaceInstructions>,
     config: Arc<Config>,
     models: crate::model_catalog::Catalog,
+    settings: Arc<ProjectSettings>,
     services: SessionServices,
     policy: PermissionPolicy,
     catalog: Catalog,
@@ -154,16 +241,53 @@ pub struct InteractiveSessions {
 #[derive(Clone)]
 struct CachedSettings {
     choices: Choices,
-    policy: Arc<std::sync::Mutex<(String, PermissionMode)>>,
+    policy: Arc<std::sync::Mutex<SavedPolicy>>,
     model_info: String,
 }
 
+/// The saved settings this client last read or wrote, with their version, and
+/// the mode among them. A version saved since by another client is a conflict.
+#[derive(Clone)]
+struct SavedPolicy {
+    settings: Option<(Seq, serde_json::Value)>,
+    mode: PermissionMode,
+}
+
 impl CachedSettings {
-    fn policy(&self) -> std::sync::MutexGuard<'_, (String, PermissionMode)> {
-        self.policy
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn policy(&self) -> std::sync::MutexGuard<'_, SavedPolicy> {
+        lock(&self.policy)
     }
+}
+
+fn lock(policy: &std::sync::Mutex<SavedPolicy>) -> std::sync::MutexGuard<'_, SavedPolicy> {
+    policy
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Saves settings from a running turn, where the entry of the manager is out of
+/// reach: they replace exactly the version the manager knows.
+fn save_known(
+    sessions: &SessionCatalog,
+    number: i64,
+    policy: &std::sync::Mutex<SavedPolicy>,
+    settings: &serde_json::Value,
+    mode: PermissionMode,
+) -> std::result::Result<(), String> {
+    let mut known = lock(policy);
+    let entry = sessions
+        .entry(number)
+        .map_err(|error| error.to_string())?
+        .filter(|entry| entry.settings == known.settings)
+        .ok_or("Session settings changed; reopen the session")?;
+    let saved = sessions
+        .save_settings(&entry, settings)
+        .map_err(|error| error.to_string())?;
+    *known = SavedPolicy {
+        settings: saved.settings,
+        mode,
+    };
+    Ok(())
 }
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -233,10 +357,8 @@ impl InteractiveSessions {
         selection: LaunchSession,
         pick: impl FnOnce(&[String]) -> Result<Option<usize>>,
     ) -> Result<(Self, ConfiguredSession)> {
-        if selection != LaunchSession::Default && services.journal.is_some() {
-            return Err(
-                "Session selection cannot be combined with --session-db or --session".into(),
-            );
+        if selection != LaunchSession::Default && services.session.is_some() {
+            return Err("Session selection cannot be combined with --session".into());
         }
         if delegation {
             agentor_team::coordination::authorize_automatic(options.policy)?;
@@ -246,7 +368,7 @@ impl InteractiveSessions {
             Some(path) => Config::load(path)?,
             None => Config::discover(options.home, options.directory)?,
         };
-        let root = project_data::workspace(options.directory, services.journal.is_some())?;
+        let root = project_data::workspace(options.directory, services.session.is_some())?;
         let project_instructions = crate::instructions::WorkspaceInstructions::load(
             &config,
             root.as_path(),
@@ -254,42 +376,26 @@ impl InteractiveSessions {
             options.home,
             config_path.as_deref(),
         )?;
-        let implicit_memory = services.journal.is_none() && services.memory.is_none();
-        let (mut catalog, id) = if let Some(j) = &services.journal {
-            let database = options.directory.join(&j.database);
-            let store = SessionStore::open(&database)?;
-            let id = SessionId::new(&j.id)?;
-            Journal::status(&database, &id, &root)?;
-            let key = root
-                .as_path()
-                .to_str()
-                .ok_or("Explicit journal needs UTF-8 workspace")?
-                .to_owned();
-            (
-                Catalog {
-                    store,
-                    database,
-                    key,
-                    mode_key: None,
-                },
-                Some(id),
-            )
-        } else {
-            let ProjectData {
-                store,
-                database,
-                mode_key,
-                catalog_key,
-            } = ProjectData::open(&root, options.home, &mut services)?;
-            (
-                Catalog {
-                    store,
-                    database,
-                    key: catalog_key,
-                    mode_key: Some(mode_key),
-                },
-                None,
-            )
+        let implicit_memory = services.session.is_none() && services.memory.is_none();
+        let runtime = Runtime::default();
+        if let Some(environment) = &services.environment {
+            runtime.ensure_environment(environment, false);
+        }
+        let mode_key = match &services.session {
+            Some(_) => None,
+            None => Some(project_data::attach_project(
+                &root,
+                options.home,
+                &mut services,
+            )?),
+        };
+        let catalog = Catalog {
+            mode_key,
+            sessions: SessionCatalog::open(
+                runtime.environment().ok_or(OpenError::NoEnvironment)?,
+                &root,
+                project_data::git_context(&root)?,
+            )?,
         };
         if implicit_memory
             && let Some(memory) = &services.memory
@@ -304,74 +410,70 @@ impl InteractiveSessions {
         let select = selection != LaunchSession::Default;
         let lookup = |number| -> Result<SessionEntry> {
             catalog
-                .store
-                .catalog(&catalog.key)?
-                .into_iter()
-                .find(|entry| entry.number == number)
+                .sessions
+                .entry(number)?
                 .ok_or_else(|| format!("Unknown session #{number}. Run 'agentor sessions'.").into())
         };
-        // Desktop focus knows both the display number and the persisted journal ID.
-        let restore = |number: i64, id: String| -> Result<SessionEntry> {
-            if !id.is_empty() {
-                let entry = catalog
-                    .store
-                    .catalog(&catalog.key)?
-                    .into_iter()
-                    .find(|entry| entry.id.as_str() == id && entry.number == number)
-                    .ok_or_else(|| format!("Saved session #{number} no longer matches {id}."))?;
-                return Ok(entry);
-            }
-            lookup(number)
-        };
-        let (entry, title) = match selection {
+        let (entry, title) = match &selection {
             LaunchSession::Default => (
-                Some(catalog.store.register_session(&catalog.key, id.as_ref())?),
+                Some(match &services.session {
+                    Some(id) => catalog.sessions.named(id)?,
+                    None => catalog.sessions.selected_or_new()?,
+                }),
                 None,
             ),
             LaunchSession::New(title) => (None, Some(title)),
             LaunchSession::Last => (
                 Some(
                     catalog
-                        .store
-                        .catalog(&catalog.key)?
-                        .into_iter()
-                        .find(|entry| entry.active)
+                        .sessions
+                        .selected()?
                         .ok_or("No previously selected session. Run 'agentor new'.")?,
                 ),
                 None,
             ),
-            LaunchSession::Resume(number) => (Some(lookup(number)?), None),
-            LaunchSession::Restore { number, id } => (Some(restore(number, id)?), None),
-            LaunchSession::Fork { number, title } => (Some(lookup(number)?), Some(title)),
+            LaunchSession::Resume(number) => (Some(lookup(*number)?), None),
+            // Desktop focus knows both the display number and the session name.
+            LaunchSession::Restore { number, id } => {
+                let entry = lookup(*number)?;
+                if !id.is_empty() && entry.id.as_str() != id {
+                    return Err(format!("Saved session #{number} no longer matches {id}.").into());
+                }
+                (Some(entry), None)
+            }
+            LaunchSession::Fork { number, title } => (Some(lookup(*number)?), Some(title)),
         };
         let models = crate::model_catalog::Catalog::open(config, options.home);
-        let config = models.config();
+        let config = Arc::new(models.config());
+        let settings = Arc::new(ProjectSettings::new(
+            catalog.sessions.clone(),
+            Arc::clone(&config),
+            &models,
+        ));
         let mut choices = match &entry {
             Some(entry) => Choices::restore(&config, entry, catalog.mode_key.as_ref())?,
-            None => Choices {
-                mode: PermissionMode::ReadOnly,
-                mode_tag: None,
-                profile: None,
-                model: None,
-                reasoning_effort: None,
-            },
+            None => Choices::initial(),
         };
-        if entry.is_none() {
-            choices = catalog.new_choices(&config, choices)?;
-        }
         let mut picked = false;
-        if let Some(mode) = mode {
-            choices.mode = mode;
-        }
         if let Some(name) = options.profile {
             choices.profile = Some(name.into());
             if config
                 .agent_profile(name)
                 .is_none_or(|profile| profile.model().is_some())
             {
-                choices.model = None;
-                choices.reasoning_effort = None;
+                choices.forget_model();
             }
+        }
+        match &entry {
+            None => choices = catalog.new_choices(&config, &settings, choices)?,
+            // Created by this launch or never opened: it has no model yet.
+            Some(entry) if entry.settings.is_none() => {
+                apply_default_model(&settings, &mut choices)?;
+            }
+            Some(_) => {}
+        }
+        if let Some(mode) = mode {
+            choices.mode = mode;
         }
         let needs_model = choices.profile.as_deref().is_none_or(|name| {
             config
@@ -380,11 +482,13 @@ impl InteractiveSessions {
         });
         if choices.model.is_none() && needs_model && config.default_model().is_none() {
             let recent = catalog
-                .store
-                .catalog(&catalog.key)?
+                .sessions
+                .list()?
                 .into_iter()
                 .filter_map(|e| {
-                    let model = serde_json::from_str::<Choices>(&e.settings).ok()?.model?;
+                    let model = serde_json::from_value::<Choices>(e.settings?.1)
+                        .ok()?
+                        .model?;
                     config
                         .model(&model)
                         .map(|_| ((e.last_active, e.number), model))
@@ -392,43 +496,43 @@ impl InteractiveSessions {
                 .max_by_key(|(order, _)| *order)
                 .map(|(_, key)| key);
             let keys: Vec<_> = config.models().map(str::to_owned).collect();
-            choices.model = Some(match (recent, keys.as_slice()) {
-                (Some(key), _) => key,
+            let (key, source) = match (recent, keys.as_slice()) {
+                // The model of the most recently active conversation.
+                (Some(key), _) => (key, ModelSource::Inherited),
                 (_, []) => {
                     let failed = models.snapshot.failed.join(", ");
                     return Err(format!("No available models. Check GET /models or configure an alias. Failed providers: {failed}").into());
                 }
-                (_, [only]) => only.clone(),
+                (_, [only]) => (only.clone(), ModelSource::Default),
                 _ => {
                     picked = true;
-                    pick(&keys)?
+                    let key = pick(&keys)?
                         .and_then(|i| keys.get(i).cloned())
-                        .ok_or_else(|| crate::SetupError::ModelRequired(keys.join(", ")))?
+                        .ok_or_else(|| crate::SetupError::ModelRequired(keys.join(", ")))?;
+                    (key, ModelSource::Explicit)
                 }
-            });
+            };
+            choices.model = Some(key);
+            choices.model_source = Some(source);
         }
         let created = title.is_some();
-        let entry = if let Some(title) = title {
-            let source = entry.as_ref().map(|entry| &entry.id);
-            catalog.store.create_session_checked(
-                &catalog.key,
-                &title,
-                source,
-                crate::journal::validate_fork,
-            )?
-        } else {
-            entry.ok_or("No session selected")?
+        let entry = match (title, entry) {
+            (Some(title), Some(source)) => {
+                catalog.sessions.fork(&source, title_source(title), None)?
+            }
+            (Some(title), None) => catalog.sessions.create(title_source(title), &[])?,
+            (None, entry) => entry.ok_or("No session selected")?,
         };
-        let number = entry.number;
         let mut sessions = Self {
-            runtime: Runtime::default(),
+            runtime,
             open: HashMap::new(),
             directory: root.as_path().to_owned(),
             launch_directory: options.directory.canonicalize()?,
             home: options.home.map(ToOwned::to_owned),
             project_instructions: project_instructions.into(),
-            config: Arc::new(config),
+            config,
             models,
+            settings,
             services,
             policy: options.policy,
             catalog,
@@ -436,14 +540,11 @@ impl InteractiveSessions {
             choices: choices.clone(),
             delegation,
         };
-        let view = match sessions.activate(entry, choices, select) {
+        let view = match sessions.activate(entry.clone(), choices, select) {
             Ok(view) => view,
             Err(error) => {
                 if created {
-                    sessions
-                        .catalog
-                        .store
-                        .delete_session(&sessions.catalog.key, number)?;
+                    sessions.catalog.sessions.remove(&entry)?;
                 }
                 return Err(error);
             }
@@ -477,14 +578,14 @@ impl InteractiveSessions {
         let revision = self
             .open
             .get(&number)
-            .map(|(view, _)| view.session.snapshot().revision);
+            .map(|(view, _)| view.session.state().revision);
         if let Some((previous, _)) = self.open.get(&number) {
             previous.session.check_replaceable()?;
         }
         // Only a live view of this same conversation may carry a temporary grant.
         let base = match self.open.get(&number) {
             Some((view, _))
-                if view.session.snapshot().session_id.as_deref() == Some(entry.id.as_str()) =>
+                if view.session.state().session_id.as_deref() == Some(entry.id.as_str()) =>
             {
                 view.session.permission_policy()?
             }
@@ -499,33 +600,46 @@ impl InteractiveSessions {
         let profile = choices.profile.as_deref();
         let agent = profile.and_then(|name| self.config.agent_profile(name));
         if choices.model.is_none() && agent.is_some_and(|profile| profile.model().is_none()) {
-            choices.model = self
-                .open
-                .get(&number)
-                .and_then(|(_, cache)| cache.choices.model.clone());
+            // The same conversation keeps its model, and the reason for it.
+            if let Some((_, cache)) = self.open.get(&number) {
+                choices.model.clone_from(&cache.choices.model);
+                choices.model_source = cache.choices.model_source;
+            }
         }
         if choices.model.is_none()
             && agent.and_then(|profile| profile.model()).is_none()
             && self.config.default_model().is_none()
         {
-            choices.model = self.choices.model.clone().or_else(|| {
-                self.config
-                    .models()
-                    .next()
-                    .filter(|_| self.config.models().count() == 1)
-                    .map(str::to_owned)
-            });
+            // Another conversation's model, or the only one configured.
+            (choices.model, choices.model_source) = match self.choices.model.clone() {
+                Some(key) => (Some(key), Some(ModelSource::Inherited)),
+                None => {
+                    let only = self
+                        .config
+                        .models()
+                        .next()
+                        .filter(|_| self.config.models().count() == 1)
+                        .map(str::to_owned);
+                    let source = only.as_ref().map(|_| ModelSource::Default);
+                    (only, source)
+                }
+            };
         }
         let mut setup = bootstrap_configured(
             &self.directory,
             &self.config,
             profile,
             policy,
-            choices.model.as_deref(),
+            choices
+                .model
+                .as_deref()
+                .map(|key| (key, choices.model_source.unwrap_or_default())),
             &self.project_instructions,
         )?;
         setup.skill_directory = Some(self.launch_directory.clone());
         if choices.model.is_none() {
+            // The bootstrap resolved the model from the profile or the default.
+            choices.model_source = Some(setup.origin.model.source);
             let model = agent
                 .and_then(|profile| profile.model())
                 .or_else(|| {
@@ -551,11 +665,17 @@ impl InteractiveSessions {
         if let Some((name, _)) = model.split_once('/') {
             self.models.observe(&mut setup.session, name);
         }
-        let mut services = self.services.clone();
-        services.journal = Some(JournalOptions {
-            database: self.catalog.database.clone(),
-            id: entry.id.as_str().into(),
+        // Only models that work over this connection may be proposed.
+        setup.origin.connection_models.retain(|key| {
+            self.config.model(key).is_some_and(|(model, _)| {
+                self.models
+                    .snapshot
+                    .check_compatible(&self.config, model)
+                    .is_ok()
+            })
         });
+        let mut services = self.services.clone();
+        services.session = Some(entry.id.clone());
         let previous = self.open.get(&number).map(|(view, _)| &view.session);
         let runtime = previous.map_or_else(
             || self.runtime.conversation_scope(),
@@ -563,7 +683,7 @@ impl InteractiveSessions {
         );
         let delegation = self.delegation.then(|| {
             Arc::new(crate::team_host::RuntimeDelegation {
-                project_journal: self.project_journal(),
+                project_services: self.project_services(),
                 config: Arc::clone(&self.config),
                 instructions: Arc::clone(&self.project_instructions),
                 profile: choices.profile.clone(),
@@ -576,17 +696,56 @@ impl InteractiveSessions {
             policy,
             services,
             true,
-            delegation,
+            ProjectHosts {
+                delegation,
+                settings: Some(
+                    Arc::clone(&self.settings) as Arc<dyn agentor_tools_host::HostSettings>
+                ),
+            },
         )?;
         // Keep the provider id inside the session; show the user's configuration
         // key instead of a canonical `gpt://...` URI in the client status line.
         view.model = model.clone();
+        view.session
+            .set_prepare_once(self.prepare_once(choices.profile.clone()))?;
         Ok(Prepared {
             entry,
             choices,
             revision,
             view,
             model_info,
+        })
+    }
+
+    /// Prepares a model for one message under the profile of the conversation.
+    /// The reasoning effort is the model's own default: the conversation's
+    /// setting was chosen for another model.
+    fn prepare_once(&self, profile: Option<String>) -> crate::runtime::next_model::PrepareOnce {
+        let directory = self.directory.clone();
+        let config = Arc::clone(&self.config);
+        let instructions = Arc::clone(&self.project_instructions);
+        Arc::new(move |key, policy| {
+            let vision = config
+                .model(key)
+                .ok_or("the model is no longer configured")?
+                .0
+                .vision;
+            let setup = bootstrap_configured(
+                &directory,
+                &config,
+                profile.as_deref(),
+                policy,
+                Some((key, ModelSource::Once)),
+                &instructions,
+            )
+            .map_err(|error| error.to_string())?;
+            Ok(crate::runtime::next_model::OnceModel {
+                session: setup.session,
+                provider: setup.provider,
+                editing: setup.editing,
+                origin: setup.origin,
+                vision,
+            })
         })
     }
 
@@ -605,15 +764,17 @@ impl InteractiveSessions {
         } = prepared;
         let number = entry.number;
         let mut commit = || -> Result<()> {
-            let c = &mut self.catalog;
-            let settings = choices.encode(c.mode_key.as_ref(), entry.id.as_str())?;
+            let Catalog { mode_key, sessions } = &self.catalog;
+            let settings = choices.encode(mode_key.as_ref(), entry.id.as_str())?;
             if let Some(changed) = adapted {
-                entry.settings = settings;
-                view.session
-                    .commit_model(changed, &mut c.store, &c.key, &mut entry)?;
-            } else if select || entry.settings != settings {
-                entry.settings = settings;
-                c.store.update_session(&c.key, &mut entry, select)?;
+                entry = view
+                    .session
+                    .commit_model(changed, sessions, &entry, &settings)?;
+            } else if entry.settings.as_ref().map(|(_, saved)| saved) != Some(&settings) {
+                entry = sessions.save_settings(&entry, &settings)?;
+            }
+            if select {
+                entry = sessions.select(&entry)?;
             }
             Ok(())
         };
@@ -626,7 +787,7 @@ impl InteractiveSessions {
                 .session
                 .runtime()
                 .close_after(&previous.session, true, || -> Result<()> {
-                    if Some(previous.session.snapshot().revision) != revision {
+                    if Some(previous.session.state().revision) != revision {
                         return Err(crate::RuntimeError::Busy.into());
                     }
                     commit()
@@ -641,10 +802,10 @@ impl InteractiveSessions {
                 CachedSettings {
                     model_info,
                     choices: choices.clone(),
-                    policy: Arc::new(std::sync::Mutex::new((
-                        entry.settings.clone(),
-                        choices.mode,
-                    ))),
+                    policy: Arc::new(std::sync::Mutex::new(SavedPolicy {
+                        settings: entry.settings.clone(),
+                        mode: choices.mode,
+                    })),
                 },
             ),
         );
@@ -741,12 +902,14 @@ impl InteractiveSessions {
     pub fn update_models(&mut self, force: bool) -> &[String] {
         if let Some(config) = self.models.update(force) {
             self.config = Arc::new(config);
+            self.settings.update(Arc::clone(&self.config), &self.models);
         }
         &self.models.snapshot.failed
     }
     /// Refresh globally managed connections between turns; existing sessions stay pinned.
     pub fn reload_connections(&mut self) -> Result<()> {
         self.config = Arc::new(self.models.reload(&self.directory)?);
+        self.settings.update(Arc::clone(&self.config), &self.models);
         Ok(())
     }
     pub fn profiles(&self) -> impl Iterator<Item = &str> {
@@ -757,7 +920,7 @@ impl InteractiveSessions {
     }
 
     /// Already open conversations other than the foreground one. Does not restore
-    /// closed journals or change focus. Refresh this list after a focus change.
+    /// closed sessions or change focus. Refresh this list after a focus change.
     pub fn background_sessions(&self) -> Vec<(i64, crate::SessionHandle)> {
         self.open
             .iter()
@@ -774,40 +937,52 @@ impl InteractiveSessions {
             .collect()
     }
 
-    /// Resolve a selection to a concrete model before accepting a queued message.
+    /// Why the current conversation runs on its model.
+    pub fn model_source(&self) -> ModelSource {
+        self.choices.model_source.unwrap_or_default()
+    }
+
+    /// Resolve a selection to a concrete model before accepting a queued
+    /// message, with the reason that decided it: the explicit `model`, the
+    /// profile's model, the configured default, or `fallback` — the model
+    /// carried over when nothing else names one.
     pub fn resolve_turn_model(
         &self,
         model: Option<&str>,
         profile: Option<&str>,
         fallback: Option<&str>,
-    ) -> Result<String> {
+    ) -> Result<(String, ModelSource)> {
         let profile = profile
             .map(|name| self.config.agent_profile(name).ok_or("Unknown profile"))
             .transpose()?;
         let inherited =
             fallback.filter(|_| profile.is_some_and(|profile| profile.model().is_none()));
-        let key = match model.or(inherited) {
-            Some(key) => key.to_owned(),
-            None => match profile.and_then(|profile| profile.model()).or_else(|| {
-                self.config
-                    .default_or_single_model()
-                    .map(|(model, _)| model)
-            }) {
-                Some(model) => format!("{}/{}", model.provider_name, model.alias),
-                None => fallback.ok_or("No default model")?.to_owned(),
-            },
+        let (key, source) = if let Some(key) = model {
+            (key.to_owned(), ModelSource::Explicit)
+        } else if let Some(key) = inherited {
+            (key.to_owned(), ModelSource::Inherited)
+        } else if let Some(model) = profile.and_then(|profile| profile.model()) {
+            (crate::situation::model_key(model), ModelSource::Profile)
+        } else if let Some((model, _)) = self.config.default_or_single_model() {
+            (crate::situation::model_key(model), ModelSource::Default)
+        } else {
+            (
+                fallback.ok_or("No default model")?.to_owned(),
+                ModelSource::Inherited,
+            )
         };
         let (model, _) = self.config.model(&key).ok_or("Unknown selected model")?;
         self.models.snapshot.check_compatible(&self.config, model)?;
-        Ok(key)
+        Ok((key, source))
     }
 
     /// Apply captured settings together at an idle turn boundary. An absent
     /// override restores the configured model default (or the provider default).
+    /// `source` is the reason [`Self::resolve_turn_model`] gave for `model`.
     pub async fn change_turn_configuration_with_effort(
         &mut self,
         number: i64,
-        model: &str,
+        (model, source): (&str, ModelSource),
         profile: Option<&str>,
         reasoning_effort: Option<agentor_protocol::ReasoningEffort>,
     ) -> Result<crate::SessionHandle> {
@@ -818,8 +993,10 @@ impl InteractiveSessions {
         {
             return Ok(view.session.clone());
         }
+        let (model, _) = self.resolve_turn_model(Some(model), profile, None)?;
         let choices = Choices {
-            model: Some(self.resolve_turn_model(Some(model), profile, None)?),
+            model: Some(model),
+            model_source: Some(source),
             profile: profile.map(str::to_owned),
             reasoning_effort,
             ..cache.choices.clone()
@@ -834,12 +1011,12 @@ impl InteractiveSessions {
         let entry = self
             .list()?
             .into_iter()
-            .find(|entry| entry.number == number && entry.settings == expected.0)
+            .find(|entry| entry.number == number && entry.settings == expected.settings)
             .ok_or("Session settings changed; reopen the session")?;
         let prepared = self.prepare(
             entry,
             Choices {
-                mode: expected.1,
+                mode: expected.mode,
                 ..choices
             },
         )?;
@@ -855,36 +1032,30 @@ impl InteractiveSessions {
             .session
             .adapt_model(&previous, model.vision)
             .await?;
-        if previous.snapshot().phase != agentor_protocol::SessionPhase::Idle {
+        if previous.state().phase != agentor_protocol::SessionPhase::Idle {
             let Prepared {
-                mut entry,
+                entry,
                 choices,
                 view,
                 model_info,
                 ..
             } = prepared;
             let settings = choices.encode(self.catalog.mode_key.as_ref(), entry.id.as_str())?;
-            let settings_cache = settings.clone();
-            let database = self.catalog.database.clone();
-            let key = self.catalog.key.clone();
-            self.current = entry.clone();
+            let sessions = self.catalog.sessions.clone();
+            let mode = choices.mode;
+            self.current = entry;
             self.choices = choices.clone();
             let mut replacement = view.session.prepared_model()?;
-            replacement.commit = Box::new(move |_| {
-                entry.settings = settings;
-                let mut store = agentor_storage::SessionStore::open(&database)
-                    .map_err(|error| error.to_string())?;
-                store
-                    .update_session(&key, &mut entry, false)
-                    .map_err(|error| error.to_string())?;
-                Ok(())
-            });
+            let (_, cache) = self
+                .open
+                .get_mut(&number)
+                .ok_or(crate::RuntimeError::Closed)?;
+            let policy = Arc::clone(&cache.policy);
+            replacement.commit =
+                Box::new(move |_| save_known(&sessions, number, &policy, &settings, mode));
             previous.queue_model(replacement)?;
-            if let Some((_, cache)) = self.open.get_mut(&number) {
-                cache.choices = choices.clone();
-                cache.model_info = model_info;
-                *cache.policy() = (settings_cache, choices.mode);
-            }
+            cache.choices = choices;
+            cache.model_info = model_info;
             return Ok(view);
         }
         self.publish(prepared, false, Some(changed))
@@ -897,6 +1068,7 @@ impl InteractiveSessions {
                 self.current.number,
                 Choices {
                     model: model.map(str::to_owned),
+                    model_source: model.map(|_| ModelSource::Explicit),
                     reasoning_effort: self
                         .choices
                         .reasoning_effort
@@ -923,6 +1095,7 @@ impl InteractiveSessions {
             Choices {
                 profile: profile.map(str::to_owned),
                 model: None,
+                model_source: None,
                 reasoning_effort: None,
                 ..self.choices.clone()
             },
@@ -974,19 +1147,19 @@ impl InteractiveSessions {
         Ok(())
     }
 
-    /// Automatic workers require launch authorization; coding also needs the local journal.
+    /// Automatic workers require launch authorization; coding also needs the project's own data.
     pub fn automatic_delegation(&self) -> bool {
         self.delegation
     }
 
-    pub fn project_journal(&self) -> bool {
+    pub fn project_services(&self) -> bool {
         self.catalog.mode_key.is_some()
     }
 
     pub fn mode(&self) -> PermissionMode {
         self.open
             .get(&self.current.number)
-            .map_or(self.choices.mode, |(_, cache)| cache.policy().1)
+            .map_or(self.choices.mode, |(_, cache)| cache.policy().mode)
     }
 
     /// Submit against the current model/profile and persist the selected mode only
@@ -995,11 +1168,8 @@ impl InteractiveSessions {
         &self,
         command: agentor_protocol::SessionCommand,
         mode: Option<PermissionMode>,
-        progress: impl for<'a> FnMut(agentor_protocol::Progress<'a>) -> std::io::Result<()>
-        + Send
-        + 'static,
     ) -> Result<crate::RunningTurn> {
-        self.submit_for_session(self.current.number, command, mode, progress)
+        self.submit_for_session(self.current.number, command, mode)
     }
 
     /// Submit to an open conversation without changing project focus.
@@ -1008,11 +1178,8 @@ impl InteractiveSessions {
         number: i64,
         command: agentor_protocol::SessionCommand,
         mode: Option<PermissionMode>,
-        progress: impl for<'a> FnMut(agentor_protocol::Progress<'a>) -> std::io::Result<()>
-        + Send
-        + 'static,
     ) -> Result<crate::RunningTurn> {
-        self.submit_for_session_inner(number, command, mode, false, progress)
+        self.submit_for_session_inner(number, command, mode, false)
     }
 
     /// Desktop submission that can be resumed at a saved model boundary.
@@ -1021,11 +1188,8 @@ impl InteractiveSessions {
         number: i64,
         command: agentor_protocol::SessionCommand,
         mode: Option<PermissionMode>,
-        progress: impl for<'a> FnMut(agentor_protocol::Progress<'a>) -> std::io::Result<()>
-        + Send
-        + 'static,
     ) -> Result<crate::RunningTurn> {
-        self.submit_for_session_inner(number, command, mode, true, progress)
+        self.submit_for_session_inner(number, command, mode, true)
     }
 
     fn submit_for_session_inner(
@@ -1034,16 +1198,13 @@ impl InteractiveSessions {
         command: agentor_protocol::SessionCommand,
         mode: Option<PermissionMode>,
         recoverable: bool,
-        progress: impl for<'a> FnMut(agentor_protocol::Progress<'a>) -> std::io::Result<()>
-        + Send
-        + 'static,
     ) -> Result<crate::RunningTurn> {
         let (view, cache) = self.open.get(&number).ok_or(crate::RuntimeError::Closed)?;
         let session = &view.session;
         let mode = mode
             .map(|mode| -> Result<_> {
                 let id = session
-                    .snapshot()
+                    .state()
                     .session_id
                     .clone()
                     .ok_or(crate::RuntimeError::Closed)?;
@@ -1052,29 +1213,11 @@ impl InteractiveSessions {
                     ..cache.choices.clone()
                 }
                 .encode(self.catalog.mode_key.as_ref(), id.as_str())?;
-                let database = self.catalog.database.clone();
-                let key = self.catalog.key.clone();
-                let cache = cache.policy.clone();
+                let sessions = self.catalog.sessions.clone();
+                let policy = Arc::clone(&cache.policy);
                 let save = move || {
-                    let save = || -> Result<()> {
-                        let mut store = SessionStore::open(&database)?;
-                        let mut entry = store
-                            .catalog(&key)?
-                            .into_iter()
-                            .find(|entry| entry.number == number && entry.id.as_str() == id)
-                            .ok_or("Session no longer exists")?;
-                        let mut cached = cache
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if entry.settings != cached.0 {
-                            return Err("Session settings changed; reopen the session".into());
-                        }
-                        entry.settings.clone_from(&encoded);
-                        store.update_session(&key, &mut entry, false)?;
-                        *cached = (encoded, mode);
-                        Ok(())
-                    };
-                    save().map_err(|error| crate::RuntimeError::Persistence(error.to_string()))
+                    save_known(&sessions, number, &policy, &encoded, mode)
+                        .map_err(crate::RuntimeError::Persistence)
                 };
                 Ok((
                     mode,
@@ -1083,7 +1226,7 @@ impl InteractiveSessions {
                 ))
             })
             .transpose()?;
-        Ok(session.submit_mode(command, mode, recoverable, progress)?)
+        Ok(session.submit_mode(command, mode, recoverable)?)
     }
 
     /// Update the active tool policy and saved setting under the same session lock.
@@ -1112,101 +1255,35 @@ impl InteractiveSessions {
             mode,
             ..self.choices.clone()
         };
-        {
-            let c = &mut self.catalog;
-            let mut e = self.current.clone();
-            e.settings = choices.encode(c.mode_key.as_ref(), e.id.as_str())?;
-            c.store.update_session(&c.key, &mut e, false)?;
-            if let Some((_, settings)) = self.open.get_mut(&e.number) {
-                *settings.policy() = (e.settings.clone(), mode);
-            }
-            self.current = e;
+        let settings = choices.encode(self.catalog.mode_key.as_ref(), self.current.id.as_str())?;
+        let entry = self
+            .catalog
+            .sessions
+            .save_settings(&self.current, &settings)?;
+        if let Some((_, cache)) = self.open.get(&entry.number) {
+            *cache.policy() = SavedPolicy {
+                settings: entry.settings.clone(),
+                mode,
+            };
         }
+        self.current = entry;
         self.choices = choices;
         Ok(())
     }
 
     /// Change stamp for polling the catalog on this open session manager.
     pub fn catalog_stamp(&self) -> Result<(i64, u64)> {
-        Ok(self.catalog.store.catalog_stamp()?)
+        Ok(self.catalog.sessions.stamp()?)
     }
 
     pub fn list(&self) -> Result<Vec<SessionEntry>> {
-        let c = &self.catalog;
-        Ok(c.store.catalog(&c.key)?)
+        Ok(self.catalog.sessions.list()?)
     }
-    /// Load the latest saved dialogue or continue backwards within the same
-    /// saved generation. This does not include unpersisted live messages.
-    pub fn saved_dialogue_page(
-        &self,
-        number: i64,
-        before: Option<&DialogueCursor>,
-        limit: usize,
-    ) -> std::result::Result<SavedDialoguePage, SessionReadError> {
-        self.read_saved_dialogue(
-            number,
-            before.map_or(DialoguePageStart::Latest, DialoguePageStart::Older),
-            limit,
-        )
-    }
-
-    /// Start a fresh saved dialogue read ending before a zero-based visible
-    /// ordinal. Ordinals beyond the saved total are clamped to that total.
-    pub fn saved_dialogue_before(
-        &self,
-        number: i64,
-        before: usize,
-        limit: usize,
-    ) -> std::result::Result<SavedDialoguePage, SessionReadError> {
-        self.read_saved_dialogue(number, DialoguePageStart::Before(before), limit)
-    }
-
-    fn read_saved_dialogue(
-        &self,
-        number: i64,
-        start: DialoguePageStart<'_>,
-        limit: usize,
-    ) -> std::result::Result<SavedDialoguePage, SessionReadError> {
-        let root = self.saved_dialogue_root()?;
-        let c = &self.catalog;
-        Journal::dialogue_page(&c.store, &c.database, &root, &c.key, number, start, limit)
-    }
-
-    /// Preview a closed conversation without opening a live session or changing focus.
-    /// `None` means the caller should use the normal live open path. Errors can
-    /// also fall back to live open, which performs its own restore validation.
-    pub fn preview_saved_dialogue(
-        &self,
-        number: i64,
-        limit: usize,
-    ) -> Result<Option<SavedDialoguePage>> {
-        if self.open.contains_key(&number) {
-            return Ok(None);
-        }
-        let root = self.saved_dialogue_root()?;
-        let c = &self.catalog;
-        Ok(Journal::preview_dialogue(
-            &c.store,
-            &c.database,
-            &root,
-            &c.key,
-            number,
-            limit,
-        )?)
-    }
-
-    fn saved_dialogue_root(&self) -> std::result::Result<crate::WorkspaceRoot, SessionReadError> {
-        crate::WorkspaceRoot::new(&self.directory)
-            .ok()
-            .filter(|root| root.as_path() == self.directory)
-            .ok_or(SessionReadError::WorkspaceMismatch)
-    }
-
     pub fn switch(&mut self, number: i64) -> Result<ConfiguredSession> {
-        let mut e = self
-            .list()?
-            .into_iter()
-            .find(|e| e.number == number)
+        let e = self
+            .catalog
+            .sessions
+            .entry(number)?
             .ok_or("Unknown workspace session")?;
         let choices = Choices::restore(&self.config, &e, self.catalog.mode_key.as_ref())?;
         // Another process may have changed the provider or permissions while
@@ -1215,9 +1292,9 @@ impl InteractiveSessions {
             && {
                 let policy = settings.policy();
                 // A removed user key invalidates elevated modes even for unchanged metadata.
-                policy.0 == e.settings && policy.1 == choices.mode
+                policy.settings == e.settings && policy.mode == choices.mode
             }
-            && view.session.snapshot().session_id.as_deref() == Some(e.id.as_str())
+            && view.session.state().session_id.as_deref() == Some(e.id.as_str())
         {
             if self.workspace_trusted()
                 && view
@@ -1228,26 +1305,27 @@ impl InteractiveSessions {
                 view.session
                     .trust_session(&self.project_instructions, || Ok(()))?;
             }
-            let catalog = &mut self.catalog;
-            catalog.store.update_session(&catalog.key, &mut e, true)?;
-            self.current = e;
+            self.current = self.catalog.sessions.select(&e)?;
             self.choices = choices;
             return Ok(view);
         }
         self.activate(e, choices, true)
     }
-    pub fn fork_at(&mut self, source: i64, index: usize) -> Result<ConfiguredSession> {
+    /// Copies the selected session through the message recorded at `through`
+    /// into a new one and selects it.
+    pub fn fork_at(
+        &mut self,
+        source: i64,
+        through: agentor_protocol::RecordSeq,
+    ) -> Result<ConfiguredSession> {
         if self.current.number != source {
             return Err("Session changed".into());
         }
-        let title = format!("Fork #{source} · {}", index + 1);
-        let c = &mut self.catalog;
-        let entry = c.store.create_session_with_history(
-            &c.key,
-            &title,
-            Some(&self.current.id),
-            |payload| crate::journal::fork_at(payload, index).map(Some),
-        )?;
+        let title = format!("Fork #{source} · {}", through.0);
+        let entry =
+            self.catalog
+                .sessions
+                .fork(&self.current, TitleSource::User(&title), Some(through))?;
         let number = entry.number;
         let result = self.activate(entry, self.choices.clone(), true);
         if result.is_err() {
@@ -1261,13 +1339,14 @@ impl InteractiveSessions {
             self.choices.clone()
         } else {
             self.catalog
-                .new_choices(&self.config, self.choices.clone())?
+                .new_choices(&self.config, &self.settings, self.choices.clone())?
         };
-        let source = fork.then_some(&self.current.id);
-        let c = &mut self.catalog;
-        let e =
-            c.store
-                .create_session_checked(&c.key, title, source, crate::journal::validate_fork)?;
+        let sessions = &self.catalog.sessions;
+        let e = if fork {
+            sessions.fork(&self.current, title_source(title), None)?
+        } else {
+            sessions.create(title_source(title), &[])?
+        };
         let number = e.number;
         let result = self.activate(e, choices, true);
         if result.is_err() {
@@ -1281,14 +1360,8 @@ impl InteractiveSessions {
 
     /// Rename a catalogue entry without activating it or interrupting its work.
     pub fn rename_number(&mut self, number: i64, title: &str) -> Result<()> {
-        let mut entry = self
-            .list()?
-            .into_iter()
-            .find(|entry| entry.number == number)
-            .ok_or("Session no longer exists")?;
-        entry.title = title.into();
-        let c = &mut self.catalog;
-        c.store.rename_session(&c.key, &mut entry)?;
+        let entry = self.catalog.entry(number)?;
+        let entry = self.catalog.sessions.rename(&entry, title)?;
         if self.current.number == number {
             self.current = entry;
         }
@@ -1360,26 +1433,24 @@ impl InteractiveSessions {
             if coordination.team().exists() && !coordination.list()?.is_empty() {
                 return Err("Close the background agents before deleting this session.".into());
             }
-            let c = &mut self.catalog;
+            let entry = self.catalog.entry(number)?;
+            let sessions = &self.catalog.sessions;
             view.session
                 .runtime()
                 .close_after(&view.session, true, || -> Result<()> {
-                    Ok(c.store.delete_session(&c.key, number)?)
+                    Ok(sessions.remove(&entry)?)
                 })?;
             self.open.remove(&number);
             return Ok(());
         }
-        let c = &mut self.catalog;
-        Ok(c.store.delete_session(&c.key, number)?)
+        let entry = self.catalog.entry(number)?;
+        Ok(self.catalog.sessions.remove(&entry)?)
     }
 }
 
 impl crate::SessionHandle {
     fn check_replaceable(&self) -> Result<()> {
         self.permission_policy()?;
-        if self.workflow()?.active().is_some() {
-            return Err("Save and close the manual workflow before replacing this session.".into());
-        }
         if self
             .list_tasks()?
             .iter()

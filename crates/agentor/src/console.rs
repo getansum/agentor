@@ -24,11 +24,13 @@ mod compaction_commands;
 mod completion;
 mod context;
 mod conversations;
+mod default_model;
 mod foreground_turn;
 mod goal;
 mod help;
 mod memory;
 mod mode;
+mod next_model;
 mod path_rules;
 mod pending_input;
 mod permission_prompt;
@@ -178,7 +180,7 @@ async fn run_loop(
             notices.clone(),
         )
     });
-    let mut instance = session.snapshot().instance_id;
+    let mut instance = session.instance_id();
     let mut attachments = std::collections::HashMap::<_, Vec<agentor_protocol::ImageRef>>::new();
     let media = agentor_runtime::media::MediaStore::new(workspace.root());
     let mut announce_wait = interactive && status.is_none();
@@ -223,6 +225,7 @@ async fn run_loop(
                 status.context_usage(context::status_label(window, report))?;
             }
         } else {
+            notices.proposal(&session);
             for notice in notices.drain() {
                 TerminalRenderer::new(&mut output).render(TerminalEvent::Result(&notice))?;
             }
@@ -305,9 +308,14 @@ async fn run_loop(
             }
             (_, phase) => {
                 let recorded = matches!(phase, SessionPhase::AnswerRecorded(_));
+                // The keyboard belongs to the editor before the status says so:
+                // what is typed on "Ready" must not reach the terminal's own
+                // line editing, which echoes it and loses the Enter.
+                let mut keyboard = None;
                 if live.is_none()
                     && let Some(status) = &status
                 {
+                    keyboard = Some(agentor_tui::RawInput::open()?);
                     status.activity(TerminalState::Ready, None)?;
                 }
                 let line = if let Some(line) = local.take() {
@@ -320,6 +328,10 @@ async fn run_loop(
                         "> ".to_owned()
                     } else {
                         format!("[{count} images] > ")
+                    };
+                    let prompt = match next_model::accepted(&session) {
+                        Some(to) => format!("{to} · next message {prompt}"),
+                        None => prompt,
                     };
                     let line = if interactive
                         && (turns.running(instance)
@@ -353,6 +365,7 @@ async fn run_loop(
                         PromptLine::Eof => return Ok(()),
                     }
                 };
+                drop(keyboard);
                 if line.trim() == "/exit" {
                     if let Some(active) = live.take() {
                         active.receipt.cancel();
@@ -499,9 +512,30 @@ async fn run_loop(
                     }
                     continue;
                 }
+                if command == "/next-model" {
+                    let dialogue = agents.sessions.as_ref().map_or_else(
+                        || "this conversation".into(),
+                        |sessions| {
+                            let entry = sessions.current();
+                            format!("#{} {}", entry.number, entry.title)
+                        },
+                    );
+                    next_model::handle(argument, &dialogue, &session, &mut input, &mut output)?;
+                    continue;
+                }
+                if command == "/default-model" {
+                    default_model::handle(argument, &session, &mut input, &mut output)?;
+                    notices.proposal(&session);
+                    continue;
+                }
                 if command == "/next" {
                     if argument.trim().is_empty() {
                         input.restore_draft("/next ".into());
+                    } else if (live.is_some() || turns.running(instance))
+                        && let Some(reason) = next_model::hold(&session)
+                    {
+                        input.restore_draft(command_line.to_owned());
+                        TerminalRenderer::new(&mut output).render(TerminalEvent::Error(&reason))?;
                     } else {
                         pending_input::enqueue(
                             pending,
@@ -525,7 +559,7 @@ async fn run_loop(
                     if let Some(reply) =
                         question::open(argument, &session, others, turns, &mut input, &mut output)?
                     {
-                        let target = reply.owner.snapshot().instance_id;
+                        let target = reply.owner.instance_id();
                         // The phase can reach WaitingForAnswer just before the observer sees completion.
                         let previous = if target == instance {
                             live.take()
@@ -644,7 +678,7 @@ async fn run_loop(
                             if let Some(activity) = activity.take() {
                                 activity.stop().await;
                             }
-                            let changed = instance != view.session.snapshot().instance_id;
+                            let changed = instance != view.session.instance_id();
                             if changed {
                                 if let Some(status) = &status {
                                     status.finish_markdown()?;
@@ -658,10 +692,10 @@ async fn run_loop(
                                         changes.get(&number).is_some_and(|list| !list.is_empty()),
                                     );
                                 }
-                                live = parked.resume(view.session.snapshot().instance_id).await?;
+                                live = parked.resume(view.session.instance_id()).await?;
                             }
                             session = view.session;
-                            instance = session.snapshot().instance_id;
+                            instance = session.instance_id();
                             let coordination = session.coordination();
                             team = team::TeamBoard::new(coordination.team());
                             background_agents = agent_commands::AgentCommands::new(coordination);
@@ -807,7 +841,6 @@ async fn run_loop(
                                 config_path: agents.config,
                                 profile: agents.sessions.as_ref().and_then(|s| s.profile()),
                                 policy: session.permission_policy()?,
-                                environment: None,
                             },
                             &mut output,
                         )
@@ -911,6 +944,12 @@ async fn run_loop(
                         line.trim_end_matches(['\r', '\n'])
                     };
                     if interactive && turns.running(instance) {
+                        if let Some(reason) = next_model::hold(&session) {
+                            input.restore_draft(message.to_owned());
+                            TerminalRenderer::new(&mut output)
+                                .render(TerminalEvent::Error(&reason))?;
+                            continue;
+                        }
                         pending.push(agentor_runtime::InputKind::Steer, message.to_owned())?;
                         continue;
                     }
@@ -942,6 +981,10 @@ async fn run_loop(
                 std::future::pending().await
             }
         };
+        // A message the chosen model refuses is not sent: it returns to the prompt.
+        let unsent = command
+            .clone()
+            .filter(|_| next_model::accepted(&session).is_some());
         let started = command
             .map(|command| match handoff {
                 Some(id) => foreground_turn::Live::start_pending(&session, id),
@@ -1025,6 +1068,16 @@ async fn run_loop(
                     _ => error.to_string(),
                 };
                 renderer.render(TerminalEvent::Error(&message))?;
+                if matches!(error, RuntimeError::NextModel(_)) {
+                    match unsent {
+                        Some(SessionCommand::Send(text)) => input.restore_draft(text),
+                        Some(SessionCommand::SendImages { text, images }) => {
+                            input.restore_draft(text);
+                            attachments.insert(instance, images);
+                        }
+                        _ => {}
+                    }
+                }
             }
             Err(error) => return Err(error.into()),
         }
@@ -1148,7 +1201,7 @@ async fn read_or_wakeup(
         .is_some()
         .then(agentor_tui::RawInput::open)
         .transpose()?;
-    let instance = session.snapshot().instance_id;
+    let instance = session.instance_id();
     while turns.running(instance) {
         if let Some(line) = input.poll_chat_prompt(output, prompt)? {
             return Ok(Some(line));

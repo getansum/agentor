@@ -5,18 +5,42 @@
 
 use std::sync::{Arc, Mutex};
 
-use agentor_core::Session;
+use agentor_core::{AcceptedStep, Session, TurnEvent};
 use agentor_model::{AssistantMessage, FinishReason, ModelResponse, ModelStream, ToolCall};
 use agentor_storage::{ConversationId, ConversationScope, EnvironmentRoot, EnvironmentStore};
 
 use super::timeline::{TurnRecorder, TurnTimeline};
 use crate::runtime::WirePayload;
 
-/// Вид записи ленты из фиксированного каталога (для приёмочных тестов).
-fn timeline_kind(name: &str) -> agentor_storage::RecordKind {
-    agentor_storage::RecordKind::new(name)
-        .map_err(|error| panic!("fixed timeline kind {name}: {error}"))
-        .unwrap_or_else(|_| unreachable!())
+/// Начинает ход на ленте так же, как runtime: границы хода пишет область
+/// попыток, recorder получает идентификатор попытки.
+fn begin_turn(tape: &TurnTimeline) -> (TurnRecorder, crate::session_store::ExternalActionAttempt) {
+    let attempt = crate::session_store::ExternalActions::new(tape.tape().clone())
+        .begin_turn(None)
+        .expect("turn started");
+    let mut recorder = TurnRecorder::new(tape.tape().clone()).without_delta_interval();
+    recorder.turn_started(attempt.id().clone());
+    (recorder, attempt)
+}
+
+/// Модель ответила: шаг принят диалогом.
+fn accept(recorder: &mut TurnRecorder, text: &str, tool_calls: Vec<ToolCall>) {
+    let finish_reason = if tool_calls.is_empty() {
+        FinishReason::Stop
+    } else {
+        FinishReason::ToolCalls
+    };
+    recorder
+        .step_accepted(AcceptedStep {
+            message: &AssistantMessage {
+                content: Some(text.into()),
+                tool_calls,
+                continuation: None,
+            },
+            finish_reason,
+            usage: None,
+        })
+        .expect("saved");
 }
 
 fn environment() -> (tempfile::TempDir, EnvironmentStore) {
@@ -32,7 +56,10 @@ fn timeline(store: EnvironmentStore, conversation: &str) -> (ConversationId, Tur
     store
         .create_conversation(id.clone(), ConversationScope::System, None, 1)
         .expect("conversation created");
-    let tape = TurnTimeline::attach(store, id.clone()).expect("timeline attached");
+    let tape = TurnTimeline::of(crate::session_store::SessionTape::new(
+        crate::runtime::SharedEnvironment::new(store),
+        id.clone(),
+    ));
     (id, tape)
 }
 
@@ -41,6 +68,7 @@ fn assistant(text: &str) -> ModelResponse {
         message: AssistantMessage {
             content: Some(text.to_owned()),
             tool_calls: Vec::new(),
+            continuation: None,
         },
         finish_reason: FinishReason::Stop,
         usage: None,
@@ -72,24 +100,40 @@ impl agentor_model::ModelProvider for Script {
 fn completed_turn_records_expected_kinds_in_order() {
     let (_directory, store) = environment();
     let (_id, tape) = timeline(store, "conv-1");
-    let mut recorder = TurnRecorder::new(tape);
+    let (mut recorder, attempt) = begin_turn(&tape);
+    recorder.user_message("check the file", &[]).expect("saved");
+    recorder
+        .observe(&TurnEvent::TextDelta("reading "))
+        .expect("saved");
+    recorder
+        .observe(&TurnEvent::TextDelta("now"))
+        .expect("saved");
+    accept(
+        &mut recorder,
+        "reading now",
+        vec![ToolCall {
+            id: "call-1".into(),
+            name: "read".into(),
+            arguments: Default::default(),
+        }],
+    );
+    recorder
+        .tool_result(
+            &agentor_model::ToolResult {
+                images: vec![],
+                tool_call_id: "call-1".into(),
+                content: "contents".into(),
+            },
+            true,
+            None,
+            Default::default(),
+        )
+        .expect("saved");
+    accept(&mut recorder, "done", vec![]);
+    attempt.finish_turn(crate::session_store::ExternalActionStatus::Completed);
 
-    recorder.turn_started(Some(1), None);
-    recorder.user_message("check the file");
-    recorder.assistant_delta("reading ");
-    recorder.assistant_delta("now");
-    recorder.step_completed(Some("reading now"), FinishReason::ToolCalls, None);
-    recorder.tool_call(&ToolCall {
-        id: "call-1".into(),
-        name: "read".into(),
-        arguments: Default::default(),
-    });
-    recorder.tool_result("call-1", true, "contents", 5);
-    recorder.step_completed(Some("done"), FinishReason::Stop, None);
-    recorder.turn_ended(Some(agentor_protocol::TurnOutcome::Completed));
-
-    let timeline = recorder
-        .timeline_handle()
+    let timeline = tape
+        .tape()
         .timeline(agentor_storage::Seq(0))
         .expect("timeline");
     let kinds: Vec<&str> = timeline
@@ -102,7 +146,6 @@ fn completed_turn_records_expected_kinds_in_order() {
         [
             "turn_started",
             "user_message",
-            "assistant_text",
             "assistant_text",
             "assistant_message",
             "tool_call",
@@ -117,15 +160,16 @@ fn completed_turn_records_expected_kinds_in_order() {
 fn completed_turn_via_tape_is_readable_and_folds() {
     let (_directory, store) = environment();
     let (conversation, tape) = timeline(store, "conv-2");
-    let mut recorder = TurnRecorder::new(tape.clone());
-
-    recorder.turn_started(Some(1), None);
-    recorder.user_message("check the file");
-    recorder.assistant_delta("reading");
-    recorder.step_completed(Some("reading"), FinishReason::Stop, None);
-    recorder.turn_ended(Some(agentor_protocol::TurnOutcome::Completed));
+    let (mut recorder, attempt) = begin_turn(&tape);
+    recorder.user_message("check the file", &[]).expect("saved");
+    recorder
+        .observe(&TurnEvent::TextDelta("reading"))
+        .expect("saved");
+    accept(&mut recorder, "reading", vec![]);
+    attempt.finish_turn(crate::session_store::ExternalActionStatus::Completed);
 
     let timeline = tape
+        .tape()
         .timeline(agentor_storage::Seq(0))
         .expect("timeline available");
     let kinds: Vec<&str> = timeline
@@ -170,7 +214,7 @@ fn completed_turn_via_tape_is_readable_and_folds() {
         })
         .collect();
     let projection = agentor_core::project(&records).expect("projection");
-    assert_eq!(projection.history_for_model().expect("history").len(), 2);
+    assert_eq!(projection.history_for_model().messages.len(), 2);
     assert_eq!(projection.interrupted_turn(), None);
     assert_eq!(
         projection.last_outcome(),
@@ -211,7 +255,10 @@ fn edited_command_updates_queue_state_in_the_tape() {
     )
     .expect("edited");
 
-    let timeline = tape.timeline(agentor_storage::Seq(0)).expect("timeline");
+    let timeline = tape
+        .tape()
+        .timeline(agentor_storage::Seq(0))
+        .expect("timeline");
     let kinds: Vec<&str> = timeline
         .records
         .iter()
@@ -220,7 +267,11 @@ fn edited_command_updates_queue_state_in_the_tape() {
     assert_eq!(kinds, ["queue", "queue"], "each write appends a record");
 
     // Состояние очереди после правки содержит новый текст.
-    let state = tape.state("queue").expect("queue state");
+    let state = tape
+        .tape()
+        .state("queue")
+        .expect("readable")
+        .expect("queue state");
     assert_eq!(
         state["payload"]["command"]["send"], "final",
         "очередь хранит отредактированный текст"
@@ -266,7 +317,7 @@ fn queue_state_recorded_per_kind_and_matches_after_stop() {
     // Остановка после записи каждого вида: лента заканчивается на
     // task_interrupted — приёмка этапа 4 останавливается после каждого вида.
     tape.append(
-        timeline_kind("task_interrupted"),
+        agentor_protocol::RecordKind::TaskInterrupted,
         WirePayload::Tasks(agentor_protocol::TasksPayload::Interrupted(
             agentor_protocol::TaskInterrupted {
                 task: agentor_protocol::TaskProjection {
@@ -282,12 +333,19 @@ fn queue_state_recorded_per_kind_and_matches_after_stop() {
     );
 
     // Чтение состояния из session_state после остановки записи совпадает.
-    let state = tape.state("queue").expect("queue state");
+    let state = tape
+        .tape()
+        .state("queue")
+        .expect("readable")
+        .expect("queue state");
     assert_eq!(
         state["payload"]["command_id"], 2,
         "последнее значение очереди"
     );
-    let timeline = tape.timeline(agentor_storage::Seq(0)).expect("timeline");
+    let timeline = tape
+        .tape()
+        .timeline(agentor_storage::Seq(0))
+        .expect("timeline");
     let kinds: Vec<&str> = timeline
         .records
         .iter()
@@ -301,23 +359,29 @@ fn queue_state_recorded_per_kind_and_matches_after_stop() {
 fn attempt_links_connect_turn_records() {
     let (_directory, store) = environment();
     let (_id, tape) = timeline(store, "conv-3");
-    let mut recorder = TurnRecorder::new(tape);
+    let (mut recorder, attempt) = begin_turn(&tape);
+    recorder
+        .observe(&TurnEvent::TextDelta("partial"))
+        .expect("saved");
+    recorder
+        .question_asked(agentor_protocol::QuestionAsked {
+            question: agentor_protocol::Question {
+                id: agentor_protocol::QuestionId(1),
+                text: "continue?".into(),
+                options: vec![],
+                multiple: false,
+            },
+            call_id: "q-call".into(),
+            assignment_attached: None,
+            skill: None,
+        })
+        .expect("saved");
+    // Прерванный ход: попытка брошена без исхода.
+    let turn = attempt.id().clone();
+    drop(attempt);
 
-    recorder.turn_started(Some(41), Some(40));
-    recorder.assistant_delta("partial");
-    recorder.question_asked(
-        "q-call",
-        &agentor_protocol::Question {
-            id: agentor_protocol::QuestionId(1),
-            text: "continue?".into(),
-            options: vec![],
-            multiple: false,
-        },
-    );
-    recorder.turn_ended(None);
-
-    let timeline = recorder
-        .timeline_handle()
+    let timeline = tape
+        .tape()
         .timeline(agentor_storage::Seq(0))
         .expect("timeline");
     for record in &timeline.records {
@@ -326,14 +390,28 @@ fn attempt_links_connect_turn_records() {
                 .attempt
                 .as_ref()
                 .map(agentor_storage::AttemptId::as_str),
-            Some("41"),
+            Some(turn.as_str()),
             "every turn record carries the attempt id"
         );
     }
-    // Ответ на вопрос несёт parent_attempt.
-    recorder.question_answered(&agentor_protocol::QuestionAnswer::Text("yes".into()));
-    let timeline = recorder
-        .timeline_handle()
+    // Ответ записывает попытка, которая с него продолжается.
+    let answer = crate::session_store::ExternalActions::new(tape.tape().clone())
+        .begin_continuation(
+            agentor_protocol::QuestionId(1),
+            &tape.tape().acquire().expect("no other client"),
+        )
+        .expect("continuation");
+    assert_eq!(
+        answer.interrupted(),
+        None,
+        "the question's turn is not a continuation"
+    );
+    recorder.turn_started(answer.id().clone());
+    recorder
+        .question_answered(&agentor_protocol::QuestionAnswer::Text("yes".into()))
+        .expect("saved");
+    let timeline = tape
+        .tape()
         .timeline(agentor_storage::Seq(0))
         .expect("timeline");
     let answered = timeline
@@ -343,11 +421,11 @@ fn attempt_links_connect_turn_records() {
         .expect("answered record");
     assert_eq!(
         answered
-            .parent_attempt
+            .attempt
             .as_ref()
             .map(agentor_storage::AttemptId::as_str),
-        Some("41"),
-        "answer closes the question attempt through parent_attempt"
+        Some(answer.id().as_str()),
+        "the answer belongs to the continuation"
     );
     // Прерванный ход: turn_started без turn_ended.
     assert!(
@@ -444,7 +522,7 @@ async fn fixture_turn_writes_the_expected_records() -> Result<(), Box<dyn std::e
     )));
     let policy = crate::tools::read_only_policy();
     let editing = Editing::default();
-    let session = crate::SessionHandle::from_parts_with_environment(
+    let session = crate::SessionHandle::from_parts(
         Session::new(
             "script".into(),
             String::new(),
@@ -454,16 +532,18 @@ async fn fixture_turn_writes_the_expected_records() -> Result<(), Box<dyn std::e
         agentor_tools::Workspace::new(&root)?,
         policy,
         editing,
+        Some(
+            crate::runtime::TapeSource::Root(environment)
+                .tape(&crate::SessionId::new("fixture")?, &root)?,
+        ),
         None,
-        None,
-        Some(crate::runtime::TapeSource::Root(environment)),
     )?;
     session.send_message("Check".into())?.wait().await?;
 
     // Лента: turn_started, user_message, дельты, step_completed, turn_ended.
     let timeline = session
-        .timeline(agentor_storage::Seq(0))
-        .unwrap_or_else(|| panic!("timeline available: state locked or missing"));
+        .timeline(agentor_protocol::RecordSeq(0))
+        .expect("the session's timeline");
     let kinds: Vec<&str> = timeline
         .records
         .iter()
@@ -474,15 +554,15 @@ async fn fixture_turn_writes_the_expected_records() -> Result<(), Box<dyn std::e
     assert_eq!(
         kinds,
         [
-            "queue",
-            "tasks",
+            "command_dispatched",
+            "tasks_saved",
             "turn_started",
             "user_message",
             "assistant_text",
             "assistant_message",
             "turn_ended",
-            "tasks",
-            "tasks",
+            "tasks_saved",
+            "tasks_saved",
         ]
     );
     // После завершения хода исход записан.
@@ -495,15 +575,22 @@ async fn fixture_turn_writes_the_expected_records() -> Result<(), Box<dyn std::e
 
     // Чтение состояния из ленты после остановки записи: последняя запись
     // queue (команда отправлена) и tasks (задача хода завершена).
-    let queue = session
-        .queue_state()
-        .expect("queue state from the tape after stop");
-    assert!(matches!(queue, agentor_protocol::QueueState::Dispatched(_)));
-    let tasks = session
-        .tasks_state()
-        .expect("tasks state from the tape after stop");
+    let queue = timeline
+        .records
+        .iter()
+        .rev()
+        .find_map(|record| match &record.payload {
+            WirePayload::Queue(queue) => Some(queue),
+            _ => None,
+        });
+    assert!(matches!(
+        queue,
+        Some(agentor_protocol::QueuePayload::Dispatched(_))
+    ));
     assert!(
-        tasks
+        timeline
+            .state
+            .tasks
             .iter()
             .any(|task| task.status == agentor_protocol::TaskState::Completed),
         "task completed after the turn"
@@ -530,7 +617,7 @@ async fn restore_from_tape_matches_live_session_after_forced_stop()
     )));
     let policy = crate::tools::read_only_policy();
     let editing = Editing::default();
-    let session = crate::SessionHandle::from_parts_with_environment(
+    let session = crate::SessionHandle::from_parts(
         Session::new(
             "script".into(),
             String::new(),
@@ -540,24 +627,24 @@ async fn restore_from_tape_matches_live_session_after_forced_stop()
         agentor_tools::Workspace::new(&root)?,
         policy,
         editing,
+        Some(
+            crate::runtime::TapeSource::Root(environment)
+                .tape(&crate::SessionId::new("fixture")?, &root)?,
+        ),
         None,
-        None,
-        Some(crate::runtime::TapeSource::Root(environment)),
     )?;
     session.send_message("Check restore".into())?.wait().await?;
 
     // Приёмка: ход завершён, лента закрыта turn_ended — свёртка ленты
     // даёт тот же исход и ту же историю, что живая сессия.
-    let restored = session
-        .restore_from_tape()?
-        .expect("tape attached, restoration available");
+    let restored = session.owner_tape().expect("tape attached").restore()?;
     assert_eq!(
         restored.last_outcome,
         Some(agentor_protocol::TurnOutcome::Completed),
         "ход завершён — исход из ленты"
     );
     assert!(restored.interrupted.is_none(), "ход не прерван");
-    assert!(restored.open_question.is_none(), "вопросов нет");
+    assert!(restored.question.is_none(), "вопросов нет");
 
     let last = restored
         .history
@@ -569,90 +656,30 @@ async fn restore_from_tape_matches_live_session_after_forced_stop()
     };
     assert_eq!(message.content.as_deref(), Some("Restored answer"));
 
-    // Продолжения выровнены с сообщениями по индексу.
-    assert!(restored.history.messages.len() >= 2);
-    assert_eq!(
-        restored.history.continuations.len(),
-        restored.history.messages.len(),
-        "continuations aligned with messages"
-    );
     Ok(())
 }
 
+/// A model that falls silent leaves nothing unrecorded: what it wrote is on the
+/// tape without another event.
 #[tokio::test]
-async fn subscribe_records_delivers_turn_records_and_live_state_changes()
--> Result<(), Box<dyn std::error::Error>> {
-    use crate::tools::Editing;
-    use agentor_core::Session;
-
-    let directory = tempfile::tempdir()?;
-    std::fs::write(directory.path().join("fixture.txt"), "hello")?;
-    let root = agentor_workspace::WorkspaceRoot::new(directory.path())?;
-    let environment_dir = tempfile::tempdir()?;
-    let environment =
-        agentor_storage::EnvironmentRoot::at(environment_dir.path().join("environment"));
-
-    let provider = Arc::new(Script(Mutex::new(
-        [assistant("Subscribed answer")].into_iter().collect(),
-    )));
-    let policy = crate::tools::read_only_policy();
-    let editing = Editing::default();
-    let session = crate::SessionHandle::from_parts_with_environment(
-        Session::new(
-            "script".into(),
-            String::new(),
-            crate::test_support::definitions_for(policy, editing.format)?,
-        ),
-        provider,
-        agentor_tools::Workspace::new(&root)?,
-        policy,
-        editing,
-        None,
-        None,
-        Some(crate::runtime::TapeSource::Root(environment)),
-    )?;
-
-    // Подписка до хода: пустая лента, голова Seq(0).
-    let subscription = session
-        .subscribe_records(agentor_storage::Seq(0))
-        .expect("tape attached");
-    assert!(subscription.initial.is_empty());
-    assert_eq!(subscription.next_seq.0, 0);
-    let mut notifications = session.record_notifications().expect("notifications");
-
-    // Ход: клиент получает уведомления и перечитывает ленту от next_seq.
-    session
-        .send_message("Subscribe check".into())?
-        .wait()
-        .await?;
-    notifications.changed().await;
-
-    let follow_up = session
-        .subscribe_records(agentor_storage::Seq(subscription.next_seq.0))
-        .expect("tape still attached");
-    let kinds: Vec<&str> = follow_up
-        .initial
-        .iter()
-        .map(|record| record.kind.as_str())
-        .collect();
-    // Записи хода от точки подписки: turn_started, user_message, дельты,
-    // assistant_message, turn_ended и состояния очереди/задач.
-    assert!(kinds.contains(&"turn_started"), "kinds: {kinds:?}");
-    assert!(kinds.contains(&"user_message"), "kinds: {kinds:?}");
-    assert!(kinds.contains(&"turn_ended"), "kinds: {kinds:?}");
-    // Уведомление указывает на новую голову.
-    assert!(follow_up.next_seq.0 > subscription.next_seq.0);
-
-    // Полная лента с нуля совпадает по составу ключевых записей.
-    let full = session
-        .subscribe_records(agentor_storage::Seq(0))
-        .expect("full");
-    let full_kinds: Vec<&str> = full.initial.iter().map(|r| r.kind.as_str()).collect();
-    assert_eq!(
-        full_kinds.first(),
-        Some(&"command_queued"),
-        "первая запись — команда в очереди"
-    );
-    assert!(full_kinds.contains(&"turn_ended"));
-    Ok(())
+async fn a_silent_model_leaves_its_text_on_the_tape() {
+    let (_directory, store) = environment();
+    let (_, timeline) = timeline(store, "silent");
+    let mut recorder = TurnRecorder::new(timeline.tape().clone());
+    recorder
+        .observe(&TurnEvent::TextDelta("Partial"))
+        .expect("buffered");
+    let written = async {
+        while timeline
+            .tape()
+            .records(agentor_storage::Seq(0))
+            .expect("read")
+            .is_empty()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), written)
+        .await
+        .expect("the text is recorded without another event");
 }

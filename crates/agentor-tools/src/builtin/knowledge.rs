@@ -11,6 +11,8 @@ const MAX_ARTIFACT_BYTES: usize = 32 * 1024;
 const ARTIFACT_PAGE_BYTES: usize = 8 * 1024;
 
 const PAGE_SIZE: usize = 16;
+const TOOL_PAGE_SIZE: usize = 64;
+const SUMMARY_CHARS: usize = 120;
 const SEARCH_LIMIT: usize = 6;
 
 pub(super) fn definitions() -> [Value; 7] {
@@ -21,7 +23,7 @@ pub(super) fn definitions() -> [Value; 7] {
                 "names":{"type":"array","maxItems":SEARCH_LIMIT,"items":{"type":"string"}}
             }
         }}),
-        json!({"name":Tool::ToolList.name(),"description":"List tools available in this session without loading schemas. Pass next_after as after to continue; use tool_search with names to load schemas.","parameters":{
+        json!({"name":Tool::ToolList.name(),"description":"List names and one-line summaries of the tools available in this session. Pass next_after as after to continue; use tool_search with names to load schemas.","parameters":{
             "type":"object","additionalProperties":false,"properties":{"after":{"type":"string"}}
         }}),
         json!({"name":Tool::SkillsList.name(),"description":"List model-invocable Agent Skills and Claude commands, with their IDs and descriptions. Pass next_after as after to continue. Use skill_read with a listed ID to load its instructions.","parameters":{
@@ -148,9 +150,9 @@ pub(super) fn search(
     }
     let truncated = matches.len() > SEARCH_LIMIT;
     let matches = &matches[..matches.len().min(SEARCH_LIMIT)];
-    let selected = matches.iter().map(|tool| tool.name.clone()).collect();
+    let selected: Vec<_> = matches.iter().map(|tool| tool.name.clone()).collect();
     Ok((
-        json!({"tools":summaries(matches.iter().copied()),"truncated":truncated,"unavailable":unavailable}),
+        json!({"loaded":selected,"truncated":truncated,"unavailable":unavailable}),
         selected,
     ))
 }
@@ -166,17 +168,28 @@ pub(super) fn list(mut definitions: Vec<ToolDefinition>, args: Value) -> io::Res
     let first = args.after.map_or(0, |after| {
         definitions.partition_point(|tool| tool.name <= after)
     });
-    let end = (first + PAGE_SIZE).min(definitions.len());
+    let end = (first + TOOL_PAGE_SIZE).min(definitions.len());
     let next = (end < definitions.len()).then(|| definitions[end - 1].name.as_str());
-    Ok(
-        json!({"tools":summaries(definitions[first..end].iter()),"next_after":next,"total":definitions.len()}),
-    )
+    let tools: Vec<_> = definitions[first..end]
+        .iter()
+        .map(|tool| {
+            let description = tool.description.as_deref().unwrap_or_default();
+            json!({"name":tool.name,"description":summary(description)})
+        })
+        .collect();
+    Ok(json!({"tools":tools,"next_after":next,"total":definitions.len()}))
 }
 
-fn summaries<'a>(tools: impl Iterator<Item = &'a ToolDefinition>) -> Vec<Value> {
-    tools
-        .map(|tool| json!({"name":tool.name,"description":tool.description}))
-        .collect()
+/// The first sentence, enough to choose a tool. The schema has the rest.
+fn summary(description: &str) -> String {
+    let sentence = description
+        .split_once(". ")
+        .map_or(description, |(sentence, _)| sentence)
+        .trim_end_matches('.');
+    match sentence.char_indices().nth(SUMMARY_CHARS) {
+        Some((end, _)) => format!("{}…", &sentence[..end]),
+        None => sentence.to_owned(),
+    }
 }
 
 pub(super) fn skills(
@@ -341,6 +354,22 @@ mod tests {
                 parameters: Default::default(),
             })
             .collect()
+    }
+
+    #[test]
+    fn list_gives_one_sentence_and_search_only_names() {
+        let mut definitions = catalog();
+        definitions[0].description = Some("Load a file. Continue at next_offset.".into());
+        definitions[1].description = Some("я".repeat(SUMMARY_CHARS + 1));
+        let page = list(definitions.clone(), json!({})).unwrap();
+        assert_eq!(page["tools"][0]["description"], "Load a file");
+        let long = page["tools"][1]["description"].as_str().unwrap();
+        assert_eq!(long, format!("{}…", "я".repeat(SUMMARY_CHARS)));
+        let (found, _) = search(definitions, json!({"names":["alpha","missing"]})).unwrap();
+        assert_eq!(
+            found,
+            json!({"loaded":["alpha"],"truncated":false,"unavailable":["missing"]})
+        );
     }
 
     #[test]

@@ -7,15 +7,14 @@ use std::{
 
 use agentor_protocol::{CommandResult, SessionCommand};
 use agentor_runtime::{
-    InputKind, RunningTurn, RuntimeError, SessionHandle, permissions::PermissionError,
+    InputKind, RunningTurn, RuntimeError, SessionHandle, SessionSubscription,
+    permissions::PermissionError,
 };
-use agentor_tui::{PromptInput, RawInput, TerminalRenderer, TurnAction};
-use tokio::sync::mpsc;
+use agentor_tui::{
+    PromptInput, RawInput, TerminalEvent, TerminalRenderer, TerminalStatus, TurnAction,
+};
 
-use super::{
-    pending_input, permission_prompt,
-    tool_progress::{ToolProgress, Update},
-};
+use super::{pending_input, permission_prompt, tool_progress::ToolProgress};
 
 pub(super) enum Outcome {
     Finished {
@@ -27,10 +26,10 @@ pub(super) enum Outcome {
     Redirect(agentor_runtime::PendingMessage),
 }
 
-/// One receipt and progress stream survive any number of local commands.
+/// One receipt and its place in the timeline survive any number of local commands.
 pub(super) struct Live {
     pub receipt: RunningTurn,
-    pub updates: mpsc::UnboundedReceiver<Update>,
+    pub timeline: SessionSubscription,
     pub progress: ToolProgress,
     interrupt: Option<Interrupt>,
 }
@@ -66,21 +65,16 @@ impl Live {
     }
 
     fn submit(session: &SessionHandle, submission: Submission) -> Result<Self, RuntimeError> {
-        let (tx, updates) = mpsc::unbounded_channel();
-        let progress = move |event: agentor_protocol::Progress<'_>| {
-            if !tx.is_closed() {
-                let _ = tx.send(Update::from(event));
-            }
-            Ok(())
-        };
+        // Followed first: everything the turn records comes after this point.
+        let timeline = session.follow()?;
         let receipt = match submission {
-            Submission::Direct(command) => session.try_submit_with_progress(command, progress),
-            Submission::Pending(id) => session.try_submit_pending_with_progress(id, progress),
-            Submission::Wakeup => session.try_submit_wakeup_with_progress(progress),
+            Submission::Direct(command) => session.try_submit_foreground(command),
+            Submission::Pending(id) => session.try_submit_pending_foreground(id),
+            Submission::Wakeup => session.try_submit_wakeup(),
         }?;
         Ok(Self {
             receipt,
-            updates,
+            timeline,
             progress: ToolProgress::default(),
             interrupt: None,
         })
@@ -101,7 +95,7 @@ pub(super) async fn drive(
     let Some(Live {
         receipt,
         progress,
-        updates,
+        timeline,
         interrupt,
     }) = live.as_mut()
     else {
@@ -114,7 +108,7 @@ pub(super) async fn drive(
     let mut initial = Some(requests.snapshot());
     let pending = session.pending_input();
     let stopping = interrupt.take();
-    let owner = Some((session.snapshot().instance_id, receipt.id()));
+    let owner = Some((session.instance_id(), receipt.id()));
     let mut keyboard = tokio::time::interval(Duration::from_millis(33));
     tokio::pin!(signal);
     let stopped = loop {
@@ -127,9 +121,7 @@ pub(super) async fn drive(
             result = receipt.wait_mut() => break Ok((result, false)),
             _ = keyboard.tick(), if input.is_interactive() => input.poll_turn_action(),
             Some(pending) = async {if let Some(first)=initial.take(){Some(first)}else{requests.changed().await}} => (|| {
-                while let Ok(update) = updates.try_recv() {
-                    progress.render(renderer, update, status.as_ref())?;
-                }
+                catch_up(timeline, progress, renderer, status.as_ref())?;
                 for request in pending.into_iter().filter(|request| request.owner == owner) {
                     let Some(response) = permission_prompt::confirm_pending_request(input, renderer, &request, true)? else {
                         return Ok(Some(TurnAction::Detach));
@@ -142,7 +134,12 @@ pub(super) async fn drive(
                 if let Some(status) = &status { progress.show_tools(status)?; }
                 Ok(None)
             })(),
-            Some(update) = updates.recv() => progress.render(renderer, update, status.as_ref()).map(|()| None),
+            update = timeline.recv() => update.map_err(io::Error::other).and_then(|update| {
+                let Some(update) = update else {
+                    return Err(io::Error::other("the session was closed"));
+                };
+                progress.render(renderer, update, status.as_ref()).map(|()| None)
+            }),
         };
         let handled = match action {
             Ok(None) => continue,
@@ -153,6 +150,14 @@ pub(super) async fn drive(
                 }
                 return Ok(Outcome::Command(text));
             }
+            Ok(Some(TurnAction::Submit(text)))
+                if super::next_model::accepted(session).is_some() =>
+            {
+                input.restore_draft(text);
+                super::next_model::hold(session).map_or(Ok(()), |reason| {
+                    renderer.render(TerminalEvent::Error(&reason))
+                })
+            }
             Ok(Some(TurnAction::Submit(text))) => {
                 pending_input::enqueue(pending, InputKind::Steer, text, input, renderer)
             }
@@ -162,7 +167,7 @@ pub(super) async fn drive(
             }
             Ok(Some(TurnAction::Detach)) => {
                 let finished = progress
-                    .finish_pending(renderer, "in background")
+                    .leave_running(renderer, "in background")
                     .and_then(|()| renderer.finish())
                     .and_then(|()| {
                         status
@@ -194,15 +199,8 @@ pub(super) async fn drive(
             return Err(error);
         }
     };
-    while let Ok(update) = updates.try_recv() {
-        progress.render(renderer, update, status.as_ref())?;
-    }
-    let tool_state = match &result {
-        Ok(CommandResult::WaitingForAnswer(_)) => "waiting for answer",
-        Err(RuntimeError::Cancelled) => "cancelled",
-        _ => "interrupted",
-    };
-    progress.finish_pending(renderer, tool_state)?;
+    // The turn recorded its outcome before the receipt completed.
+    catch_up(timeline, progress, renderer, status.as_ref())?;
     *live = None;
     if let Some(Interrupt::Replace(item)) = stopping {
         if matches!(
@@ -217,4 +215,17 @@ pub(super) async fn drive(
         result,
         interrupted,
     })
+}
+
+/// Shows what is already recorded.
+fn catch_up(
+    timeline: &mut SessionSubscription,
+    progress: &mut ToolProgress,
+    renderer: &mut TerminalRenderer<impl Write>,
+    status: Option<&TerminalStatus>,
+) -> io::Result<()> {
+    while let Some(update) = timeline.try_recv().map_err(io::Error::other)? {
+        progress.render(renderer, update, status)?;
+    }
+    Ok(())
 }

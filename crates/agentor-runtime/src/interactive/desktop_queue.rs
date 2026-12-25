@@ -3,15 +3,20 @@
 
 use std::collections::VecDeque;
 
-use agentor_protocol::{ReasoningEffort, SessionCommand};
+use agentor_protocol::{Payload, QueuePayload, QueueSaved, ReasoningEffort, SessionCommand};
 
 use super::*;
+use crate::session_store::{FOLLOW_UPS_STATE, SessionTape, TapeError};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnChoices {
     #[serde(with = "Mode")]
     pub mode: PermissionMode,
     pub model: String,
+    /// Why `model` was selected; unknown for an entry queued before the
+    /// reason was recorded.
+    #[serde(default)]
+    pub model_source: ModelSource,
     pub profile: Option<String>,
     pub effort: Option<ReasoningEffort>,
 }
@@ -30,6 +35,32 @@ struct Queue {
     waiting: VecDeque<DesktopFollowUp>,
 }
 
+struct SavedQueue {
+    /// The session the queued modes are authenticated for.
+    id: String,
+    tape: SessionTape,
+    seen: Option<Seq>,
+    queue: Queue,
+}
+
+impl SavedQueue {
+    /// Saves the queue unless another client changed it since it was read.
+    fn write(self) -> Result<()> {
+        let payload = Payload::Queue(QueuePayload::FollowUpsSaved(QueueSaved {
+            state: serde_json::to_value(&self.queue)?,
+        }));
+        self.tape
+            .replace_state(FOLLOW_UPS_STATE, self.seen, &payload)
+            .map_err(|error| match error {
+                TapeError::StaleState(_) => {
+                    "The Desktop queue changed in another client; try again".into()
+                }
+                error => Box::<dyn Error>::from(error),
+            })?;
+        Ok(())
+    }
+}
+
 fn validate_command(request: &SessionCommand) -> Result<()> {
     match request {
         SessionCommand::Send(text) if !text.trim().is_empty() => Ok(()),
@@ -44,49 +75,33 @@ fn validate_command(request: &SessionCommand) -> Result<()> {
 }
 
 impl InteractiveSessions {
-    pub fn init_desktop_queue(&self) -> Result<()> {
-        Ok(self.catalog.store.init_desktop_queue()?)
-    }
-
-    fn desktop_queue_id(&self, number: i64) -> Result<SessionId> {
+    /// The queue of an open conversation, on its tape, with the version read.
+    fn read_desktop_queue(&self, number: i64) -> Result<SavedQueue> {
         let (view, _) = self.open.get(&number).ok_or(crate::RuntimeError::Closed)?;
         let id = view
             .session
-            .snapshot()
+            .state()
             .session_id
             .ok_or(crate::RuntimeError::Closed)?;
-        Ok(SessionId::new(id)?)
-    }
-
-    fn read_desktop_queue(&self, id: &SessionId) -> Result<(Option<Vec<u8>>, Queue)> {
-        let prior = self.catalog.store.desktop_queue(id)?;
-        let queue = prior
-            .as_deref()
-            .map(serde_json::from_slice)
-            .transpose()?
-            .unwrap_or_default();
-        Ok((prior, queue))
-    }
-
-    fn write_desktop_queue(
-        &self,
-        id: &SessionId,
-        prior: Option<&[u8]>,
-        queue: &Queue,
-    ) -> Result<()> {
-        if !self
-            .catalog
-            .store
-            .replace_desktop_queue(id, prior, &serde_json::to_vec(queue)?)?
-        {
-            return Err("The Desktop queue changed in another client; try again".into());
-        }
-        Ok(())
+        let tape = view
+            .session
+            .owner_tape()
+            .ok_or(crate::RuntimeError::Closed)?;
+        let (seen, queue) = match tape.saved_value_at(FOLLOW_UPS_STATE)? {
+            Some((seen, value)) => (Some(seen), serde_json::from_value(value)?),
+            None => (None, Queue::default()),
+        };
+        Ok(SavedQueue {
+            id,
+            tape,
+            seen,
+            queue,
+        })
     }
 
     fn follow_up_tag(
         &self,
-        id: &SessionId,
+        id: &str,
         entry: &DesktopFollowUp,
         create: bool,
     ) -> Result<Option<String>> {
@@ -104,10 +119,10 @@ impl InteractiveSessions {
             &entry.request,
             &entry.choices,
         ))?;
-        key.tag(id.as_str(), &payload, create)
+        key.tag(id, &payload, create)
     }
 
-    fn check_follow_up_mode(&self, id: &SessionId, entry: &DesktopFollowUp) -> Result<()> {
+    fn check_follow_up_mode(&self, id: &str, entry: &DesktopFollowUp) -> Result<()> {
         if self.catalog.mode_key.is_some() && entry.choices.mode != PermissionMode::ReadOnly {
             let expected = self.follow_up_tag(id, entry, false)?;
             if expected.is_none() || expected != entry.mode_tag {
@@ -118,10 +133,7 @@ impl InteractiveSessions {
     }
 
     pub fn desktop_follow_ups(&self, number: i64) -> Result<VecDeque<DesktopFollowUp>> {
-        Ok(self
-            .read_desktop_queue(&self.desktop_queue_id(number)?)?
-            .1
-            .waiting)
+        Ok(self.read_desktop_queue(number)?.queue.waiting)
     }
 
     pub fn queue_desktop_follow_up(
@@ -131,22 +143,23 @@ impl InteractiveSessions {
         choices: TurnChoices,
     ) -> Result<u64> {
         validate_command(&request)?;
-        let id = self.desktop_queue_id(number)?;
-        let (prior, mut queue) = self.read_desktop_queue(&id)?;
-        queue.next = queue
+        let mut saved = self.read_desktop_queue(number)?;
+        let next = saved
+            .queue
             .next
             .checked_add(1)
             .ok_or("Desktop queue ID exhausted")?;
+        saved.queue.next = next;
         let mut entry = DesktopFollowUp {
-            id: queue.next,
+            id: next,
             request,
             choices,
             mode_tag: None,
         };
-        entry.mode_tag = self.follow_up_tag(&id, &entry, true)?;
-        queue.waiting.push_back(entry);
-        self.write_desktop_queue(&id, prior.as_deref(), &queue)?;
-        Ok(queue.next)
+        entry.mode_tag = self.follow_up_tag(&saved.id, &entry, true)?;
+        saved.queue.waiting.push_back(entry);
+        saved.write()?;
+        Ok(next)
     }
 
     pub fn change_desktop_follow_up(
@@ -155,16 +168,16 @@ impl InteractiveSessions {
         sequence: u64,
         text: Option<String>,
     ) -> Result<()> {
-        let id = self.desktop_queue_id(number)?;
-        let (prior, mut queue) = self.read_desktop_queue(&id)?;
-        let index = queue
+        let mut saved = self.read_desktop_queue(number)?;
+        let index = saved
+            .queue
             .waiting
             .iter()
             .position(|entry| entry.id == sequence)
             .ok_or("Message is no longer queued")?;
         if let Some(text) = text {
-            let entry = &mut queue.waiting[index];
-            self.check_follow_up_mode(&id, entry)?;
+            let entry = &mut saved.queue.waiting[index];
+            self.check_follow_up_mode(&saved.id, entry)?;
             match &mut entry.request {
                 SessionCommand::Send(body) if !text.trim().is_empty() => *body = text,
                 SessionCommand::SendImages { text: body, images }
@@ -174,22 +187,21 @@ impl InteractiveSessions {
                 }
                 _ => return Err("Expected nonempty message text, or an image attachment".into()),
             }
-            entry.mode_tag = self.follow_up_tag(&id, entry, true)?;
+            entry.mode_tag = self.follow_up_tag(&saved.id, entry, true)?;
         } else {
-            queue.waiting.remove(index);
+            saved.queue.waiting.remove(index);
         }
-        self.write_desktop_queue(&id, prior.as_deref(), &queue)
+        saved.write()
     }
 
     /// Inspect and validate the head before any model reconfiguration or claim.
     pub fn next_desktop_follow_up(&self, number: i64) -> Result<Option<DesktopFollowUp>> {
-        let id = self.desktop_queue_id(number)?;
-        let (_, mut queue) = self.read_desktop_queue(&id)?;
-        let Some(entry) = queue.waiting.pop_front() else {
+        let mut saved = self.read_desktop_queue(number)?;
+        let Some(entry) = saved.queue.waiting.pop_front() else {
             return Ok(None);
         };
         validate_command(&entry.request)?;
-        self.check_follow_up_mode(&id, &entry)?;
+        self.check_follow_up_mode(&saved.id, &entry)?;
         self.resolve_turn_model(
             Some(&entry.choices.model),
             entry.choices.profile.as_deref(),
@@ -208,27 +220,26 @@ impl InteractiveSessions {
     /// Claim exactly the head that was prepared, before submitting to the runtime.
     /// A crash after claim has unknown delivery; never replay the claimed row.
     pub fn claim_desktop_follow_up(&self, number: i64, entry: &DesktopFollowUp) -> Result<()> {
-        let id = self.desktop_queue_id(number)?;
-        let (prior, mut queue) = self.read_desktop_queue(&id)?;
-        if queue.waiting.pop_front().as_ref() != Some(entry) {
+        let mut saved = self.read_desktop_queue(number)?;
+        if saved.queue.waiting.pop_front().as_ref() != Some(entry) {
             return Err("The Desktop queue changed in another client; try again".into());
         }
-        self.check_follow_up_mode(&id, entry)?;
-        self.write_desktop_queue(&id, prior.as_deref(), &queue)
+        self.check_follow_up_mode(&saved.id, entry)?;
+        saved.write()
     }
 
     /// Only for a definite synchronous rejection, before a turn receipt exists.
     pub fn release_desktop_follow_up(&self, number: i64, entry: DesktopFollowUp) -> Result<()> {
-        let id = self.desktop_queue_id(number)?;
-        let (prior, mut queue) = self.read_desktop_queue(&id)?;
-        if queue
+        let mut saved = self.read_desktop_queue(number)?;
+        if saved
+            .queue
             .waiting
             .front()
             .is_some_and(|head| head.id <= entry.id)
         {
             return Err("The Desktop queue changed during submission; inspect the conversation before resending".into());
         }
-        queue.waiting.push_front(entry);
-        self.write_desktop_queue(&id, prior.as_deref(), &queue)
+        saved.queue.waiting.push_front(entry);
+        saved.write()
     }
 }

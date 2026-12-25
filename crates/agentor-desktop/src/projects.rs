@@ -37,28 +37,14 @@ impl Registry {
         Ok(Self(db))
     }
 
-    pub fn restore(&mut self, dir: &Path) -> Result<Vec<PathBuf>> {
-        let transaction = self
+    /// The registered folders, in the order they were added.
+    pub fn folders(&self) -> Result<Vec<PathBuf>> {
+        Ok(self
             .0
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let version =
-            transaction.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?;
-        if version == 0 {
-            for path in crate::layout::legacy_folders(dir)? {
-                if path.is_absolute() {
-                    let path = canonical_project(&path).unwrap_or(path);
-                    insert(&transaction, &path)?;
-                }
-            }
-            transaction.pragma_update(None, "user_version", 1)?;
-        }
-        let folders = transaction
             .prepare("SELECT path FROM folders ORDER BY id")?
             .query_map([], |row| row.get::<_, Vec<u8>>(0))?
             .map(|bytes| bytes.map(decode))
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        transaction.commit()?;
-        Ok(folders)
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn focus(&self) -> Result<Option<Focus>> {
@@ -145,13 +131,17 @@ fn marker(directory: &Path, name: &str) -> bool {
     directory.join(name).symlink_metadata().is_ok()
 }
 
-pub fn group(directory: PathBuf) -> Group {
+/// The saved sessions `environment` holds for a project folder.
+pub fn group(
+    environment: &agentor_runtime::application::EnvironmentRoot,
+    directory: PathBuf,
+) -> Group {
     let mut label = directory
         .file_name()
         .unwrap_or(directory.as_os_str())
         .to_string_lossy()
         .into_owned();
-    let entries = match agentor_runtime::project_data::sessions(&directory) {
+    let entries = match agentor_runtime::project_data::sessions(environment, &directory) {
         Ok((root, entries)) if root.as_path() == directory => entries
             .into_iter()
             .map(|entry| Entry {

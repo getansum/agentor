@@ -8,6 +8,8 @@ pub struct ContextBudget {
     pub window: u64,
     pub response_reserve: u64,
     pub protocol_reserve: u64,
+    /// Предел входа, если он меньше места, оставшегося в окне после резервов.
+    pub max_input: Option<u64>,
 }
 
 /// Актуальные обязательные данные и их суммарная стоимость во входе.
@@ -52,6 +54,16 @@ impl fmt::Display for BudgetError {
 impl std::error::Error for BudgetError {}
 
 impl ContextBudget {
+    /// Место для входа: окно без резервов, но не больше `max_input`.
+    pub fn available_input(&self) -> Result<u64, BudgetError> {
+        let available = self
+            .window
+            .checked_sub(self.response_reserve)
+            .and_then(|remaining| remaining.checked_sub(self.protocol_reserve))
+            .ok_or(BudgetError::ReservesExceedWindow)?;
+        Ok(self.max_input.map_or(available, |max| available.min(max)))
+    }
+
     /// Выбирает самый длинный непрерывный суффикс истории в пределах бюджета.
     /// Группы передаются от старых к новым. Если последняя группа не помещается,
     /// история в результате пуста. Обязательная часть возвращается целиком.
@@ -61,11 +73,7 @@ impl ContextBudget {
         required: RequiredContext<'a>,
         history: &'a [HistoryGroup<'a>],
     ) -> Result<ContextSelection<'a>, BudgetError> {
-        let available = self
-            .window
-            .checked_sub(self.response_reserve)
-            .and_then(|remaining| remaining.checked_sub(self.protocol_reserve))
-            .ok_or(BudgetError::ReservesExceedWindow)?;
+        let available = self.available_input()?;
         let mut remaining = available.checked_sub(required.input_tokens).ok_or(
             BudgetError::RequiredContextTooLarge {
                 required: required.input_tokens,

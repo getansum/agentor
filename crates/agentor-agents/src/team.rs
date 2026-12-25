@@ -56,7 +56,6 @@ struct State {
     // coordinator session must see the submitted artifacts again after restore.
     #[serde(skip)]
     presented: BTreeSet<WorkItemId>,
-    #[serde(default)]
     notes: BTreeMap<WorkItemId, String>,
 }
 
@@ -64,7 +63,6 @@ struct State {
 struct Membership {
     member: Member,
     inbox: VecDeque<DirectMessage>,
-    #[serde(default)]
     delivery: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pending: BTreeMap<u64, Vec<DirectMessage>>,

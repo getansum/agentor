@@ -10,7 +10,7 @@ mod context;
 mod context_bridge;
 mod conversation;
 mod coordinator;
-mod diagnostic_choice;
+mod decision_card;
 mod gallery;
 mod inspector;
 mod layout;
@@ -27,47 +27,19 @@ mod startup;
 mod tasks;
 mod team_bridge;
 use agentor_desktop_model::contracts;
-use agentor_diagnostics::{self as diagnostics, Mode};
+use agentor_diagnostics as diagnostics;
 use agentor_ui::{self as ui, theme};
 mod workspace;
 
 use gpui::*;
 use gpui_component::{Theme, ThemeMode};
-use std::{cell::OnceCell, env, path::PathBuf, rc::Rc};
-
-type Recorder = Rc<OnceCell<diagnostics::Guard>>;
-
-fn begin(mode: Mode, guard: &Recorder) {
-    if mode != Mode::Off {
-        if mode == Mode::Full {
-            eprintln!("Warning: {}", diagnostics::preference::WARNING);
-        }
-        match diagnostics::directory().and_then(|dir| diagnostics::start(&dir, mode)) {
-            Ok(recording) => {
-                let _ = guard.set(recording);
-            }
-            Err(error) => eprintln!("Could not start diagnostics: {error}"),
-        }
-    }
-    diagnostics::info!(event = "run_started", mode = "desktop");
-}
+use std::{env, path::PathBuf};
 
 fn main() -> std::io::Result<()> {
     let mut args = env::args_os().skip(1);
-    let mut arg = args.next();
-    let flag = arg
-        .as_deref()
-        .and_then(|s| s.to_str())
-        .and_then(|s| s.strip_prefix("--diagnostics="))
-        .map(Mode::parse)
-        .transpose()?;
-    if flag.is_some() {
-        arg = args.next();
-    }
+    let arg = args.next();
     if matches!(arg.as_ref().and_then(|a| a.to_str()), Some("--help" | "-h")) {
-        println!(
-            "Usage: agentor-desktop [--diagnostics=off|standard|full] [DIRECTORY | --gallery [ROWS]]\nOverrides the saved diagnostics mode for one launch. Full may store prompts, files, and secrets locally for this run."
-        );
+        println!("Usage: agentor-desktop [DIRECTORY | --gallery [ROWS]]");
         return Ok(());
     }
     let gallery = arg.as_deref() == Some(std::ffi::OsStr::new("--gallery"));
@@ -96,12 +68,13 @@ fn main() -> std::io::Result<()> {
     } else {
         arg.map(|p| PathBuf::from(p).canonicalize()).transpose()?
     };
-    let mode = diagnostics::preference::resolve(flag, !gallery).unwrap_or_else(|error| {
-        eprintln!("Diagnostics disabled: {error}");
-        Some(Mode::Off)
-    });
-    let guard = Recorder::default();
-    let startup = guard.clone();
+    // Recording never decides whether the application runs. The gallery shows
+    // fixtures, so there is nothing to record.
+    let _recording = (!gallery)
+        .then(|| diagnostics::directory().and_then(|dir| diagnostics::start(&dir)))
+        .transpose()
+        .inspect_err(|error| eprintln!("Could not start diagnostics: {error}"));
+    diagnostics::info!(event = "run_started", mode = "desktop");
     Application::new()
         .with_assets(assets::Assets)
         .run(move |cx| {
@@ -128,13 +101,10 @@ fn main() -> std::io::Result<()> {
                 }
             })
             .detach();
-            if let Some(mode) = mode {
-                begin(mode, &startup);
-            }
             if gallery {
                 gallery::open(cx, rows);
             } else {
-                open_workspace(directory, mode.is_none().then_some(startup), cx);
+                open_workspace(directory, cx);
             }
         });
     diagnostics::info!(event = "run_finished", mode = "desktop");
@@ -144,7 +114,7 @@ fn main() -> std::io::Result<()> {
 #[cfg(target_os = "macos")]
 mod backdrop;
 
-fn open_workspace(directory: Option<PathBuf>, prompt: Option<Recorder>, cx: &mut App) {
+fn open_workspace(directory: Option<PathBuf>, cx: &mut App) {
     let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
     let mut options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -167,7 +137,7 @@ fn open_workspace(directory: Option<PathBuf>, prompt: Option<Recorder>, cx: &mut
         if theme::GLASS && !backdrop::install(window) {
             Theme::global_mut(cx).background = gpui::rgb(theme::PANEL).into();
         }
-        startup::root(directory, prompt, window, cx)
+        startup::root(directory, window, cx)
     }) {
         diagnostics::error!(event = "window_open_failed");
         eprintln!("Agentor: {error}");

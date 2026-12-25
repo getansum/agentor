@@ -25,6 +25,8 @@ mod ids;
 mod lock;
 mod objects;
 mod records;
+mod sessions;
+mod settings;
 
 pub use catalog::{ConversationFilter, ConversationRecord, ProjectRecord, WorkspaceBinding};
 pub use error::EnvironmentError;
@@ -34,15 +36,20 @@ pub use ids::{
 };
 pub use lock::ConversationLock;
 pub use records::{
-    NewSessionRecord, NewSessionState, Seq, SessionRecord, SessionStateEntry, SessionTimeline,
+    NewSessionEntry, NewSessionRecord, NewSessionState, Seq, SessionRecord, SessionStateEntry,
+    SessionTimeline,
 };
 
-const APPLICATION_ID: i32 = i32::from_be_bytes(*b"AENV");
+pub use sessions::{NewSession, SessionEntry, SessionPreferences, SessionScope, TitleSource};
+pub use settings::{SettingChange, SettingInitiator, SettingNotice, SettingWrite, StoredSetting};
 
-/// Схема v1: записи каталога среды. Область диалога и привязка корня
+/// Схема среды: записи каталога среды. Область диалога и привязка корня
 /// проверяются на уровне схемы; инварианты — из таблицы
 /// «Ответственность и связи» `docs/environment-storage.md`.
-const SCHEMA: &str = "CREATE TABLE projects (
+const SCHEMA: database::Schema = database::Schema {
+    application_id: i32::from_be_bytes(*b"AENV"),
+    version: 2,
+    sql: "CREATE TABLE projects (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL
@@ -53,7 +60,8 @@ CREATE TABLE workspaces (
     project_id TEXT NOT NULL REFERENCES projects(id),
     canonical_path BLOB NOT NULL,
     binding_revision INTEGER NOT NULL,
-    created_at_ms INTEGER NOT NULL
+    created_at_ms INTEGER NOT NULL,
+    last_number INTEGER NOT NULL DEFAULT 0
 ) STRICT, WITHOUT ROWID;
 
 CREATE UNIQUE INDEX workspaces_canonical_path ON workspaces(canonical_path);
@@ -69,6 +77,11 @@ CREATE TABLE conversations (
     activity_at_ms INTEGER NOT NULL,
     revision INTEGER NOT NULL DEFAULT 0,
     head_seq INTEGER NOT NULL DEFAULT 0,
+    session TEXT,
+    number INTEGER,
+    title_pinned INTEGER NOT NULL DEFAULT 0,
+    selected_at INTEGER,
+    hidden INTEGER NOT NULL DEFAULT 0,
     CHECK (
         (kind = 'system' AND workspace_id IS NULL AND git_kind IS NULL AND git_target IS NULL)
         OR (kind = 'workspace' AND workspace_id IS NOT NULL
@@ -79,6 +92,19 @@ CREATE TABLE conversations (
 
 CREATE INDEX conversations_activity ON conversations(activity_at_ms DESC, created_seq DESC);
 CREATE INDEX conversations_workspace ON conversations(workspace_id);
+CREATE UNIQUE INDEX conversations_session ON conversations(workspace_id, session)
+    WHERE session IS NOT NULL AND hidden = 0;
+CREATE UNIQUE INDEX conversations_number ON conversations(workspace_id, number)
+    WHERE number IS NOT NULL;
+
+CREATE TABLE session_focus (
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+    git TEXT NOT NULL,
+    selected TEXT REFERENCES conversations(id),
+    model TEXT,
+    mode TEXT,
+    PRIMARY KEY (workspace_id, git)
+) STRICT, WITHOUT ROWID;
 
 CREATE TABLE session_records (
     conversation_id TEXT NOT NULL REFERENCES conversations(id),
@@ -101,7 +127,11 @@ CREATE TABLE session_state (
     seq INTEGER NOT NULL,
     payload TEXT NOT NULL,
     PRIMARY KEY (conversation_id, kind)
-) STRICT, WITHOUT ROWID;";
+) STRICT, WITHOUT ROWID;",
+};
+
+/// Переменная окружения с явным расположением среды пользователя.
+pub const ENVIRONMENT_OVERRIDE: &str = "AGENTOR_ENVIRONMENT";
 
 /// Корневой каталог среды: `environment.sqlite3`, `objects/`, `locks/`, `tmp/`.
 ///
@@ -115,7 +145,16 @@ impl EnvironmentRoot {
     /// Каталог среды по умолчанию: приватные данные пользователя ОС.
     /// Не создаёт каталоги; недоступная база при открытии — ошибка,
     /// а не повод создать вторую среду.
+    ///
+    /// Абсолютный путь в переменной [`ENVIRONMENT_OVERRIDE`] заменяет его:
+    /// так среду переносят на другой диск и изолируют в тестах.
     pub fn user_default() -> Result<Self, EnvironmentError> {
+        if let Some(path) = std::env::var_os(ENVIRONMENT_OVERRIDE)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+        {
+            return Ok(Self::at(path));
+        }
         Ok(Self::at(
             user_data_base()?.join("agentor").join("environment"),
         ))
@@ -147,15 +186,22 @@ impl EnvironmentRoot {
         if database.symlink_metadata().is_ok() {
             return Err(EnvironmentError::AlreadyInitialized { path: database });
         }
+        // The user's data directory may not hold an `agentor` directory yet:
+        // the first launch creates the path down to the environment. Only the
+        // environment itself is private to the owner.
+        if let Some(parent) = self.as_path().parent() {
+            fs::create_dir_all(parent)?;
+        }
         ensure_directory(self.as_path())?;
         ensure_directory(&self.objects_path())?;
         ensure_directory(&self.locks_path())?;
         ensure_directory(&self.tmp_path())?;
-        let connection = database::open_database(&database, APPLICATION_ID, SCHEMA)?;
+        let connection = database::open_database(&database, SCHEMA)?;
+        connection.execute_batch(settings::TABLES)?;
         agentor_diagnostics::debug!(event = "environment_initialized", path = %database.display());
         Ok(EnvironmentStore {
             connection,
-            root: self.clone(),
+            root: Some(self.clone()),
         })
     }
 
@@ -183,12 +229,13 @@ impl EnvironmentRoot {
         };
         connection.pragma_update(None, "foreign_keys", true)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        database::initialize_database(&transaction, APPLICATION_ID, SCHEMA)?;
+        database::initialize_database(&transaction, SCHEMA)?;
+        transaction.execute_batch(settings::TABLES)?;
         transaction.commit()?;
         agentor_diagnostics::debug!(event = "environment_opened", path = %database.display());
         Ok(EnvironmentStore {
             connection,
-            root: self.clone(),
+            root: Some(self.clone()),
         })
     }
 
@@ -215,13 +262,29 @@ impl EnvironmentRoot {
 /// вызываются из runtime, а не напрямую клиентами.
 pub struct EnvironmentStore {
     connection: Connection,
-    root: EnvironmentRoot,
+    /// `None` for an environment in memory.
+    root: Option<EnvironmentRoot>,
 }
 
 impl EnvironmentStore {
-    /// Каталог среды, из которого открыто хранилище.
-    pub fn root(&self) -> &EnvironmentRoot {
-        &self.root
+    /// Среда в памяти процесса: те же записи и состояния, но на диске не
+    /// остаётся ничего. Объектов и других клиентов у неё нет.
+    pub fn in_memory() -> Result<Self, EnvironmentError> {
+        let mut connection = Connection::open_in_memory()?;
+        connection.pragma_update(None, "foreign_keys", true)?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        database::initialize_database(&transaction, SCHEMA)?;
+        transaction.execute_batch(settings::TABLES)?;
+        transaction.commit()?;
+        Ok(Self {
+            connection,
+            root: None,
+        })
+    }
+
+    /// Каталог среды, из которого открыто хранилище; `None` — среда в памяти.
+    pub fn root(&self) -> Option<&EnvironmentRoot> {
+        self.root.as_ref()
     }
 
     /// Начинает исключительную транзакцию; приватно для модуля environment.

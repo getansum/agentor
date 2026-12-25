@@ -17,8 +17,16 @@ use agentor_workspace_change::snapshot_preview::PreparedSnapshotTransfer;
 
 pub use agentor_team::{
     IsolatedOptions, IsolatedRun, IsolatedRunError, IsolatedTurnError, IsolatedWorkItemRun,
-    WorkItemRunError, WorkItemSelection,
+    WorkItemRunError,
 };
+
+/// A work item on the board of a saved session of the project, addressed the
+/// way the operator sees it: by the session's number in the project catalog.
+#[derive(Debug, PartialEq, Eq)]
+pub struct WorkItemSelection {
+    pub owner_session: u64,
+    pub item: agentor_team::team::WorkItemId,
+}
 
 /// Runs the existing isolated turn for an assigned item on the durable local
 /// board, with this runtime as the worker host.
@@ -27,8 +35,39 @@ pub async fn run_work_item(
     selection: WorkItemSelection,
     cancellation: &CancellationToken,
 ) -> Result<IsolatedWorkItemRun, WorkItemRunError> {
+    require_write_policy(options.source.policy)?;
+    let environment = options
+        .environment
+        .as_ref()
+        .ok_or(WorkItemRunError::NoEnvironment)?;
+    let owner = owner_session(
+        environment,
+        options.source.directory,
+        selection.owner_session,
+    )?;
     let host = crate::team_host::RuntimeTeamHost::default();
+    let selection = agentor_team::WorkItemSelection {
+        owner,
+        item: selection.item,
+    };
     agentor_team::run_work_item(&host, options, selection, cancellation).await
+}
+
+/// The project's saved session `number`. A session keeps its number and its
+/// conversation for life, so the number names the same board however many
+/// conversations the environment gains afterwards.
+fn owner_session(
+    environment: &agentor_storage::EnvironmentRoot,
+    directory: &Path,
+    number: u64,
+) -> Result<agentor_storage::SessionId, WorkItemRunError> {
+    let (_, sessions) =
+        crate::project_data::sessions(environment, directory).map_err(WorkItemRunError::Project)?;
+    sessions
+        .into_iter()
+        .find(|session| u64::try_from(session.number) == Ok(number))
+        .map(|session| session.id)
+        .ok_or(WorkItemRunError::MissingSession(number))
 }
 
 /// Starts one configured, in-memory session at a new worktree root. The caller
@@ -109,7 +148,6 @@ async fn run_checkout(
                 ..options.source
             },
             id: options.session_id,
-            journal_path: None,
             history: None,
             environment: None,
         })
@@ -118,7 +156,7 @@ async fn run_checkout(
     let result = tokio::select! {
         biased;
         _ = permissions.changed() => return Err(IsolatedTurnError::PermissionRequired),
-        result = session.execute_turn(SessionCommand::Send(options.prompt), cancellation, |_| Ok(())) => result.map_err(|error| IsolatedTurnError::Runtime(worker_error(&error)))?,
+        result = session.execute_turn(SessionCommand::Send(options.prompt), cancellation) => result.map_err(|error| IsolatedTurnError::Runtime(worker_error(&error)))?,
     };
     runtime
         .close_session(&session)

@@ -171,6 +171,76 @@ id = "fixture-model"
 }
 
 #[test]
+fn transport_and_sampling_overrides_are_validated_against_the_protocol() {
+    let config = |protocol: &str, provider: &str, model: &str| {
+        let text = format!(
+            r#"
+[defaults]
+model = "fixture/primary"
+[providers.fixture]
+type = "openai-compatible"
+protocol = "{protocol}"
+base_url = "https://fixture.invalid/v1"
+auth = "none"
+{provider}
+[providers.fixture.models.primary]
+id = "fixture-model"
+{model}
+"#
+        );
+        Config::validate_text(std::path::Path::new("fixture.toml"), &text)
+    };
+    let chat = config(
+        "chat-completions",
+        "max_retries = 0\nidle_timeout = 900\ncount_keep_alive = true\noutput_limit_field = \"max_tokens\"\nstream_usage = false",
+        "temperature = 0.2\ntop_p = 0.9",
+    )
+    .unwrap();
+    let transport = chat.providers()["fixture"].transport;
+    assert_eq!(transport.max_retries, Some(0));
+    assert_eq!(transport.idle_timeout.unwrap().get(), 900);
+    assert_eq!(
+        transport.output_limit_field,
+        Some(crate::OutputLimitField::MaxTokens)
+    );
+    assert_eq!(transport.stream_usage, Some(false));
+    assert_eq!(transport.count_keep_alive, Some(true));
+    assert_eq!(transport.recovery_window, None);
+    let model = chat.default_model().unwrap();
+    assert_eq!((model.temperature, model.top_p), (Some(0.2), Some(0.9)));
+
+    let responses = config("responses", "reasoning_summaries = true", "").unwrap();
+    assert_eq!(
+        responses.providers()["fixture"]
+            .transport
+            .reasoning_summaries,
+        Some(true)
+    );
+    for (protocol, provider, model, field) in [
+        ("responses", "stream_usage = false", "", "stream_usage"),
+        (
+            "responses",
+            "output_limit_field = \"max_tokens\"",
+            "",
+            "output_limit_field",
+        ),
+        (
+            "chat-completions",
+            "reasoning_summaries = true",
+            "",
+            "reasoning_summaries",
+        ),
+        ("chat-completions", "", "temperature = 2.5", "temperature"),
+        ("chat-completions", "", "top_p = 0.0", "top_p"),
+    ] {
+        assert!(
+            matches!(config(protocol, provider, model), Err(ConfigError::InvalidField { field: actual, .. }) if actual.ends_with(field)),
+            "{field}"
+        );
+    }
+}
+
+#[test]
 fn yandex_provider_uses_subscription_defaults_and_full_model_id() {
     let contents = r#"
 [defaults]
@@ -916,6 +986,51 @@ fn discovery_rejects_project_provider_definitions_in_either_layer() {
     }
 }
 
+/// The pilot mode is a launch decision: the user config or an explicit file
+/// sets it, and a project layer that tries is rejected whole.
+#[test]
+fn environment_control_comes_only_from_the_trusted_configuration() {
+    use agentor_protocol::ControlMode;
+
+    let (_dir, path) = write_config(CONFIG);
+    assert_eq!(
+        Config::load(path).unwrap().environment_control(),
+        ControlMode::Inspect
+    );
+    for (value, mode) in [
+        ("off", ControlMode::Off),
+        ("inspect", ControlMode::Inspect),
+        ("once", ControlMode::Once),
+        ("settings", ControlMode::Settings),
+    ] {
+        let contents = format!("{CONFIG}\n[environment_control]\nmode = '{value}'\n");
+        let (_dir, path) = write_config(&contents);
+        assert_eq!(Config::load(path).unwrap().environment_control(), mode);
+    }
+    for invalid in ["mode = 'always'", "mode = 'once'\nseconds = 600"] {
+        let contents = format!("{CONFIG}\n[environment_control]\n{invalid}\n");
+        let (_dir, path) = write_config(&contents);
+        assert!(Config::load(path).is_err(), "{invalid}");
+    }
+
+    let f = LayerFixture::new();
+    fs::write(
+        &f.user,
+        format!("{CONFIG}\n[environment_control]\nmode = 'off'\n"),
+    )
+    .unwrap();
+    assert_eq!(f.load().unwrap().environment_control(), ControlMode::Off);
+    for file in [&f.project, &f.local] {
+        fs::write(file, "[environment_control]\nmode = 'once'").unwrap();
+        let error = f.load().unwrap_err();
+        assert!(
+            matches!(&error, ConfigError::InvalidField { path, field, .. } if path == file && field == "environment_control"),
+            "{error:?}"
+        );
+        fs::remove_file(file).unwrap();
+    }
+}
+
 #[test]
 fn discovery_reports_layer_paths_for_io_syntax_schema_and_resolution_errors() {
     let f = LayerFixture::new();
@@ -1233,4 +1348,39 @@ fn limits_prompt_file_size_in_bytes() {
             ..
         })
     ));
+}
+
+#[test]
+fn context_policy_defaults_merges_layers_and_rejects_useless_thresholds() {
+    use agentor_protocol::ContextPolicy;
+    let f = LayerFixture::new();
+    fs::write(&f.user, CONFIG).unwrap();
+    assert_eq!(f.load().unwrap().context_policy(), ContextPolicy::default());
+    fs::write(
+        &f.user,
+        format!("{CONFIG}\n[context]\nmax_input_tokens = 200000\ncompact_at = 80\n"),
+    )
+    .unwrap();
+    fs::write(&f.project, "[context]\ncompact_to = 40\nreduce_at = 70\n").unwrap();
+    assert_eq!(
+        f.load().unwrap().context_policy(),
+        ContextPolicy {
+            max_input_tokens: std::num::NonZeroU32::new(200_000),
+            reduce_at: 70,
+            compact_at: 80,
+            compact_to: 40,
+        }
+    );
+    for (invalid, name) in [
+        ("compact_to = 80", "context.compact_to"),
+        ("reduce_at = 0", "context.reduce_at"),
+        ("compact_at = 101", "context.compact_at"),
+    ] {
+        fs::write(&f.project, format!("[context]\n{invalid}\n")).unwrap();
+        let error = f.load().unwrap_err();
+        assert!(
+            matches!(&error, ConfigError::InvalidField { path, field, .. } if *path == f.project && field == name),
+            "{error:?}"
+        );
+    }
 }

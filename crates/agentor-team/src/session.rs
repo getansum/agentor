@@ -13,17 +13,17 @@ use agentor_core::{ContextReport, PermissionMode, PermissionPolicy};
 use agentor_executor::{OperationSnapshot, supervisor::Supervisor};
 use agentor_protocol::TaskIdentity;
 use agentor_protocol::{
-    CommandId, CommandResult, ImageRef, SessionCommand, SessionEvent, SessionInstanceId,
-    SessionPhase, SessionSnapshot,
+    CommandId, CommandResult, ImageRef, SessionCommand, SessionInstanceId, SessionPhase,
+    SessionState, Transcript,
 };
 use agentor_tools::Workspace;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::watch;
 
 use crate::host::DelegationSettings;
 use crate::tape::SessionTape;
-use crate::worker_view::WorkerActivity;
+use agentor_session_store::SessionSubscription;
 
 /// Why a host command did not finish, in the terms the team understands. The
 /// host keeps its own error type and maps it here; the messages are the ones
@@ -108,12 +108,12 @@ pub trait WorkerSession: Send + Sync {
 
     fn instance_id(&self) -> SessionInstanceId;
     fn phase(&self) -> SessionPhase;
-    fn snapshot(&self) -> SessionSnapshot;
-    fn subscribe(&self) -> broadcast::Receiver<SessionEvent>;
-    /// Observe dialogue changes without consuming the worker's command receipt.
-    fn watch_worker(&self) -> watch::Receiver<SessionSnapshot>;
-    /// The dialogue with its live tool overlay.
-    fn worker_snapshot(&self) -> (SessionSnapshot, WorkerActivity);
+    fn state(&self) -> SessionState;
+    /// Follows the worker's records and state like any client of a session,
+    /// without consuming its command receipt.
+    fn subscribe(&self) -> Result<SessionSubscription, WorkerError>;
+    /// The dialogue and tools as a client shows them now.
+    fn transcript(&self) -> Result<Transcript, WorkerError>;
     /// Configured model window and the last request's usage, read together while idle.
     fn context_status(&self) -> Result<(Option<u64>, Option<ContextReport>), WorkerError>;
     fn subscribe_context(&self) -> watch::Receiver<Option<ContextReport>>;

@@ -51,6 +51,10 @@ pub(super) fn project(messages: &[Message], latest: usize) -> Vec<(usize, String
                 continue;
             }
             // Attempt-specific metadata stays with the original result, not the shared streams.
+            if let Some(fields) = data.as_object_mut() {
+                // Also in `diagnostics`.
+                fields.remove("attempt_id");
+            }
             for key in ["elapsed_ms", "diagnostics"] {
                 if let Some(value) = data.as_object_mut().and_then(|obj| obj.remove(key)) {
                     summary[key] = value;

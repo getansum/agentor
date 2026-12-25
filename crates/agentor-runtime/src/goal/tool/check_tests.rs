@@ -1,14 +1,21 @@
 use super::*;
-use crate::journal::Journal;
 use agentor_protocol::CommandExecution;
-use agentor_workspace::WorkspaceRoot;
 use std::error::Error;
+
+/// The tape of the fixture session working in `directory`.
+fn owner_tape(
+    directory: &std::path::Path,
+) -> Result<crate::session_store::SessionTape, Box<dyn Error>> {
+    crate::application::session_tape(
+        agentor_storage::EnvironmentRoot::at(directory.join("environment")),
+        &agentor_storage::SessionId::new("owner")?,
+        directory,
+    )
+}
 
 #[test]
 fn only_explicit_checks_must_match_recorded_exits() -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
-    let root = WorkspaceRoot::new(dir.path())?;
-    let journal = Journal::open(dir.path().join("sessions.db"), "owner", root)?;
     let mut session = Session::new(String::new(), String::new(), vec![]);
     let goal = new_goal(
         None,
@@ -19,10 +26,15 @@ fn only_explicit_checks_must_match_recorded_exits() -> Result<(), Box<dyn Error>
     )?;
     let snapshot = goal.snapshot();
     session.set_goal(goal);
-    let scope = journal.action_scope(&session, None, None);
+    let scope = crate::session_store::ExternalActions::for_session(
+        owner_tape(dir.path())?,
+        &session,
+        None,
+        None,
+    );
     let run = |success: bool| -> Result<i64, Box<dyn Error>> {
         let attempt = scope.begin(ExternalActionKind::Exec, CommandExecution::Foreground, None)?;
-        let id = attempt.id();
+        let id = attempt.number();
         attempt.finish(ExternalActionStatus::Exited {
             success,
             exit_code: Some(i64::from(!success)),
@@ -41,8 +53,6 @@ fn only_explicit_checks_must_match_recorded_exits() -> Result<(), Box<dyn Error>
 #[test]
 fn older_checks_are_discoverable_but_not_implicitly_included() -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
-    let root = WorkspaceRoot::new(dir.path().canonicalize()?)?;
-    let journal = Journal::open(dir.path().join("sessions.db"), "owner", root)?;
     let mut session = Session::new(String::new(), String::new(), vec![]);
     session.set_goal(new_goal(
         None,
@@ -51,7 +61,12 @@ fn older_checks_are_discoverable_but_not_implicitly_included() -> Result<(), Box
             constraints: vec!["First".into(), "Second".into()],
         },
     )?);
-    let scope = journal.action_scope(&session, None, None);
+    let scope = crate::session_store::ExternalActions::for_session(
+        owner_tape(dir.path())?,
+        &session,
+        None,
+        None,
+    );
     let mut run = |args: Value| {
         invoke(
             &mut session,
@@ -69,7 +84,7 @@ fn older_checks_are_discoverable_but_not_implicitly_included() -> Result<(), Box
     let mut ids = vec![];
     for _ in 0..40 {
         let attempt = scope.begin(ExternalActionKind::Exec, CommandExecution::Foreground, None)?;
-        ids.push(attempt.id());
+        ids.push(attempt.number());
         attempt.finish(ExternalActionStatus::Exited {
             exit_code: Some(0),
             success: true,
@@ -185,8 +200,6 @@ fn older_checks_are_discoverable_but_not_implicitly_included() -> Result<(), Box
 #[test]
 fn checks_explain_which_passed_results_are_still_current() -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
-    let root = WorkspaceRoot::new(dir.path())?;
-    let journal = Journal::open(dir.path().join("sessions.db"), "owner", root)?;
     let mut session = Session::new(String::new(), String::new(), vec![]);
     let mut goal = new_goal(
         None,
@@ -196,14 +209,19 @@ fn checks_explain_which_passed_results_are_still_current() -> Result<(), Box<dyn
         },
     )?;
     session.set_goal(Goal::from_snapshot(goal.snapshot())?);
-    let scope = journal.action_scope(&session, None, None);
+    let scope = crate::session_store::ExternalActions::for_session(
+        owner_tape(dir.path())?,
+        &session,
+        None,
+        None,
+    );
     let shell = || -> Result<i64, Box<dyn Error>> {
         let attempt = scope.begin(
             ExternalActionKind::Shell,
             CommandExecution::Foreground,
             None,
         )?;
-        let id = attempt.id();
+        let id = attempt.number();
         attempt.finish(ExternalActionStatus::Exited {
             success: true,
             exit_code: Some(0),

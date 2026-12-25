@@ -1,12 +1,9 @@
 use super::*;
 
 #[test]
-fn fresh_rerun_replaces_unknown_evidence_without_rewriting_the_journal()
--> Result<(), Box<dyn Error>> {
+fn fresh_rerun_replaces_unknown_evidence_without_rewriting_the_tape() -> Result<(), Box<dyn Error>>
+{
     let directory = tempfile::tempdir()?;
-    let root = WorkspaceRoot::new(directory.path())?;
-    let path = directory.path().join("sessions.db");
-    let journal = Journal::open(path.clone(), "owner", root.clone())?;
     let mut session = Session::new(String::new(), String::new(), vec![]);
     session.set_goal(new_goal(
         None,
@@ -15,25 +12,30 @@ fn fresh_rerun_replaces_unknown_evidence_without_rewriting_the_journal()
             constraints: vec![],
         },
     )?);
-    let scope = journal.action_scope(&session, None, None);
+    let scope = crate::session_store::ExternalActions::for_session(
+        owner_tape(directory.path())?,
+        &session,
+        None,
+        None,
+    );
     let begin = || scope.begin(ExternalActionKind::Exec, CommandExecution::Foreground, None);
     let missing = begin()?;
-    let unknown_id = missing.id();
+    let unknown_id = missing.number();
     drop(missing);
     let unrelated = scope.begin(
         ExternalActionKind::WorkflowRun,
         CommandExecution::Foreground,
         None,
     )?;
-    let unrelated_id = unrelated.id();
+    let unrelated_id = unrelated.number();
     let failed = begin()?;
-    let failed_id = failed.id();
+    let failed_id = failed.number();
     failed.finish(ExternalActionStatus::Exited {
         success: false,
         exit_code: Some(1),
     })?;
     let rerun = begin()?;
-    let passed_id = rerun.id();
+    let passed_id = rerun.number();
     rerun.finish(ExternalActionStatus::Exited {
         success: true,
         exit_code: Some(0),
@@ -84,10 +86,13 @@ fn fresh_rerun_replaces_unknown_evidence_without_rewriting_the_journal()
     );
     unrelated.finish(ExternalActionStatus::Completed)?;
     at_stop()?;
-    let actions =
-        Journal::external_actions(&path, &agentor_storage::SessionId::new("owner")?, &root)?;
+    let actions = scope.actions()?;
     assert_eq!(
-        actions.iter().find(|a| a.id == unknown_id).unwrap().status,
+        actions
+            .iter()
+            .find(|a| a.number() == unknown_id)
+            .unwrap()
+            .status,
         ExternalActionStatus::OutcomeUnknown
     );
     Ok(())

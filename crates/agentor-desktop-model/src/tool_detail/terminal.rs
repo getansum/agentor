@@ -1,4 +1,4 @@
-use crate::activity::ToolDetail;
+use agentor_protocol::ToolEntry;
 use serde_json::Value;
 pub struct Terminal {
     pub command: Option<String>,
@@ -17,8 +17,8 @@ fn word(s: &str) -> String {
         format!("'{}'", s.replace('\'', "'\\''"))
     }
 }
-fn command(tool: &ToolDetail) -> Option<String> {
-    let args: Value = serde_json::from_str(&tool.arguments).ok()?;
+fn command(tool: &ToolEntry) -> Option<String> {
+    let args = &tool.arguments;
     match tool.name.as_str() {
         "shell" => Some(args["script"].as_str()?.into()),
         "exec" => {
@@ -53,8 +53,8 @@ fn stream(value: &Value, live: &str, progress: &Value) -> String {
         format!("{text}\n…\n{tail}")
     }
 }
-pub fn project(tool: &ToolDetail, live: Option<[&str; 2]>, running: bool) -> Terminal {
-    let raw = tool.result.as_deref().unwrap_or_default();
+pub fn project(tool: &ToolEntry, live: Option<[&str; 2]>, running: bool) -> Terminal {
+    let raw = tool.output();
     let data: Value = serde_json::from_str(raw).unwrap_or_default();
     let [out, err] = live.unwrap_or_default();
     let progress = &data["progress"];

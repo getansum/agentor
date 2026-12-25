@@ -26,8 +26,8 @@ pub struct Field {
 }
 
 impl Props {
-    pub fn new(name: &str, arguments: &str) -> Self {
-        let Ok(Value::Object(arguments)) = serde_json::from_str(arguments) else {
+    pub fn new(name: &str, arguments: &Value) -> Self {
+        let Value::Object(arguments) = arguments else {
             return Self {
                 action: action(name),
                 fields: vec![],
@@ -39,10 +39,10 @@ impl Props {
         };
         match name {
             "shell" => {
-                props.text("Command", "script", &arguments);
-                props.text("Shell", "shell", &arguments);
+                props.text("Command", "script", arguments);
+                props.text("Shell", "shell", arguments);
                 props.flags(
-                    &arguments,
+                    arguments,
                     &[
                         ("background", "Run in background"),
                         ("pty", "Use a terminal"),
@@ -50,10 +50,10 @@ impl Props {
                 );
             }
             "exec" => {
-                props.text("Program", "program", &arguments);
-                props.list("Arguments", "args", &arguments);
+                props.text("Program", "program", arguments);
+                props.list("Arguments", "args", arguments);
                 props.flags(
-                    &arguments,
+                    arguments,
                     &[
                         ("background", "Run in background"),
                         ("pty", "Use a terminal"),
@@ -61,34 +61,34 @@ impl Props {
                 );
             }
             "move" => {
-                props.text("From", "path", &arguments);
-                props.text("To", "destination", &arguments);
+                props.text("From", "path", arguments);
+                props.text("To", "destination", arguments);
             }
             "git_diff" | "git_show" | "git_log" => {
-                props.text("Commit", "commit", &arguments);
-                props.list("Files", "paths", &arguments);
-                props.number("Commits", "count", &arguments);
+                props.text("Commit", "commit", arguments);
+                props.list("Files", "paths", arguments);
+                props.number("Commits", "count", arguments);
                 props.flags(
-                    &arguments,
+                    arguments,
                     &[("staged", "Staged changes"), ("summary", "Summary only")],
                 );
             }
             "read" => {
-                props.text("File or directory", "path", &arguments);
-                props.range(&arguments);
-                props.text("Continue after", "after", &arguments);
+                props.text("File or directory", "path", arguments);
+                props.range(arguments);
+                props.text("Continue after", "after", arguments);
             }
             "read_batch" => {
-                props.list("Files", "paths", &arguments);
-                props.range(&arguments);
+                props.list("Files", "paths", arguments);
+                props.range(arguments);
             }
             "write" => {
-                props.text("File", "path", &arguments);
-                props.text("Content", "text", &arguments);
+                props.text("File", "path", arguments);
+                props.text("Content", "text", arguments);
             }
             "edit" => {
-                props.text("File", "path", &arguments);
-                props.replacements("changes", &arguments);
+                props.text("File", "path", arguments);
+                props.replacements("changes", arguments);
             }
             "apply_patch" => {
                 if let Some(files) = arguments.get("files").and_then(Value::as_array) {
@@ -101,20 +101,20 @@ impl Props {
                 }
             }
             "glob" => {
-                props.text("File pattern", "pattern", &arguments);
-                props.text("Path", "path", &arguments);
-                props.text("Directory", "directory", &arguments);
+                props.text("File pattern", "pattern", arguments);
+                props.text("Path", "path", arguments);
+                props.text("Directory", "directory", arguments);
             }
             "grep" => {
-                props.list("Search for", "pattern", &arguments);
-                props.text("Path", "path", &arguments);
-                props.text("Directory", "directory", &arguments);
-                props.list("Include", "include", &arguments);
-                props.list("Exclude", "exclude", &arguments);
-                props.text("File type", "file_type", &arguments);
-                props.text("Results", "mode", &arguments);
+                props.list("Search for", "pattern", arguments);
+                props.text("Path", "path", arguments);
+                props.text("Directory", "directory", arguments);
+                props.list("Include", "include", arguments);
+                props.list("Exclude", "exclude", arguments);
+                props.text("File type", "file_type", arguments);
+                props.text("Results", "mode", arguments);
                 props.flags(
-                    &arguments,
+                    arguments,
                     &[
                         ("literal", "Literal text"),
                         ("case_insensitive", "Ignore case"),
@@ -137,7 +137,7 @@ impl Props {
                     _ => "Rename symbol",
                 }
                 .into();
-                props.text("File", "path", &arguments);
+                props.text("File", "path", arguments);
                 if let (Some(line), Some(column)) = (
                     arguments.get("line").and_then(Value::as_u64),
                     arguments.get("character").and_then(Value::as_u64),
@@ -151,66 +151,66 @@ impl Props {
                         ),
                     );
                 }
-                props.text("New name", "new_name", &arguments);
+                props.text("New name", "new_name", arguments);
             }
             "symbols" | "project_map" => {
-                props.text("File", "path", &arguments);
-                props.list("Files", "paths", &arguments);
-                props.text("Name contains", "name", &arguments);
+                props.text("File", "path", arguments);
+                props.list("Files", "paths", arguments);
+                props.text("Name contains", "name", arguments);
             }
             "web_search" | "github_search_repos" => {
-                props.text("Search query", "query", &arguments);
-                props.text("Language", "language", &arguments);
-                props.text("Owner", "owner", &arguments);
-                props.text("Topic", "topic", &arguments);
-                props.number("Results", "limit", &arguments);
-                props.number("Page", "page", &arguments);
-                props.text("Sort by", "sort", &arguments);
+                props.text("Search query", "query", arguments);
+                props.text("Language", "language", arguments);
+                props.text("Owner", "owner", arguments);
+                props.text("Topic", "topic", arguments);
+                props.number("Results", "limit", arguments);
+                props.number("Page", "page", arguments);
+                props.text("Sort by", "sort", arguments);
                 props.flags(
-                    &arguments,
+                    arguments,
                     &[("archived", "Include archived"), ("fork", "Include forks")],
                 );
             }
             "web_fetch" | "web_download" => {
-                props.text("URL", "url", &arguments);
-                props.text("Save to", "path", &arguments);
-                props.text("Find", "query", &arguments);
-                props.text("Expected type", "media_type", &arguments);
+                props.text("URL", "url", arguments);
+                props.text("Save to", "path", arguments);
+                props.text("Find", "query", arguments);
+                props.text("Expected type", "media_type", arguments);
             }
             "tool_search" => {
-                props.list("Tools", "names", &arguments);
-                props.text("Search for", "query", &arguments);
+                props.list("Tools", "names", arguments);
+                props.text("Search for", "query", arguments);
             }
             "skill_read" => {
-                props.text("Skill", "id", &arguments);
-                props.text("Resource", "path", &arguments);
-                props.text("Instructions", "arguments", &arguments);
+                props.text("Skill", "id", arguments);
+                props.text("Resource", "path", arguments);
+                props.text("Instructions", "arguments", arguments);
             }
             "agent_start" => {
-                props.text("Agent", "id", &arguments);
-                props.text("Task", "prompt", &arguments);
-                props.text("Work item", "item", &arguments);
-                props.text("Profile", "profile", &arguments);
-                props.list("Paths", "paths", &arguments);
+                props.text("Agent", "id", arguments);
+                props.text("Task", "prompt", arguments);
+                props.text("Work item", "item", arguments);
+                props.text("Profile", "profile", arguments);
+                props.list("Paths", "paths", arguments);
             }
             "agent_wait" => {
-                props.text("Agent", "id", &arguments);
-                props.list("Agents", "ids", &arguments);
+                props.text("Agent", "id", arguments);
+                props.list("Agents", "ids", arguments);
             }
             "agent_diff" => {
-                props.text("Agent", "id", &arguments);
-                props.text("File", "path", &arguments);
+                props.text("Agent", "id", arguments);
+                props.text("File", "path", arguments);
             }
             "team_send" => {
-                props.text("Recipient", "to", &arguments);
-                props.text("Recipient", "recipient", &arguments);
-                props.text("Message", "body", &arguments);
+                props.text("Recipient", "to", arguments);
+                props.text("Recipient", "recipient", arguments);
+                props.text("Message", "body", arguments);
             }
             "team_add" => {
-                props.text("Work item", "id", &arguments);
-                props.text("Expected result", "expected_result", &arguments);
-                props.text("Type", "requirement", &arguments);
-                props.list("Depends on", "dependencies", &arguments);
+                props.text("Work item", "id", arguments);
+                props.text("Expected result", "expected_result", arguments);
+                props.text("Type", "requirement", arguments);
+                props.list("Depends on", "dependencies", arguments);
             }
             "session_goal" => {
                 if let Some(op) = arguments.get("action").and_then(Value::as_str) {
@@ -221,17 +221,17 @@ impl Props {
                         _ => format!("{} session goal", title(op)),
                     };
                 }
-                props.text("Title", "title", &arguments);
-                props.text("Status", "status", &arguments);
-                props.text("Outcome", "outcome", &arguments);
-                props.list("Requirements", "constraints", &arguments);
-                props.text("Evidence", "evidence", &arguments);
+                props.text("Title", "title", arguments);
+                props.text("Status", "status", arguments);
+                props.text("Outcome", "outcome", arguments);
+                props.list("Requirements", "constraints", arguments);
+                props.text("Evidence", "evidence", arguments);
             }
             "question" => {
-                props.text("Question", "question", &arguments);
-                props.number("Withdraw question", "withdraw_id", &arguments);
+                props.text("Question", "question", arguments);
+                props.number("Withdraw question", "withdraw_id", arguments);
                 props.flags(
-                    &arguments,
+                    arguments,
                     &[
                         ("multiple", "Multiple answers"),
                         ("defer", "Optional response"),
@@ -248,10 +248,10 @@ impl Props {
                     }
                 }
             }
-            "memory_search" => props.text("Search for", "query", &arguments),
+            "memory_search" => props.text("Search for", "query", arguments),
             "memory_add" => {
-                props.text("Note", "text", &arguments);
-                props.text("Reference", "reference", &arguments);
+                props.text("Note", "text", arguments);
+                props.text("Reference", "reference", arguments);
             }
             _ => {
                 if let Some(action) = name.strip_prefix("process_") {
@@ -266,11 +266,11 @@ impl Props {
                         _ => "Manage background command",
                     }
                     .into();
-                    props.text("Input", "text", &arguments);
-                    props.text("Stream", "stream", &arguments);
-                    props.text("Find", "query", &arguments);
-                    props.number("Rows", "rows", &arguments);
-                    props.number("Columns", "columns", &arguments);
+                    props.text("Input", "text", arguments);
+                    props.text("Stream", "stream", arguments);
+                    props.text("Find", "query", arguments);
+                    props.number("Rows", "rows", arguments);
+                    props.number("Columns", "columns", arguments);
                 } else if let Some(action) = name.strip_prefix("agent_") {
                     props.action = match action {
                         "reply" => "Read agent reply".into(),
@@ -279,9 +279,9 @@ impl Props {
                         "accept" => "Accept agent work".into(),
                         _ => format!("{} agent", title(action)),
                     };
-                    props.list("Additional files", "additional_paths", &arguments);
-                    props.text("Agent", "id", &arguments);
-                    props.text("Work item", "item", &arguments);
+                    props.list("Additional files", "additional_paths", arguments);
+                    props.text("Agent", "id", arguments);
+                    props.text("Work item", "item", arguments);
                 } else if let Some(action) = name.strip_prefix("team_") {
                     props.action = match action {
                         "board" => "Review team board".into(),
@@ -289,15 +289,15 @@ impl Props {
                         "members" => "List team members".into(),
                         _ => format!("{} team work", title(action)),
                     };
-                    props.text("Work item", "item", &arguments);
-                    props.text("Member", "id", &arguments);
-                    props.text("Outcome", "outcome", &arguments);
+                    props.text("Work item", "item", arguments);
+                    props.text("Member", "id", arguments);
+                    props.text("Outcome", "outcome", arguments);
                 } else if let Some(action) = name.strip_prefix("artifact_") {
                     props.action = format!("{} artifact", title(action));
-                    props.text("Artifact", "id", &arguments);
-                    props.text("Content", "text", &arguments);
+                    props.text("Artifact", "id", arguments);
+                    props.text("Content", "text", arguments);
                 } else {
-                    props.generic(&arguments);
+                    props.generic(arguments);
                 }
             }
         }
@@ -527,9 +527,13 @@ fn display(value: &Value) -> String {
 mod tests {
     use super::*;
 
+    fn props(name: &str, arguments: &str) -> Props {
+        Props::new(name, &serde_json::from_str(arguments).unwrap_or_default())
+    }
+
     #[test]
     fn commands_and_files_have_purposeful_views_without_json() {
-        let shell = Props::new(
+        let shell = props(
             "shell",
             r#"{"script":"cargo test -p agentor-desktop","background":true}"#,
         );
@@ -547,7 +551,7 @@ mod tests {
                 },
             ]
         );
-        let read = Props::new(
+        let read = props(
             "read",
             r#"{"path":"src/main.rs","start_line":10,"end_line":20,"snapshot_id":"secret"}"#,
         );
@@ -564,7 +568,7 @@ mod tests {
                 },
             ]
         );
-        let edit = Props::new(
+        let edit = props(
             "edit",
             r#"{"path":"README.md","changes":[{"old":"Old title","new":"New title"}]}"#,
         );
@@ -575,7 +579,7 @@ mod tests {
 
     #[test]
     fn search_and_external_tools_use_labels_not_serialized_objects() {
-        let search = Props::new(
+        let search = props(
             "grep",
             r#"{"pattern":["Goal","Activity"],"directory":"crates","include":"*.rs","case_insensitive":true}"#,
         );
@@ -587,7 +591,7 @@ mod tests {
                 .iter()
                 .any(|field| field.value == "Ignore case")
         );
-        let external = Props::new(
+        let external = props(
             "mcp__docs__lookup",
             r#"{"query":"session titles","options":{"limit":3}}"#,
         );

@@ -3,15 +3,17 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension, Row, Rows, Transaction, params};
 
 use crate::database::{
-    DatabaseOpenError, connect_read_only_if_present, open_database, validate_database,
+    DatabaseOpenError, Schema, connect_read_only_if_present, open_database, validate_database,
 };
 use crate::history::{
     ChangeSetId, ChangeSetOrigin, FileChange, FileHistoryError, FileRevision, FileVersionId,
     HistoryCoverage, HistoryPath, HistoryWorkspaceId, RecentFileHistory, RecordedFileChange,
 };
 
-const APPLICATION_ID: i32 = i32::from_be_bytes(*b"AHIS");
-const SCHEMA: &str = "CREATE TABLE change_sets (
+const SCHEMA: Schema = Schema {
+    application_id: i32::from_be_bytes(*b"AHIS"),
+    version: 1,
+    sql: "CREATE TABLE change_sets (
     id INTEGER PRIMARY KEY,
     operation_id TEXT NOT NULL UNIQUE,
     workspace TEXT NOT NULL
@@ -36,7 +38,8 @@ CREATE TABLE change_set_origins (
     kind TEXT NOT NULL CHECK (kind IN ('undo', 'redo')),
     CHECK (change_set <> source)
 ) STRICT;
-CREATE INDEX change_set_origins_source ON change_set_origins(source);";
+CREATE INDEX change_set_origins_source ON change_set_origins(source);",
+};
 
 const SELECT_CHANGE_SET: &str =
     "SELECT sets.operation_id, before_path, before_version, after_path, after_version
@@ -100,7 +103,7 @@ impl FileHistoryStore {
     /// Родительский каталог должен существовать. Временные базы и URI не используются.
     /// Базы истории версий 1 и 2 обновляются атомарно. Чужая база и неизвестная версия отклоняются.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, FileHistoryError> {
-        let connection = open_database(path.as_ref(), APPLICATION_ID, SCHEMA)?;
+        let connection = open_database(path.as_ref(), SCHEMA)?;
         Ok(Self { connection })
     }
 
@@ -305,7 +308,7 @@ impl FileHistoryStore {
             return Ok(Vec::new());
         };
         let transaction = connection.transaction()?;
-        validate_database(&transaction, APPLICATION_ID)?;
+        validate_database(&transaction, SCHEMA)?;
         let changes = {
             let mut statement = transaction.prepare(SELECT_CHANGE_SET)?;
             let rows = statement.query(params![workspace.as_str(), id.as_str()])?;

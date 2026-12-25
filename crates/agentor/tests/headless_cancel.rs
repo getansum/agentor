@@ -6,12 +6,16 @@ use std::{
     io::{self, BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     os::raw::c_int,
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     thread,
     time::{Duration, Instant},
 };
 
-use agentor_storage::{SessionId, SessionStore};
+use agentor_model::Message;
+use agentor_runtime::application::{EnvironmentRoot, session_tape};
+use agentor_storage::SessionId;
+#[path = "support/binary.rs"]
+mod binary;
 use serde_json::{Value, json};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -58,12 +62,12 @@ fn check_interruption(format: &str, abrupt: bool) -> Result<(), Box<dyn Error>> 
     let stdout = directory.path().join("stdout");
     let stderr = directory.path().join("stderr");
     let mut child = TestChild(
-        Command::new(env!("CARGO_BIN_EXE_agentor"))
+        binary::agentor()
             .current_dir(directory.path())
             .env("NO_PROXY", "127.0.0.1")
             .env_remove("AGENTOR_HEADLESS_CANCEL_FIXTURE_KEY")
             .args(["run", "--config", "config.toml", "--format", format])
-            .args(["--session-db", "sessions.sqlite3", "--session", SESSION])
+            .args(["--session", SESSION])
             .arg(PROMPT)
             .stdin(Stdio::null())
             .stdout(File::create(&stdout)?)
@@ -147,17 +151,17 @@ fn check_interruption(format: &str, abrupt: bool) -> Result<(), Box<dyn Error>> 
             assert_eq!(serde_json::from_str::<Value>(&output)?, result);
         }
     }
-    let saved = SessionStore::load_existing(
-        directory.path().join("sessions.sqlite3"),
+    let saved = session_tape(
+        EnvironmentRoot::at(binary::environment()),
         &SessionId::new(SESSION)?,
+        directory.path(),
     )?
-    .ok_or("missing snapshot for the admitted prompt")?;
-    let snapshot: Value = serde_json::from_slice(&saved.bytes)?;
-    assert_eq!(
-        snapshot["messages"],
-        json!([{"role": "user", "content": PROMPT}])
-    );
-    assert!(snapshot["question"].is_null());
+    .restore()?;
+    assert!(matches!(
+        saved.history.messages.as_slice(),
+        [Message::User { content }] if content == PROMPT
+    ));
+    assert!(saved.question.is_none());
     Ok(())
 }
 

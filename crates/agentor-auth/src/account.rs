@@ -5,7 +5,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 type Result<T> = std::result::Result<T, AuthError>;
 
-// Keep the vault representation compatible with accounts written by earlier releases.
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Credential {
     access: String,
@@ -33,7 +32,7 @@ impl Credential {
         }
     }
 
-    pub fn yandex_cli(access: String, profile: Option<String>, expires: u64) -> Self {
+    pub fn yandex_cli(access: String, profile: String, expires: u64) -> Self {
         Self {
             yandex: Some(yandex::Refresh::new(profile, expires)),
             ..Self::key(access)
@@ -256,18 +255,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vault_credential_layout_is_unchanged() -> std::result::Result<(), serde_json::Error> {
+    fn credentials_survive_the_vault_encoding() -> std::result::Result<(), serde_json::Error> {
         for (fixture, subscription, yandex) in [
             (r#"{"access":"fixture","oauth":null}"#, false, false),
             (
                 r#"{"access":"fixture","oauth":{"client":"c","refresh":"r","expires":150}}"#,
                 true,
                 false,
-            ),
-            (
-                r#"{"access":"fixture","oauth":null,"yandex":{"profile":null,"expires":150}}"#,
-                false,
-                true,
             ),
             (
                 r#"{"access":"fixture","oauth":null,"yandex":{"profile":"work","expires":150}}"#,
@@ -298,7 +292,7 @@ mod tests {
     #[tokio::test]
     async fn managed_account_rejects_another_resource_before_vault_access() -> Result<()> {
         let account = Account::new("yandex:test", "https://example.com/v1")?;
-        let credential = Credential::yandex_cli("fixture".into(), Some("work".into()), 150);
+        let credential = Credential::yandex_cli("fixture".into(), "work".into(), 150);
         assert!(matches!(
             account.save(credential).await,
             Err(AuthError::YandexEndpoint)

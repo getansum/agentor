@@ -285,7 +285,7 @@ impl BackgroundTurns {
                 let id = index + 1;
                 if action == "permission" {
                     let key = (
-                        owner.snapshot().instance_id,
+                        owner.instance_id(),
                         CommandId(command.load(Ordering::Acquire)),
                     );
                     choices.extend(
@@ -342,7 +342,7 @@ async fn watch_permissions(
     label: &str,
 ) {
     let mut permissions = owner.permissions().subscribe();
-    let owner = Some((owner.snapshot().instance_id, command));
+    let owner = Some((owner.instance_id(), command));
     let mut announced = HashSet::new();
     let mut pending = permissions.snapshot();
     loop {

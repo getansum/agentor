@@ -6,7 +6,8 @@ async fn desktop_follow_up_queue_survives_restart_with_stored_image() -> Result<
     let project = tempfile::tempdir()?;
     let home = tempfile::tempdir()?;
     let config = home.path().join(".config/agentor");
-    let home = Some(home.path());
+    let data = home.path();
+    let home = Some(data);
     std::fs::create_dir_all(&config)?;
     std::fs::write(
         config.join("config.toml"),
@@ -27,6 +28,7 @@ async fn desktop_follow_up_queue_survives_restart_with_stored_image() -> Result<
             stop: Some(stop),
             preview: "active turn".into(),
             choices: choices.clone(),
+            draft: None,
         },
     );
     let (tx, _rx) = mpsc::channel(1);
@@ -35,7 +37,7 @@ async fn desktop_follow_up_queue_survives_restart_with_stored_image() -> Result<
         .handle(
             Action::Send(
                 "with image".into(),
-                vec![Attachment::Clipboard(Arc::from(gif.as_slice()))],
+                vec![Attachment::Clipboard(std::sync::Arc::from(gif.as_slice()))],
             ),
             &tx,
         )
@@ -71,7 +73,12 @@ async fn desktop_follow_up_queue_survives_restart_with_stored_image() -> Result<
         .await?;
     drop(desktop);
 
-    let mut desktop = Project::launch(project.path(), home, LaunchSession::Resume(number))?;
+    let mut desktop = Project::launch(
+        project.path(),
+        home,
+        test_environment(data)?,
+        LaunchSession::Resume(number),
+    )?;
     let (updates, state) = watch::channel(State::default());
     desktop.publish(&updates);
     assert!(!state.borrow().busy);
@@ -95,7 +102,7 @@ async fn desktop_follow_up_queue_survives_restart_with_stored_image() -> Result<
             .as_deref()
             .is_some_and(|notice| notice.contains("/continue"))
     );
-    assert!(desktop.current.snapshot().messages.is_empty());
+    assert!(desktop.current.transcript()?.is_empty());
     assert_eq!(desktop.media.load(&image)?, gif);
     let restored = desktop.sessions.next_desktop_follow_up(number)?.unwrap();
     assert_eq!(
@@ -123,7 +130,12 @@ async fn desktop_follow_up_queue_survives_restart_with_stored_image() -> Result<
     );
     drop(desktop);
 
-    let desktop = Project::launch(project.path(), home, LaunchSession::Resume(number))?;
+    let desktop = Project::launch(
+        project.path(),
+        home,
+        test_environment(data)?,
+        LaunchSession::Resume(number),
+    )?;
     assert!(desktop.sessions.desktop_follow_ups(number)?.is_empty());
     Ok(())
 }

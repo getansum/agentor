@@ -70,14 +70,13 @@ impl Choices {
         let page = limit.min(8).min(self.labels.len());
         let start = (focus + 1).saturating_sub(page);
         let mut spare = limit - page;
-        for i in start..start + page {
+        for (i, label) in self.labels.iter().enumerate().skip(start).take(page) {
             let number = i + 1;
             let active = selected == Some(i) || typed.contains(&number);
             let marker = if active { "❯" } else { " " };
             let prefix = format!("  {marker} {number}. ");
             let indent = prefix.width();
             let available = width.saturating_sub(indent);
-            let label = &self.labels[i];
             let lines = wrap_tail(label, available, usize::MAX);
             let count = lines.len().min(spare + 1).max(1);
             spare -= count - 1;

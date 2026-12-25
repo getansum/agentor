@@ -52,6 +52,7 @@ impl ModelProvider for Model {
             message: AssistantMessage {
                 content: None,
                 tool_calls: calls,
+                continuation: None,
             },
             finish_reason,
             usage: None,
@@ -164,7 +165,7 @@ claude_md = {enabled}
                 &mut dispatcher,
                 Default::default(),
                 &cancellation,
-                |_| Ok(()),
+                &|_| {},
             )
             .await;
         if over_budget {
@@ -228,7 +229,7 @@ claude_md = {enabled}
                 &mut dispatcher,
                 Default::default(),
                 &cancellation,
-                |_| Ok(()),
+                &|_| {},
             )
             .await
             .unwrap();
@@ -236,7 +237,8 @@ claude_md = {enabled}
         assert_eq!(requests.len(), 3);
         let initial = requests[0].instructions.as_deref().unwrap();
         let after_tools = requests[1].instructions.as_deref().unwrap();
-        assert_eq!(requests[2].instructions.as_deref(), Some(initial));
+        // The rules stay attached: the next turn keeps the same request prefix.
+        assert_eq!(requests[2].instructions.as_deref(), Some(after_tools));
         assert!(!initial.contains("module Claude fixture"));
         assert!(!initial.contains("module fixture"));
         assert_eq!(initial.contains("root fixture"), enabled);

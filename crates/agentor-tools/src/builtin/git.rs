@@ -13,7 +13,7 @@ pub fn definitions() -> [Value; 5] {
     [
         definition(
             "git_status",
-            "Read staged, unstaged, and untracked changes as Git porcelain v2.",
+            "Read staged, unstaged, and untracked changes in git status --short format. A line ending in / is a wholly untracked directory; list its files with glob.",
             &[],
             json!({}),
         ),
@@ -33,7 +33,7 @@ pub fn definitions() -> [Value; 5] {
         ),
         definition(
             "git_show",
-            "Show a commit by full Git object ID, optionally narrowing the patch to paths.",
+            "Show a commit by its object ID, full or abbreviated as in git_log, optionally narrowing the patch to paths.",
             &["commit"],
             json!({
                 "commit":{"type":"string"}, "paths":paths
@@ -273,24 +273,10 @@ mod tests {
         )
         .await?;
         let text = result["text"].as_str().ok_or("missing status text")?;
-        assert!(
-            text.lines().any(|line| line == "# branch.head linked"),
-            "{text}"
-        );
-        assert!(
-            text.lines()
-                .any(|line| line.starts_with("1 A. ") && line.ends_with(" staged.txt")),
-            "{text}"
-        );
-        assert!(
-            text.lines()
-                .any(|line| line.starts_with("1 .M ") && line.ends_with(" tracked.txt")),
-            "{text}"
-        );
-        assert!(
-            text.lines().any(|line| line == "? nested/untracked.txt"),
-            "{text}"
-        );
+        assert!(text.lines().any(|line| line == "## linked"), "{text}");
+        assert!(text.lines().any(|line| line == "A  staged.txt"), "{text}");
+        assert!(text.lines().any(|line| line == " M tracked.txt"), "{text}");
+        assert!(text.lines().any(|line| line == "?? nested/"), "{text}");
         assert!(!text.contains("main-only.txt"), "{text}");
         Ok(())
     }

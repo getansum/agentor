@@ -20,5 +20,6 @@
 
 - Проект архитектуры: [как собирать harness](harness.md) · [план развития](agentor-os.md) · [среда пользователя](environment.md) · [хранилище](environment-storage.md) · [Application API](application-api.md).
 - [Сценарии использования](vision.md), [дорожная карта LLM-ядра](roadmap.md) и [границы ядра](roadmap.md#границы-ядра-agentor).
-- [Архитектура](architecture.md), [исполнение запросов](runtime.md) и [разделение runtime на крейты](runtime-decomposition.md): `agentor-journal`, `agentor-executor`, `agentor-workspace-change`, `agentor-tools-host` и `agentor-team` выделены; клиенты работают через фасад `agentor_runtime`.
+- [Архитектура](architecture.md), [исполнение запросов](runtime.md) и [разделение runtime на крейты](runtime-decomposition.md): `agentor-session-store`, `agentor-executor`, `agentor-workspace-change`, `agentor-tools-host` и `agentor-team` выделены; клиенты работают через фасад `agentor_runtime`.
 - [Диагностика](diagnostics.md), [проверки](testing.md) и [метрики](metrics.md).
+- [Аудит расхода контекста](context-audit.md): открытые замечания по кэшу, компакции и размеру результатов инструментов.

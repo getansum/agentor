@@ -11,6 +11,7 @@ fn add(messages: &mut Vec<Message>, name: &str, data: Value) {
             name: name.into(),
             arguments: Default::default(),
         }],
+        continuation: None,
     }));
     messages.push(Message::Tool(ToolResult {
         tool_call_id: id,
@@ -20,7 +21,7 @@ fn add(messages: &mut Vec<Message>, name: &str, data: Value) {
 }
 
 fn command(attempt: u64) -> Value {
-    json!({"elapsed_ms":attempt,"diagnostics":{"attempt_id":attempt},"status":"exited","success":false,"exit_code":1,
+    json!({"elapsed_ms":attempt,"attempt_id":attempt,"diagnostics":{"attempt_id":attempt},"status":"exited","success":false,"exit_code":1,
         "stdout":{"text":"","truncated":false,"reached_eof":true},
         "stderr":{"text":"test failed\n".repeat(128),"truncated":false,"reached_eof":true}})
 }
@@ -28,7 +29,7 @@ fn command(attempt: u64) -> Value {
 #[test]
 fn repeated_outputs_keep_originals_and_last_diagnostics() {
     let envelope = ModelRequest {
-        continuations: Vec::new(),
+        cache_key: None,
         model: "fixture".into(),
         instructions: None,
         tools: vec![],
@@ -55,7 +56,14 @@ fn repeated_outputs_keep_originals_and_last_diagnostics() {
     let original = serde_json::to_vec(&messages).unwrap();
     let counter = Counter::new("fixture");
     let before = counter.required(&envelope, &messages).unwrap();
-    let (out, cost) = counter.fit(&envelope, &messages, 128000, 0).unwrap();
+    let (out, cost) = counter
+        .reduce(
+            counter.count(&envelope).unwrap(),
+            &messages,
+            space(128000),
+            0,
+        )
+        .unwrap();
     eprintln!("repeat fixture: {before} → {cost} normalized JSON bytes");
     assert!(cost < before / 2);
     assert!(out[13..18] == messages[13..18]);
@@ -63,7 +71,7 @@ fn repeated_outputs_keep_originals_and_last_diagnostics() {
         panic!("missing latest command result")
     };
     assert!(latest.content.contains(&"test failed\n".repeat(128)));
-    assert!(latest.content.contains("\"attempt_id\":3"));
+    assert!(latest.content.starts_with("exit 1 (3ms) attempt 3\n"));
     assert_eq!(messages.len(), out.len());
     for index in [6, 12] {
         let Message::Tool(t) = &out[index] else {
@@ -76,9 +84,13 @@ fn repeated_outputs_keep_originals_and_last_diagnostics() {
     }
     assert_eq!(serde_json::to_vec(&messages).unwrap(), original);
     let restored: Vec<Message> = serde_json::from_slice(&original).unwrap();
-    let (again, _) = counter.fit(&envelope, &restored, cost, 0).unwrap();
+    let (again, _) = counter
+        .reduce(counter.count(&envelope).unwrap(), &restored, space(cost), 0)
+        .unwrap();
     assert!(out == again);
-    let (small, _) = counter.fit(&envelope, &messages, 512, 0).unwrap();
+    let (small, _) = counter
+        .reduce(counter.count(&envelope).unwrap(), &messages, space(512), 0)
+        .unwrap();
     assert!(
         !serde_json::to_string(&small)
             .unwrap()
@@ -114,4 +126,13 @@ fn changed_incomplete_or_unrelated_results_do_not_match() {
         .arguments
         .insert("program".into(), json!("other"));
     assert!(project(&messages, 2).is_empty());
+}
+
+fn space(available: u64) -> super::super::Space<'static> {
+    super::super::Space {
+        available,
+        reduce_at: agentor_protocol::ContextPolicy::default().reduce_at,
+        fixed: 0,
+        replay: &[],
+    }
 }

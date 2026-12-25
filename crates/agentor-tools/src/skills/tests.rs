@@ -114,11 +114,11 @@ fn uses_yaml_metadata_without_running_directives_and_enforces_both_invocation_fl
         "---\ndisable-model-invocation: true\ndisable-model-invocation: false\n---\nnot safe",
     );
     let catalog = Catalog::discover(p, p, None);
-    assert_eq!(catalog.list(json!({})).unwrap()["skills"], json!(["model"]));
+    assert_eq!(catalog.list(json!({})).unwrap()["skills"][0]["id"], "model");
     let users = catalog.list_user();
-    assert_eq!(users["skills"], json!(["manual"]));
-    assert_eq!(users["metadata"][0]["description"], "Fold one with two.");
-    assert_eq!(users["metadata"][0]["argument_hint"], "[name]");
+    assert_eq!(users["skills"][0]["id"], "manual");
+    assert_eq!(users["skills"][0]["description"], "Fold one with two.");
+    assert_eq!(users["skills"][0]["argument_hint"], "[name]");
     assert!(!catalog.model_prompt().contains("manual"));
     assert!(catalog.activate("model", "").is_err());
     assert!(catalog.read(json!({"id":"manual"})).is_err());
@@ -177,7 +177,7 @@ fn request_paths_and_scopes_gate_model_but_not_user_and_flags_are_rechecked() {
         "Project\n\n\nARGUMENTS: one"
     );
     let scoped = catalog.with_paths(&[path.into()]);
-    assert_eq!(scoped.list(json!({})).unwrap()["skills"], json!(["scoped"]));
+    assert_eq!(scoped.list(json!({})).unwrap()["skills"][0]["id"], "scoped");
     assert_eq!(
         scoped.read(json!({"id":"scoped"})).unwrap()["text"],
         "Project\n"
@@ -219,8 +219,8 @@ fn pages_metadata_without_loading_bodies_and_bounds_text_reads() {
     let first = catalog.list(json!({})).unwrap();
     assert_eq!(first["next_after"], "Legacy_15");
     let second = catalog.list(json!({"after":first["next_after"]})).unwrap();
-    assert_eq!(second["skills"], json!(["bad-utf8", "large"]));
-    assert_eq!(second["metadata"][0]["description"], "Normal");
+    assert_eq!(second["skills"][1]["id"], "large");
+    assert_eq!(second["skills"][0]["description"], "Normal");
     assert_eq!(second["next_after"], Value::Null);
     assert!(catalog.read(json!({"id":"bad-utf8"})).is_err());
     assert!(catalog.read(json!({"id":"large"})).is_err());

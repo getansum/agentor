@@ -173,6 +173,7 @@ mod tests {
                     message: AssistantMessage {
                         content: Some("sample".into()),
                         tool_calls: vec![],
+                        continuation: None,
                     },
                     finish_reason: FinishReason::Stop,
                     usage: None,

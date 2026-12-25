@@ -5,6 +5,8 @@ use std::{
 };
 
 use serde_json::{Value, json};
+#[path = "support/binary.rs"]
+mod binary;
 
 #[test]
 fn trust_status_does_not_create_a_missing_database() -> io::Result<()> {
@@ -72,7 +74,7 @@ fn startup_check_requires_trust_for_the_source_worktree() -> io::Result<()> {
 
     let database = directory.path().join("trust.sqlite3");
     let destination = directory.path().join("detached tree");
-    let added = isolated_git_command("git", &root)
+    let added = isolated_git_command(Command::new("git"), &root)
         .args(["worktree", "add", "--quiet", "--detach", "--"])
         .arg(&destination)
         .arg(oid.trim())
@@ -102,7 +104,7 @@ fn startup_check_requires_trust_for_the_source_worktree() -> io::Result<()> {
     assert_eq!(fs::read(destination.join("tracked.txt"))?, b"committed\n");
     assert_eq!(fs::read(root.join("tracked.txt"))?, b"local\n");
     assert_eq!(fs::read(root.join(".git/index"))?, index);
-    let detached = isolated_git_command("git", &destination)
+    let detached = isolated_git_command(Command::new("git"), &destination)
         .args(["symbolic-ref", "--quiet", "HEAD"])
         .output()?;
     assert_eq!(detached.status.code(), Some(1));
@@ -137,7 +139,7 @@ fn startup_apply_requires_confirmation_trust_and_exact_detached_target() -> io::
     let wrong_head = parent.join("wrong head");
     let target = parent.join("detached tree");
     for (checkout, oid) in [(&wrong_head, previous.trim()), (&target, head.trim())] {
-        let output = isolated_git_command("git", &root)
+        let output = isolated_git_command(Command::new("git"), &root)
             .args(["worktree", "add", "--quiet", "--detach", "--"])
             .arg(checkout)
             .arg(oid)
@@ -269,7 +271,7 @@ fn init_fixture_repository(root: &Path) -> io::Result<()> {
 }
 
 fn commit_fixture(root: &Path, options: &[&str]) -> io::Result<()> {
-    let output = isolated_git_command("git", root)
+    let output = isolated_git_command(Command::new("git"), root)
         .args([
             "-c",
             "user.name=Fixture",
@@ -288,13 +290,14 @@ fn commit_fixture(root: &Path, options: &[&str]) -> io::Result<()> {
 }
 
 fn fixture_git(root: &Path, args: &[&str]) -> io::Result<String> {
-    let output = isolated_git_command("git", root).args(args).output()?;
+    let output = isolated_git_command(Command::new("git"), root)
+        .args(args)
+        .output()?;
     assert_success(&output);
     String::from_utf8(output.stdout).map_err(io::Error::other)
 }
 
-fn isolated_git_command(program: &str, root: &Path) -> Command {
-    let mut command = Command::new(program);
+fn isolated_git_command(mut command: Command, root: &Path) -> Command {
     command
         .current_dir(root)
         .env("GIT_CONFIG_GLOBAL", root.join("missing-global-config"))
@@ -311,8 +314,8 @@ fn isolated_git_command(program: &str, root: &Path) -> Command {
 }
 
 fn git_command(root: &Path, subcommand: &str) -> Command {
-    let mut command = isolated_git_command(env!("CARGO_BIN_EXE_agentor"), root);
-    command.args(["--diagnostics=off", "git", subcommand]);
+    let mut command = isolated_git_command(binary::agentor(), root);
+    command.args(["git", subcommand]);
     command
 }
 
@@ -326,10 +329,10 @@ fn assert_git_refusal(output: &Output, expected: &str) {
 }
 
 fn trust_command(root: &Path, database: &Path, action: &str) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_agentor"));
+    let mut command = binary::agentor();
     command
         .current_dir(root)
-        .args(["--diagnostics=off", "workspace", action, "--trust-db"])
+        .args(["workspace", action, "--trust-db"])
         .arg(database);
     command
 }

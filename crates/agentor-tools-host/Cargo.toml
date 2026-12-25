@@ -12,9 +12,9 @@ agentor-agents = { path = "../agentor-agents" }
 agentor-config.workspace = true
 agentor-core.workspace = true
 agentor-diagnostics.workspace = true
-agentor-executor = { path = "../agentor-executor" }
+agentor-executor.workspace = true
 agentor-index.workspace = true
-agentor-journal.workspace = true
+agentor-session-store.workspace = true
 agentor-mcp = { path = "../agentor-mcp" }
 agentor-memory = { path = "../agentor-memory" }
 agentor-model.workspace = true
@@ -24,7 +24,7 @@ agentor-storage.workspace = true
 agentor-tasks = { path = "../agentor-tasks" }
 agentor-tools = { workspace = true, features = ["builtin"] }
 agentor-workspace.workspace = true
-agentor-workspace-change = { path = "../agentor-workspace-change" }
+agentor-workspace-change.workspace = true
 base64 = "0.22"
 cap-fs-ext = "4.0.3"
 cap-std = "4.0.3"

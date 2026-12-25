@@ -88,6 +88,8 @@ impl ModelMetadata {
             window: limit(&[
                 "/context_window",
                 "/context_length",
+                // vLLM reports the serving window under this name.
+                "/max_model_len",
                 "/capabilities/context_length",
                 "/top_provider/context_length",
                 "/limit/context",
@@ -224,8 +226,41 @@ pub(crate) fn apply_opencodex_windows(
     }
 }
 
+/// The public reference index: model metadata by provider, and the API address
+/// each provider is served at, where the index names one.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReferenceCatalog {
+    pub providers: BTreeMap<String, ModelList>,
+    /// Provider ID to its API base URL.
+    #[serde(default)]
+    pub apis: BTreeMap<String, String>,
+}
+
+impl ReferenceCatalog {
+    /// The provider served at `base_url`: the one whose address is the same, or the
+    /// only one on the same host. Several plans of one vendor may share a host.
+    pub fn provider_at(&self, base_url: &str) -> Option<&str> {
+        let wanted = base_url.trim_end_matches('/');
+        let host = |url: &str| reqwest::Url::parse(url).ok()?.host_str().map(str::to_owned);
+        if let Some((id, _)) = self
+            .apis
+            .iter()
+            .find(|(_, api)| api.trim_end_matches('/').eq_ignore_ascii_case(wanted))
+        {
+            return Some(id);
+        }
+        let wanted = host(base_url)?;
+        let mut matches = self
+            .apis
+            .iter()
+            .filter(|(_, api)| host(api).is_some_and(|host| host == wanted));
+        let (id, _) = matches.next()?;
+        matches.next().is_none().then_some(id.as_str())
+    }
+}
+
 /// Fetch the public index without sending any local provider names, IDs or headers.
-pub async fn load_reference() -> Option<BTreeMap<String, ModelList>> {
+pub async fn load_reference() -> Option<ReferenceCatalog> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -239,10 +274,13 @@ pub async fn load_reference() -> Option<BTreeMap<String, ModelList>> {
             .ok()?,
     )
     .await?;
-    let mut result = BTreeMap::new();
+    let mut result = ReferenceCatalog::default();
     for (name, provider) in data.as_object()? {
+        if let Some(api) = provider["api"].as_str() {
+            result.apis.insert(name.clone(), api.to_owned());
+        }
         if let Some(models) = provider["models"].as_object() {
-            result.insert(
+            result.providers.insert(
                 name.clone(),
                 models
                     .iter()
@@ -251,5 +289,5 @@ pub async fn load_reference() -> Option<BTreeMap<String, ModelList>> {
             );
         }
     }
-    (!result.is_empty()).then_some(result)
+    (!result.providers.is_empty()).then_some(result)
 }

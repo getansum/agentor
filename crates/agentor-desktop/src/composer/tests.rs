@@ -147,3 +147,49 @@ fn drafts_survive_switch_and_edits_during_send(cx: &mut TestAppContext) {
         })
     });
 }
+
+/// The menu changes the model of new chats without choosing one for this chat.
+#[gpui::test]
+fn the_model_menu_changes_the_default_of_new_chats(cx: &mut TestAppContext) {
+    use agentor_desktop_model::default_model;
+    cx.update(gpui_component::init);
+    let (tx, rx) = mpsc::channel();
+    let long = "example/very-long-reasoning-model-name-2026-12-preview";
+    let props = Props {
+        default_model: Some(default_model::Props {
+            saved: Some("example/saved".into()),
+            available: false,
+            candidate: Some(long.into()),
+        }),
+        ..ready()
+    };
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| Composer::new(props, window, cx));
+        cx.subscribe(&view, move |_, _, event: &Event, _| {
+            tx.send(event.clone()).unwrap()
+        })
+        .detach();
+        Root::new(view, window, cx)
+    });
+    for (action, expected) in [
+        (
+            "default-model-action-0",
+            default_model::Change::Set(long.into()),
+        ),
+        ("default-model-action-1", default_model::Change::Reset),
+    ] {
+        cx.run_until_parked();
+        let open = cx.debug_bounds("choose-model").unwrap();
+        cx.simulate_click(open.center(), Default::default());
+        cx.run_until_parked();
+        let menu = cx.debug_bounds("default-model-menu").unwrap();
+        let button = cx.debug_bounds(action).unwrap();
+        assert!(button.right() <= menu.right() && button.bottom() <= menu.bottom());
+        cx.simulate_click(button.center(), Default::default());
+        let Ok(Event::DefaultModel(change)) = rx.try_recv() else {
+            panic!("expected a change of the default model")
+        };
+        assert_eq!(change, expected);
+        assert!(rx.try_recv().is_err());
+    }
+}

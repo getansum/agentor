@@ -4,10 +4,11 @@ use std::{path::Path, sync::Mutex};
 use super::*;
 use crate::{
     BootstrapOptions,
-    application::{JournalOptions, SessionServices},
+    application::SessionServices,
+    execution::SessionLog,
     interactive::InteractiveSessions,
-    journal::Journal,
     read_only_policy,
+    test_support::{fixture_environment, fixture_tape},
 };
 use agentor_model::{
     AssistantMessage, FinishReason, Message, ModelError, ModelEvent, ModelRequest, ModelResponse,
@@ -27,7 +28,10 @@ impl ModelProvider for Recorder {
                 message: AssistantMessage {
                     content: Some(
                         if request.model == "verbose"
-                            && request.generation.max_output_tokens == Some(1024)
+                            && request.generation.max_output_tokens
+                                == Some(crate::text_generation::short_answer_output_cap(
+                                    NonZeroU32::new(200000),
+                                ))
                         {
                             "я".repeat(4097)
                         } else {
@@ -35,6 +39,7 @@ impl ModelProvider for Recorder {
                         },
                     ),
                     tool_calls: vec![],
+                    continuation: None,
                 },
                 finish_reason: FinishReason::Stop,
                 usage: None,
@@ -63,6 +68,7 @@ async fn batches_large_prefix_and_uses_target_only_after_provider_failure() -> R
                     // prefix crosses it, so summaries batch the same way.
                     content: Some("long ".repeat(13000)),
                     tool_calls: vec![],
+                    continuation: None,
                 }),
             ]
         })
@@ -89,7 +95,7 @@ async fn batches_large_prefix_and_uses_target_only_after_provider_failure() -> R
         } else {
             assert_eq!(*calls, ["offline", "target", "target"]);
         }
-        assert_eq!(session.compaction_snapshot().unwrap().covered_turns, 2);
+        assert_eq!(session.compaction_snapshot().unwrap().covered_messages, 4);
         assert!(session.history()? == history);
     }
     Ok(())
@@ -105,6 +111,7 @@ async fn single_large_turn_uses_the_source_window() -> Result<()> {
         Message::Assistant(AssistantMessage {
             content: Some("details ".repeat(10000)),
             tool_calls: vec![],
+            continuation: None,
         }),
     ])?;
     let recorder = Recorder::default();
@@ -118,42 +125,38 @@ async fn single_large_turn_uses_the_source_window() -> Result<()> {
         .await?
     );
     assert_eq!(*recorder.0.lock().unwrap(), ["source"]);
-    assert_eq!(session.compaction_snapshot().unwrap().covered_turns, 1);
+    assert_eq!(session.compaction_snapshot().unwrap().covered_messages, 2);
     Ok(())
 }
 
 #[test]
-fn catalog_conflict_rolls_back_the_summary_and_stale_history_blocks_selection() -> Result<()> {
-    use agentor_storage::SessionPayload;
+fn settings_that_were_not_saved_leave_the_summary_unchanged() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let mut store = SessionStore::open(dir.path().join("catalog.sqlite"))?;
-    let mut current = store.register_session("workspace", None)?;
-    let mut stale = current.clone();
-    let before = SessionPayload {
-        version: 1,
-        bytes: vec![1],
+    let root = agentor_workspace::WorkspaceRoot::new(dir.path())?;
+    let catalog = SessionCatalog::open(
+        crate::session_store::SharedEnvironment::new(fixture_environment(dir.path()).open()?),
+        &root,
+        agentor_storage::GitContext::None,
+    )?;
+    let stale = catalog.selected_or_new()?;
+    let summary = CompactionSnapshot {
+        covered_messages: 2,
+        summary: "brief".into(),
     };
-    let after = SessionPayload {
-        version: 1,
-        bytes: vec![2],
-    };
-    store.save(&current.id, &before)?;
-    current.title = "edited".into();
-    store.update_session("workspace", &mut current, false)?;
+    let records = [TapeEntry::compaction(Some(&summary), None)?];
+    let current = catalog.save_settings(&stale, &serde_json::json!({"model": "one"}))?;
+    let settings = serde_json::json!({"model": "two"});
     assert!(
-        store
-            .switch_model("workspace", &mut stale, Some(&before), Some(&after))
+        catalog
+            .save_settings_with(&stale, &settings, &records)
             .is_err()
     );
-    assert_eq!(store.load(&current.id)?, Some(before.clone()));
-    store.save(&current.id, &after)?;
-    current.settings = "new model".into();
-    assert!(
-        store
-            .switch_model("workspace", &mut current, Some(&before), None)
-            .is_err()
-    );
-    assert_ne!(store.catalog("workspace")?[0].settings, current.settings);
+    let tape = catalog.tape(&current);
+    assert!(tape.restore()?.compaction.is_none());
+    assert_eq!(catalog.list()?[0].settings, current.settings);
+
+    catalog.save_settings_with(&current, &settings, &records)?;
+    assert!(tape.restore()?.compaction.is_some());
     Ok(())
 }
 
@@ -181,12 +184,6 @@ id='tiny'
 context_window=128
 "#,
     )?;
-    let database = root.join("sessions.sqlite");
-    let mut journal = Journal::open(
-        database.clone(),
-        "first",
-        agentor_workspace::WorkspaceRoot::new(root)?,
-    )?;
     let mut seed = fixture(100000);
     seed.restore_history(vec![
         Message::User {
@@ -195,13 +192,14 @@ context_window=128
         Message::Assistant(AssistantMessage {
             content: Some("detail".into()),
             tool_calls: vec![],
+            continuation: None,
         }),
     ])?;
     seed.restore_compaction(CompactionSnapshot {
-        covered_turns: 1,
+        covered_messages: 2,
         summary: "brief".into(),
     })?;
-    journal.save(&seed)?;
+    record(&fixture_tape(root), &seed)?;
     let (mut manager, old) = InteractiveSessions::open(
         BootstrapOptions {
             directory: root,
@@ -209,13 +207,10 @@ context_window=128
             config_path: Some(Path::new("config.toml")),
             profile: None,
             policy: read_only_policy(),
-            environment: None,
         },
         SessionServices {
-            journal: Some(JournalOptions {
-                database,
-                id: "first".into(),
-            }),
+            session: Some(crate::SessionId::new("fixture")?),
+            environment: Some(fixture_environment(root)),
             ..Default::default()
         },
         None,
@@ -226,7 +221,7 @@ context_window=128
     let new = manager.change_model(Some("fixture/large")).await?;
     new.session.set_goal("Verify")?;
     let mut reopened = fixture(200000);
-    journal.restore(&mut reopened)?;
+    SessionLog::restore(fixture_tape(root), &mut reopened)?;
     assert!(reopened.compaction_snapshot().is_none());
     assert!(reopened.history()? == seed.history()?);
     assert!(reopened.goal().is_some());
@@ -251,48 +246,53 @@ id='normal'
 context_window=100000
 "#,
     )?;
-    let database = root.join("sessions.sqlite");
-    let (manager, configured) = InteractiveSessions::open(
+    let (mut manager, _configured) = InteractiveSessions::open(
         BootstrapOptions {
             directory: root,
             home: None,
             config_path: Some(Path::new("config.toml")),
             profile: None,
             policy: read_only_policy(),
-            environment: None,
         },
         SessionServices {
-            journal: Some(JournalOptions {
-                database: database.clone(),
-                id: "first".into(),
-            }),
+            session: Some(crate::SessionId::new("fixture")?),
+            environment: Some(fixture_environment(root)),
             ..Default::default()
         },
         None,
     )?;
-    let workspace = configured.workspace.root().to_str().unwrap();
     let session = manager.open_sessions().remove(0);
     session.set_goal("  Improve the desktop activity panel  ")?;
-    let mut store = SessionStore::open(&database)?;
-    let catalog = store.catalog(workspace)?;
-    assert_eq!(catalog.len(), 1, "catalog after user goal: {catalog:?}");
-    assert_eq!(
-        store
-            .catalog(workspace)?
-            .first()
-            .map(|entry| entry.title.as_str()),
-        Some("Improve the desktop activity panel")
-    );
-    let mut entry = store.catalog(workspace)?.remove(0);
-    entry.title = "My session".into();
-    store.rename_session(workspace, &mut entry)?;
+    let saved = manager.list()?;
+    let [entry] = saved.as_slice() else {
+        panic!("catalog after user goal: {saved:?}")
+    };
+    assert_eq!(entry.title, "Improve the desktop activity panel");
+    manager.rename_number(entry.number, "My session")?;
     session.set_goal("A model may not replace this title")?;
-    assert_eq!(
-        store
-            .catalog(workspace)?
-            .first()
-            .map(|entry| entry.title.as_str()),
-        Some("My session")
-    );
+    assert_eq!(manager.list()?[0].title, "My session");
+    Ok(())
+}
+
+/// Records the turn and summary of `session` as its client would.
+fn record(tape: &crate::session_store::SessionTape, session: &Session) -> Result<()> {
+    let mut empty = fixture(100000);
+    let (mut log, _) = SessionLog::restore(tape.clone(), &mut empty)?;
+    log.claim()?;
+    let actions = log.external_actions(session, None, None);
+    log.begin_turn(actions, None, false)?;
+    let [Message::User { content }, Message::Assistant(answer)] = session.history()? else {
+        panic!("one completed turn")
+    };
+    log.user_message(content, &[])?;
+    log.observe(&agentor_core::TurnEvent::StepAccepted(
+        agentor_core::AcceptedStep {
+            message: answer,
+            finish_reason: FinishReason::Stop,
+            usage: None,
+        },
+    ))?;
+    log.end_turn(agentor_protocol::ExternalActionStatus::Completed, &[])?;
+    log.save_compaction(session.compaction_snapshot().as_ref())?;
     Ok(())
 }

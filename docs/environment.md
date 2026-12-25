@@ -97,7 +97,7 @@ CLI, Desktop и адаптер инструментов обращаются к 
 Пути относительно `crates/`. Следующие различия нельзя потерять при проектировании хранения:
 
 - `agentor-desktop/src/projects.rs::Registry` хранит список папок. В новой среде каталог принадлежит runtime, а не Desktop.
-- `agentor-runtime/src/project_data.rs::session_catalog_key` учитывает контекст Git. В новой модели GitContext хранится явно и не заменяет ID диалога.
+- `agentor-storage/src/environment/ids.rs::GitContext` хранится у диалога явно и не заменяет его ID.
 - `agentor-protocol/src/session.rs` различает `SessionInstanceId` и локальный для экземпляра `CommandId`. Ни один не заменяет `ConversationId`.
 - `agentor-memory/src/contract.rs::MemoryScope` уже различает User, Project, Worktree, Team и Agent. В общей базе видимость задаёт область записи. `agentor-tasks/src/task.rs::TaskOwner` различает Turn, Session и Runtime.
 

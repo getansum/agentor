@@ -56,6 +56,12 @@ impl YandexAiStudio {
         self
     }
 
+    /// Replace the waiting and recovery limits of this connection.
+    pub fn with_retry_policy(mut self, policy: crate::RetryPolicy) -> Self {
+        self.transport = self.transport.with_retry_policy(policy);
+        self
+    }
+
     /// Select the experimental Responses API, where the model URI carries the folder.
     pub fn responses(mut self) -> Self {
         self.transport = self
@@ -302,7 +308,7 @@ mod tests {
             .unwrap()
             .responses();
         let request = ModelRequest {
-            continuations: Vec::new(),
+            cache_key: None,
             images: Default::default(),
             model: "gpt://another-folder/model/latest".into(),
             instructions: None,
@@ -376,7 +382,7 @@ mod tests {
             YandexAiStudio::new(&format!("http://{address}/v1"), Some("token"), "b1gfixture")
                 .unwrap();
         let request = ModelRequest {
-            continuations: Vec::new(),
+            cache_key: None,
             images: Default::default(),
             model: "gpt://b1gfixture/deepseek-v4.1-flash/latest".into(),
             instructions: None,
@@ -429,7 +435,7 @@ mod tests {
                 .unwrap()
                 .responses();
         let request = ModelRequest {
-            continuations: Vec::new(),
+            cache_key: None,
             images: Default::default(),
             model: MODEL.into(),
             instructions: None,

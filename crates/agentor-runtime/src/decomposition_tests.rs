@@ -1,5 +1,5 @@
 //! The module paths that clients and the runtime itself use stay stable after
-//! the runtime was split into `agentor-journal`, `agentor-executor`,
+//! the runtime was split into `agentor-session-store`, `agentor-executor`,
 //! `agentor-workspace-change` and `agentor-tools-host`.
 
 use agentor_core::Session;

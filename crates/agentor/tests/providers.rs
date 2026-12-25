@@ -2,8 +2,9 @@ use std::{
     fs,
     io::{BufRead, BufReader, Write},
     net::TcpListener,
-    process::Command,
 };
+#[path = "support/binary.rs"]
+mod binary;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[test]
@@ -79,7 +80,7 @@ fn catalog_fixture(
     Ok((home, url))
 }
 fn cli(home: &tempfile::TempDir, args: &[&str]) -> Result<String> {
-    let result = Command::new(env!("CARGO_BIN_EXE_agentor"))
+    let result = binary::agentor()
         .args(args)
         .current_dir(home.path())
         .env("HOME", home.path())
@@ -155,6 +156,7 @@ fn opencodex_first_connection_validates_and_seeds_models() -> Result<()> {
     cli(&home, &["models", "use", "office/sample"])?;
     let saved = fs::read_to_string(path)?;
     assert!(saved.contains("office/sample") && !saved.contains("fixture"));
+    assert!(saved.contains("type = \"openai-compatible\""));
     Ok(())
 }
 
@@ -216,7 +218,7 @@ fn automatic_key_upgrade_switch_and_logout() -> Result<()> {
     fs::write(
         &path,
         format!(
-            "# keep\n[providers.office]\ntype='opencodex'\nbase_url='{url}'\napi_key='fixture'\n"
+            "# keep\n[providers.office]\ntype='openai-compatible'\nbase_url='{url}'\napi_key='fixture'\n"
         ),
     )?;
     assert!(cli(&home, &["auth", "migrate"]).is_err());

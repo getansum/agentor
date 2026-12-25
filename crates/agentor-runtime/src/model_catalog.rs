@@ -2,7 +2,7 @@
 //! and its delegated workers retain the snapshot they were started with.
 use crate::provider_setup;
 use agentor_config::{Config, ModelConfig, ProviderConfig};
-use agentor_model::{ModelList, ModelMetadata};
+use agentor_model::{ModelList, ModelMetadata, ReferenceCatalog};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     collections::BTreeMap,
@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-type Index = BTreeMap<String, ModelList>;
+type Index = ReferenceCatalog;
 const HOUR: Duration = Duration::from_secs(3600);
 
 fn read<T: DeserializeOwned>(path: &Path) -> Option<T> {
@@ -99,11 +99,24 @@ pub(super) struct Snapshot {
     pub stale: bool,
 }
 
-fn reference<'a>(index: &'a Index, name: &str, id: &str) -> Option<&'a ModelMetadata> {
-    if let Some(row) = index.get(name).and_then(|m| m.get(id)) {
-        return Some(row);
+/// The reference row of a model: under the provider named like the connection, else
+/// under the provider the index places at the connection's address, else under the
+/// only provider that knows the ID. An ID several providers share is not guessed.
+fn reference<'a>(
+    index: &'a Index,
+    name: &str,
+    provider: &ProviderConfig,
+    id: &str,
+) -> Option<&'a ModelMetadata> {
+    let served_at = index
+        .provider_at(provider.base_url.as_str())
+        .or((provider.kind == agentor_config::ProviderKind::OpenAi).then_some("openai"));
+    for provider in [Some(name), served_at].into_iter().flatten() {
+        if let Some(row) = index.providers.get(provider).and_then(|m| m.get(id)) {
+            return Some(row);
+        }
     }
-    let mut matches = index.values().filter_map(|models| models.get(id));
+    let mut matches = index.providers.values().filter_map(|models| models.get(id));
     let first = matches.next()?;
     matches.next().is_none().then_some(first)
 }
@@ -303,6 +316,12 @@ async fn load(config: &Config, home: Option<&Path>, mode: Mode) -> Snapshot {
                 };
                 (name, path, cached, live, fetch, expired)
             });
+    let uses_reference = |name: &str| {
+        config
+            .providers()
+            .get(name)
+            .is_some_and(provider_setup::uses_reference_catalog)
+    };
     for (name, path, cached, live, fetch, expired) in futures_util::future::join_all(tasks).await {
         snapshot.stale |= expired && !fetch;
         if fetch && live.is_none() {
@@ -312,7 +331,12 @@ async fn load(config: &Config, home: Option<&Path>, mode: Mode) -> Snapshot {
         for (id, row) in live.as_ref().or(cached.as_ref()).into_iter().flatten() {
             let mut entry = Entry::default();
             entry.inherit(row, if live.is_some() { "provider" } else { "cache" });
-            if let Some(old) = cached.as_ref().and_then(|c| c.get(id)) {
+            // Local servers answer detail probes on a best effort, so the cache fills
+            // what one refresh missed. A remote catalog is complete: there, a field the
+            // provider no longer reports must not outlive it in the cache.
+            if !uses_reference(name)
+                && let Some(old) = cached.as_ref().and_then(|c| c.get(id))
+            {
                 entry.inherit(old, "cache");
             }
             merged.insert(id.clone(), entry.data.clone());
@@ -341,12 +365,6 @@ async fn load(config: &Config, home: Option<&Path>, mode: Mode) -> Snapshot {
             agentor_diagnostics::warn!(event = "model_cache_write_failed");
         }
     }
-    let uses_reference = |name: &str| {
-        config
-            .providers()
-            .get(name)
-            .is_some_and(provider_setup::uses_reference_catalog)
-    };
     if let Some(home) = home
         && snapshot.entries.iter().any(|((name, _), e)| {
             uses_reference(name) && (e.data.window.is_none() || e.data.output.is_none())
@@ -365,7 +383,8 @@ async fn load(config: &Config, home: Option<&Path>, mode: Mode) -> Snapshot {
         if let Some(index) = index {
             for ((name, id), entry) in &mut snapshot.entries {
                 if uses_reference(name)
-                    && let Some(row) = reference(&index, name, id)
+                    && let Some(provider) = config.providers().get(name)
+                    && let Some(row) = reference(&index, name, provider, id)
                 {
                     entry.inherit(row, "models.dev");
                 }
@@ -414,6 +433,26 @@ impl Catalog {
             updated: std::time::Instant::now(),
         }
     }
+    /// The catalog of a caller that will not poll [`Self::update`]: an expired list
+    /// is refreshed before use, as [`Self::standalone`] does, instead of in a
+    /// background job whose result nobody would apply. A failed refresh keeps the
+    /// cached list.
+    pub fn current(config: Config, home: Option<&Path>) -> Self {
+        let base = Arc::new(config);
+        let home = home.map(Path::to_owned);
+        let snapshot = worker(base.clone(), home.clone(), Mode::Update)
+            .join()
+            .unwrap_or_default();
+        Self {
+            base,
+            home,
+            snapshot,
+            pending: None,
+            updated: std::time::Instant::now(),
+        }
+    }
+    /// The catalog of an interactive client: the cached list at once, and an
+    /// expired one refreshed in the background for [`Self::update`] to apply.
     pub fn open(config: Config, home: Option<&Path>) -> Self {
         let base = Arc::new(config);
         let home = home.map(Path::to_owned);
@@ -586,10 +625,13 @@ mod tests {
             ..Default::default()
         };
         let model = "same-id".to_owned();
-        let index = Index::from([(
-            "local".to_owned(),
-            ModelList::from([(model.clone(), cloud_only)]),
-        )]);
+        let index = Index {
+            providers: BTreeMap::from([(
+                "local".to_owned(),
+                ModelList::from([(model.clone(), cloud_only)]),
+            )]),
+            apis: BTreeMap::new(),
+        };
         save(
             &home.path().join(".cache/agentor/models/reference.json"),
             &index,
@@ -665,8 +707,37 @@ mod tests {
     #[test]
     fn ambiguous_reference_is_not_guessed() {
         let models = ModelList::from([("same".into(), ModelMetadata::default())]);
-        let index = Index::from([("one".into(), models.clone()), ("two".into(), models)]);
-        assert!(reference(&index, "one", "same").is_some());
-        assert!(reference(&index, "custom", "same").is_none());
+        let index = Index {
+            providers: BTreeMap::from([("one".into(), models.clone()), ("two".into(), models)]),
+            apis: BTreeMap::from([
+                ("one".to_owned(), "https://one.invalid/v1".to_owned()),
+                ("two".to_owned(), "https://two.invalid/api/v1/".to_owned()),
+            ]),
+        };
+        let config = Config::validate_text(
+            Path::new("fixture.toml"),
+            r#"
+            [providers.one]
+            type = 'openai-compatible'
+            base_url = 'https://elsewhere.invalid/v1'
+            api_key = 'k'
+            [providers.custom]
+            type = 'openai-compatible'
+            base_url = 'https://elsewhere.invalid/v1'
+            api_key = 'k'
+            [providers.work]
+            type = 'openai-compatible'
+            base_url = 'https://two.invalid/api/v1'
+            api_key = 'k'
+        "#,
+        )
+        .unwrap();
+        let lookup = |name: &str| reference(&index, name, &config.providers()[name], "same");
+        // By the name of the connection.
+        assert!(lookup("one").is_some());
+        // An ID two providers share, at an address the index does not know.
+        assert!(lookup("custom").is_none());
+        // By the address the connection is served at, whatever its name.
+        assert!(lookup("work").is_some());
     }
 }

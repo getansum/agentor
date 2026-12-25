@@ -48,16 +48,16 @@ async fn invoke<P: Provider>(provider: &P, args: Value) -> io::Result<Value> {
         ));
     }
 
-    let url = provider.search_url(query);
-    let mut output = json!({"provider":P::NAME,"search_url":url.as_ref().map(Url::as_str)});
-    match provider.search(query, limit).await {
-        Ok(results) => output["results"] = json!(results),
-        Err(error) => {
-            output["code"] = json!(error.code());
-            output["error"] = json!(error.to_string());
-        }
-    }
-    Ok(output)
+    Ok(match provider.search(query, limit).await {
+        Ok(results) => json!({"results":results}),
+        Err(error) => json!({
+            "provider":P::NAME,
+            // The page to open instead.
+            "search_url":provider.search_url(query).as_ref().map(Url::as_str),
+            "code":error.code(),
+            "error":error.to_string(),
+        }),
+    })
 }
 
 /// Adapters own transport, parsing and ranking. Return at most `limit` public
@@ -139,7 +139,7 @@ async fn tool_contract_works_with_another_provider() {
         .unwrap();
     assert_eq!(
         result,
-        json!({"provider":"test","search_url":null,"results":[{
+        json!({"results":[{
             "title":"Cargo Book","url":"https://doc.rust-lang.org/cargo/","snippet":null
         }]})
     );

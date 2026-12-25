@@ -6,7 +6,7 @@ use agentor_model::ToolCall;
 use serde_json::Value;
 
 use super::{GoalSnapshot, GoalStatus, tool};
-use crate::journal::ExternalActions;
+use crate::session_store::ExternalActions;
 
 type Revision = (agentor_core::GoalId, agentor_core::GoalRevision);
 
@@ -328,7 +328,7 @@ fn pause(reason: &'static str, message: &'static str) -> Result<(), &'static str
 /// fresh evidence and refuse unresolved operations in that scope.
 pub(crate) fn eligible(
     goal: &GoalSnapshot,
-    journal: Option<&ExternalActions>,
+    attempts: Option<&ExternalActions>,
     report_workspace: Option<&agentor_tools::Workspace>,
 ) -> Result<(), String> {
     let verification = goal
@@ -341,32 +341,32 @@ pub(crate) fn eligible(
     {
         return Err("original acceptance criteria are not covered".into());
     }
-    tool::validate_verification(journal, report_workspace, goal, verification)?;
-    if let Some(journal) = journal {
-        let actions = journal
+    tool::validate_verification(attempts, report_workspace, goal, verification)?;
+    if let Some(attempts) = attempts {
+        let actions = attempts
             .unresolved_for_goal(goal.id)
-            .map_err(|_| "cannot inspect operation journal")?;
+            .map_err(|_| "cannot read the recorded operations")?;
         if let Some(action) = actions.iter().find(|action| {
-            action.status != crate::journal::ExternalActionStatus::OutcomeUnknown
+            action.status != crate::session_store::ExternalActionStatus::OutcomeUnknown
                 || !verification
                     .check_replacements
                     .iter()
-                    .any(|replacement| replacement.unknown_id == action.id)
+                    .any(|replacement| replacement.unknown_id == action.number())
         }) {
             let retry_hint = if action.status
-                == crate::journal::ExternalActionStatus::OutcomeUnknown
+                == crate::session_store::ExternalActionStatus::OutcomeUnknown
                 && matches!(
                     action.kind,
-                    crate::journal::ExternalActionKind::Exec
-                        | crate::journal::ExternalActionKind::Shell
+                    crate::session_store::ExternalActionKind::Exec
+                        | crate::session_store::ExternalActionKind::Shell
                 ) {
-                " If this was a repeatable check, establish that it stopped and is safe to rerun. Then verify with the new passing check ID and a check_replacements entry for the old ID."
+                " If this was a repeatable check, establish that it stopped and is safe to rerun. Then verify with the new passing check ID in check_ids and a check_replacements entry: unknown_id, passed_id and evidence that the old attempt stopped and the rerun verifies the same result. Never replace an unconfirmed side effect."
             } else {
                 ""
             };
             return Err(format!(
                 "dependent operation {}: {}{retry_hint}",
-                action.id,
+                action.number(),
                 action.reconciliation_hint()
             ));
         }
@@ -525,7 +525,7 @@ mod tests {
         for index in 0..12 {
             observe(
                 &mut gate,
-                "diagnostic_output",
+                "process_log",
                 json!({"attempt_id":1,"cursor":index}),
                 json!({"stream":"stderr","text":format!("failure detail {index}")}),
             );
@@ -534,7 +534,7 @@ mod tests {
         for index in 0..8 {
             observe(
                 &mut gate,
-                "diagnostic_output",
+                "process_log",
                 json!({"attempt_id":index+2,"cursor":index}),
                 json!({"stream":"stderr","text":format!("failure detail {index}")}),
             );

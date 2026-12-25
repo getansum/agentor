@@ -121,7 +121,7 @@ fn edits(out: &mut Vec<Row>, path: &str, changes: &Value) {
         ));
     }
 }
-pub(super) fn project(tool: &crate::activity::ToolDetail, args: &Value, data: &Value) -> Sources {
+pub(super) fn project(tool: &agentor_protocol::ToolEntry, args: &Value, data: &Value) -> Sources {
     let name = tool.name.as_str();
     let mut out = vec![];
     let start = args["start_line"].as_u64().unwrap_or(1);

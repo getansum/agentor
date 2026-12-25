@@ -11,7 +11,8 @@ use agentor_model::CancellationToken;
 use agentor_protocol::SessionPhase;
 use agentor_tools::Workspace;
 use agentor_tools_host::host::{
-    BoardRequest, DelegationError, HostDelegation, PublishRequest, TrackedTurn, WorkerStatus,
+    BoardRequest, DelegationError, GoalReference, HostDelegation, PublishRequest, SavedAttempt,
+    TrackedTurn, WorkerStatus,
 };
 use futures_util::FutureExt;
 use serde_json::{Value, json};
@@ -19,6 +20,7 @@ use serde_json::{Value, json};
 use super::{Coordination, CoordinationError, ModelDelegation};
 use crate::{
     agents::{AgentError, AgentMailbox},
+    effects::ExternalActions,
     session::WorkerError,
     team::{WorkItemId, WorkRequirement},
 };
@@ -32,13 +34,23 @@ fn delegated(error: impl std::fmt::Display) -> DelegationError {
 const NO_SAVED_CONVERSATION: &str =
     "delegation requires a saved conversation: start the session with its environment tape";
 
-/// The tool host's `HostDelegation` trait still names the snapshot journal's
-/// scope in its signatures (it is defined in `agentor-tools-host`; the
-/// executor re-exports the type). The team reads nothing from that scope: the
-/// owner conversation's tape, carried by the delegation itself, is the
-/// operation scope. Until the trait passes the tape, the journal parameter
-/// only carries the delegating tool call.
-type JournalScope<'a> = &'a agentor_executor::ExternalActions;
+impl ModelDelegation {
+    /// The owner conversation's operation scope under `goal`. The tape the
+    /// delegation carries is the scope; the tool host only names the goal
+    /// revision its operation runs under.
+    fn scope(&self, goal: Option<GoalReference>) -> Option<ExternalActions> {
+        let mut scope = self.owner_scope()?;
+        if let Some((id, revision)) = goal {
+            scope.set_goal(id, revision);
+        }
+        Some(scope)
+    }
+
+    fn saved_scope(&self, goal: Option<GoalReference>) -> Result<ExternalActions, DelegationError> {
+        self.scope(goal)
+            .ok_or_else(|| delegated(NO_SAVED_CONVERSATION))
+    }
+}
 
 fn board(owner: &Coordination, request: BoardRequest<'_>) -> Result<Value, DelegationError> {
     let local = owner.team();
@@ -104,8 +116,8 @@ impl HostDelegation for ModelDelegation {
         ModelDelegation::is_automatic(self)
     }
 
-    fn project_journal(&self) -> bool {
-        ModelDelegation::project_journal(self)
+    fn project_services(&self) -> bool {
+        ModelDelegation::project_services(self)
     }
 
     fn profiles(&self) -> Vec<String> {
@@ -117,12 +129,36 @@ impl HostDelegation for ModelDelegation {
         workspace: &Workspace,
         policy: PermissionPolicy,
         request: agentor_tools::builtin::delegation::Start,
-        journal: Option<(JournalScope<'_>, &str)>,
+        call: &str,
+        goal: Option<GoalReference>,
     ) -> Result<(), DelegationError> {
-        let call = journal.map(|(_, call)| call);
-        let scope = self.owner_scope();
-        let scope = scope.as_ref().map(|scope| (scope, call.unwrap_or("")));
+        let scope = self.scope(goal);
+        let scope = scope.as_ref().map(|scope| (scope, call));
         ModelDelegation::start(self, workspace, policy, request, scope).map_err(delegated)
+    }
+
+    fn saved_attempts(&self) -> Result<Option<Vec<SavedAttempt>>, DelegationError> {
+        let Some(scope) = self.owner_scope() else {
+            return Ok(None);
+        };
+        let attempts = scope
+            .reviewed()
+            .map_err(delegated)?
+            .into_iter()
+            .map(|(action, unresolved)| SavedAttempt {
+                number: action.number(),
+                record: json!(action),
+                kind: action.kind,
+                goal: action.goal,
+                status: action.status,
+                reconciliation_hint: action.reconciliation_hint(),
+                worker: action.executor,
+                reply: action.agent_reply,
+                reply_bytes: action.reply_bytes,
+                unresolved,
+            })
+            .collect();
+        Ok(Some(attempts))
     }
 
     fn worker_work(&self, id: &AgentInstanceId) -> Option<Value> {
@@ -192,7 +228,10 @@ impl HostDelegation for ModelDelegation {
         };
         Box::pin(async move {
             match owner.status(id).await {
-                Ok(status) => Ok(WorkerStatus::Live(Box::new(status.snapshot))),
+                Ok(status) => Ok(WorkerStatus::Live {
+                    phase: status.phase,
+                    reply: status.reply,
+                }),
                 // A worker the live registry never saw may still have saved
                 // work; the caller decides whether the journal has it.
                 Err(CoordinationError::Agent(AgentError::UnknownAgent(_))) => {
@@ -213,7 +252,10 @@ impl HostDelegation for ModelDelegation {
         };
         Box::pin(async move {
             match owner.wait(id).await {
-                Ok(status) => Ok(WorkerStatus::Live(Box::new(status.snapshot))),
+                Ok(status) => Ok(WorkerStatus::Live {
+                    phase: status.phase,
+                    reply: status.reply,
+                }),
                 Err(CoordinationError::Agent(AgentError::UnknownAgent(_))) => {
                     Ok(WorkerStatus::Unknown)
                 }
@@ -238,13 +280,11 @@ impl HostDelegation for ModelDelegation {
         id: &AgentInstanceId,
         workspace: &Workspace,
         policy: PermissionPolicy,
-        _scope: JournalScope<'_>,
+        goal: Option<GoalReference>,
         path: &str,
         offset: usize,
     ) -> Result<Value, DelegationError> {
-        let scope = self
-            .owner_scope()
-            .ok_or_else(|| delegated(NO_SAVED_CONVERSATION))?;
+        let scope = self.saved_scope(goal)?;
         super::worker_diff(id, workspace, policy, &scope, path, offset).map_err(delegated)
     }
 
@@ -258,15 +298,13 @@ impl HostDelegation for ModelDelegation {
                 id,
                 workspace,
                 policy,
-                scope: _,
+                goal,
                 additional_paths,
                 resolutions,
                 permissions,
                 cancellation,
             } = request;
-            let scope = self
-                .owner_scope()
-                .ok_or_else(|| delegated(NO_SAVED_CONVERSATION))?;
+            let scope = self.saved_scope(goal)?;
             let transfer = owner
                 .prepare_worker_publication(
                     id,
@@ -318,13 +356,11 @@ impl HostDelegation for ModelDelegation {
         id: &AgentInstanceId,
         workspace: &Workspace,
         policy: PermissionPolicy,
-        _scope: JournalScope<'_>,
+        goal: Option<GoalReference>,
         reviewed_revision: Option<&str>,
         additional_paths: Vec<String>,
     ) -> Result<Value, DelegationError> {
-        let scope = self
-            .owner_scope()
-            .ok_or_else(|| delegated(NO_SAVED_CONVERSATION))?;
+        let scope = self.saved_scope(goal)?;
         self.coordination()
             .map_err(delegated)?
             .accept_worker(
@@ -344,11 +380,9 @@ impl HostDelegation for ModelDelegation {
         id: &AgentInstanceId,
         workspace: &Workspace,
         policy: PermissionPolicy,
-        _scope: JournalScope<'_>,
+        goal: Option<GoalReference>,
     ) -> Result<Value, DelegationError> {
-        let scope = self
-            .owner_scope()
-            .ok_or_else(|| delegated(NO_SAVED_CONVERSATION))?;
+        let scope = self.saved_scope(goal)?;
         self.coordination()
             .map_err(delegated)?
             .rework(&WorkItemId(item.to_owned()), id, workspace, policy, &scope)
@@ -360,9 +394,9 @@ impl HostDelegation for ModelDelegation {
         id: &AgentInstanceId,
         workspace: &Workspace,
         policy: PermissionPolicy,
-        _scope: JournalScope<'_>,
+        goal: Option<GoalReference>,
     ) -> Option<Value> {
-        let scope = self.owner_scope()?;
+        let scope = self.scope(goal)?;
         self.coordination()
             .ok()?
             .saved_worker(id, workspace, &scope, policy)
@@ -373,11 +407,9 @@ impl HostDelegation for ModelDelegation {
         id: &AgentInstanceId,
         workspace: &Workspace,
         policy: PermissionPolicy,
-        _scope: JournalScope<'_>,
+        goal: Option<GoalReference>,
     ) -> Result<PathBuf, DelegationError> {
-        let scope = self
-            .owner_scope()
-            .ok_or_else(|| delegated(NO_SAVED_CONVERSATION))?;
+        let scope = self.saved_scope(goal)?;
         self.coordination()
             .map_err(delegated)?
             .cleanup_target(id, workspace, policy, &scope)
@@ -389,12 +421,10 @@ impl HostDelegation for ModelDelegation {
         id: &AgentInstanceId,
         workspace: &Workspace,
         policy: PermissionPolicy,
-        _scope: JournalScope<'_>,
+        goal: Option<GoalReference>,
         checkout: &Path,
     ) -> Result<Value, DelegationError> {
-        let scope = self
-            .owner_scope()
-            .ok_or_else(|| delegated(NO_SAVED_CONVERSATION))?;
+        let scope = self.saved_scope(goal)?;
         self.coordination()
             .map_err(delegated)?
             .cleanup_worker(id, workspace, policy, &scope, checkout)

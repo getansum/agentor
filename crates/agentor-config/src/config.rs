@@ -13,6 +13,8 @@ pub struct Config {
     default_model: Option<String>,
     prompts: Arc<crate::prompt::Prompts>,
     edit_conflict_strategy: EditConflictStrategy,
+    environment_control: agentor_protocol::ControlMode,
+    context_policy: agentor_protocol::ContextPolicy,
     agent_profiles: BTreeMap<String, AgentProfile>,
 }
 
@@ -24,6 +26,36 @@ pub struct ProviderConfig {
     pub base_url: Url,
     pub api_key: ApiKeySource,
     pub yandex: Option<YandexConfig>,
+    pub transport: TransportConfig,
+}
+
+/// Transport overrides of one connection. An absent value keeps the adapter default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TransportConfig {
+    /// Attempts after the first one; zero disables recovery.
+    pub max_retries: Option<u32>,
+    /// Seconds without progress after which a request is abandoned as stalled.
+    pub idle_timeout: Option<NonZeroU32>,
+    /// Seconds allowed for recovery, counted from the first failure.
+    pub recovery_window: Option<NonZeroU32>,
+    /// Longest delay between attempts, in seconds.
+    pub max_retry_delay: Option<NonZeroU32>,
+    /// Whether keep-alive frames postpone the stall.
+    pub count_keep_alive: Option<bool>,
+    /// Chat Completions field of the output cap; absent follows the endpoint.
+    pub output_limit_field: Option<OutputLimitField>,
+    /// Whether Chat Completions requests ask for usage in the stream.
+    pub stream_usage: Option<bool>,
+    /// Whether Responses requests ask for reasoning summaries.
+    pub reasoning_summaries: Option<bool>,
+}
+
+/// The Chat Completions field that carries the output cap.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputLimitField {
+    MaxCompletionTokens,
+    MaxTokens,
 }
 
 /// Provider family that determines transport quirks and credential handling.
@@ -32,7 +64,7 @@ pub struct ProviderConfig {
 pub enum ProviderKind {
     #[serde(rename = "openai")]
     OpenAi,
-    #[serde(rename = "openai-compatible", alias = "opencodex")]
+    #[serde(rename = "openai-compatible")]
     OpenAiCompatible,
     #[serde(rename = "yandex-ai-studio")]
     YandexAiStudio,
@@ -112,6 +144,10 @@ pub struct ModelConfig {
     /// Настроенный предел ответа в токенах. При загрузке должен быть меньше
     /// размера контекстного окна, если указаны оба значения.
     pub max_output_tokens: Option<NonZeroU32>,
+    /// Sampling temperature; absent leaves the provider default.
+    pub temperature: Option<f32>,
+    /// Nucleus sampling mass; absent leaves the provider default.
+    pub top_p: Option<f32>,
 }
 
 #[derive(Clone, Debug)]
@@ -223,6 +259,7 @@ impl Config {
         default_model: Option<String>,
         prompts: crate::prompt::Prompts,
         edit_conflict_strategy: EditConflictStrategy,
+        environment_control: agentor_protocol::ControlMode,
         providers: BTreeMap<String, ProviderConfig>,
         agent_profiles: BTreeMap<String, AgentProfile>,
     ) -> Self {
@@ -231,6 +268,8 @@ impl Config {
             default_model,
             prompts: Arc::new(prompts),
             edit_conflict_strategy,
+            environment_control,
+            context_policy: Default::default(),
             providers,
             agent_profiles,
         }
@@ -319,6 +358,8 @@ impl Config {
                             id,
                             context_window: None,
                             max_output_tokens: None,
+                            temperature: None,
+                            top_p: None,
                         },
                         edit_format: EditFormat::Exact,
                         needs_catalog_id: false,
@@ -373,6 +414,34 @@ impl Config {
     /// Whether workspace sessions should discover Claude instruction files.
     pub fn claude_md(&self) -> bool {
         self.prompts.claude_md
+    }
+
+    pub(crate) fn with_context_policy(mut self, policy: agentor_protocol::ContextPolicy) -> Self {
+        self.context_policy = policy;
+        self
+    }
+
+    /// Возвращает проверенную секцию `[context]`; незаданные поля имеют значения по умолчанию.
+    pub fn context_policy(&self) -> agentor_protocol::ContextPolicy {
+        self.context_policy
+    }
+
+    /// Возвращает `[environment_control].mode` или `Inspect`, если поле не задано.
+    /// Значение приходит только из пользовательского файла или явного `--config`.
+    pub fn environment_control(&self) -> agentor_protocol::ControlMode {
+        self.environment_control
+    }
+
+    /// Ключи подключённых моделей того же подключения, что и `model`: только
+    /// они могут быть целью разового выбора.
+    pub fn connection_models(&self, model: &ModelConfig) -> Vec<String> {
+        self.models
+            .iter()
+            .filter(|(_, entry)| {
+                entry.model.provider_name == model.provider_name && self.is_connected(&entry.model)
+            })
+            .map(|(key, _)| key.clone())
+            .collect()
     }
 
     /// Возвращает `[defaults].edit_conflict_strategy` или `Strict`, если поле не задано.

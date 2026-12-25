@@ -1,6 +1,6 @@
 use std::io::{self, Write};
 
-use agentor_protocol::{DialogueMessage, QuestionId, SessionCommand, SessionPhase};
+use agentor_protocol::{QuestionId, SessionCommand, SessionPhase};
 use agentor_runtime::{
     BootstrapOptions,
     coordination::{AgentStatus, Coordination},
@@ -148,19 +148,22 @@ fn summary(member: &Member, phase: &SessionPhase) -> String {
     )
 }
 
-fn status(AgentStatus { member, snapshot }: AgentStatus) -> String {
-    let mut status = summary(&member, &snapshot.phase);
-    if let SessionPhase::WaitingForAnswer(question) = snapshot.phase {
+fn status(
+    AgentStatus {
+        member,
+        phase,
+        reply,
+    }: AgentStatus,
+) -> String {
+    let mut status = summary(&member, &phase);
+    if let SessionPhase::WaitingForAnswer(question) = phase {
         status.push_str(&format!("\nQuestion {}: {}", question.id.0, question.text));
         for (index, option) in question.options.iter().enumerate() {
             status.push_str(&format!("\n  {}. {}", index + 1, option.label));
         }
-    } else if !snapshot.partial_answer.is_empty() {
+    } else if let Some(reply) = reply {
         status.push('\n');
-        status.push_str(&snapshot.partial_answer);
-    } else if let Some(DialogueMessage::Agent(answer)) = snapshot.messages.last() {
-        status.push('\n');
-        status.push_str(answer);
+        status.push_str(&reply);
     }
     status
 }
@@ -203,7 +206,6 @@ mod tests {
                         config_path: Some(Path::new("config.toml")),
                         profile: None,
                         policy: read_only_policy(),
-                        environment: None,
                     },
                     &mut output,
                 )

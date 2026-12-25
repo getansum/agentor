@@ -47,6 +47,7 @@ fn completed(reason: FinishReason, content: Option<String>, calls: Vec<ToolCall>
         message: AssistantMessage {
             content,
             tool_calls: calls,
+            continuation: None,
         },
         finish_reason: reason,
         usage: None,
@@ -59,6 +60,7 @@ fn history(question: String) -> Vec<Message> {
         Message::Assistant(AssistantMessage {
             content: None,
             tool_calls: vec![tool_call()],
+            continuation: None,
         }),
         Message::Tool(ToolResult {
             images: vec![],
@@ -68,6 +70,7 @@ fn history(question: String) -> Vec<Message> {
         Message::Assistant(AssistantMessage {
             content: Some("Historical assistant result".into()),
             tool_calls: Vec::new(),
+            continuation: None,
         }),
     ]
 }
@@ -90,6 +93,7 @@ async fn long_human_history_is_sent_in_budgeted_ordered_chunks() {
         3,
         Message::Steering {
             content: "correction: use sqlite".into(),
+            images: Vec::new(),
         },
     );
     let provider = Fixture {
@@ -176,7 +180,10 @@ async fn compact_digest_fits_when_full_history_exceeds_the_model_window() {
     let encoded = serde_json::to_string(&requests[0].messages).unwrap();
     assert!(encoded.contains("Keep the corrected decision"));
     assert!(encoded.contains("fixture-call"));
-    assert!(!encoded.contains("raw debugging output"));
+    // An excerpt of the log, not the log.
+    let excerpts = encoded.matches("raw debugging output").count();
+    assert!((1..64).contains(&excerpts), "{excerpts}");
+    assert!(encoded.contains("bytes omitted") && encoded.contains("fixture.txt"));
 }
 
 #[tokio::test]
@@ -215,7 +222,7 @@ async fn sends_candidate_as_data_and_returns_only_completed_text() {
     assert_eq!(request.instructions.as_deref(), Some(INSTRUCTIONS));
     assert_eq!(
         request.generation.max_output_tokens,
-        Some(MAX_OUTPUT_TOKENS)
+        Some(text_generation::short_answer_output_cap(None))
     );
     let [Message::User { content }] = request.messages.as_slice() else {
         panic!("expected one history data message");
@@ -313,17 +320,17 @@ async fn oversized_tool_log_keeps_the_task_and_conclusion() {
     tool.content = "tool log".repeat(MAX_HISTORY_BYTES);
     let candidate = candidate(messages);
     assert!(matches!(
-        encode_history(&candidate, false, MAX_HISTORY_BYTES),
+        encode_history(&candidate, None, MAX_HISTORY_BYTES),
         Err(SummarizeError::HistoryTooLarge)
     ));
-    let encoded = encode_history(&candidate, true, MAX_HISTORY_BYTES).unwrap();
+    let encoded = encode_history(&candidate, Some(0), MAX_HISTORY_BYTES).unwrap();
     let digest: serde_json::Value = serde_json::from_str(&encoded).unwrap();
     assert_eq!(digest["new_turns"][0][0]["user"], "original task");
     assert_eq!(
         digest["new_turns"][0][2]["assistant"],
         "Historical assistant result"
     );
-    assert_eq!(digest["tool_transcript_omitted"], true);
+    assert_eq!(digest["tool_transcript_abbreviated"], true);
 }
 
 #[tokio::test]

@@ -1,10 +1,16 @@
 //! Offline P2.3 regression: only the loopback SSE provider is scripted.
 use super::{
     fixture_tool_call, respond_to_fixture, session_fixture_command, session_model_fixture,
+    support::binary::environment,
 };
+use agentor_core::{GoalSnapshot, GoalStatus};
+use agentor_model::Message;
 use agentor_process::{CancellationToken, ExecTermination, Terminal};
-use agentor_runtime::saved_sessions::SavedSessions;
-use agentor_storage::SessionStore;
+use agentor_runtime::{
+    InputKind, PendingInput, PendingMessage, SessionId,
+    application::{EnvironmentRoot, session_tape},
+    saved_sessions::SavedSessions,
+};
 use serde_json::{Value, json};
 use std::{error::Error, fs, io, net::TcpListener, path::Path, time::Duration};
 
@@ -116,7 +122,7 @@ fn result_content<'a>(request: &'a Value, id: &str) -> &'a str {
     else {
         panic!("missing result for {id}: {:?}", messages(request));
     };
-    content
+    super::without_status(content)
 }
 
 fn result(request: &Value, id: &str) -> Value {
@@ -132,38 +138,48 @@ fn content_count(request: &Value, marker: &str) -> usize {
         .filter(|m| m["content"].as_str().is_some_and(|s| s.contains(marker)))
         .count()
 }
-fn saved(root: &Path) -> Result<(Value, Value)> {
-    let database = root.join(".agentor/local/sessions.sqlite3");
-    let id = SavedSessions::new(root, database.clone())?
+/// The coordinator's session of the project.
+fn session(root: &Path) -> Result<(SavedSessions, SessionId)> {
+    let sessions = SavedSessions::new(root, EnvironmentRoot::at(environment()))?;
+    let id = sessions
         .list()?
         .into_iter()
         .next()
         .ok_or("no saved session")?;
-    let store = SessionStore::open(&database)?;
-    let state = serde_json::from_slice(&store.load(&id)?.ok_or("no session payload")?.bytes)?;
-    let queue = store
-        .pending_input(&id)?
-        .map(|bytes| serde_json::from_slice(&bytes))
-        .transpose()?
-        .unwrap_or(Value::Null);
-    Ok((state, queue))
+    Ok((sessions, id))
+}
+
+/// Its dialogue, goal and input queue as saved now.
+struct Saved {
+    history: Vec<Message>,
+    goal: Option<GoalSnapshot>,
+    queue: Vec<PendingMessage>,
+    unconfirmed: Vec<PendingMessage>,
+}
+
+fn saved(root: &Path) -> Result<Saved> {
+    let (_, id) = session(root)?;
+    let tape = session_tape(EnvironmentRoot::at(environment()), &id, root)?;
+    let queue = PendingInput::default();
+    queue.restore(tape.clone())?;
+    Ok(Saved {
+        history: tape.restore()?.history.messages,
+        goal: tape.goal()?,
+        queue: queue.snapshot().1,
+        unconfirmed: queue.unconfirmed(),
+    })
 }
 
 async fn console<T>(root: &Path, drive: impl AsyncFnOnce(&Terminal) -> Result<T>) -> Result<T> {
-    let terminal = Terminal::spawn(
-        Path::new(env!("CARGO_BIN_EXE_agentor")),
-        &[
-            "--diagnostics=off".into(),
-            "--config".into(),
-            "config.toml".into(),
-            "--trust-db".into(),
-            "trust.sqlite3".into(),
-            "--mode".into(),
-            "bypass".into(),
-        ],
-        root,
-    )
-    .await?;
+    let (program, arguments) = super::support::binary::terminal([
+        "--config".into(),
+        "config.toml".into(),
+        "--trust-db".into(),
+        "trust.sqlite3".into(),
+        "--mode".into(),
+        "bypass".into(),
+    ]);
+    let terminal = Terminal::spawn(program, &arguments, root).await?;
     let cancel = CancellationToken::new();
     let driver = async {
         let outcome = tokio::time::timeout(Duration::from_secs(35), drive(&terminal)).await;
@@ -281,8 +297,8 @@ async fn negative(root: &Path, listener: &TcpListener) -> Result<usize> {
         Ok(reads)
     })
     .await?;
-    let (state, _) = saved(root)?;
-    assert_eq!(state["goal"]["status"], "active");
+    let goal = saved(root)?.goal.ok_or("no saved goal")?;
+    assert_eq!(goal.status, GoalStatus::Active);
     assert_eq!(fs::read_to_string(root.join("body.txt"))?, "old marker\n");
     println!(
         "{}",
@@ -329,8 +345,10 @@ async fn portable_combined_cli_replay() -> Result<()> {
                 // Wait for durable guidance rather than guessing timing.
                 enter(terminal, STEER).await?;
                 wait_for(|| {
-                    saved(root).ok().filter(|(_, q)| {
-                        q["messages"][0]["kind"] == "Steer" && q["messages"][0]["text"] == STEER
+                    saved(root).ok().filter(|saved| {
+                        saved.queue.first().is_some_and(|message| {
+                            message.kind == InputKind::Steer && message.text == STEER
+                        })
                     })
                 })
                 .await;
@@ -342,9 +360,12 @@ async fn portable_combined_cli_replay() -> Result<()> {
         visible(terminal, "Paused").await;
         enter(terminal, &format!("/next {NEXT}")).await?;
         wait_for(|| {
-            saved(root)
-                .ok()
-                .filter(|(_, q)| q["messages"][0]["text"] == NEXT)
+            saved(root).ok().filter(|saved| {
+                saved
+                    .queue
+                    .first()
+                    .is_some_and(|message| message.text == NEXT)
+            })
         })
         .await;
         let steered = steered
@@ -373,16 +394,10 @@ async fn portable_combined_cli_replay() -> Result<()> {
         Ok(())
     })
     .await?;
-    let (_, queue) = saved(root)?;
-    assert_eq!(queue["messages"][0]["text"], NEXT);
-    let journal = SavedSessions::new(root, root.join(".agentor/local/sessions.sqlite3"))?;
-    let id = journal
-        .list()?
-        .into_iter()
-        .next()
-        .ok_or("no saved session")?;
+    assert_eq!(saved(root)?.queue[0].text, NEXT);
+    let (sessions, id) = session(root)?;
     assert_eq!(
-        journal.question(&id)?.ok_or("no saved question")?.text,
+        sessions.question(&id)?.ok_or("no saved question")?.text,
         QUESTION
     );
 
@@ -394,7 +409,7 @@ async fn portable_combined_cli_replay() -> Result<()> {
         assert!(req["messages"].as_array().is_some_and(|messages| messages.iter().any(|m| m["tool_call_id"] == "ask" && m["content"].as_str().is_some_and(|s| s.contains(MARKER)))));
         assert_eq!(content_count(&req, NEXT), 0);
         let req = Request::next(&listener).await?.reply(|request| {
-            let _body = result(request, "body");
+            let _body = result_content(request, "body");
             fixture_tool_call("edit", "edit", json!({"path":"body.txt",
                 "changes":[{"old":"old marker","new":MARKER}]}))
         }, &mut coordinator).await?;
@@ -403,15 +418,15 @@ async fn portable_combined_cli_replay() -> Result<()> {
         assert_eq!(result(&req, "edit")["status"], "edited");
         Request::next(&listener).await?.reply(|request| {
             let checked = result_content(request, "check");
-            assert!(checked.lines().any(|line| line == "exit_code: 0"), "{checked}");
+            assert!(checked.lines().any(|line| line.starts_with("exit 0 (")), "{checked}");
             fixture_tool_call("session_goal", "checks", json!({"action":"checks"}))
         }, &mut coordinator).await?;
-        let goal = saved(root)?.0["goal"].clone();
+        let goal = serde_json::to_value(saved(root)?.goal)?;
         let goal_for_verify = goal.clone();
         Request::next(&listener).await?.reply(move |request| {
             let checked = result(request, "checks");
             let Some(check_id) = checked["checks"][0]["id"].as_i64() else {
-                panic!("missing journal check id: {checked}");
+                panic!("missing saved check id: {checked}");
             };
             fixture_tool_call("session_goal", "verify", json!({"action":"verify","id":goal_for_verify["id"],"revision":goal_for_verify["revision"],"passed":true,"check_ids":[check_id],"coverage":["Fixture matches spec.txt"],"evidence":"body.txt and spec.txt match."}))
         }, &mut coordinator).await?;
@@ -450,16 +465,13 @@ async fn portable_combined_cli_replay() -> Result<()> {
     })
     .await?;
 
-    let (after, queue) = saved(root)?;
-    assert_eq!(after["goal"]["status"], "completed");
-    assert!(queue["messages"].as_array().is_some_and(Vec::is_empty));
-    assert!(queue.get("handoffs").is_none());
+    let after = saved(root)?;
+    let goal = after.goal.ok_or("no saved goal")?;
+    assert_eq!(goal.status, GoalStatus::Completed);
+    assert!(after.queue.is_empty() && after.unconfirmed.is_empty());
+    let history = serde_json::to_string(&after.history)?;
     for marker in [SEED, STEER, NEXT, DONE] {
-        assert_eq!(
-            after.to_string().matches(marker).count(),
-            1,
-            "history: {marker}"
-        );
+        assert_eq!(history.matches(marker).count(), 1, "history: {marker}");
     }
     assert_eq!(
         fs::read_to_string(root.join("body.txt"))?,
@@ -469,7 +481,7 @@ async fn portable_combined_cli_replay() -> Result<()> {
         "{}",
         json!({"scenario":"steering-at-pause", "coordinator": coordinator.report(), "compaction": compaction.report(), "worker_attempts": [],
         "repeated_reads":reads-1,"approach_changes":["switch to spec.txt after steering"],
-        "context_reductions":["three turns summarized, oldest seed omitted from request and retained in SQLite"], "result":"verified complete"})
+        "context_reductions":["three turns summarized, oldest seed omitted from request and retained on the tape"], "result":"verified complete"})
     );
     Ok(())
 }

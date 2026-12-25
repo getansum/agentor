@@ -6,11 +6,13 @@ use std::{
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use thiserror::Error;
 
-use crate::database::{DatabaseOpenError, open_database};
+use crate::database::{DatabaseOpenError, Schema, open_database};
 use crate::history::FileVersionId;
 
-const APPLICATION_ID: i32 = i32::from_be_bytes(*b"AVER");
-const SCHEMA: &str = "CREATE TABLE file_versions (
+const SCHEMA: Schema = Schema {
+    application_id: i32::from_be_bytes(*b"AVER"),
+    version: 1,
+    sql: "CREATE TABLE file_versions (
     id TEXT PRIMARY KEY,
     size INTEGER NOT NULL
 ) STRICT, WITHOUT ROWID;
@@ -19,7 +21,8 @@ CREATE TABLE version_chunks (
     position INTEGER NOT NULL,
     bytes BLOB NOT NULL,
     PRIMARY KEY(id, position)
-) STRICT, WITHOUT ROWID;";
+) STRICT, WITHOUT ROWID;",
+};
 const CHUNK_BYTES: usize = 64 * 1024;
 
 /// Page bytes and the next byte offset, if more data remains.
@@ -40,7 +43,7 @@ impl FileVersionStore {
     /// Родительский каталог должен существовать. Временные базы и URI не используются.
     /// Чужая база и неизвестная версия схемы отклоняются.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, FileVersionError> {
-        let connection = open_database(path.as_ref(), APPLICATION_ID, SCHEMA)?;
+        let connection = open_database(path.as_ref(), SCHEMA)?;
         Ok(Self { connection })
     }
 

@@ -2,20 +2,15 @@ use std::{
     fs,
     io::{self, BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
-    process::{Command, Output},
+    process::Output,
 };
 
 use serde_json::{Value, json};
 mod support;
 #[path = "support/workflow_actions.rs"]
 mod workflow_actions;
+use support::binary::agentor;
 use support::{FixtureChild as Child, FixtureCommand, accept_request, wait_without_model_request};
-
-fn agentor() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_agentor"));
-    command.arg("--diagnostics=off");
-    command
-}
 
 const SOURCE: &str = "runs/source state.json";
 const NEXT: &str = "next state.json";
@@ -136,8 +131,6 @@ fn resumes_from_a_completed_batch_after_process_is_killed() -> io::Result<()> {
                 "--save-next",
                 output,
                 "--checkpoint-batches",
-                "--session-db",
-                "operations.db",
                 "--session",
                 "workflow-owner",
             ])
@@ -171,14 +164,7 @@ fn resumes_from_a_completed_batch_after_process_is_killed() -> io::Result<()> {
     assert_eq!(fs::read(workspace.path().join(CHECKPOINT))?, checkpoint);
     let actions = agentor()
         .current_dir(workspace.path())
-        .args([
-            "session",
-            "actions",
-            "--session-db",
-            "operations.db",
-            "--session",
-            "workflow-owner",
-        ])
+        .args(["session", "actions", "--session", "workflow-owner"])
         .output()?;
     assert!(actions.status.success(), "{actions:?}");
     let actions: Vec<Value> = serde_json::from_slice(&actions.stdout)?;

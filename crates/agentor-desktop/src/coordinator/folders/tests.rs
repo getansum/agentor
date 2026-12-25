@@ -1,4 +1,5 @@
 use super::{Action, Coordinator, Folders, Layout};
+use agentor_runtime::application::{EnvironmentRoot, environment_at};
 use gpui::AppContext;
 
 #[gpui::test]
@@ -141,6 +142,7 @@ fn registered_folders_restore_without_opening_a_project(cx: &mut gpui::TestAppCo
     let config = temp.path().join("config");
     let root = super::projects::canonical_project(temp.path()).unwrap();
     let missing = root.join("offline");
+    let environment = EnvironmentRoot::at(temp.path().join("environment"));
     {
         let registry = super::Registry::open(&config).unwrap();
         registry.register(&root).unwrap();
@@ -149,7 +151,7 @@ fn registered_folders_restore_without_opening_a_project(cx: &mut gpui::TestAppCo
     }
     let (folders, cx) = cx.add_window_view(|w, cx| {
         let mut folders = Folders::empty(Some(config.clone()), w, cx);
-        folders.restore(config, w, cx);
+        folders.restore(config, move || environment_at(environment), w, cx);
         folders
     });
     cx.run_until_parked();
@@ -181,8 +183,7 @@ fn removing_a_folder_only_updates_the_desktop_registry(cx: &mut gpui::TestAppCon
     std::fs::write(&file, b"project file").unwrap();
     std::fs::write(&history, b"history fixture").unwrap();
 
-    let mut db = super::Registry::open(&config).unwrap();
-    db.restore(&config).unwrap();
+    let db = super::Registry::open(&config).unwrap();
     db.register(&root).unwrap();
     db.register(&offline).unwrap();
     let (folders, cx) = cx.add_window_view(|w, cx| Folders::empty(Some(config.clone()), w, cx));
@@ -231,7 +232,7 @@ fn removing_a_folder_only_updates_the_desktop_registry(cx: &mut gpui::TestAppCon
     assert!(
         super::Registry::open(&config)
             .unwrap()
-            .restore(&config)
+            .folders()
             .unwrap()
             .is_empty()
     );

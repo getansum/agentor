@@ -1,4 +1,4 @@
-//! Read-only snapshots of retained runs. Only `content` requires the private key.
+//! Read-only snapshots of recorded runs. Only `content` requires the private key.
 use super::{read_content, reader};
 use serde_json::Value;
 use std::{io, path::Path};
@@ -68,7 +68,7 @@ pub(super) fn entry(row: &rusqlite::Row<'_>) -> io::Result<Entry> {
     })
 }
 
-/// Metadata in recording order. Absent or expired runs return an empty list.
+/// Metadata in recording order. Absent runs return an empty list.
 pub fn events(dir: &Path, run: i64) -> io::Result<Vec<Entry>> {
     let Some(db) = reader(dir)? else {
         return Ok(Vec::new());

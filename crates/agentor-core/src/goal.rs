@@ -43,7 +43,7 @@ pub struct GoalVerification {
     /// Evidence in order: outcome, then each fixed acceptance criterion.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub coverage: Vec<String>,
-    /// Operation journal IDs in the owning conversation.
+    /// Numbers of recorded attempts in the owning conversation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub check_ids: Vec<i64>,
     /// Unknown check attempts replaced by fresh, recorded passing checks.
@@ -54,7 +54,7 @@ pub struct GoalVerification {
     pub sources: Vec<GoalSource>,
 }
 
-/// The old journal entry is preserved; only its role in verification changes.
+/// The old record is preserved; only its role in verification changes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CheckReplacement {

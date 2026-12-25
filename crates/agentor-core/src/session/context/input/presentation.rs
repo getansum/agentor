@@ -1,17 +1,23 @@
 //! Model-only rendering. The journal and client events use the original result.
-use std::{borrow::Cow, fmt::Write as _};
+use std::{borrow::Cow, collections::HashSet, fmt::Write as _};
 
 use agentor_model::{Message, ToolCall};
 use serde_json::{Map, Value, json};
 
+/// Later messages never change how an earlier result is rendered, so consecutive
+/// requests keep the same prefix.
 pub(in crate::session::context) fn project<'a>(
     messages: &[Message],
     mut view: Cow<'a, [Message]>,
 ) -> Cow<'a, [Message]> {
     let mut calls = &[][..];
+    let mut replies = HashSet::new();
     for (index, message) in messages.iter().enumerate() {
         match message {
             Message::Assistant(assistant) => calls = &assistant.tool_calls,
+            // History is dropped in whole turns: a turn never refers to a reply
+            // that only another turn shows.
+            Message::User { .. } | Message::UserMedia { .. } => replies.clear(),
             Message::Tool(result) if result.images.is_empty() => {
                 let Some(call) = calls.iter().find(|call| call.id == result.tool_call_id) else {
                     continue;
@@ -19,7 +25,12 @@ pub(in crate::session::context) fn project<'a>(
                 let Message::Tool(projected) = &view[index] else {
                     continue;
                 };
-                if let Some(text) = render(call, &projected.content)
+                let text = if matches!(call.name.as_str(), "agent_status" | "agent_wait") {
+                    worker(call, &projected.content, &mut replies)
+                } else {
+                    render(call, &projected.content)
+                };
+                if let Some(text) = text
                     && let Message::Tool(projected) = &mut view.to_mut()[index]
                 {
                     projected.content = text;
@@ -28,7 +39,6 @@ pub(in crate::session::context) fn project<'a>(
             _ => {}
         }
     }
-    super::freshness::annotate(messages, &mut view);
     view
 }
 
@@ -52,7 +62,8 @@ enum Page {
 
 fn page(name: &str) -> Option<Page> {
     Some(match name {
-        "read" => Page::Read,
+        // Only a labeled edit returns lines; see `render`.
+        "read" | "edit" => Page::Read,
         "read_batch" => Page::Batch {
             key: "results",
             child: "read",
@@ -65,11 +76,11 @@ fn page(name: &str) -> Option<Page> {
         "glob" => Page::Array("paths"),
         "symbols" => Page::Array("symbols"),
         "artifact_list" => Page::Array("artifacts"),
-        "agent_diff" => Page::Text(&["base", "current", "proposed"]),
+        "agent_diff" => Page::Text(&["diff"]),
         "git_status" | "git_diff" | "git_log" | "git_show" | "git_worktrees" | "mcp_result"
         | "skill_read" | "artifact_read" => Page::Text(&["text"]),
         "definitions" | "references" | "diagnostics" | "rename_symbol" => Page::Lsp,
-        "process_log" | "agent_reply" | "diagnostic_output" => Page::Log,
+        "process_log" | "agent_reply" => Page::Log,
         "team_board" => Page::Board,
         "shell" | "exec" | "process_wait" | "process_output" => Page::Command,
         _ => return None,
@@ -99,6 +110,9 @@ fn render(call: &ToolCall, content: &str) -> Option<String> {
     if call.name == "team_board" || (call.name == "read_batch" && content.len() <= 512) {
         return None;
     }
+    if call.name == "session_goal" {
+        return goal(call, content);
+    }
     if page(&call.name).is_none()
         && !matches!(
             call.name.as_str(),
@@ -110,24 +124,136 @@ fn render(call: &ToolCall, content: &str) -> Option<String> {
     let mut value: Value = serde_json::from_str(content).ok()?;
     // Workspace feature unification can enable serde_json's preserve_order.
     // Keep line metadata and annotations stable in either build.
-    if matches!(call.name.as_str(), "read" | "read_batch" | "grep") {
+    if matches!(
+        call.name.as_str(),
+        "read"
+            | "read_batch"
+            | "grep"
+            | "edit"
+            | "shell"
+            | "exec"
+            | "process_wait"
+            | "process_output"
+    ) {
         value.sort_all_objects();
     }
     let fields = value.as_object()?;
     if fields.contains_key("error") || fields.contains_key("output_omitted") {
         return None;
     }
+    if call.name == "edit" && !fields.contains_key("lines") {
+        return None;
+    }
     let text = match output_page(&call.name, fields)? {
         Page::Command => command(fields)?,
         Page::Read if fields.contains_key("lines") => lines(call, fields, None)?,
+        Page::Read if fields.contains_key("entries") => directory(call, fields)?,
         Page::Array("lines") if call.name == "grep" => lines(call, fields, None)?,
         shape => render_page(&call.name, shape, fields, Some(call))?,
     };
     (text.len() < content.len()).then_some(text)
 }
 
-fn log_name(name: &str, fields: &Map<String, Value>) -> &'static str {
-    if name == "agent_reply" || fields.get("stream").and_then(Value::as_str) == Some("reply") {
+/// The current goal and its progress accompany every request, so the result of an
+/// action keeps what identifies the goal and what the action changed. `get` stays whole.
+fn goal(call: &ToolCall, content: &str) -> Option<String> {
+    if call.arguments.get("action").and_then(Value::as_str) == Some("get") {
+        return None;
+    }
+    let mut value: Value = serde_json::from_str(content).ok()?;
+    let fields = value.as_object_mut()?;
+    if let Some(goal) = fields.get_mut("goal").and_then(Value::as_object_mut) {
+        goal.retain(|key, _| matches!(key.as_str(), "id" | "revision" | "status" | "verification"));
+        if let Some(verification) = goal.get_mut("verification").and_then(Value::as_object_mut) {
+            verification.retain(|key, _| matches!(key.as_str(), "passed" | "check_ids"));
+        }
+    }
+    if let Some(readiness) = fields
+        .get_mut("verification_readiness")
+        .and_then(Value::as_object_mut)
+    {
+        // Constant guidance, also in the tool description and in `get`.
+        for key in [
+            "passing_verify_requires",
+            "coverage_order",
+            "check_ids",
+            "complete_requires",
+        ] {
+            readiness.remove(key);
+        }
+    }
+    let text = value.to_string();
+    (text.len() < content.len()).then_some(text)
+}
+
+/// A worker's status with its reply as text. The same reply of the same attempt is
+/// shown once per turn; `replies` holds those already shown.
+fn worker(
+    call: &ToolCall,
+    content: &str,
+    replies: &mut HashSet<(String, String)>,
+) -> Option<String> {
+    let mut value: Value = serde_json::from_str(content).ok()?;
+    // Keep the rendering stable whether or not serde_json preserves insertion order.
+    value.sort_all_objects();
+    let fields = value.as_object_mut()?;
+    if fields.contains_key("error") || !fields.contains_key("phase") {
+        return None;
+    }
+    let id = fields.remove("id").filter(Value::is_string)?;
+    let source = format!(
+        "{id} {}",
+        fields.get("attempt").map_or(&Value::Null, |a| &a["id"])
+    );
+    if fields.get("stale") == Some(&json!(false)) {
+        // The reply belongs to the current goal, which accompanies every request.
+        fields.remove("stale");
+        fields.remove("goal");
+    }
+    if let Some(attempt) = fields.get_mut("attempt").and_then(Value::as_object_mut) {
+        // The worker, the kind of attempt and the goal are already known here.
+        attempt.retain(|key, value| {
+            !value.is_null() && !matches!(key.as_str(), "executor" | "kind" | "goal")
+        });
+    }
+    let texts = ["reply", "historical_reply"]
+        .map(|key| (key, fields.remove(key).filter(|value| !value.is_null())));
+    let saved = fields.remove("reply_diagnostics");
+    let mut out = format!("{} {id}\n", call.name);
+    for (key, value) in fields.iter().filter(|(_, value)| !value.is_null()) {
+        writeln!(out, "{key}: {value}").ok()?;
+    }
+    if texts.iter().all(|(_, text)| text.is_none()) {
+        out.push_str("reply: null\n");
+    }
+    for (key, text) in texts {
+        let Some(text) = text else { continue };
+        let reply = text.as_str()?.to_owned();
+        let repeated = reply.len() > REPEATED_REPLY_BYTES;
+        if !replies.insert((source.clone(), reply)) && repeated {
+            writeln!(out, "{key}: unchanged; shown in full earlier in this turn").ok()?;
+        } else {
+            text_field(&mut out, key, &text)?;
+        }
+    }
+    if let Some(saved) = saved {
+        let [attempt, bytes, cursor] =
+            ["attempt_id", "bytes", "next_cursor"].map(|key| saved[key].as_u64());
+        writeln!(
+            out,
+            "[reply cut; {} bytes in all, read on with agent_reply(attempt_id={}, cursor={})]",
+            bytes?, attempt?, cursor?
+        )
+        .ok()?;
+    }
+    Some(out)
+}
+
+/// A shorter reply costs no more than a reference to it.
+const REPEATED_REPLY_BYTES: usize = 128;
+
+fn log_name(name: &str) -> &'static str {
+    if name == "agent_reply" {
         "agent_reply"
     } else {
         "process_log"
@@ -142,7 +268,7 @@ fn render_page(
 ) -> Option<String> {
     let mut out = String::new();
     let name = if matches!(shape, Page::Log) {
-        log_name(name, fields)
+        log_name(name)
     } else {
         name
     };
@@ -213,40 +339,22 @@ fn archive_attempt(fields: &Map<String, Value>, stream: &str) -> Option<u64> {
 /// continuation stays a continuation; it never points into the omitted page.
 pub(super) fn shorten(call: &ToolCall, original: &str, shown: &str) -> Option<String> {
     let name = call.name.as_str();
-    let (mut fields, legacy_text) = match serde_json::from_str::<Value>(original) {
-        Ok(Value::Object(fields)) => (fields, false),
-        // Older read observations may be plain text. This is safe only for the
-        // known repeatable readers with a legacy plaintext contract.
-        Err(_) if matches!(name, "read" | "read_batch" | "grep") => (Map::new(), true),
-        _ => return None,
+    let Ok(Value::Object(mut fields)) = serde_json::from_str::<Value>(original) else {
+        return None;
     };
     if fields.contains_key("error") || fields.contains_key("output_omitted") {
         return None;
     }
     let shape = output_page(name, &fields)?;
-    if name == "diagnostic_output"
-        && let Some(stream) = call.arguments.get("stream")
-    {
-        fields.entry("stream").or_insert_with(|| stream.clone());
-    }
     let note = match shape {
-        Page::Command
-            if ["stdout", "stderr"]
-                .into_iter()
-                .any(|key| archive_attempt(&fields, key).is_some()) =>
-        {
-            "Read the saved streams with process_log; do not rerun the command."
-        }
-        Page::Command => {
-            "Earlier legacy command output shortened; no saved stream is referenced. Do not rerun the command."
-        }
+        Page::Command => "Read the saved streams with process_log; do not rerun the command.",
         Page::ArchivedMcp => {
             "Retrieve the omitted bytes with mcp_result; do not repeat the originating MCP call."
         }
         Page::Text(_) if name == "mcp_result" => {
             "Retrieve the omitted bytes with mcp_result; do not repeat the originating MCP call."
         }
-        Page::Log if log_name(name, &fields) == "agent_reply" => {
+        Page::Log if log_name(name) == "agent_reply" => {
             "Retrieve the omitted page with agent_reply; do not restart the worker."
         }
         Page::Log => "Retrieve the omitted page with process_log; do not rerun the command.",
@@ -264,11 +372,14 @@ pub(super) fn shorten(call: &ToolCall, original: &str, shown: &str) -> Option<St
         }
     };
     let mut omitted = Map::new();
-    if !legacy_text {
-        shorten_payload(shape, &mut fields, &mut omitted);
-        if omitted.is_empty() {
-            return None;
-        }
+    shorten_payload(shape, &mut fields, &mut omitted);
+    if omitted.is_empty() {
+        return None;
+    }
+    if let Some(id) = fields.get("attempt_id")
+        && fields.get("diagnostics").map(|saved| &saved["attempt_id"]) == Some(id)
+    {
+        fields.remove("attempt_id");
     }
     if name == "mcp_result"
         && let Some(id) = call.arguments.get("id")
@@ -293,6 +404,7 @@ fn shorten_payload(shape: Page, fields: &mut Map<String, Value>, omitted: &mut M
     match shape {
         Page::Read => {
             omit_array(fields, "lines", omitted);
+            omit_array(fields, "entries", omitted);
             omit_text(fields, "text", omitted);
         }
         Page::Batch { key, child } => {
@@ -354,27 +466,15 @@ fn shorten_payload(shape: Page, fields: &mut Map<String, Value>, omitted: &mut M
         }
         Page::Board => omit_row_text(fields, "items", "expected_result", omitted),
         Page::Command => {
-            let legacy_exited = fields.get("exit_code").is_some()
-                && fields.get("success").is_some()
-                && !fields.contains_key("notice");
             for key in ["stdout", "stderr"] {
-                if let Some(attempt) = archive_attempt(fields, key) {
-                    if let Some(stream) = fields.get_mut(key).and_then(Value::as_object_mut) {
-                        let mut details = Map::new();
-                        omit_text(stream, "text", &mut details);
-                        omit_text(stream, "tail", &mut details);
-                        if !details.is_empty() {
-                            omitted.insert(
-                                key.into(),
-                                json!({"attempt_id":attempt,"details":details}),
-                            );
-                        }
-                    }
-                } else if legacy_exited {
-                    // Historical command results used plain strings for their
-                    // streams. Keep an explicit preview, never a replay hint.
-                    if let Some(bytes) = preview_text(fields, key) {
-                        omitted.insert(key.into(), json!({"original_bytes": bytes}));
+                if let Some(attempt) = archive_attempt(fields, key)
+                    && let Some(stream) = fields.get_mut(key).and_then(Value::as_object_mut)
+                {
+                    let mut details = Map::new();
+                    omit_text(stream, "text", &mut details);
+                    omit_text(stream, "tail", &mut details);
+                    if !details.is_empty() {
+                        omitted.insert(key.into(), json!({"attempt_id":attempt,"details":details}));
                     }
                 }
             }
@@ -453,14 +553,7 @@ fn rows(out: &mut String, key: &str, value: &Value) -> Option<()> {
     let rows = value.as_array()?;
     writeln!(out, "{key} ({}):", rows.len()).ok()?;
     let columns: &[&str] = match key {
-        "symbols" => &[
-            "name",
-            "kind",
-            "line",
-            "byte_column",
-            "start_line",
-            "end_line",
-        ],
+        "symbols" => &["name", "kind", "start_line", "end_line"],
         "lines" => &["line", "text"],
         "matches" => &[
             "start_byte",
@@ -532,7 +625,8 @@ fn lines(
             .or(batch_path)
             .or_else(|| call.arguments.get("path"))?;
         path.as_str()?;
-        writeln!(out, "read {path}").ok()?;
+        let name = if call.name == "edit" { "edit" } else { "read" };
+        writeln!(out, "{name} {path}").ok()?;
     }
     for (key, value) in fields {
         if key == "lines"
@@ -571,21 +665,26 @@ fn lines(
                 "truncated" if value.as_bool()? => out.push_str(" [truncated]"),
                 "truncated" => {}
                 "byte_offset" => write!(out, " [byte_offset={}]", value.as_u64()?).ok()?,
-                "ending" if !grep => out.push_str(match value.as_str()? {
-                    "\r\n" => " [CRLF]",
-                    "\n" => " [LF]",
-                    "" => " [no EOL]",
-                    _ => return None,
-                }),
                 _ => return None,
             }
         }
+        let mut text = row.get("text")?.as_str()?;
+        // A labeled line carries its own ending. LF is the norm and needs no mark.
+        if row.contains_key("label") {
+            if let Some(line) = text.strip_suffix("\r\n") {
+                text = line;
+                out.push_str(" [CRLF]");
+            } else if let Some(line) = text.strip_suffix('\n') {
+                text = line;
+            } else if row.get("truncated") != Some(&Value::Bool(true)) {
+                out.push_str(" [no EOL]");
+            }
+        }
         out.push_str(" | ");
-        let text = row.get("text")?.as_str()?;
-        // Multiline hashlines include their ending. Keep control characters
-        // unambiguous without adding quotes to ordinary source lines.
+        // Keep control characters unambiguous without adding quotes to
+        // ordinary source lines.
         if text.chars().any(|ch| ch.is_control() && ch != '\t') {
-            writeln!(out, "[escaped] {}", row["text"]).ok()?;
+            writeln!(out, "[escaped] {}", json!(text)).ok()?;
         } else {
             writeln!(out, "{text}").ok()?;
         }
@@ -593,34 +692,129 @@ fn lines(
     Some(out)
 }
 
+/// One name per line, with `/` after directories and a label for special entries.
+fn directory(call: &ToolCall, fields: &Map<String, Value>) -> Option<String> {
+    let mut out = String::new();
+    writeln!(out, "read {}", call.arguments.get("path")?).ok()?;
+    for (key, value) in fields {
+        if key != "entries" && !(key == "next_after" && value.is_null()) {
+            writeln!(out, "{key}: {value}").ok()?;
+        }
+    }
+    let entries = fields.get("entries")?.as_array()?;
+    writeln!(out, "entries ({}):", entries.len()).ok()?;
+    for entry in entries {
+        let entry = entry.as_object().filter(|entry| entry.len() == 2)?;
+        let name = entry.get("name")?.as_str()?;
+        // Quote a name that could be confused with a label or another line.
+        if name.contains(|ch: char| ch.is_control() || matches!(ch, '"' | '['))
+            || name.trim() != name
+        {
+            write!(out, "{}", entry["name"]).ok()?;
+        } else {
+            out.push_str(name);
+        }
+        out.push_str(match entry.get("kind")?.as_str()? {
+            "file" => "",
+            "directory" => "/",
+            "link" => " [link]",
+            "other" => " [other]",
+            _ => return None,
+        });
+        out.push('\n');
+    }
+    Some(out)
+}
+
+/// The outcome of a command in one line, such as `exit 0 (1.2s) attempt 17`, and the
+/// fields that line stands for. A field that disagrees with the line is not covered.
+fn command_status(fields: &Map<String, Value>) -> Option<(String, Vec<&'static str>)> {
+    let status = fields.get("status")?.as_str()?;
+    let code = fields.get("exit_code").and_then(Value::as_i64);
+    let mut line = match code {
+        Some(code) if status == "exited" => format!("exit {code}"),
+        Some(code) => format!("{status}, exit {code}"),
+        None if status == "exited" => "exited without an exit code".into(),
+        None => status.to_owned(),
+    };
+    let mut covered = vec!["status", "exit_code"];
+    if fields.get("success").and_then(Value::as_bool) == Some(status == "exited" && code == Some(0))
+    {
+        covered.push("success");
+    }
+    if let Some(elapsed) = fields.get("elapsed_ms").and_then(Value::as_u64) {
+        if elapsed < 1000 {
+            write!(line, " ({elapsed}ms)").ok()?;
+        } else {
+            write!(line, " ({}.{}s)", elapsed / 1000, elapsed % 1000 / 100).ok()?;
+        }
+        covered.push("elapsed_ms");
+    }
+    let saved = fields.get("diagnostics").and_then(Value::as_object);
+    let logged = saved.and_then(|saved| saved.get("attempt_id"));
+    let attempt = fields.get("attempt_id").or(logged);
+    if let Some(id) = attempt.and_then(Value::as_u64)
+        && logged.is_none_or(|logged| logged.as_u64() == Some(id))
+    {
+        write!(line, " attempt {id}").ok()?;
+        covered.push("attempt_id");
+        // What was saved of each stream is noted next to that stream.
+        if saved.is_some_and(|saved| {
+            saved
+                .keys()
+                .all(|key| matches!(key.as_str(), "attempt_id" | "stdout" | "stderr"))
+        }) {
+            covered.push("diagnostics");
+        }
+    }
+    Some((line, covered))
+}
+
+/// Marks a stream whose saved copy differs from what the result shows.
+fn saved_stream(out: &mut String, saved: &Value, shown: usize) -> Option<()> {
+    if let Some(error) = saved.get("error") {
+        return write!(out, " [not saved: {error}]").ok();
+    }
+    if saved["complete"] == false {
+        out.push_str(" [saved incompletely]");
+    }
+    match saved["bytes"].as_u64() {
+        Some(bytes) if bytes != shown as u64 => write!(out, " [{bytes} bytes saved]").ok(),
+        _ => Some(()),
+    }
+}
+
 fn command(fields: &Map<String, Value>) -> Option<String> {
     // Recognize captured streams only. Queued, waiting, PTY and other shapes
     // retain their existing hints/structure.
     let streams = ["stdout", "stderr"].map(|key| (key, fields.get(key).and_then(Value::as_object)));
     let mut out = String::new();
+    let mut covered = Vec::new();
+    if let Some((line, keys)) = command_status(fields) {
+        writeln!(out, "{line}").ok()?;
+        covered = keys;
+    }
     for (key, value) in fields {
-        if key != "stdout" && key != "stderr" {
+        if key != "stdout" && key != "stderr" && !covered.contains(&key.as_str()) {
             writeln!(out, "{key}: {value}").ok()?;
         }
     }
     // One budget for both streams. Give stderr more room when the command fails,
-    // but let either stream use unused space from the other.
-    const BUDGET: usize = 4096;
+    // but let either stream use unused space from the other. The size never depends
+    // on the age of the result: old output is reduced only under context pressure.
+    let failed = fields.get("success") == Some(&Value::Bool(false));
+    let total: usize = if failed { 16 * 1024 } else { 8 * 1024 };
     let [stdout_len, stderr_len] = streams.map(|(_, stream)| {
         stream
             .and_then(|s| s.get("text"))
             .and_then(Value::as_str)
             .map_or(0, str::len)
     });
-    let stderr_share = if fields.get("success") == Some(&Value::Bool(false)) {
-        2560
-    } else {
-        2048
-    };
-    let stdout_share = BUDGET - stderr_share;
+    let stderr_share = if failed { total / 8 * 5 } else { total / 2 };
+    let stdout_share = total - stderr_share;
     let budgets = [
-        BUDGET - stderr_len.min(stderr_share.max(BUDGET.saturating_sub(stdout_len))),
-        BUDGET - stdout_len.min(stdout_share.max(BUDGET.saturating_sub(stderr_len))),
+        total - stderr_len.min(stderr_share.max(total.saturating_sub(stdout_len))),
+        total - stdout_len.min(stdout_share.max(total.saturating_sub(stderr_len))),
     ];
     for ((key, stream), budget) in streams.into_iter().zip(budgets) {
         let stream = stream?;
@@ -637,6 +831,9 @@ fn command(fields: &Map<String, Value>) -> Option<String> {
         }
         if !reached_eof {
             out.push_str(" [EOF not reached]");
+        }
+        if covered.contains(&"diagnostics") {
+            saved_stream(&mut out, &fields["diagnostics"][key], text.len())?;
         }
         for (field, value) in stream {
             if !matches!(
@@ -660,7 +857,9 @@ fn command(fields: &Map<String, Value>) -> Option<String> {
             stream_block(&mut out, text);
         } else {
             let tail_source = tail.or((!truncated).then_some(text));
-            let tail_budget = tail_source.map_or(0, |end| end.len().min(budget / 2));
+            // Builds and tests report the cause of a failure at the end.
+            let tail_share = if failed { budget / 4 * 3 } else { budget / 2 };
+            let tail_budget = tail_source.map_or(0, |end| end.len().min(tail_share));
             let head = &text[..text.floor_char_boundary((budget - tail_budget).min(text.len()))];
             stream_block(&mut out, head);
             let id = archived?;

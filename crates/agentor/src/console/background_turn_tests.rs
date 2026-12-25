@@ -32,8 +32,7 @@ impl ModelProvider for AsksAfterOtherSessionResponds {
             stream::once(async move {
                 let mut message = AssistantMessage {
                     content: None,
-                    tool_calls: Vec::new(),
-                };
+                    tool_calls: Vec::new(), continuation: None, };
                 let reason = match request.messages.as_slice() {
                     [Message::User { content }] if content == "Background work" && release.is_some() => {
                         let script = if cfg!(windows) {
@@ -198,8 +197,8 @@ async fn check_question_and_result_routing(detach: bool, detach_at_confirmation:
         session()
     };
     let other = session();
-    let owner_id = owner.snapshot().instance_id;
-    let other_id = other.snapshot().instance_id;
+    let owner_id = owner.instance_id();
+    let other_id = other.instance_id();
     let notices = Notices::default();
     let mut turns = BackgroundTurns::new(notices.clone());
     let mut output = Vec::new();
@@ -331,14 +330,14 @@ async fn check_question_and_result_routing(detach: bool, detach_at_confirmation:
         assert!(output.contains("Background result"));
         assert!(output.contains("Continue background work?"));
         assert_eq!(
-            other.snapshot().messages.as_slice(),
+            other.transcript().unwrap().messages(),
             [
                 DialogueMessage::User("Foreground work".into()),
                 DialogueMessage::Agent("Foreground result".into())
             ]
         );
         assert_eq!(
-            owner.snapshot().messages.as_slice(),
+            owner.transcript().unwrap().messages(),
             [
                 DialogueMessage::User("Background work".into()),
                 DialogueMessage::Agent("Background result".into())

@@ -28,7 +28,10 @@ pub struct TerminalStatus(Arc<Mutex<Screen>>);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum TerminalState {
+    /// The client is opening and does not read the keyboard yet.
     #[default]
+    Starting,
+    /// The editor reads the keyboard.
     Ready,
     WaitingForModel,
     Responding,
@@ -43,6 +46,7 @@ pub enum TerminalState {
 impl TerminalState {
     fn label(self) -> &'static str {
         match self {
+            Self::Starting => "Starting",
             Self::Ready => "Ready",
             Self::WaitingForModel => "Waiting for model",
             Self::Responding => "Responding",
@@ -60,7 +64,7 @@ impl TerminalState {
     }
 
     fn is_busy(self) -> bool {
-        self != Self::Ready && !self.needs_input()
+        !matches!(self, Self::Starting | Self::Ready) && !self.needs_input()
     }
 }
 

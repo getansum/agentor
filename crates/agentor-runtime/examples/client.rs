@@ -4,7 +4,7 @@
 use std::{env, error::Error, io, path::PathBuf};
 
 use agentor_protocol::{
-    CommandResult, SessionCommand, SessionEventKind, SessionPhase, SessionUpdate,
+    CommandResult, Payload, SessionCommand, SessionPhase, TimelineUpdate, ToolsPayload,
 };
 use agentor_runtime::{
     BootstrapOptions, DeletionPolicy, PermissionMode, PermissionPolicy, Runtime, SessionId,
@@ -26,7 +26,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
         bootstrap: BootstrapOptions {
             directory: &directory,
             home: home.as_deref(),
-            environment: None,
             config_path: None,
             profile: None,
             policy: PermissionPolicy::new(
@@ -36,11 +35,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
             ),
         },
         id: SessionId::new("example")?,
-        journal_path: None,
         history: None,
         environment: None,
     })?;
-    let mut updates = session.updates();
+    let mut updates = session.subscribe()?;
     let result = session.submit(SessionCommand::Send(prompt))?.wait();
     tokio::pin!(result);
     loop {
@@ -54,15 +52,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 break;
             }
             update = updates.recv() => {
-                if let Some(SessionUpdate::Event(update)) = update
-                    && let SessionEventKind::ToolStarted(tool) = update.kind
+                if let Some(TimelineUpdate::Record(record)) = update?
+                    && let Payload::Tools(ToolsPayload::Call(call)) = record.payload
                 {
-                    eprintln!("Running {}", tool.name);
+                    eprintln!("Running {}", call.name);
                 }
             }
         }
     }
-    assert_ne!(session.snapshot().phase, SessionPhase::Running);
+    assert_ne!(session.state().phase, SessionPhase::Running);
     runtime.close_session(&session)?;
     Ok(())
 }

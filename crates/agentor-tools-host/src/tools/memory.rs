@@ -28,7 +28,7 @@ pub(super) fn invoke(
                 SaveObservationOutcome::NotFound => "not_found",
                 SaveObservationOutcome::Conflict => "conflict",
             };
-            Ok(json!({"status":status,"scope":memory.scope_kind(),"storage":"sqlite"}))
+            Ok(json!({"status":status}))
         }
     }
 }
@@ -56,9 +56,7 @@ fn search(
         remaining -= length;
         output.push(item);
     }
-    Ok(
-        json!({"entries":output,"truncated":truncated,"scope":memory.scope_kind(),"storage":"sqlite"}),
-    )
+    Ok(json!({"entries":output,"truncated":truncated,"scope":memory.scope_kind()}))
 }
 
 #[cfg(test)]

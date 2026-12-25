@@ -3,10 +3,8 @@ use std::{error::Error, fs};
 use super::*;
 use agentor_runtime::{
     Workspace,
-    workflow::{
-        ManualWorkflowRuns as WorkflowRuns, RunError, RunReplayError, Workflow,
-        WorkflowAlreadyOpen, WorkflowRestoreError,
-    },
+    session_store::SessionTape,
+    workflow::{ManualWorkflowRuns as WorkflowRuns, Workflow, WorkflowOpenError},
 };
 
 #[tokio::test]
@@ -46,6 +44,12 @@ async fn session_releases_workflow_before_rendering_and_checks_live_policy()
         "open plan.toml",
         &mut InspectDuringWrite(session.clone()),
     )?;
+    let recap = || -> Result<String, Box<dyn Error>> {
+        let mut output = Vec::new();
+        crate::console::recap::show(&session, &mut output, None)?;
+        Ok(String::from_utf8(output)?)
+    };
+    assert!(recap()?.contains("Manual workflow run \"plan\" is open"));
     let mut output = Vec::new();
     handle(&session, "save run.json", &mut output)?;
     assert!(String::from_utf8(output)?.contains("requires project write permission"));
@@ -57,12 +61,15 @@ async fn session_releases_workflow_before_rendering_and_checks_live_policy()
         &mut InspectDuringWrite(session.clone()),
     )?;
     assert!(dir.path().join("run.json").is_file());
+    handle(&session, "close", &mut Vec::new())?;
+    assert!(!recap()?.contains("Manual workflow run"));
     Ok(())
 }
 
 #[test]
 fn manual_run_tracks_dag_in_declaration_order() -> Result<(), Box<dyn Error>> {
-    let mut runs = WorkflowRuns::default();
+    let tape = SessionTape::in_memory()?;
+    let mut runs = WorkflowRuns::of(tape.clone())?;
     assert!(command(&mut runs, "show")?.contains("No manual workflow run"));
     assert!(command(&mut runs, "ready")?.contains("No manual workflow run"));
     assert!(
@@ -159,7 +166,10 @@ prompt = "private prompt"
         "  build: Succeeded: prepared  files\n"
     );
     let alternative = Workflow::from_toml("steps = []\n[workflow]\nname = 'alternate'")?;
-    assert!(matches!(runs.open(alternative), Err(WorkflowAlreadyOpen)));
+    assert!(matches!(
+        runs.open(alternative),
+        Err(WorkflowOpenError::AlreadyOpen(_))
+    ));
     assert!(command(&mut runs, "close")?.contains("is unfinished"));
     assert!(command(&mut runs, "close --discard extra")?.contains(USAGE));
     assert_eq!(command(&mut runs, "show")?, view);
@@ -189,8 +199,7 @@ prompt = "private prompt"
             },
         ]
     );
-    let mut restored = WorkflowRuns::default();
-    restored.restore(Workflow::new(spec.clone())?, transitions.to_vec())?;
+    let mut restored = WorkflowRuns::of(tape.clone())?;
     assert_eq!(restored.snapshot(), Some((spec, transitions)));
     assert_eq!(command(&mut restored, "show")?, view);
     assert_eq!(command(&mut restored, "ready")?, "  independent\n");
@@ -220,7 +229,7 @@ fn closes_and_loads_a_different_workflow() -> Result<(), Box<dyn Error>> {
         root.join("second workflow.toml"),
         "steps = []\n[workflow]\nname = 'second'",
     )?;
-    let mut runs = WorkflowRuns::default();
+    let mut runs = WorkflowRuns::of(SessionTape::in_memory()?)?;
     assert_eq!(
         command_at(&mut runs, "open first.toml", root)?,
         "  Manual workflow run opened.\n"
@@ -258,7 +267,8 @@ fn a_failed_acknowledgement_keeps_the_recorded_transition() -> Result<(), Box<dy
     let workflow = Workflow::from_toml(
         "[workflow]\nname = 'manual'\n[[steps]]\nid = 'build'\nagent = 'dev'\nprompt = ''",
     )?;
-    let mut runs = WorkflowRuns::default();
+    let tape = SessionTape::in_memory()?;
+    let mut runs = WorkflowRuns::of(tape.clone())?;
     runs.open(workflow)?;
     assert_eq!(
         render_command(
@@ -270,13 +280,12 @@ fn a_failed_acknowledgement_keeps_the_recorded_transition() -> Result<(), Box<dy
         Err(io::ErrorKind::WriteZero)
     );
     assert!(command(&mut runs, "show")?.contains("build: Running"));
-    let (spec, transitions) = runs.snapshot().expect("manual run is open");
+    let (_, transitions) = runs.snapshot().expect("manual run is open");
     let start = RunTransition::Start {
         step: StepId::new("build")?,
     };
     assert_eq!(transitions, [start]);
-    let mut restored = WorkflowRuns::default();
-    restored.restore(Workflow::new(spec.clone())?, transitions.to_vec())?;
+    let mut restored = WorkflowRuns::of(tape.clone())?;
     assert!(command(&mut restored, "show")?.contains("build: Running"));
     assert_eq!(
         render_command(
@@ -309,34 +318,6 @@ fn a_failed_acknowledgement_keeps_the_recorded_transition() -> Result<(), Box<dy
     );
     assert!(runs.snapshot().is_none());
     assert!(command(&mut runs, "show")?.contains("No manual workflow run"));
-    Ok(())
-}
-
-#[test]
-fn restore_keeps_existing_run_and_rejects_invalid_journal_atomically() -> Result<(), Box<dyn Error>>
-{
-    const DEFINITION: &str =
-        "[workflow]\nname = 'manual'\n[[steps]]\nid = 'build'\nagent = 'dev'\nprompt = ''";
-    let workflow = Workflow::from_toml(DEFINITION)?;
-    let step = StepId::new("build")?;
-    let start = RunTransition::Start { step: step.clone() };
-    let invalid = vec![start.clone(), start.clone()];
-    let mut runs = WorkflowRuns::default();
-    assert!(matches!(
-        runs.restore(Workflow::from_toml(DEFINITION)?, invalid.clone()),
-        Err(WorkflowRestoreError::Replay(RunReplayError {
-            index: 1,
-            source: RunError::NotReady(ref id),
-        })) if id == &step
-    ));
-    assert!(runs.snapshot().is_none());
-    runs.restore(workflow, vec![start.clone()])?;
-    assert!(matches!(
-        runs.restore(Workflow::from_toml(DEFINITION)?, invalid),
-        Err(WorkflowRestoreError::AlreadyOpen(_))
-    ));
-    assert_eq!(runs.snapshot().expect("manual run remains open").1, [start]);
-    assert!(command(&mut runs, "show")?.contains("build: Running"));
     Ok(())
 }
 

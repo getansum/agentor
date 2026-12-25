@@ -117,7 +117,7 @@ impl Dispatcher {
             .filter(|c| !c.is_control())
             .take(160)
             .collect();
-        // Process wakes retain their legacy task IDs. Allocate other receipts
+        // Process wakes use their task IDs. Allocate other receipts
         // downwards within the exact integer range of JSON clients.
         let id = (1_u64 << 53) - 1 - self.yielding.sequence;
         if let Some(seconds) = seconds {

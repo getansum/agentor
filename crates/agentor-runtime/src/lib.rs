@@ -1,6 +1,6 @@
 //! Workspace, provider, and session services for embedding Agentor.
 //!
-//! Use `agentor_protocol::Progress` for in-process observations. Provider
+//! A client follows a session through [`SessionHandle::subscribe`]. Provider
 //! calls and engine events are not part of the client API. The dispatcher is
 //! re-exported for the runtime's own fixtures; its dispatch outcomes stay
 //! private to the tool host.
@@ -39,8 +39,8 @@ pub use agentor_executor as executor;
 pub use agentor_executor::{
     OperationSnapshot, OperationState, command as process, permissions, supervisor,
 };
-pub use agentor_journal as journal;
-pub use agentor_journal::{
+pub use agentor_session_store as session_store;
+pub use agentor_session_store::{
     ExternalAction, ExternalActionKind, ExternalActionStatus, InputKind, PendingInput,
     PendingMessage,
 };
@@ -58,11 +58,12 @@ pub mod mcp_check;
 pub use agentor_tools_host::{media, memory, project_map, project_memory, text_generation, tools};
 pub mod project_data;
 mod provider_setup;
-mod restored_transcript;
 mod runtime;
-pub use agentor_journal::saved_sessions;
+pub mod settings;
+mod situation;
+pub use agentor_session_store::saved_sessions;
 #[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
-mod journal_tests;
+mod attempt_tests;
 mod skill_commands;
 pub mod task_control;
 pub mod tasks;
@@ -74,15 +75,21 @@ pub mod workflow_control;
 
 pub use agentor_core::{CompactionClearOutcome, ContextReport};
 pub use agentor_model::{CancellationToken, TokenUsage};
-pub use agentor_protocol::{PermissionOperation, PermissionResponse};
+pub use agentor_protocol::{
+    AccessMode, ClientKind, ControlMode, ModelProposal, ModelSelection, ModelSource,
+    PermissionOperation, PermissionResponse, ProposalDecision, ProposalError, ProposalId,
+    ProposalStatus, SessionProjection, SessionRole, SessionScope, SettingChanged, SettingError,
+    SettingForecast, SettingKey, SettingPreview, SettingProposal, SettingRequest, SettingState,
+    StaleReason,
+};
+pub use agentor_storage::InvalidSessionId;
 /// Background workers, the local team and managed coding turns moved to
 /// `agentor-team`; the module paths stay available.
 pub use agentor_team::agents;
 pub use agentor_team::coordination::*;
 pub use agentor_team::team;
 pub use agentor_team::{
-    AgentError, AgentSummary, AgentView, Coordination, CoordinationError, LocalTeam,
-    LocalTeamError, RestoredEntry, RestoredTool, RestoredTranscript,
+    AgentError, AgentSummary, AgentView, Coordination, CoordinationError, LocalTeam, LocalTeamError,
 };
 pub use agentor_tools::Workspace;
 pub use agentor_workspace::{SnapshotPath, WorkspaceRoot};
@@ -93,10 +100,9 @@ pub mod coordination {
     pub use agentor_team::coordination::*;
 }
 pub use runtime::{
-    CommandId, CommandResult, DeletionPolicy, PermissionMode, PermissionPolicy, QueryResult,
-    RunningTurn, Runtime, RuntimeError, SessionCommand, SessionHandle, SessionId,
-    SessionInstanceId, SessionLocalCommand, SessionOptions, SessionQuery, SessionSubscription,
-    SessionUpdate, TimelineSubscription, WorkerActivity, WorkerTool, WorkspaceTrust,
+    CommandId, CommandResult, DeletionPolicy, PermissionMode, PermissionPolicy, RunningTurn,
+    Runtime, RuntimeError, SessionCommand, SessionHandle, SessionId, SessionInstanceId,
+    SessionLocalCommand, SessionOptions, SessionSubscription, WorkspaceTrust,
 };
 pub use skill_commands::{format_skill_list, parse_skill_command};
 pub use tools::{ParseAnswerError, parse_answer, read_only_policy};

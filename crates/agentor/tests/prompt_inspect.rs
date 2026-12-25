@@ -1,4 +1,6 @@
-use std::{fs, io, process::Command};
+use std::{fs, io};
+#[path = "support/binary.rs"]
+mod binary;
 
 #[test]
 fn prompt_inspection_hides_text_unless_requested_and_does_not_open_session() -> io::Result<()> {
@@ -25,7 +27,7 @@ validation = "validation.md"
 "#,
     )?;
     let run = |extra: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_agentor"))
+        binary::agentor()
             .current_dir(root)
             .args([
                 "prompt",

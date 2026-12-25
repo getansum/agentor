@@ -8,6 +8,9 @@ mod mcp_host;
 mod mcp_results;
 mod memory;
 pub mod session_actions;
+mod session_inspect;
+mod session_models;
+mod session_settings;
 mod skills;
 mod wait;
 mod yielding;
@@ -30,8 +33,8 @@ use agentor_core::{
     DeletionPolicy, GoalSnapshot, PermissionAction, PermissionDecision, PermissionMode,
     PermissionPolicy, Session, WorkspaceTrust,
 };
-use agentor_journal::ExternalActionKind;
 use agentor_model::ToolCall;
+use agentor_session_store::ExternalActionKind;
 use agentor_tasks::{TaskHandle, TaskRegistry};
 use agentor_tools::Workspace;
 use agentor_tools::builtin::rust_source::WorkspaceSymbols;
@@ -199,6 +202,12 @@ pub struct Dispatcher {
     lsp: Option<agentor_index::LanguageServer>,
     delegation: Option<Delegation>,
     goal_tool: Option<Arc<dyn HostGoalTool>>,
+    origin: agentor_protocol::SessionOrigin,
+    /// The one-time model choice of this session instance, shared with the
+    /// handle through which the client decides.
+    next_model: Arc<crate::next_model::NextModel>,
+    /// The project's settings and the proposal to change one, shared likewise.
+    settings: Arc<crate::settings::Settings>,
     embeddings: Option<(
         agentor_model::HttpEmbeddings,
         Option<agentor_storage::EmbeddingCache>,
@@ -207,7 +216,7 @@ pub struct Dispatcher {
     permissions: Option<PermissionRequests>,
     cancellation: agentor_model::CancellationToken,
     processes: commands::Processes,
-    external_actions: Option<agentor_journal::ExternalActions>,
+    external_actions: Option<agentor_session_store::ExternalActions>,
     selected_tools: Option<Vec<String>>,
 }
 
@@ -218,6 +227,15 @@ impl std::fmt::Debug for Dispatcher {
             .field("policy", &self.policy)
             .field("delegation", &self.delegation.is_some())
             .finish()
+    }
+}
+
+fn access_mode(mode: PermissionMode) -> agentor_protocol::AccessMode {
+    use agentor_protocol::AccessMode;
+    match mode {
+        PermissionMode::ReadOnly => AccessMode::ReadOnly,
+        PermissionMode::ReadWrite => AccessMode::ReadWrite,
+        PermissionMode::Bypass => AccessMode::Bypass,
     }
 }
 
@@ -276,17 +294,15 @@ impl Dispatcher {
         let Some(goal) = current else {
             return Ok((counts, String::new()));
         };
-        let unresolved = self
-            .external_actions
-            .as_ref()
-            .map(|scope| scope.unresolved_for_goal(agentor_core::GoalId(goal.id)))
-            .transpose()
-            .map_err(|e| e.to_string())?
-            .unwrap_or_default();
-        let workers = unresolved
+        let attempts = self.saved_attempts()?.unwrap_or_default();
+        let workers = attempts
             .iter()
-            .filter(|action| action.kind == agentor_journal::ExternalActionKind::AgentTurn)
-            .map(|action| (action.executor.as_deref(), format!("{:?}", action.status)))
+            .filter(|attempt| {
+                attempt.unresolved
+                    && attempt.kind == ExternalActionKind::AgentTurn
+                    && attempt.goal.is_some_and(|(id, _)| id.0 == goal.id)
+            })
+            .map(|attempt| (attempt.worker.as_deref(), format!("{:?}", attempt.status)))
             .collect::<std::collections::BTreeSet<_>>();
         Ok((counts, json!([items, workers]).to_string()))
     }
@@ -324,8 +340,8 @@ impl Dispatcher {
         if !self.local_only
             && let Some(mailbox) = &self.mailbox
         {
-            if let Some(scope) = self.external_actions() {
-                delegation::require_reports(session, goal, scope)?;
+            if let Some(attempts) = self.saved_attempts()? {
+                delegation::require_reports(session, goal, &attempts)?;
             }
             let items = mailbox.work_items().map_err(|error| error.to_string())?;
             if let Some(item) = items.iter().find(|item| {
@@ -348,13 +364,30 @@ impl Dispatcher {
         self.processes.registered = Some(Box::new(register));
     }
 
-    pub fn set_external_actions(&mut self, scope: Option<agentor_journal::ExternalActions>) {
+    pub fn set_external_actions(&mut self, scope: Option<agentor_session_store::ExternalActions>) {
         self.processes.set_external_actions(scope.clone());
         self.external_actions = scope;
     }
 
-    pub fn external_actions(&self) -> Option<&agentor_journal::ExternalActions> {
+    pub fn external_actions(&self) -> Option<&agentor_session_store::ExternalActions> {
         self.external_actions.as_ref()
+    }
+
+    /// The goal revision the current operation runs under.
+    fn action_goal(&self) -> Option<crate::host::GoalReference> {
+        self.external_actions.as_ref()?.goal_reference()
+    }
+
+    /// The attempts the owner conversation saved, read through the delegation
+    /// host that owns them. `None` without a host or a saved conversation.
+    fn saved_attempts(&self) -> Result<Option<Vec<crate::host::SavedAttempt>>, String> {
+        match &self.delegation {
+            Some(delegation) => delegation
+                .host
+                .saved_attempts()
+                .map_err(|error| error.to_string()),
+            None => Ok(None),
+        }
     }
 
     pub fn update_action_goal(&mut self, goal: &GoalSnapshot) {
@@ -404,6 +437,9 @@ impl Dispatcher {
             lsp: None,
             delegation: None,
             goal_tool: None,
+            origin: agentor_protocol::SessionOrigin::default(),
+            next_model: Arc::default(),
+            settings: Arc::default(),
             embeddings: None,
             history_enabled: false,
             permissions: None,
@@ -417,6 +453,88 @@ impl Dispatcher {
     pub fn with_editing(mut self, editing: Editing) -> Self {
         self.editing = editing;
         self
+    }
+
+    /// States the facts this dispatcher cannot derive from its own policy: the
+    /// client, the profile and the model that serves the session. Set before
+    /// the catalog is installed, since `session_inspect` depends on the client.
+    pub fn with_origin(mut self, origin: agentor_protocol::SessionOrigin) -> Self {
+        self.set_origin(origin);
+        self
+    }
+
+    pub fn origin(&self) -> &agentor_protocol::SessionOrigin {
+        &self.origin
+    }
+
+    /// Serves another model of the same session: its edit format and origin.
+    /// The caller installs the catalog afterwards.
+    pub fn set_model(&mut self, editing: Editing, origin: agentor_protocol::SessionOrigin) {
+        self.editing = editing;
+        self.set_origin(origin);
+    }
+
+    pub fn editing(&self) -> Editing {
+        self.editing
+    }
+
+    /// The conditions a message sent with `mode` would run under; `None`
+    /// keeps the present mode.
+    pub fn conditions(&self, mode: Option<PermissionMode>) -> crate::next_model::Conditions {
+        let mut projection = self.session_projection();
+        if let Some(mode) = mode {
+            projection.access_mode = access_mode(mode);
+        }
+        crate::next_model::Conditions::of(&projection)
+    }
+
+    /// The model proposals of this session instance. The client decides them
+    /// through this handle; the model only proposes and reads.
+    pub fn next_model(&self) -> &Arc<crate::next_model::NextModel> {
+        &self.next_model
+    }
+
+    /// The settings of the project and the proposal to change one.
+    pub fn settings(&self) -> &Arc<crate::settings::Settings> {
+        &self.settings
+    }
+
+    /// Continues the proposals of `previous`, the dispatcher this one replaces
+    /// inside the same session instance, so the client's handle keeps
+    /// addressing them.
+    pub fn adopt_proposals(&mut self, previous: &Self) {
+        self.next_model = previous.next_model.clone();
+        self.settings = previous.settings.clone();
+        self.settings.set_origin(&self.origin);
+    }
+
+    /// Replaces the origin when the session is reconfigured in place: the
+    /// next request, and the tool calls of its response, run under it.
+    pub fn set_origin(&mut self, origin: agentor_protocol::SessionOrigin) {
+        self.settings.set_origin(&origin);
+        self.origin = origin;
+    }
+
+    /// The conditions of the requests this dispatcher serves tools for. Access
+    /// mode and trust are read from the live policy, so a manual change is
+    /// visible to the next call.
+    pub fn session_projection(&self) -> agentor_protocol::SessionProjection {
+        use agentor_protocol::{SessionProjection, SessionRole, SessionScope};
+        SessionProjection {
+            version: SessionProjection::VERSION,
+            client: self.origin.client,
+            scope: SessionScope::Project,
+            role: if self.local_only {
+                SessionRole::Worker
+            } else {
+                SessionRole::Primary
+            },
+            profile: self.origin.profile.clone(),
+            model: self.origin.model.clone(),
+            workspace_trusted: self.policy.workspace_trust() == WorkspaceTrust::Trusted,
+            access_mode: access_mode(self.policy.mode()),
+            next_model: self.next_model.accepted(),
+        }
     }
 
     /// Places this dispatcher's catalog on the session. Every caller that
@@ -626,7 +744,7 @@ impl Dispatcher {
 
     pub fn resume_memory(
         &self,
-        outbox: Option<agentor_journal::CaptureOutbox<'_>>,
+        outbox: Option<agentor_session_store::CaptureOutbox>,
         cancellation: &agentor_model::CancellationToken,
     ) {
         let Some(memory) = self.capture_memory() else {
@@ -660,7 +778,7 @@ impl Dispatcher {
 
     pub fn enqueue_unsaved_memory(
         &self,
-        intent: agentor_journal::CaptureIntent,
+        intent: agentor_session_store::CaptureIntent,
         cancellation: &agentor_model::CancellationToken,
     ) {
         if !cancellation.is_cancelled()
@@ -787,7 +905,7 @@ impl Dispatcher {
                 delegation: true,
                 automatic_delegation: host.is_automatic(),
                 worker_profiles: host.profiles(),
-                project_journal: host.project_journal(),
+                project_services: host.project_services(),
                 ..self.extensions()
             },
             self.goal_tool.as_deref(),
@@ -878,10 +996,10 @@ impl Dispatcher {
             mcp: self.mcp.is_some(),
             lsp: self.lsp.is_some(),
             delegation: self.delegation.is_some(),
-            project_journal: self
+            project_services: self
                 .delegation
                 .as_ref()
-                .is_some_and(|delegation| delegation.host.project_journal()),
+                .is_some_and(|delegation| delegation.host.project_services()),
             automatic_delegation: self
                 .delegation
                 .as_ref()
@@ -894,6 +1012,9 @@ impl Dispatcher {
             embeddings: self.embeddings.is_some(),
             history: self.history_enabled,
             yield_enabled: self.yielding.enabled,
+            inspect: session_inspect::available(self.local_only, &self.origin),
+            model_choice: session_models::available(self.local_only, &self.origin),
+            settings: session_settings::available(self.local_only, &self.origin, &self.settings),
         }
     }
 
@@ -1082,13 +1203,7 @@ impl Dispatcher {
             else {
                 unreachable!()
             };
-            let data = delegation::result_output(
-                &id,
-                None,
-                self.external_actions
-                    .as_ref()
-                    .map(|scope| (scope, call.id.as_str())),
-            )?;
+            let data = delegation::result_output(&id, None, None, self.action_goal())?;
             return Ok(Dispatched::Output(ToolOutput::Data(data)));
         }
         if let Some(delegation) = &self.delegation
@@ -1104,15 +1219,16 @@ impl Dispatcher {
                 args.images = std::mem::take(&mut self.delegated_images);
             }
             let mut data = Box::pin(delegation::invoke(
-                delegation.host.as_ref(),
-                &self.workspace,
-                &self.cancellation,
-                self.policy,
-                self.permissions.as_ref(),
+                delegation::Invocation {
+                    host: delegation.host.as_ref(),
+                    workspace: &self.workspace,
+                    cancellation: &self.cancellation,
+                    policy: self.policy,
+                    permissions: self.permissions.as_ref(),
+                    call: &call.id,
+                    goal: self.action_goal(),
+                },
                 request,
-                self.external_actions
-                    .as_ref()
-                    .map(|scope| (scope, call.id.as_str())),
             ))
             .await?;
             if call.name == "agent_status"
@@ -1153,19 +1269,61 @@ impl Dispatcher {
             .await?;
             return Ok(Dispatched::Output(ToolOutput::Data(data)));
         }
+        if call.name == session_inspect::NAME {
+            if !session_inspect::available(self.local_only, &self.origin) {
+                return Err(
+                    "session_inspect is available only to the primary agent of an interactive session"
+                        .into(),
+                );
+            }
+            let data = session_inspect::read(
+                &self.session_projection(),
+                Value::Object(call.arguments.clone()),
+            )?;
+            return Ok(Dispatched::Output(ToolOutput::Data(data)));
+        }
+        if session_models::handles(&call.name) {
+            if !session_models::available(self.local_only, &self.origin) {
+                return Err(agentor_protocol::ProposalError::Unavailable.into());
+            }
+            let data = session_models::invoke(
+                &call.name,
+                &call.id,
+                Value::Object(call.arguments.clone()),
+                &self.session_projection(),
+                &self.origin,
+                &self.next_model,
+            )?;
+            return Ok(Dispatched::Output(ToolOutput::Data(data)));
+        }
+        if session_settings::handles(&call.name) {
+            if !session_settings::available(self.local_only, &self.origin, &self.settings) {
+                return Err(agentor_protocol::SettingError::Unavailable.into());
+            }
+            let data = session_settings::invoke(
+                &call.name,
+                &call.id,
+                Value::Object(call.arguments.clone()),
+                &self.session_projection(),
+                &self.origin,
+                &self.settings,
+            )?;
+            return Ok(Dispatched::Output(ToolOutput::Data(data)));
+        }
         if call.name == session_actions::NAME {
             if !session_actions::available(self.policy, self.local_only) {
                 return Err("session actions require a trusted coordinator".into());
             }
-            let scope = self.external_actions.as_ref().ok_or("no session journal")?;
+            let scope = self
+                .external_actions
+                .as_ref()
+                .ok_or("this session records no actions")?;
             let data = session_actions::read(scope, Value::Object(call.arguments.clone()))?;
             return Ok(Dispatched::Output(ToolOutput::Data(data)));
         }
         if matches!(
             call.name.as_str(),
-            agentor_executor::command::PROCESS_LOG
-                | agentor_executor::command::AGENT_REPLY
-                | agentor_executor::command::LEGACY_OUTPUT
+            agentor_executor::command::PROCESS_LOG | agentor_executor::command::AGENT_REPLY
         ) {
             if !allows(self.policy, PermissionAction::ReadProject) {
                 return Err(io::Error::new(
@@ -1177,7 +1335,7 @@ impl Dispatcher {
             let scope = self.external_actions.as_ref().ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
-                    "retained output requires a session journal",
+                    "retained output requires a recorded session",
                 )
             })?;
             let scope = scope.clone();
@@ -1351,7 +1509,10 @@ impl Dispatcher {
                 && let Some(scope) = self.external_actions()
                 && let Some((goal, _)) = scope.goal_reference()
             {
+                // Commands and workflows are recorded by this host; worker turns
+                // and publications by the delegation host.
                 let unresolved = scope.unresolved_for_goal(goal)?;
+                let attempts = self.saved_attempts()?.unwrap_or_default();
                 let phases: std::collections::BTreeMap<_, _> = self
                     .delegation
                     .as_ref()
@@ -1359,16 +1520,15 @@ impl Dispatcher {
                     .unwrap_or_default()
                     .into_iter()
                     .collect();
-                let attempts = scope.actions()?;
                 if let Some(items) = data["items"].as_array_mut() {
                     for item in items {
                         let Some(worker) = item["assignee"].as_str() else {
                             continue;
                         };
                         let phase = phases.get(worker);
-                        let attempt = attempts.iter().rev().find(|action| {
-                            action.kind == ExternalActionKind::AgentTurn
-                                && action.executor.as_deref() == Some(worker)
+                        let attempt = attempts.iter().rev().find(|attempt| {
+                            attempt.kind == ExternalActionKind::AgentTurn
+                                && attempt.worker.as_deref() == Some(worker)
                         });
                         let state = match (phase, attempt.map(|a| a.status)) {
                             (Some(agentor_protocol::SessionPhase::Running), _) => "running",
@@ -1382,25 +1542,25 @@ impl Dispatcher {
                             (
                                 _,
                                 Some(
-                                    agentor_journal::ExternalActionStatus::Failed
-                                    | agentor_journal::ExternalActionStatus::Cancelled,
+                                    agentor_session_store::ExternalActionStatus::Failed
+                                    | agentor_session_store::ExternalActionStatus::Cancelled,
                                 ),
                             ) => "failed",
-                            (_, Some(agentor_journal::ExternalActionStatus::NeedsInput)) => {
+                            (_, Some(agentor_session_store::ExternalActionStatus::NeedsInput)) => {
                                 "saved_question"
                             }
-                            (_, Some(agentor_journal::ExternalActionStatus::Completed)) => {
+                            (_, Some(agentor_session_store::ExternalActionStatus::Completed)) => {
                                 "finished"
                             }
                             _ if item["status"] == "assigned" => "connection_unconfirmed",
                             _ => continue,
                         };
-                        item["worker_state"] = json!({"state":state,"attempt":attempt.map(|a| a.id),
+                        item["worker_state"] = json!({"state":state,"attempt":attempt.map(|a| &a.record["id"]),
                         "next_action":match state {
                             "running" => "use agent_wait",
                             "needs_input" | "saved_question" => "inspect and answer the saved question",
                             "finished" => "collect and review the worker result",
-                            _ => "reconcile the journal and checkout before team_rework",
+                            _ => "reconcile the session actions and checkout before team_rework",
                         }});
                     }
                 }
@@ -1408,6 +1568,15 @@ impl Dispatcher {
                     unresolved
                         .iter()
                         .map(|a| json!({"attempt":a, "next_action":a.reconciliation_hint()}))
+                        .chain(
+                            attempts
+                                .iter()
+                                .filter(|attempt| {
+                                    attempt.unresolved
+                                        && attempt.goal.is_some_and(|(id, _)| id == goal)
+                                })
+                                .map(|attempt| json!({"attempt":attempt.record, "next_action":attempt.reconciliation_hint})),
+                        )
                         .collect::<Vec<_>>()
                 );
             }

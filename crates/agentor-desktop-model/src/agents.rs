@@ -1,5 +1,5 @@
 //! Background agents of the focused session. Inspection is an explicit snapshot.
-use agentor_protocol::{DialogueMessage, SessionPhase, SessionSnapshot};
+use agentor_protocol::{SessionPhase, SessionView};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Props {
@@ -54,17 +54,17 @@ impl Agent {
     }
 }
 
-pub fn inspection(snapshot: &SessionSnapshot) -> String {
-    if let SessionPhase::WaitingForAnswer(q) = &snapshot.phase {
+/// What a worker is busy with, or what it said last.
+pub fn inspection(view: &SessionView) -> String {
+    let transcript = &view.transcript;
+    if let SessionPhase::WaitingForAnswer(q) = &view.state.phase {
         format!("Question {}: {}", q.id.0, q.text)
-    } else if let Some(tool) = &snapshot.active_tool {
+    } else if let Some(tool) = &view.state.active_tool {
         format!("Tool: {}", tool.name)
-    } else if !snapshot.partial_answer.is_empty() {
-        snapshot.partial_answer.clone()
-    } else if let Some(DialogueMessage::Agent(answer)) = snapshot.messages.last() {
-        answer.clone()
+    } else if !transcript.streaming_text().is_empty() {
+        transcript.streaming_text().into()
     } else {
-        "No response yet.".into()
+        transcript.last_reply().unwrap_or("No response yet.").into()
     }
 }
 

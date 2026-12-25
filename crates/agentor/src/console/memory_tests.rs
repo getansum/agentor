@@ -166,8 +166,9 @@ fn memory_lists_only_the_latest_entries_up_to_the_limit() {
 #[test]
 fn memory_view_rejects_a_session_database() {
     let directory = tempfile::tempdir().unwrap();
-    let database = directory.path().join("session.sqlite3");
-    let _sessions = agentor_storage::SessionStore::open(&database).unwrap();
+    crate::tools::fixture_environment(directory.path());
+    let database = directory.path().join("environment/environment.sqlite3");
+    assert!(database.is_file());
     let error = MemoryView::open(MemoryOptions {
         database,
         scope: MemoryScope::User,

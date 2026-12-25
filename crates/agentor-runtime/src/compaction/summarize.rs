@@ -1,4 +1,6 @@
 use std::{
+    borrow::Cow,
+    collections::BTreeMap,
     io::{self, Write},
     num::NonZeroU32,
 };
@@ -18,7 +20,8 @@ mod tests;
 
 const MAX_HISTORY_BYTES: usize = 64 * 1024;
 const MAX_SUMMARY_BYTES: usize = 8 * 1024;
-const MAX_OUTPUT_TOKENS: u32 = 1024;
+/// Bytes kept of each tool argument and result in a digest, most detailed first.
+const DIGEST_EXCERPTS: [usize; 3] = [600, 160, 0];
 const INSTRUCTIONS: &str = include_str!("../../prompts/tasks/compaction.md").trim_ascii_end();
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -101,8 +104,8 @@ async fn summarize_bounded(
     bytes: usize,
 ) -> Result<String, SummarizeError> {
     check_cancellation(&cancellation)?;
-    for digest_only in [false, true] {
-        match encode_history(candidate, digest_only, bytes) {
+    for excerpt in std::iter::once(None).chain(DIGEST_EXCERPTS.map(Some)) {
+        match encode_history(candidate, excerpt, bytes) {
             Ok(history) => {
                 if let Some(request) = prepare(model, window, history) {
                     return generate(provider, request, &cancellation).await;
@@ -125,7 +128,7 @@ fn prepare(
         instructions: Some(INSTRUCTIONS.to_owned()),
         prompt,
         generation: GenerationOptions {
-            max_output_tokens: Some(MAX_OUTPUT_TOKENS),
+            max_output_tokens: Some(text_generation::short_answer_output_cap(window)),
             ..GenerationOptions::default()
         },
         max_response_bytes: MAX_SUMMARY_BYTES,
@@ -186,9 +189,10 @@ fn check_cancellation(cancellation: &CancellationToken) -> Result<(), SummarizeE
     Ok(())
 }
 
+/// `excerpt` selects a digest with that much of every tool argument and result.
 fn encode_history(
     candidate: &CompactionCandidate,
-    digest_only: bool,
+    excerpt: Option<usize>,
     limit: usize,
 ) -> Result<String, SummarizeError> {
     let mut history = BoundedHistory(Vec::new(), limit);
@@ -200,19 +204,18 @@ fn encode_history(
         },
         None => SummaryInput::Initial(turns),
     };
-    if !digest_only {
-        serde_json::to_writer(&mut history, &input).map_err(encoding_error)?;
-    } else {
-        serde_json::to_writer(
+    match excerpt {
+        None => serde_json::to_writer(&mut history, &input),
+        Some(excerpt) => serde_json::to_writer(
             &mut history,
             &Digest {
                 previous_summary: candidate.previous_summary().map(|s| s.summary.as_str()),
-                new_turns: DigestTurns(candidate),
-                tool_transcript_omitted: true,
+                new_turns: DigestTurns(candidate, excerpt),
+                tool_transcript_abbreviated: true,
             },
-        )
-        .map_err(encoding_error)?;
+        ),
     }
+    .map_err(encoding_error)?;
     String::from_utf8(history.0).map_err(|_| SummarizeError::EncodeHistory)
 }
 
@@ -220,50 +223,94 @@ fn encode_history(
 struct Digest<'a> {
     previous_summary: Option<&'a str>,
     new_turns: DigestTurns<'a>,
-    tool_transcript_omitted: bool,
+    tool_transcript_abbreviated: bool,
 }
 
-struct DigestTurns<'a>(&'a CompactionCandidate);
+struct DigestTurns<'a>(&'a CompactionCandidate, usize);
 
 impl Serialize for DigestTurns<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.0.groups().map(DigestTurn))
+        serializer.collect_seq(self.0.groups().map(|turn| DigestTurn(turn, self.1)))
     }
 }
 
-struct DigestTurn<'a>(&'a [Message]);
+struct DigestTurn<'a>(&'a [Message], usize);
 
 impl Serialize for DigestTurn<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut questions = &[][..];
-        serializer.collect_seq(self.0.iter().filter_map(|message| {
-            match message {
-                Message::User { content }
-                | Message::UserMedia { content, .. }
-                | Message::Steering { content } => Some(DigestRecord::User { user: content }),
-                Message::Assistant(a) => {
-                    questions = &a.tool_calls;
-                    let tools: Vec<_> = a
-                        .tool_calls
-                        .iter()
-                        .map(|c| (c.id.as_str(), c.name.as_str()))
-                        .collect();
-                    (a.content.is_some() || !tools.is_empty()).then_some(DigestRecord::Assistant {
-                        assistant: a.content.as_deref(),
-                        tools,
-                    })
-                }
-                Message::Tool(t) => questions
+        let excerpt = self.1;
+        let mut calls = &[][..];
+        serializer.collect_seq(self.0.iter().filter_map(|message| match message {
+            Message::User { content }
+            | Message::UserMedia { content, .. }
+            | Message::Steering { content, .. } => Some(DigestRecord::User { user: content }),
+            Message::Assistant(a) => {
+                calls = &a.tool_calls;
+                let tools: Vec<_> = calls
                     .iter()
-                    .find(|q| q.name == "question" && q.id == t.tool_call_id)
-                    .map(|q| DigestRecord::Answer {
-                        question: &q.arguments,
-                        answer: &t.content,
-                    }),
-                _ => None,
+                    .map(|call| DigestCall {
+                        id: &call.id,
+                        name: &call.name,
+                        arguments: abbreviate_arguments(&call.arguments, excerpt),
+                    })
+                    .collect();
+                (a.content.is_some() || !tools.is_empty()).then_some(DigestRecord::Assistant {
+                    assistant: a.content.as_deref(),
+                    tools,
+                })
             }
+            Message::Tool(t) => match calls.iter().find(|call| call.id == t.tool_call_id) {
+                Some(call) if call.name == "question" => Some(DigestRecord::Answer {
+                    question: &call.arguments,
+                    answer: &t.content,
+                }),
+                _ if excerpt > 0 => Some(DigestRecord::Result {
+                    call: &t.tool_call_id,
+                    result: abbreviate(&t.content, excerpt),
+                }),
+                _ => None,
+            },
+            _ => None,
         }))
     }
+}
+
+fn abbreviate_arguments(
+    arguments: &serde_json::Map<String, serde_json::Value>,
+    excerpt: usize,
+) -> BTreeMap<&str, String> {
+    if excerpt == 0 {
+        return BTreeMap::new();
+    }
+    arguments
+        .iter()
+        .map(|(name, value)| {
+            let text = match value {
+                serde_json::Value::String(text) => abbreviate(text, excerpt).into_owned(),
+                other => abbreviate(&other.to_string(), excerpt).into_owned(),
+            };
+            (name.as_str(), text)
+        })
+        .collect()
+}
+
+/// Keeps the beginning and the end: commands report their outcome last.
+fn abbreviate(text: &str, limit: usize) -> Cow<'_, str> {
+    if text.len() <= limit {
+        return text.into();
+    }
+    let head = &text[..text.floor_char_boundary(limit / 2)];
+    let tail = &text[text.ceil_char_boundary(text.len() - limit / 2)..];
+    let omitted = text.len() - head.len() - tail.len();
+    format!("{head}\n[{omitted} bytes omitted]\n{tail}").into()
+}
+
+#[derive(Serialize)]
+struct DigestCall<'a> {
+    id: &'a str,
+    name: &'a str,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    arguments: BTreeMap<&'a str, String>,
 }
 
 #[derive(Serialize)]
@@ -274,11 +321,15 @@ enum DigestRecord<'a> {
     },
     Assistant {
         assistant: Option<&'a str>,
-        tools: Vec<(&'a str, &'a str)>,
+        tools: Vec<DigestCall<'a>>,
     },
     Answer {
         question: &'a serde_json::Map<String, serde_json::Value>,
         answer: &'a str,
+    },
+    Result {
+        call: &'a str,
+        result: Cow<'a, str>,
     },
 }
 

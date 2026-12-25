@@ -1,6 +1,7 @@
 //! Anonymous, bounded spools for ordinary command pipes. A live page addresses
-//! the same byte prefix that is eventually committed to the journal.
+//! the same byte prefix that is eventually saved with the outcome.
 
+use agentor_session_store::AttemptNumber;
 use std::{
     collections::BTreeMap,
     fs::File,
@@ -34,12 +35,12 @@ pub struct LiveOutputs(Arc<Registry>);
 
 #[derive(Default)]
 struct Registry {
-    spools: Mutex<BTreeMap<i64, [Arc<Spool>; 2]>>,
+    spools: Mutex<BTreeMap<AttemptNumber, [Arc<Spool>; 2]>>,
 }
 
 pub struct LiveCapture<'a> {
     pub outputs: &'a LiveOutputs,
-    pub attempt: Option<&'a OnceLock<i64>>,
+    pub attempt: Option<&'a OnceLock<AttemptNumber>>,
 }
 
 pub(super) async fn slot(
@@ -55,7 +56,7 @@ pub(super) async fn slot(
 impl LiveOutputs {
     pub fn page(
         &self,
-        attempt: i64,
+        attempt: AttemptNumber,
         stream: &str,
         offset: u64,
         limit: usize,
@@ -73,7 +74,7 @@ impl LiveOutputs {
 
     pub(super) fn register(
         &self,
-        attempt: i64,
+        attempt: AttemptNumber,
         out: &SpoolWriter,
         err: &SpoolWriter,
     ) -> Registration {
@@ -89,7 +90,7 @@ impl LiveOutputs {
 /// async caller goes away. Never retain orphaned files if archival fails.
 pub(super) struct Registration {
     outputs: LiveOutputs,
-    attempt: i64,
+    attempt: AttemptNumber,
 }
 
 impl Drop for Registration {
@@ -250,7 +251,7 @@ impl AsyncWrite for SpoolWriter {
             let count = data.len().min(8192);
             let remaining = self
                 .remaining
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                     Some(n.saturating_sub(count))
                 })
                 .unwrap_or_default();

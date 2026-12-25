@@ -20,6 +20,7 @@ fn counts_repeat_traffic_and_recalculation_work_on_a_long_sliding_window() {
                     .unwrap()
                     .clone(),
             }],
+            continuation: None,
         }));
         history.push(Message::Tool(ToolResult {
             images: vec![],

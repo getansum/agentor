@@ -33,6 +33,13 @@ pub(crate) fn load(home: Option<&Path>, directory: &Path) -> Result<Config, Conf
                 message: "provider definitions are only allowed in the user config or with --config PATH",
             });
         }
+        if Some(path) != user.as_deref() && table.contains_key("environment_control") {
+            return Err(ConfigError::InvalidField {
+                path: path.to_owned(),
+                field: "environment_control".to_owned(),
+                message: "environment control is only allowed in the user config or with --config PATH",
+            });
+        }
         merge(&mut merged, table, &mut Vec::new(), &mut sources, path);
         loaded = true;
     }

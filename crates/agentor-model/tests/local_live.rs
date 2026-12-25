@@ -10,7 +10,7 @@ use serde_json::json;
 
 fn request(model: &str) -> ModelRequest {
     ModelRequest {
-        continuations: Vec::new(),
+        cache_key: None,
         images: Default::default(),
         model: model.into(),
         instructions: None,

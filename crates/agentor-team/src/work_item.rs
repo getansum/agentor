@@ -8,10 +8,7 @@ use std::{
 use agentor_agents::{Team, TeamError, TeamSnapshot};
 use agentor_core::GoalSnapshot;
 use agentor_protocol::ExternalActionStatus;
-use agentor_storage::{
-    ChangeSetId, ConversationId, EnvironmentRoot, FileHistoryError, HistoryWorkspaceId,
-    StorageError,
-};
+use agentor_storage::{ChangeSetId, EnvironmentRoot, FileHistoryError, HistoryWorkspaceId};
 use agentor_workspace_change::HistoryOptions;
 use agentor_workspace_change::snapshot_preview::publication_lock;
 use thiserror::Error;
@@ -34,30 +31,13 @@ use crate::{
     team::{AgentInstanceId, AgentProfileId, WorkItem, WorkItemId, WorkRequirement, WorkStatus},
 };
 
-/// A work item in an existing conversation of the environment, addressed by
-/// the owner conversation and the item.
+/// A work item on the board of a saved session of the source project.
 #[derive(Debug, PartialEq, Eq)]
 pub struct WorkItemSelection {
-    /// Номер сессии координатора из CLI; резолвится в диалог среды в
-    /// `main.rs` перед запуском (каталог среды пользователя, новее выше).
-    pub owner_session: u64,
+    /// The coordinator's session: its tape holds the board, the goal and the
+    /// publication record.
+    pub owner: agentor_storage::SessionId,
     pub item: WorkItemId,
-}
-
-/// Resolves a CLI session number into a coordinator conversation: the n-th
-/// entry of the user environment catalog (newest first). Clean start —
-/// legacy journal numbers do not resolve.
-pub fn owner_conversation(
-    environment: &agentor_storage::EnvironmentRoot,
-    number: u64,
-) -> Option<ConversationId> {
-    let store = environment.open().ok()?;
-    let conversations = store
-        .conversations(agentor_storage::ConversationFilter::All)
-        .ok()?;
-    conversations
-        .get(number.checked_sub(1)? as usize)
-        .map(|record| record.id.clone())
 }
 
 /// A finished turn with a preview of the exact versions eligible for publication.
@@ -138,14 +118,13 @@ pub enum WorkItemRunError {
     #[error("cannot open the project-local team or Undo history: {0}")]
     Project(#[source] Box<dyn Error>),
     #[error(transparent)]
-    Storage(#[from] StorageError),
-    #[error(transparent)]
     Team(#[from] TeamError),
     #[error("a work item needs the environment of the saved conversation")]
     NoEnvironment,
-    #[error("the conversation {0} does not exist in the environment")]
-    UnknownConversation(ConversationId),
-    #[error("session {0} is not in the environment catalog")]
+    #[error("the session {0:?} has no conversation in the environment")]
+    UnknownSession(String),
+    /// For hosts that address the coordinator by its session number.
+    #[error("session {0} is not saved for this project")]
     MissingSession(u64),
     #[error("the conversation has no durable team")]
     NoTeam,
@@ -226,18 +205,11 @@ pub async fn run_work_item(
     let environment = options
         .environment
         .clone()
-        .or_else(|| agentor_storage::EnvironmentRoot::user_default().ok())
         .ok_or(WorkItemRunError::NoEnvironment)?;
-    // Номер сессии CLI резолвится в диалог координатора: n-й диалог
-    // каталога среды (новее выше).
-    let owner = owner_conversation(&environment, selection.owner_session)
-        .ok_or(WorkItemRunError::MissingSession(selection.owner_session))?;
-    let tape = match SessionTape::open(&environment, owner) {
-        Ok(tape) => tape,
-        Err(TapeError::Storage(agentor_storage::EnvironmentError::UnknownConversation { id })) => {
-            return Err(WorkItemRunError::UnknownConversation(id));
-        }
-        Err(error) => return Err(error.into()),
+    let Some(tape) = SessionTape::of_session(&environment, &selection.owner, &root)? else {
+        return Err(WorkItemRunError::UnknownSession(
+            selection.owner.as_str().to_owned(),
+        ));
     };
     let project = open_project(&root)?;
     let assignment = read_assignment(&tape, &selection.item)?;

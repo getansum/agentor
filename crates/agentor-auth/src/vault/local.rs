@@ -1,5 +1,4 @@
 //! Local key files are protected by profile permissions, not by an OS password.
-//! Legacy records still use their system key until the first authenticated read.
 use super::{OAuthError, Result, Vault, unavailable};
 use std::{
     fs,
@@ -35,7 +34,7 @@ impl Vault {
         fs::read(path).map(Some).map_err(unavailable)
     }
 
-    // Publish only a complete key. A concurrent reader can migrate the same key first.
+    // Publish only a complete key. A concurrent writer can publish the same key first.
     pub(super) fn persist_key(&self, key: &[u8]) -> Result<()> {
         let dir = self.path.parent().ok_or(OAuthError::Storage)?;
         let meta = fs::symlink_metadata(dir).map_err(unavailable)?;
@@ -78,21 +77,19 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn migrate_only_after_authentication_and_reopen_without_keyring() -> Result<()> {
+    async fn a_record_needs_its_own_private_key() -> Result<()> {
         let home = tempfile::tempdir().map_err(unavailable)?;
         let mut vault = Vault::new("agentor.models.v1", "test", "fixture")?;
         vault.path = home.path().join("oauth/record");
         let _lock = vault.lock().await?;
         vault.write("fixture").await?;
+        assert_eq!(vault.read::<String>().await?, "fixture");
         let saved = vault.local_key()?.unwrap();
         vault.remove_local_key()?;
-        assert!(vault.read_with::<String>(|| Ok(vec![0; 32])).is_err());
+        assert!(vault.read::<String>().await.is_err());
         assert!(vault.local_key()?.is_none());
-        assert_eq!(vault.read_with::<String>(|| Ok(saved))?, "fixture");
-        assert_eq!(
-            vault.read_with::<String>(|| panic!("unexpected keyring access"))?,
-            "fixture"
-        );
+        vault.persist_key(&saved)?;
+        assert_eq!(vault.read::<String>().await?, "fixture");
         let mut mcp = vault.clone();
         mcp.service = "agentor.mcp.v1";
         assert!(mcp.local_key()?.is_none());

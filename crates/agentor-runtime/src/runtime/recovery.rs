@@ -1,23 +1,16 @@
-//! Desktop resumes only at a committed model-request boundary. The marker is
-//! removed before dispatching a tool batch and replaced after its results commit.
+//! Desktop resumes only at a recorded model request: any later change of the
+//! dialogue leaves the interrupted turn without a point to continue from.
 use super::*;
 
-use crate::journal::RecoveryMarker;
+use agentor_protocol::ResumePoint;
 
-pub(super) fn marker_matches(
-    marker: &RecoveryMarker,
-    session: &Session,
-    dispatcher: &Dispatcher,
-) -> bool {
-    marker.model == session.model() && marker.policy == format!("{:?}", dispatcher.policy())
+fn matches_session(resume: &ResumePoint, session: &Session, dispatcher: &Dispatcher) -> bool {
+    resume.model == session.model() && resume.policy == format!("{:?}", dispatcher.policy())
 }
 
 impl SessionHandle {
     /// Start the saved model step, if any, without resubmitting input or tools.
-    pub fn try_resume_interrupted_with_progress(
-        &self,
-        progress: impl for<'a> FnMut(Progress<'a>) -> io::Result<()> + Send + 'static,
-    ) -> Result<Option<RunningTurn>, RuntimeError> {
+    pub fn try_resume_interrupted(&self) -> Result<Option<RunningTurn>, RuntimeError> {
         {
             let state = self
                 .inner
@@ -34,7 +27,6 @@ impl SessionHandle {
             false,
             CancelRecovery::KeepCheckpoint,
             (None, None),
-            progress,
         )
         .map(Some)
     }
@@ -45,13 +37,13 @@ impl LiveSession {
         if !self.restored || self.pending.is_some() || self.failed {
             return Ok(false);
         }
-        let Some(marker) = self.checkpoints.recovery_marker() else {
+        let Some(step) = self.log.interrupted_step() else {
             return Ok(false);
         };
-        if !marker_matches(&marker, &self.session, &self.dispatcher) {
+        if !matches_session(&step.resume, &self.session, &self.dispatcher) {
             return Ok(false);
         }
-        let Some(scope) = self.checkpoints.external_actions(&self.session, None, None) else {
+        let Some(scope) = self.log.external_actions(&self.session, None, None) else {
             return Ok(false);
         };
         let actions = scope
@@ -64,7 +56,7 @@ impl LiveSession {
             )
         });
         if !current.is_some_and(|action| {
-            action.id == marker.attempt && action.status == ExternalActionStatus::OutcomeUnknown
+            action.id == step.attempt && action.status == ExternalActionStatus::OutcomeUnknown
         }) {
             return Ok(false);
         }

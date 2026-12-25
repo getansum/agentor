@@ -16,7 +16,7 @@ use agentor_protocol::SessionPhase;
 use agentor_team::{
     AgentHandle, Coordination, CoordinationError, WorkerSelection,
     coordination::{coding, testing::ManagedKickoff},
-    host::PreparedSetup,
+    host::{PreparedSession, PreparedSetup},
 };
 
 use crate::{Runtime, SessionCommand, SessionInstanceId, team::AgentInstanceId};
@@ -40,6 +40,7 @@ fn reply(text: &str) -> ModelResponse {
         message: AssistantMessage {
             content: Some(text.into()),
             tool_calls: vec![],
+            continuation: None,
         },
         finish_reason: FinishReason::Stop,
         usage: None,
@@ -57,6 +58,7 @@ fn question() -> ModelResponse {
                     .into_iter()
                     .collect(),
             }],
+            continuation: None,
         },
         finish_reason: FinishReason::ToolCalls,
         usage: None,
@@ -87,6 +89,7 @@ fn open_worker(
                     workspace: crate::Workspace::new(directory).unwrap(),
                     root: agentor_workspace::WorkspaceRoot::new(directory).unwrap(),
                     editing: Default::default(),
+                    origin: Default::default(),
                     skill_home: None,
                     skill_directory: None,
                 };
@@ -95,19 +98,21 @@ fn open_worker(
                     runtime,
                     team,
                     member,
-                    (key, false),
-                    PreparedSetup::new(setup),
-                    policy,
-                    None,
-                    // Лента воркера проверяется отдельно (restore_from_tape и
-                    // timeline_tests); координационные тесты работают без неё.
-                    None,
+                    key,
+                    PreparedSession {
+                        setup: PreparedSetup::new(setup),
+                        policy,
+                        coding_project: None,
+                        // Лента воркера проверяется отдельно (restore_from_tape и
+                        // timeline_tests); координационные тесты работают без неё.
+                        tape: None,
+                    },
                 )
             },
         )
         .unwrap();
     (
-        coordination.agent_snapshot(id).unwrap().instance_id,
+        coordination.agent_view(id).unwrap().state.instance_id,
         incoming,
     )
 }
@@ -153,10 +158,7 @@ fn fixture_owner_tape(directory: &std::path::Path) -> agentor_team::SessionTape 
             2,
         )
         .unwrap();
-    agentor_team::SessionTape::new(
-        std::sync::Arc::new(std::sync::Mutex::new(store)),
-        conversation,
-    )
+    agentor_team::SessionTape::new(agentor_team::SharedEnvironment::new(store), conversation)
 }
 
 fn send(text: &str) -> SessionCommand {
@@ -188,7 +190,6 @@ async fn wakeup_tracks_worker_command_and_ignores_cancellation() {
         Arc::new(ControlledModel(calls)),
         workspace,
         dispatcher,
-        None,
         None,
         None,
     )
@@ -279,12 +280,11 @@ async fn worker_queue_follows_kickoff_and_question_without_the_chat_view() {
 
     assert!(kickoff.send(question()).is_ok());
     let parent = runtime.coordination();
-    let snapshot = tokio::time::timeout(TIMEOUT, parent.wait(&id))
+    let status = tokio::time::timeout(TIMEOUT, parent.wait(&id))
         .await
         .unwrap()
-        .unwrap()
-        .snapshot;
-    let SessionPhase::WaitingForAnswer(question) = snapshot.phase else {
+        .unwrap();
+    let SessionPhase::WaitingForAnswer(question) = status.phase else {
         panic!("expected saved question")
     };
     assert!(calls.try_recv().is_err());
@@ -309,12 +309,11 @@ async fn worker_queue_follows_kickoff_and_question_without_the_chat_view() {
     let last = next(&mut calls).await;
     assert!(parent.agent_queue(&id, instance).unwrap().is_empty());
     assert!(last.send(reply("last reply")).is_ok());
-    let history = tokio::time::timeout(TIMEOUT, parent.wait(&id))
+    tokio::time::timeout(TIMEOUT, parent.wait(&id))
         .await
         .unwrap()
-        .unwrap()
-        .snapshot
-        .messages;
+        .unwrap();
+    let history = parent.agent_transcript(&id).unwrap().messages();
     assert_eq!(
         history
             .iter()
@@ -437,17 +436,16 @@ async fn late_guidance_promotes_with_its_attachment_before_the_next_message() {
     assert!(pending[1].images.is_empty());
     assert!(first.send(reply("done")).is_ok());
     let second = next(&mut calls).await;
-    assert!(view.agent_snapshot(&id).unwrap().messages.iter().any(|message| matches!(message,
+    assert!(view.agent_transcript(&id).unwrap().messages().iter().any(|message| matches!(message,
         DialogueMessage::UserMedia { text, images } if text == "photo" && images == std::slice::from_ref(&image)
     )));
     assert!(second.send(reply("seen photo")).is_ok());
-    let snapshot = tokio::time::timeout(TIMEOUT, view.wait(&id))
+    tokio::time::timeout(TIMEOUT, view.wait(&id))
         .await
         .unwrap()
-        .unwrap()
-        .snapshot;
-    let messages: Vec<_> = snapshot
-        .messages
+        .unwrap();
+    let transcript = view.agent_transcript(&id).unwrap().messages();
+    let messages: Vec<_> = transcript
         .iter()
         .filter_map(|message| match message {
             DialogueMessage::User(text) | DialogueMessage::UserMedia { text, .. } => {

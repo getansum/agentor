@@ -1,31 +1,31 @@
 use std::{ffi::OsString, io, path::PathBuf};
 
 use agentor_protocol::QuestionId;
-use agentor_runtime::PermissionMode;
 use agentor_runtime::SnapshotPath;
 use agentor_runtime::application::{HistoryWorkspaceId, WorkspaceTrustDecision};
 use agentor_runtime::hooks_check::{Event as HookEvent, ProjectPath};
 use agentor_runtime::interactive::LaunchSession;
 #[cfg(test)]
 use agentor_runtime::memory::MemoryScope;
+use agentor_runtime::{PermissionMode, SessionId};
 
 mod launch;
 #[path = "cli/startup.rs"]
 mod startup;
-pub(crate) use startup::{SHORT_HELP, legacy_help, number as session_number, parse_diagnostic};
+pub(crate) use startup::{SHORT_HELP, help_for, number as session_number, parse_diagnostic};
 
 use crate::headless::Format;
 use crate::snapshot_preview::SnapshotTransferMode;
 
 pub(crate) const USAGE: &str =
-    "    agentor run [--config PATH] [--agent NAME] [--format text|json|jsonl] [--session-db PATH --session ID] [--image PATH]... [--] PROMPT
-        agentor run resume [--config PATH] [--agent NAME] --format json|jsonl --session-db PATH --session ID
-       agentor session list --session-db PATH
-       agentor session question --session-db PATH --session ID
-       agentor session status --session-db PATH --session ID
-       agentor session quality --session-db PATH --session ID
-       agentor session actions --session-db PATH --session ID
-       agentor session answer --session-db PATH --session ID --question ID -- ANSWER
+    "    agentor run [--config PATH] [--agent NAME] [--format text|json|jsonl] [--session ID] [--image PATH]... [--] PROMPT
+        agentor run resume [--config PATH] [--agent NAME] --format json|jsonl --session ID
+       agentor session list
+       agentor session question --session ID
+       agentor session status --session ID
+       agentor session quality --session ID
+       agentor session actions --session ID
+       agentor session answer --session ID --question ID -- ANSWER
         agentor workspace trust-status --trust-db PATH
         agentor workspace trust-set --trust-db PATH --confirm trusted|untrusted
        agentor profiles list PATH
@@ -35,7 +35,7 @@ pub(crate) const USAGE: &str =
        agentor workflow order PATH
        agentor workflow run-step --confirm WORKFLOW_PATH CONFIG_PATH ID
        agentor workflow run-snapshot-step --confirm SNAPSHOT_PATH CONFIG_PATH ID [--save-next OUTPUT_PATH]
-       agentor workflow run-snapshot --confirm SNAPSHOT_PATH CONFIG_PATH --save-next OUTPUT_PATH [--checkpoint-batches] [--read-only-tools] [--delegate] [--confirm-mcp MCP_PATH --trust-db TRUST_PATH] [--session-db PATH --session ID]
+       agentor workflow run-snapshot --confirm SNAPSHOT_PATH CONFIG_PATH --save-next OUTPUT_PATH [--checkpoint-batches] [--read-only-tools] [--delegate] [--confirm-mcp MCP_PATH --trust-db TRUST_PATH] [--session ID]
        agentor workflow profiles WORKFLOW_PATH CONFIG_PATH
        agentor workflow snapshot-check PATH
        agentor workflow snapshot-ready PATH
@@ -81,6 +81,9 @@ pub(crate) enum Command {
     ProjectSessions {
         json: bool,
     },
+    DefaultModel {
+        reset: bool,
+    },
     PromptLicenses,
     PromptInspect {
         config: Option<PathBuf>,
@@ -100,7 +103,7 @@ pub(crate) enum Command {
         lsp: Option<PathBuf>,
         embeddings: Option<(String, String)>,
         embeddings_database: Option<PathBuf>,
-        journal: Option<JournalOptions>,
+        session: Option<SessionId>,
         history: Option<Box<HistoryOptions>>,
         memory: Option<Box<MemoryOptions>>,
         write_hooks: Option<PathBuf>,
@@ -110,7 +113,7 @@ pub(crate) enum Command {
         config: Option<PathBuf>,
         agent: Option<String>,
         format: Format,
-        journal: Option<JournalOptions>,
+        session: Option<SessionId>,
         prompt: String,
     },
     GitIsolatedRun(Box<IsolatedRunOptions>),
@@ -187,7 +190,7 @@ pub(crate) enum Command {
         read_only_tools: bool,
         delegate: bool,
         mcp: Option<(PathBuf, PathBuf)>,
-        journal: Option<JournalOptions>,
+        session: Option<SessionId>,
     },
     WorkflowRunStep {
         source: WorkflowStepSource,
@@ -199,15 +202,13 @@ pub(crate) enum Command {
     ProfilesList {
         path: PathBuf,
     },
-    SessionList {
-        database: PathBuf,
-    },
-    SessionQuestion(JournalOptions),
-    SessionStatus(JournalOptions),
-    SessionQuality(JournalOptions),
-    SessionActions(JournalOptions),
+    SessionList,
+    SessionQuestion(SessionId),
+    SessionStatus(SessionId),
+    SessionQuality(SessionId),
+    SessionActions(SessionId),
     SessionAnswer {
-        journal: JournalOptions,
+        session: SessionId,
         question_id: QuestionId,
         answer: String,
     },
@@ -215,7 +216,7 @@ pub(crate) enum Command {
         config: Option<PathBuf>,
         agent: Option<String>,
         format: Format,
-        journal: JournalOptions,
+        session: SessionId,
     },
     HooksCheck {
         path: PathBuf,
@@ -264,7 +265,7 @@ pub(crate) enum SnapshotAction {
     Apply { history: Option<HistoryOptions> },
 }
 
-pub(crate) use agentor_runtime::application::{HistoryOptions, JournalOptions, MemoryOptions};
+pub(crate) use agentor_runtime::application::{HistoryOptions, MemoryOptions};
 
 pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> io::Result<Command> {
     let args: Vec<_> = args.into_iter().collect();
@@ -290,11 +291,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> io::Result<Comm
         }
         [session, list, flags @ ..] if session == "session" && list == "list" => match flags {
             [help] if help == "--help" => Ok(Command::Help),
-            [db, database] if db == "--session-db" && !database.is_empty() => {
-                Ok(Command::SessionList {
-                    database: database.into(),
-                })
-            }
+            [] => Ok(Command::SessionList),
             _ => Err(invalid()),
         },
         [session, action, flags @ ..]
@@ -307,15 +304,13 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> io::Result<Comm
             if flags == ["--help"] {
                 return Ok(Command::Help);
             }
-            match journal_options(flags)? {
-                (Some(options), []) if !options.database.as_os_str().is_empty() => {
-                    Ok(match action.to_str() {
-                        Some("status") => Command::SessionStatus(options),
-                        Some("actions") => Command::SessionActions(options),
-                        Some("quality") => Command::SessionQuality(options),
-                        _ => Command::SessionQuestion(options),
-                    })
-                }
+            match session_option(flags)? {
+                (Some(session), []) => Ok(match action.to_str() {
+                    Some("status") => Command::SessionStatus(session),
+                    Some("actions") => Command::SessionActions(session),
+                    Some("quality") => Command::SessionQuality(session),
+                    _ => Command::SessionQuestion(session),
+                }),
                 _ => Err(invalid()),
             }
         }
@@ -323,14 +318,10 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> io::Result<Comm
             if flags == ["--help"] {
                 return Ok(Command::Help);
             }
-            let (Some(journal), [question, id, separator, answer]) = journal_options(flags)? else {
+            let (Some(session), [question, id, separator, answer]) = session_option(flags)? else {
                 return Err(invalid());
             };
-            if journal.database.as_os_str().is_empty()
-                || journal.id.is_empty()
-                || question != "--question"
-                || separator != "--"
-            {
+            if question != "--question" || separator != "--" {
                 return Err(invalid());
             }
             let question_id = id
@@ -340,7 +331,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> io::Result<Comm
                 .map(QuestionId)
                 .ok_or_else(invalid)?;
             Ok(Command::SessionAnswer {
-                journal,
+                session,
                 question_id,
                 answer: answer.to_str().ok_or_else(invalid)?.to_owned(),
             })
@@ -354,17 +345,14 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> io::Result<Comm
             if format == Format::Text {
                 return Err(invalid());
             }
-            let (Some(journal), []) = journal_options(rest)? else {
+            let (Some(session), []) = session_option(rest)? else {
                 return Err(invalid());
             };
-            if journal.database.as_os_str().is_empty() || journal.id.is_empty() {
-                return Err(invalid());
-            }
             Ok(Command::SessionResume {
                 config,
                 agent,
                 format,
-                journal,
+                session,
             })
         }
         [workflow, step, path, id]
@@ -439,7 +427,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> io::Result<Comm
                 }
                 rest = tail;
             }
-            let (journal, rest) = journal_options(rest)?;
+            let (session, rest) = session_option(rest)?;
             if !rest.is_empty() {
                 return Err(invalid());
             }
@@ -451,7 +439,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> io::Result<Comm
                 read_only_tools,
                 delegate,
                 mcp,
-                journal,
+                session,
             })
         }
         [workflow, run, confirmation, path, config, id, rest @ ..]
@@ -720,7 +708,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> io::Result<Comm
                 _ => (Format::Text, rest),
             };
             let (prompt, options) = rest.split_last().ok_or_else(invalid)?;
-            let (journal, mut remaining) = journal_options(options)?;
+            let (session, mut remaining) = session_option(options)?;
             let mut images = Vec::new();
             while let [flag, path, tail @ ..] = remaining
                 && flag == "--image"
@@ -732,17 +720,12 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> io::Result<Comm
             if !(remaining.is_empty() || remaining == ["--"]) || prompt == "--" {
                 return Err(invalid());
             }
-            if journal.as_ref().is_some_and(|journal| {
-                journal.database.as_os_str().is_empty() || journal.id.is_empty()
-            }) {
-                return Err(invalid());
-            }
             Ok(Command::Headless {
                 images,
                 config,
                 agent,
                 format,
-                journal,
+                session,
                 prompt: prompt
                     .to_str()
                     .filter(|prompt| !prompt.trim().is_empty())
@@ -947,18 +930,13 @@ fn agent_option(args: &[OsString]) -> io::Result<(Option<String>, &[OsString])> 
     }
 }
 
-fn journal_options(args: &[OsString]) -> io::Result<(Option<JournalOptions>, &[OsString])> {
+/// The saved session a command names. Names are created by callers, so any
+/// nonempty text is accepted.
+fn session_option(args: &[OsString]) -> io::Result<(Option<SessionId>, &[OsString])> {
     match args {
-        [db, database, session, id, rest @ ..]
-            if db == "--session-db" && session == "--session" =>
-        {
-            Ok((
-                Some(JournalOptions {
-                    database: database.into(),
-                    id: id.to_str().ok_or_else(invalid)?.to_owned(),
-                }),
-                rest,
-            ))
+        [flag, id, rest @ ..] if flag == "--session" => {
+            let id = SessionId::new(id.to_str().ok_or_else(invalid)?).map_err(|_| invalid())?;
+            Ok((Some(id), rest))
         }
         _ => Ok((None, args)),
     }
@@ -1023,7 +1001,7 @@ mod tests {
 
     #[test]
     fn headless_keeps_the_final_argument_as_the_prompt() -> io::Result<()> {
-        for prompt in ["plain prompt", "--session-db", "--session", "--agent"] {
+        for prompt in ["plain prompt", "--session", "--agent"] {
             assert_eq!(
                 parse_run("json", &[prompt])?,
                 Command::Headless {
@@ -1031,7 +1009,7 @@ mod tests {
                     config: Some("config.toml".into()),
                     agent: None,
                     format: Format::Json,
-                    journal: None,
+                    session: None,
                     prompt: prompt.to_owned(),
                 }
             );
@@ -1040,27 +1018,15 @@ mod tests {
         assert!(
             matches!(parse_run("json", &["--", "--help"])?, Command::Headless { prompt, .. } if prompt == "--help")
         );
-        let prompt = "--session-db is part of this prompt\n ";
+        let prompt = "--session is part of this prompt\n ";
         assert_eq!(
-            parse_run(
-                "jsonl",
-                &[
-                    "--session-db",
-                    "my sessions.db",
-                    "--session",
-                    " Case A ",
-                    prompt
-                ],
-            )?,
+            parse_run("jsonl", &["--session", " Case A ", prompt],)?,
             Command::Headless {
                 images: vec![],
                 config: Some("config.toml".into()),
                 agent: None,
                 format: Format::Jsonl,
-                journal: Some(JournalOptions {
-                    database: "my sessions.db".into(),
-                    id: " Case A ".to_owned(),
-                }),
+                session: Some(SessionId::new(" Case A ").unwrap()),
                 prompt: prompt.to_owned(),
             }
         );
@@ -1090,7 +1056,7 @@ mod tests {
                 config: Some("config.toml".into()),
                 agent: Some(agent.into()),
                 format: Format::Jsonl,
-                journal: None,
+                session: None,
                 prompt: prompt.into(),
             }
         );
@@ -1101,10 +1067,7 @@ mod tests {
     fn headless_commands_reject_malformed_or_misplaced_agent_options() {
         let commands = [
             (&["run"][..], &["prompt"][..]),
-            (
-                &["run", "resume"][..],
-                &["--session-db", "sessions.db", "--session", "fixture"][..],
-            ),
+            (&["run", "resume"][..], &["--session", "fixture"][..]),
         ];
         for (command, tail) in commands {
             for flags in [
@@ -1156,35 +1119,20 @@ mod tests {
     }
 
     #[test]
-    fn headless_requires_a_prompt_and_at_most_one_complete_session_pair() {
+    fn headless_requires_a_prompt_and_at_most_one_session() {
         for args in [
             &[][..],
             &[" \t"],
-            &["--session-db", "sessions.db", "prompt"],
-            &["--session", "fixture", "prompt"],
-            &["--session-db", "sessions.db", "--session", "fixture"],
-            &["--session-db", "sessions.db", "--session", "", "prompt"],
-            &["--session-db", "", "--session", "fixture", "prompt"],
+            &["--session", "fixture"],
+            &["--session", "", "prompt"],
             &[
                 "--session-db",
                 "sessions.db",
                 "--session",
                 "fixture",
-                "--session-db",
-                "other.db",
-                "--session",
-                "other",
                 "prompt",
             ],
-            &[
-                "--session-db",
-                "sessions.db",
-                "--session",
-                "fixture",
-                "--session",
-                "other",
-                "prompt",
-            ],
+            &["--session", "fixture", "--session", "other", "prompt"],
         ] {
             assert_eq!(
                 parse_run("json", args).unwrap_err().kind(),
@@ -1194,66 +1142,26 @@ mod tests {
     }
 
     #[test]
-    fn session_list_accepts_a_database_path_or_help() -> io::Result<()> {
-        assert_eq!(
-            parse(["session", "list", "--help"].map(Into::into))?,
-            Command::Help
-        );
-        for database in ["my records/сессии.db", "--help"] {
-            assert_eq!(
-                parse(["session", "list", "--session-db", database].map(Into::into))?,
-                Command::SessionList {
-                    database: database.into(),
-                }
-            );
-        }
-        Ok(())
-    }
-
-    #[cfg(any(unix, windows))]
-    #[test]
-    fn session_list_preserves_non_unicode_paths() -> io::Result<()> {
-        #[cfg(unix)]
-        let database = {
-            use std::os::unix::ffi::OsStringExt;
-            OsString::from_vec(b"sessions-\xff.db".to_vec())
-        };
-        #[cfg(windows)]
-        let database = {
-            use std::os::windows::ffi::OsStringExt;
-            OsString::from_wide(&[0xD800])
-        };
-        let args = ["session", "list", "--session-db"].map(Into::into);
-        assert_eq!(
-            parse(args.into_iter().chain([database.clone()]))?,
-            Command::SessionList {
-                database: database.into(),
-            }
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn session_list_requires_exactly_one_ordered_database_option() {
-        for flags in [
-            &[][..],
-            &["--session-db"],
-            &["--session-db", ""],
-            &["sessions.db", "--session-db"],
-            &["--session-db=sessions.db"],
-            &["--help", "extra"],
-            &["--session-db", "sessions.db", "extra"],
-            &["--session-db", "sessions.db", "--session-db", "other.db"],
-            &["--session-db", "sessions.db", "--session", "fixture"],
-            &["--config", "config.toml", "--session-db", "sessions.db"],
-        ] {
+    fn session_list_takes_no_options() -> io::Result<()> {
+        let list = |flags: &[&str]| {
             let args = ["session", "list"].into_iter().chain(flags.iter().copied());
+            parse(args.map(Into::into))
+        };
+        assert_eq!(list(&[])?, Command::SessionList);
+        assert_eq!(list(&["--help"])?, Command::Help);
+        for flags in [
+            &["extra"][..],
+            &["--help", "extra"],
+            &["--session", "fixture"],
+            &["--session-db", "sessions.db"],
+        ] {
             assert_eq!(
-                parse(args.map(Into::into)).unwrap_err().kind(),
+                list(flags).unwrap_err().kind(),
                 io::ErrorKind::InvalidInput,
                 "{flags:?}"
             );
         }
+        Ok(())
     }
 
     #[test]
@@ -1268,8 +1176,6 @@ mod tests {
                     [
                         "session",
                         "answer",
-                        "--session-db",
-                        "my sessions.db",
                         "--session",
                         " Case A ",
                         "--question",
@@ -1280,10 +1186,7 @@ mod tests {
                     .map(Into::into),
                 )?,
                 Command::SessionAnswer {
-                    journal: JournalOptions {
-                        database: "my sessions.db".into(),
-                        id: " Case A ".into(),
-                    },
+                    session: SessionId::new(" Case A ").unwrap(),
                     question_id: QuestionId(u64::MAX),
                     answer: answer.into(),
                 }
@@ -1293,7 +1196,7 @@ mod tests {
     }
 
     #[test]
-    fn session_answer_requires_a_session_pair_question_id_and_separator() {
+    fn session_answer_requires_a_session_question_id_and_separator() {
         let parse_answer = |flags: &[&str]| {
             parse(
                 ["session", "answer"]
@@ -1305,8 +1208,7 @@ mod tests {
         for pair in [
             &[][..],
             &["--session-db", "sessions.db"],
-            &["--session-db", "", "--session", "fixture"],
-            &["--session-db", "sessions.db", "--session", ""],
+            &["--session", ""],
         ] {
             let flags = [pair, &["--question", "1", "--", "answer"]].concat();
             assert_eq!(
@@ -1315,7 +1217,7 @@ mod tests {
             );
         }
 
-        let pair = ["--session-db", "sessions.db", "--session", "fixture"];
+        let pair = ["--session", "fixture"];
         for suffix in [
             &["--question", "0", "--", "answer"][..],
             &["--question", "-1", "--", "answer"],
@@ -1352,8 +1254,6 @@ mod tests {
                     "my config.toml",
                     "--format",
                     name,
-                    "--session-db",
-                    "my sessions.db",
                     "--session",
                     " Сессия 🦀 ",
                 ])?,
@@ -1361,10 +1261,7 @@ mod tests {
                     config: Some("my config.toml".into()),
                     agent: None,
                     format,
-                    journal: JournalOptions {
-                        database: "my sessions.db".into(),
-                        id: " Сессия 🦀 ".into(),
-                    },
+                    session: SessionId::new(" Сессия 🦀 ").unwrap(),
                 }
             );
         }
@@ -1381,8 +1278,6 @@ mod tests {
                 "Reviewer",
                 "--format",
                 "json",
-                "--session-db",
-                "sessions.db",
                 "--session",
                 "fixture",
             ])?,
@@ -1390,10 +1285,7 @@ mod tests {
                 config: Some("config.toml".into()),
                 agent: Some("Reviewer".into()),
                 format: Format::Json,
-                journal: JournalOptions {
-                    database: "sessions.db".into(),
-                    id: "fixture".into(),
-                },
+                session: SessionId::new("fixture").unwrap(),
             }
         );
         Ok(())
@@ -1406,8 +1298,6 @@ mod tests {
             "config.toml",
             "--format",
             "jsonl",
-            "--session-db",
-            "sessions.db",
             "--session",
             "fixture",
         ];
@@ -1423,7 +1313,7 @@ mod tests {
                 io::ErrorKind::InvalidInput
             );
         }
-        for (index, value) in [(1, ""), (3, "text"), (5, ""), (7, "")] {
+        for (index, value) in [(1, ""), (3, "text"), (5, "")] {
             let mut invalid_flags = flags;
             invalid_flags[index] = value;
             assert_eq!(
@@ -1830,23 +1720,21 @@ mod tests {
         ));
         assert!(matches!(
             parse_interactive(&[
-                "--mode", "read-write", "--session-db", "sessions.db", "--session", "fixture",
+                "--mode", "read-write", "--session", "fixture",
                 "--history-db", "history.db", "--versions-db", "versions.db", "--workspace-id", "tree",
                 "--memory-db", "memory.db", "--memory-scope", "project:Project A ",
             ]).unwrap(),
             Command::Interactive {
                 mode: Some(PermissionMode::ReadWrite),
-                journal: Some(_),
+                session: Some(_),
                 history: Some(_),
                 memory: Some(memory),
                 ..
             } if matches!(&memory.scope, MemoryScope::Project(project) if project.as_str() == "Project A ")
                 && memory.database == std::path::Path::new("memory.db")
         ));
-        for database in ["sessions.db", "history.db", "versions.db"] {
+        for database in ["history.db", "versions.db"] {
             let error = parse_interactive(&[
-                "--session-db",
-                "sessions.db",
                 "--session",
                 "fixture",
                 "--history-db",

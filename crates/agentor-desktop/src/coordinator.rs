@@ -111,7 +111,7 @@ impl Coordinator {
             w,
             |host, _, event: &crate::conversation::Fork, w, cx| {
                 host.dispatch(
-                    Action::Fork(event.session, event.index),
+                    Action::Fork(event.session, event.through),
                     Origin::Navigation,
                     w,
                     cx,
@@ -151,6 +151,7 @@ impl Coordinator {
                     })
                 }
                 Model(name) => Action::Model(name),
+                DefaultModel(change) => Action::ChangeDefaultModel(change),
                 Profile(name) => Action::Profile(name),
             };
             let origin = if matches!(action, Action::Send(..)) {
@@ -183,6 +184,8 @@ impl Coordinator {
                 let action = match event.clone() {
                     Event::Resolve(event) => Action::Resolve(event.id, event.response),
                     Event::Answer(answer) => Action::Answer(answer),
+                    Event::NextModel(decision) => Action::NextModel(decision),
+                    Event::DefaultModel(decision) => Action::DecideDefaultModel(decision),
                     Event::CancelTask(id) => Action::CancelTask(id),
                     Event::Agent(agentor_desktop_model::agents::Event::Inspect(id)) => {
                         return host.open_agent(id, w, cx);
@@ -471,14 +474,15 @@ impl Coordinator {
         }
         let follow = origin == Some(Origin::Submit) && success;
         let inspector = self.view.read(cx).inspector.clone();
-        let props = crate::inspector::Props::from_snapshot(
-            state.snapshot.as_ref(),
+        let props = crate::inspector::Props::new(
+            state.view.as_ref().map(|view| &view.state.phase),
             state.requests.clone(),
             state.agents.clone(),
             state.context.clone(),
             std::mem::take(&mut state.goal),
             std::mem::take(&mut state.tasks),
-        );
+        )
+        .with_offers(state.offer.clone(), state.default_model_offer.clone());
         inspector.update(cx, |panel, cx| panel.sync(props, cx));
         let conversation = self.view.read(cx).conversation.clone();
         conversation.update(cx, |view, cx| {
@@ -488,7 +492,7 @@ impl Coordinator {
             view.set_recovery(state.recovery);
             view.set_error(state.error.clone());
             view.live_tools = std::mem::take(&mut state.live_tools);
-            view.sync(state.current, state.snapshot.take(), follow, cx)
+            view.sync(state.current, state.view.take(), follow, cx)
         });
         if self.state.entries != state.entries {
             cx.emit(Navigation::Changed);
@@ -537,8 +541,10 @@ impl Coordinator {
             models: state.models.clone(),
             profiles: state.profiles.clone(),
             effort: state.effort,
+            default_model: state.default_model.clone(),
             ack: state.ack,
             error: state.error.is_some(),
+            unsent: state.unsent.clone(),
             ..Default::default()
         };
         composer.update(cx, |editor, cx| editor.sync(props, w, cx));

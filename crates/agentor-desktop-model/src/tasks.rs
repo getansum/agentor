@@ -1,5 +1,5 @@
 //! Background tasks in reverse submission order, including terminal states.
-use agentor_protocol::{SessionSnapshot, TaskIdentity, TaskProjection, TaskState, TaskType};
+use agentor_protocol::{SessionState, TaskIdentity, TaskProjection, TaskState, TaskType};
 use std::collections::HashMap;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -9,11 +9,11 @@ pub struct Props {
 }
 
 impl Props {
-    pub fn from_snapshot(
-        snapshot: &SessionSnapshot,
+    pub fn new(
+        state: &SessionState,
         mut label: impl FnMut(TaskIdentity) -> Option<String>,
     ) -> Self {
-        let tasks: Vec<_> = snapshot
+        let tasks: Vec<_> = state
             .tasks
             .iter()
             .rev()
@@ -90,35 +90,24 @@ pub fn example() -> Props {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agentor_protocol::{SessionInstanceId, SessionPhase};
+    use agentor_protocol::SessionPhase;
 
     #[test]
     fn newest_first_across_types_and_services() {
         let fixture = example();
-        let mut snapshot = SessionSnapshot {
-            instance_id: SessionInstanceId(1),
-            session_id: None,
-            agent_id: None,
-            tasks: fixture.tasks,
-            active_command: None,
-            queued_commands: vec![],
-            revision: 1,
-            phase: SessionPhase::Idle,
-            messages: Default::default(),
-            partial_answer: String::new(),
-            active_tool: None,
-        };
-        let mut other = snapshot.tasks[0];
+        let mut state = crate::fixtures::state(SessionPhase::Idle);
+        state.tasks = fixture.tasks;
+        let mut other = state.tasks[0];
         other.id.service = 2;
-        snapshot.tasks.push(other);
-        let expected: Vec<_> = snapshot.tasks.iter().rev().copied().collect();
+        state.tasks.push(other);
+        let expected: Vec<_> = state.tasks.iter().rev().copied().collect();
         let mut turn = other;
         turn.id.task_type = TaskType::Turn;
-        snapshot.tasks.push(turn);
-        let monitor = snapshot.tasks[2].id;
-        let timer = snapshot.tasks[3].id;
-        let process = snapshot.tasks[4].id;
-        let props = Props::from_snapshot(&snapshot, |id| {
+        state.tasks.push(turn);
+        let monitor = state.tasks[2].id;
+        let timer = state.tasks[3].id;
+        let process = state.tasks[4].id;
+        let props = Props::new(&state, |id| {
             if id == process {
                 Some(" cargo\n test ".into())
             } else if id.task_type == TaskType::Wakeup {
@@ -135,12 +124,12 @@ mod tests {
         assert_eq!(props.title(other.id), title(other.id));
         assert_eq!(props.title(other.id), "Workflow check");
         assert_ne!(props.tasks.last().unwrap().id, other.id);
-        snapshot.tasks = vec![turn];
+        state.tasks = vec![turn];
         assert_eq!(
-            Props::from_snapshot(&snapshot, |_| panic!("turn is not shown")),
+            Props::new(&state, |_| panic!("turn is not shown")),
             Props::default()
         );
-        snapshot.tasks.clear();
-        assert_eq!(Props::from_snapshot(&snapshot, |_| None), Props::default());
+        state.tasks.clear();
+        assert_eq!(Props::new(&state, |_| None), Props::default());
     }
 }

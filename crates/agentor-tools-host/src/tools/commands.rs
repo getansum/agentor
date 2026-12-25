@@ -21,7 +21,9 @@ use agentor_executor::command::{
     action_status_from_termination, run_authorized_retained,
 };
 use agentor_executor::permissions::PermissionRequests;
-use agentor_journal::{ExternalActionAttempt, ExternalActionStatus, ExternalActions};
+use agentor_session_store::{
+    AttemptNumber, ExternalActionAttempt, ExternalActionStatus, ExternalActions,
+};
 
 use super::{ProcessRegistry, ProcessTask};
 
@@ -32,7 +34,8 @@ pub(super) fn available(policy: PermissionPolicy) -> bool {
     )
 }
 
-const BACKGROUND_HINT: &str = "Background completions appear in turn context. Continue independent work; do not poll. When blocked, use process_wait with id and optionally also:[other pending ids]. On review_progress, inspect process_output and decide whether to wait, diagnose or stop.";
+/// Sent once, with the result of the launch.
+const BACKGROUND_HINT: &str = "Completion appears in turn context; do not poll. When blocked, use process_wait with id and optionally also:[other ids].";
 
 const MAX_BACKGROUND_COMMANDS: usize = 4;
 static BACKGROUND_SLOTS: LazyLock<Arc<Semaphore>> =
@@ -52,7 +55,7 @@ pub(super) struct Processes {
     pub(super) registered: Option<Box<dyn Fn(ProcessTask, String) + Send + Sync>>,
     terminals: BTreeMap<usize, Weak<LiveTerminal>>,
     live_outputs: LiveOutputs,
-    live_attempts: BTreeMap<usize, Arc<OnceLock<i64>>>,
+    live_attempts: BTreeMap<usize, Arc<OnceLock<AttemptNumber>>>,
     external_actions: Option<ExternalActions>,
 }
 
@@ -87,7 +90,7 @@ impl Processes {
             .external_actions
             .as_ref()
             .zip(scope.as_ref())
-            .is_some_and(|(old, new)| old.same_diagnostic_owner(new))
+            .is_some_and(|(old, new)| old.same_owner(new))
         {
             self.live_outputs = LiveOutputs::default();
             self.live_attempts.clear();
@@ -101,7 +104,7 @@ impl Processes {
     )]
     pub(super) fn diagnostic_page(
         &self,
-        attempt_id: i64,
+        attempt_id: AttemptNumber,
         stream: &str,
         offset: u64,
         limit: usize,
@@ -112,7 +115,7 @@ impl Processes {
     #[allow(dead_code, reason = "callback for the dispatcher diagnostic route")]
     pub(super) fn diagnostic_reader(
         &self,
-    ) -> impl FnMut(i64, &str, u64, usize) -> io::Result<Option<DiagnosticPage>> + Send + 'static
+    ) -> impl FnMut(AttemptNumber, &str, u64, usize) -> io::Result<Option<DiagnosticPage>> + Send + 'static
     {
         let outputs = self.live_outputs.clone();
         move |attempt_id, stream, offset, limit| outputs.page(attempt_id, stream, offset, limit)
@@ -186,7 +189,6 @@ impl Processes {
                     output["diagnostics"] = json!({"attempt_id": attempt_id});
                 }
             }
-            output["next"] = json!(BACKGROUND_HINT);
             if let Some(live) = self.output.get(&id) {
                 output["progress"] = live.summary(!status_only);
             }
@@ -330,7 +332,7 @@ impl Processes {
                     )
                 })?;
                 let attempt = begin()?;
-                let attempt_id = attempt.as_ref().map(ExternalActionAttempt::id);
+                let attempt_id = attempt.as_ref().map(ExternalActionAttempt::number);
                 let terminal = match command
                     .open_terminal()
                     .await
@@ -358,7 +360,7 @@ impl Processes {
                     let op = supervisor.start(
                         "terminal",
                         None,
-                        attempt.as_ref().map(ExternalActionAttempt::id),
+                        attempt.as_ref().map(ExternalActionAttempt::number),
                     );
                     op.attach(display_id, monitor.clone());
                     let outcome = {
@@ -403,7 +405,7 @@ impl Processes {
                         data["attempt_id"] = json!(id);
                     }
                     // Final output is copied, so release the backend (and its
-                    // slot) before touching the journal or publishing the outcome.
+                    // slot) before recording and publishing the outcome.
                     drop(terminal);
                     let result = match finish(attempt, status, monitor.reason()).await {
                         Ok(()) => finished(monitor.annotate(data)),
@@ -439,7 +441,7 @@ impl Processes {
                 let op = supervisor.start(
                     if test { "test" } else { "process" },
                     None,
-                    attempt.as_ref().map(ExternalActionAttempt::id),
+                    attempt.as_ref().map(ExternalActionAttempt::number),
                 );
                 op.attach(display_id, monitor.clone());
                 let live = LiveCapture {
@@ -471,7 +473,7 @@ impl Processes {
         let op = self.supervisor.start(
             if test { "test" } else { name },
             None,
-            attempt.as_ref().map(ExternalActionAttempt::id),
+            attempt.as_ref().map(ExternalActionAttempt::number),
         );
         op.attach(call.id.clone(), output.clone());
         let live = LiveCapture {
@@ -561,8 +563,8 @@ async fn finish(
     attempt: Option<ExternalActionAttempt>,
     status: ExternalActionStatus,
     reason: Option<&str>,
-) -> Result<(), agentor_journal::ExternalActionError> {
-    if let Some(mut attempt) = attempt {
+) -> Result<(), agentor_session_store::ExternalActionError> {
+    if let Some(attempt) = attempt {
         attempt.persist_command(status, reason).await?;
     }
     Ok(())
@@ -651,7 +653,7 @@ async fn process_background_status_output_and_wait_agree() {
             Some("running" | "queued")
         ));
         assert!(live["elapsed_ms"].is_u64());
-        assert!(live["next"].as_str().unwrap().contains("do not poll"));
+        assert!(live.get("next").is_none());
     }
     send.send(()).unwrap();
     let waited = processes.query(Process::Wait(id, vec![])).await.unwrap();
@@ -725,11 +727,21 @@ async fn process_background_diagnostic_cursor_survives_failure_and_cancellation(
 
     let directory = tempfile::tempdir()?;
     let root = directory.path().canonicalize()?;
-    let database = root.join("sessions.db");
-    let journal =
-        agentor_journal::Journal::open(database.clone(), "owner", WorkspaceRoot::new(&root)?)?;
-    let foreign = agentor_journal::Journal::open(database, "other", WorkspaceRoot::new(&root)?)?;
-    let scope = journal.operation_scope();
+    let store = agentor_session_store::SharedEnvironment::new(
+        agentor_storage::EnvironmentRoot::at(directory.path().join("environment")).initialize()?,
+    );
+    let session = |id: &str| -> Result<ExternalActions, Box<dyn Error>> {
+        Ok(ExternalActions::new(
+            agentor_session_store::SessionTape::in_workspace(
+                store.clone(),
+                &agentor_storage::SessionId::new(id)?,
+                &WorkspaceRoot::new(&root)?,
+                agentor_storage::GitContext::None,
+            )?,
+        ))
+    };
+    let scope = session("owner")?;
+    let foreign = session("other")?;
     let mut processes = Processes::default();
     processes.set_external_actions(Some(scope.clone()));
     let policy = PermissionPolicy::new(
@@ -777,7 +789,7 @@ async fn process_background_diagnostic_cursor_survives_failure_and_cancellation(
         })
         .await??;
         let mut observer = Processes::default();
-        observer.set_external_actions(Some(foreign.operation_scope()));
+        observer.set_external_actions(Some(foreign.clone()));
         let mut observer_read = observer.diagnostic_reader();
         assert!(observer_read(attempt, "stdout", 0, 64)?.is_none());
         assert!(scope.diagnostic_page(attempt, "stdout", 0, 64)?.is_none());

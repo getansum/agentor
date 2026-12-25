@@ -67,7 +67,7 @@ fn goal_commands_close_an_active_goal_without_starting_a_turn() {
         assert_eq!(next.revision, GoalRevision(1));
         assert_eq!(next.status, GoalStatus::Active);
         assert_eq!(next.spec.outcome, "next outcome");
-        assert!(session.snapshot().messages.is_empty());
+        assert!(session.transcript().unwrap().is_empty());
     }
 }
 
@@ -87,7 +87,7 @@ fn goal_commands_display_when_no_goal_is_set() {
         assert!(output.contains("No goal set."));
         assert!(session.goal().unwrap().is_none());
     }
-    assert!(session.snapshot().messages.is_empty());
+    assert!(session.transcript().unwrap().is_empty());
 }
 
 fn run_command(line: &str, session: &SessionHandle) -> (bool, String) {

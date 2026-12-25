@@ -96,6 +96,52 @@ struct ConfigInput {
     model_profiles: BTreeMap<String, ModelProfileInput>,
     #[serde(default)]
     agents: BTreeMap<String, AgentInput>,
+    #[serde(default)]
+    environment_control: EnvironmentControlInput,
+    #[serde(default)]
+    context: ContextInput,
+}
+
+/// `[context]`: absent fields keep the defaults of [`agentor_protocol::ContextPolicy`].
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContextInput {
+    max_input_tokens: Option<NonZeroU32>,
+    reduce_at: Option<u8>,
+    compact_at: Option<u8>,
+    compact_to: Option<u8>,
+}
+
+impl ContextInput {
+    fn resolve(
+        self,
+        sources: &Sources<'_>,
+    ) -> Result<agentor_protocol::ContextPolicy, ConfigError> {
+        let default = agentor_protocol::ContextPolicy::default();
+        let policy = agentor_protocol::ContextPolicy {
+            max_input_tokens: self.max_input_tokens,
+            reduce_at: self.reduce_at.unwrap_or(default.reduce_at),
+            compact_at: self.compact_at.unwrap_or(default.compact_at),
+            compact_to: self.compact_to.unwrap_or(default.compact_to),
+        };
+        policy.validate().map_err(|error| {
+            field_error(
+                sources.path(&["context", error.field]),
+                format!("context.{}", error.field),
+                error.message,
+            )
+        })?;
+        Ok(policy)
+    }
+}
+
+/// `[environment_control]`: accepted only from the user config or an explicit
+/// `--config` file, so a project cannot widen what its model may control.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnvironmentControlInput {
+    #[serde(default)]
+    mode: agentor_protocol::ControlMode,
 }
 
 #[derive(Deserialize)]
@@ -303,7 +349,6 @@ struct ProviderInput {
     kind: ProviderKind,
     base_url: Option<String>,
     folder_id: Option<String>,
-    yc_profile: Option<String>,
     protocol: Option<crate::Protocol>,
     auth: Option<String>,
     account: Option<String>,
@@ -311,6 +356,14 @@ struct ProviderInput {
     accounts: BTreeMap<String, String>,
     api_key_env: Option<String>,
     api_key: Option<String>,
+    max_retries: Option<u32>,
+    idle_timeout: Option<NonZeroU32>,
+    recovery_window: Option<NonZeroU32>,
+    max_retry_delay: Option<NonZeroU32>,
+    count_keep_alive: Option<bool>,
+    output_limit_field: Option<crate::OutputLimitField>,
+    stream_usage: Option<bool>,
+    reasoning_summaries: Option<bool>,
     #[serde(default)]
     models: BTreeMap<String, ModelInput>,
 }
@@ -328,6 +381,8 @@ struct ModelInput {
     #[serde(default)]
     require_responses_state: bool,
     max_output_tokens: Option<NonZeroU32>,
+    temperature: Option<f32>,
+    top_p: Option<f32>,
     #[serde(default)]
     edit_format: EditFormat,
 }
@@ -338,6 +393,7 @@ impl ConfigInput {
         sources: &Sources<'_>,
         project: Option<ProjectPrompts<'_>>,
     ) -> Result<Config, ConfigError> {
+        let context_policy = self.context.resolve(sources)?;
         let path = sources.path(&["defaults", "model"]);
         let default_error = |message| field_error(path, "defaults.model".to_owned(), message);
         let mut providers = BTreeMap::new();
@@ -412,6 +468,7 @@ impl ConfigInput {
                 claude_md: self.prompts.claude_md.unwrap_or(true),
             },
             self.defaults.edit_conflict_strategy,
+            self.environment_control.mode,
             providers
                 .into_iter()
                 .map(|(name, p)| {
@@ -424,12 +481,14 @@ impl ConfigInput {
                             api_key: p.api_key,
                             discovery: p.discovery,
                             yandex: p.yandex,
+                            transport: p.transport,
                         },
                     )
                 })
                 .collect(),
             agent_profiles,
-        ))
+        )
+        .with_context_policy(context_policy))
     }
 }
 
@@ -484,6 +543,7 @@ struct ValidatedProvider {
     base_url: Url,
     api_key: ApiKeySource,
     yandex: Option<YandexConfig>,
+    transport: crate::TransportConfig,
     models: BTreeMap<String, ModelInput>,
 }
 
@@ -601,7 +661,32 @@ impl ProviderInput {
                 }
             }
         };
-        let yandex = yandex::validate(yandex, self.folder_id, self.yc_profile, provider_error)?;
+        let yandex = yandex::validate(yandex, self.folder_id, provider_error)?;
+        // A field of another wire format would be silently ignored; reject it instead.
+        if protocol != crate::Protocol::ChatCompletions {
+            if self.output_limit_field.is_some() {
+                return Err(provider_error(
+                    ".output_limit_field",
+                    "requires Chat Completions",
+                ));
+            }
+            if self.stream_usage.is_some() {
+                return Err(provider_error(".stream_usage", "requires Chat Completions"));
+            }
+        }
+        if self.reasoning_summaries.is_some() && protocol != crate::Protocol::Responses {
+            return Err(provider_error(".reasoning_summaries", "requires Responses"));
+        }
+        let transport = crate::TransportConfig {
+            max_retries: self.max_retries,
+            idle_timeout: self.idle_timeout,
+            recovery_window: self.recovery_window,
+            max_retry_delay: self.max_retry_delay,
+            count_keep_alive: self.count_keep_alive,
+            output_limit_field: self.output_limit_field,
+            stream_usage: self.stream_usage,
+            reasoning_summaries: self.reasoning_summaries,
+        };
         for (alias, model) in &self.models {
             if model.deepseek_thinking
                 && (self.kind != ProviderKind::OpenAiCompatible
@@ -648,6 +733,26 @@ impl ProviderInput {
                     ));
                 }
             }
+            if model
+                .temperature
+                .is_some_and(|value| !(0.0..=2.0).contains(&value))
+            {
+                return Err(field_error(
+                    path,
+                    format!("providers.{name}.models.{alias}.temperature"),
+                    "expected a value from 0 to 2",
+                ));
+            }
+            if model
+                .top_p
+                .is_some_and(|value| !(value > 0.0 && value <= 1.0))
+            {
+                return Err(field_error(
+                    path,
+                    format!("providers.{name}.models.{alias}.top_p"),
+                    "expected a value above 0 and at most 1",
+                ));
+            }
             if !valid_alias(alias) {
                 return Err(provider_error(".models", "invalid model alias"));
             }
@@ -676,6 +781,7 @@ impl ProviderInput {
             base_url,
             api_key,
             yandex,
+            transport,
             models: self.models,
         })
     }
@@ -696,6 +802,8 @@ impl ValidatedProvider {
                 id: model.map_or_else(|| alias.to_owned(), |m| m.id.clone()),
                 context_window: model.and_then(|m| m.context_window),
                 max_output_tokens: model.and_then(|m| m.max_output_tokens),
+                temperature: model.and_then(|m| m.temperature),
+                top_p: model.and_then(|m| m.top_p),
             },
             edit_format: model.map(|m| m.edit_format).unwrap_or_default(),
             needs_catalog_id: model.is_none(),

@@ -14,7 +14,8 @@ use super::ids::ConversationId;
 /// Захваченное исключительное владение диалогом. Отпускается при сбросе.
 pub struct ConversationLock {
     conversation: ConversationId,
-    file: fs::File,
+    /// `None` for an environment in memory: no other process can open it.
+    file: Option<fs::File>,
 }
 
 impl ConversationLock {
@@ -27,7 +28,9 @@ impl ConversationLock {
 impl Drop for ConversationLock {
     fn drop(&mut self) {
         // The lock file itself stays on disk; only the OS lock is released.
-        let _ = self.file.unlock();
+        if let Some(file) = &self.file {
+            let _ = file.unlock();
+        }
     }
 }
 
@@ -42,8 +45,13 @@ impl EnvironmentStore {
         &self,
         conversation: &ConversationId,
     ) -> Result<ConversationLock, EnvironmentError> {
-        let path = self
-            .root
+        let Some(root) = self.root() else {
+            return Ok(ConversationLock {
+                conversation: conversation.clone(),
+                file: None,
+            });
+        };
+        let path = root
             .locks_path()
             .join(format!("{}.lock", conversation.as_str()));
         let file = fs::OpenOptions::new()
@@ -57,7 +65,7 @@ impl EnvironmentStore {
                 agentor_diagnostics::debug!(event = "conversation_locked", conversation = %conversation);
                 Ok(ConversationLock {
                     conversation: conversation.clone(),
-                    file,
+                    file: Some(file),
                 })
             }
             Err(std::fs::TryLockError::WouldBlock) => {

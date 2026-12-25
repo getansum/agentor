@@ -1,38 +1,53 @@
-//! Pace only the uncommitted answer. The authoritative snapshot is never truncated.
-use super::{Conversation, SessionSnapshot};
-use agentor_protocol::SessionPhase;
+//! Pace only the answer that is being written. The transcript is never truncated.
+use super::Conversation;
+use agentor_protocol::{RecordSeq, SessionPhase, SessionView, TranscriptEntry, TranscriptItem};
 use gpui::{Context, Timer};
 use std::time::Duration;
 
 #[derive(Default)]
 pub(super) struct Reveal {
+    /// The entry being written, and how much of it is shown.
+    entry: Option<RecordSeq>,
     shown: usize,
     scheduled: bool,
 }
 
+fn text(entry: &TranscriptEntry) -> &str {
+    match &entry.item {
+        TranscriptItem::Agent { text, .. } => text,
+        _ => "",
+    }
+}
+
 impl Reveal {
-    pub(super) fn receive(
-        &mut self,
-        old: Option<&SessionSnapshot>,
-        new: Option<&SessionSnapshot>,
-        switched: bool,
-    ) {
-        let Some(next) = new else {
-            self.shown = 0;
+    pub(super) fn receive(&mut self, view: Option<&SessionView>, switched: bool) {
+        let Some((entry, view)) = view.and_then(|view| Some((view.transcript.streaming()?, view)))
+        else {
+            *self = Self {
+                scheduled: self.scheduled,
+                ..Self::default()
+            };
             return;
         };
-        let text = &next.partial_answer;
-        if switched
-            || next.phase != SessionPhase::Running
-            || next.active_tool.is_some()
-            || old.is_none_or(|prev| {
-                !text.starts_with(&prev.partial_answer)
-                    || prev.messages.len() != next.messages.len() && !prev.partial_answer.is_empty()
-            })
+        let text = text(entry);
+        if self.entry != Some(entry.seq) {
+            self.entry = Some(entry.seq);
+            self.shown = 0;
+        }
+        if switched || view.state.phase != SessionPhase::Running || view.state.active_tool.is_some()
         {
             self.shown = text.len();
         } else if !self.scheduled {
             self.advance(text);
+        }
+    }
+
+    /// The part of the text of `entry` to show.
+    pub(super) fn visible<'a>(&self, entry: RecordSeq, text: &'a str) -> &'a str {
+        if self.entry == Some(entry) {
+            &text[..self.shown.min(text.len())]
+        } else {
+            text
         }
     }
 
@@ -47,23 +62,15 @@ impl Reveal {
             .map(str::len)
             .sum::<usize>();
     }
-
-    pub(super) fn visible(&self, mut snapshot: Option<SessionSnapshot>) -> Option<SessionSnapshot> {
-        if let Some(s) = &mut snapshot {
-            s.partial_answer.truncate(self.shown);
-        }
-        snapshot
-    }
 }
 
 impl Conversation {
     pub(super) fn schedule_reveal(&mut self, cx: &mut Context<Self>) {
-        if self.reveal.scheduled
-            || self
-                .history
-                .as_ref()
-                .is_none_or(|s| s.partial_answer.len() <= self.reveal.shown)
-        {
+        let pending = |this: &Self| {
+            let entry = this.history.as_ref()?.transcript.streaming()?;
+            (this.reveal.shown < text(entry).len()).then(|| text(entry).to_owned())
+        };
+        if self.reveal.scheduled || pending(self).is_none() {
             return;
         }
         self.reveal.scheduled = true;
@@ -71,12 +78,9 @@ impl Conversation {
             Timer::after(Duration::from_millis(32)).await;
             let _ = view.update(cx, |this, cx| {
                 this.reveal.scheduled = false;
-                let Some(snapshot) = &this.history else {
-                    return;
-                };
-                if this.reveal.shown < snapshot.partial_answer.len() {
-                    this.reveal.advance(&snapshot.partial_answer);
-                    this.sync_rows(this.vm.session, false, false, None, cx);
+                if let Some(text) = pending(this) {
+                    this.reveal.advance(&text);
+                    this.sync_rows(this.vm.session, false, false, false, cx);
                     this.schedule_reveal(cx);
                 }
             });

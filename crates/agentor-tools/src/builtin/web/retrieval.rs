@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use crate::builtin::Tool;
 const FETCH_LIMIT: usize = 2 * 1024 * 1024;
 const DOWNLOAD_LIMIT: usize = 32 * 1024 * 1024;
-const PAGE_LINES: usize = 80;
+const PAGE_LINES: usize = 250;
 const PAGE_BYTES: usize = 16 * 1024;
 const FRAGMENT_BYTES: usize = 2048;
 
@@ -109,7 +109,10 @@ fn page(cached: &FetchedPage, args: &FetchArgs) -> io::Result<Value> {
             return Err(invalid_byte_cursor());
         }
         let end = line.floor_char_boundary((start + FRAGMENT_BYTES).min(line.len()));
-        let mut row = json!({"line":index+1,"text":&line[start..end],"truncated":end < line.len()});
+        let mut row = json!({"line":index+1,"text":&line[start..end]});
+        if end < line.len() {
+            row["truncated"] = json!(true);
+        }
         if start != 0 {
             row["start_byte"] = json!(start);
         }
@@ -218,144 +221,6 @@ fn page_text(source: &str) -> io::Result<(Option<String>, String)> {
         root.text().collect::<Vec<_>>().join("\n")
     };
     Ok((title, text))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn pages_by_serialized_bytes_and_preserves_a_long_matching_line() {
-        let url = parse_url("https://example.invalid/").unwrap();
-        let body = format!("needle😀{}tail", "\u{1}".repeat(13_000));
-        let mut cache = Some(FetchedPage {
-            requested_url: url.clone(),
-            final_url: url.clone(),
-            media: "text/plain".into(),
-            title: None,
-            text: format!("ignored\n{body}\nneedle again"),
-        });
-        let args = |offset, start_byte| json!({"url":url.as_str(),"offset":offset,"start_byte":start_byte,"query":"needle"});
-        assert!(fetch(&mut cache, args(0, 7)).await.is_err()); // inside the emoji
-        let mut offset = 0;
-        let mut byte = 1;
-        let mut restored = body[..1].to_owned();
-        let mut last = None;
-        loop {
-            let result = fetch(&mut cache, args(offset, byte)).await.unwrap();
-            assert!(result.to_string().len() < PAGE_BYTES + 512);
-            for row in result["lines"].as_array().unwrap() {
-                if row["line"] == 2 {
-                    restored.push_str(row["text"].as_str().unwrap());
-                } else {
-                    last = row["text"].as_str().map(str::to_owned);
-                }
-            }
-            let Some(next) = result["next_offset"].as_u64() else {
-                break;
-            };
-            offset = next;
-            byte = result["next_start_byte"].as_u64().unwrap_or(0);
-        }
-        assert_eq!(restored, body);
-        assert_eq!(last.as_deref(), Some("needle again"));
-    }
-
-    #[tokio::test]
-    async fn continues_the_cached_page_without_another_request() {
-        let url = parse_url("https://example.invalid/").unwrap();
-        let mut cache = Some(FetchedPage {
-            requested_url: url.clone(),
-            final_url: url.clone(),
-            media: "text/plain".into(),
-            title: None,
-            text: "first\nsecond\nthird".into(),
-        });
-        let page = fetch(&mut cache, json!({"url":url.as_str(),"offset":1}))
-            .await
-            .unwrap();
-        assert_eq!(page["lines"][0]["text"], "second");
-        assert_eq!(page["lines"][0]["line"], 2);
-        assert!(page["next_offset"].is_null());
-    }
-
-    #[test]
-    fn extracts_page_content_and_preserves_code_indentation() {
-        let (title, text) = page_text("<title>Docs</title><nav>Menu</nav><main><h2>Config</h2><p>Useful <b>text</b>.</p><pre>one\n  two</pre><script>ignore</script></main>").unwrap();
-        assert_eq!(title.as_deref(), Some("Docs"));
-        assert_eq!(text, "Config\nUseful text.\none\n  two");
-    }
-
-    #[tokio::test]
-    async fn rejects_local_destinations_and_unapproved_workspace_writes() {
-        for url in [
-            "http://127.0.0.1/",
-            "http://[::1]/",
-            "http://169.254.169.254/",
-        ] {
-            let error = retrieve(parse_url(url).unwrap(), 10).await.unwrap_err();
-            assert_eq!(
-                error.downcast_ref::<io::Error>().unwrap().kind(),
-                io::ErrorKind::PermissionDenied
-            );
-        }
-        let directory = tempfile::tempdir().unwrap();
-        let workspace = Workspace::new(directory.path()).unwrap();
-        let error = Downloads::default()
-            .download(
-                &workspace,
-                false,
-                json!({"url":"https://example.org/","path":"file.zip"}),
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(
-            error.downcast_ref::<io::Error>().unwrap().kind(),
-            io::ErrorKind::PermissionDenied
-        );
-        assert!(!directory.path().join("file.zip").exists());
-    }
-
-    #[tokio::test]
-    #[ignore = "requires public internet access"]
-    async fn reads_a_live_page_and_verifies_downloads_before_publication() {
-        let url = "https://raw.githubusercontent.com/rust-lang/cargo/master/README.md";
-        let page = fetch(&mut None, json!({"url":url,"query":"Cargo"}))
-            .await
-            .unwrap();
-        assert!(!page["lines"].as_array().unwrap().is_empty());
-        let directory = tempfile::tempdir().unwrap();
-        let workspace = Workspace::new(directory.path()).unwrap();
-        let mut downloads = Downloads::default();
-        let downloaded = downloads
-            .download(&workspace, false, json!({"url":url}))
-            .await
-            .unwrap();
-        assert_eq!(downloaded["storage"], "session");
-        let bad = downloads
-            .download(
-                &workspace,
-                true,
-                json!({"url":url,"path":"cargo.md","sha256":"0".repeat(64)}),
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(
-            bad.downcast_ref::<io::Error>().unwrap().kind(),
-            io::ErrorKind::InvalidData
-        );
-        assert!(!directory.path().join("cargo.md").exists());
-        let saved = downloads
-            .download(
-                &workspace,
-                true,
-                json!({"url":url,"path":"cargo.md","sha256":downloaded["sha256"]}),
-            )
-            .await
-            .unwrap();
-        assert_eq!(saved["sha256_verified"], true);
-        assert!(directory.path().join("cargo.md").exists());
-    }
 }
 
 #[derive(Deserialize)]
@@ -621,4 +486,158 @@ pub(super) async fn read_body(mut response: Response, limit: usize) -> io::Resul
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pages_by_serialized_bytes_and_preserves_a_long_matching_line() {
+        let url = parse_url("https://example.invalid/").unwrap();
+        let body = format!("needle😀{}tail", "\u{1}".repeat(13_000));
+        let mut cache = Some(FetchedPage {
+            requested_url: url.clone(),
+            final_url: url.clone(),
+            media: "text/plain".into(),
+            title: None,
+            text: format!("ignored\n{body}\nneedle again"),
+        });
+        let args = |offset, start_byte| json!({"url":url.as_str(),"offset":offset,"start_byte":start_byte,"query":"needle"});
+        assert!(fetch(&mut cache, args(0, 7)).await.is_err()); // inside the emoji
+        let mut offset = 0;
+        let mut byte = 1;
+        let mut restored = body[..1].to_owned();
+        let mut last = None;
+        loop {
+            let result = fetch(&mut cache, args(offset, byte)).await.unwrap();
+            assert!(result.to_string().len() < PAGE_BYTES + 512);
+            for row in result["lines"].as_array().unwrap() {
+                if row["line"] == 2 {
+                    restored.push_str(row["text"].as_str().unwrap());
+                } else {
+                    last = row["text"].as_str().map(str::to_owned);
+                }
+            }
+            let Some(next) = result["next_offset"].as_u64() else {
+                break;
+            };
+            offset = next;
+            byte = result["next_start_byte"].as_u64().unwrap_or(0);
+        }
+        assert_eq!(restored, body);
+        assert_eq!(last.as_deref(), Some("needle again"));
+    }
+
+    #[tokio::test]
+    async fn continues_the_cached_page_without_another_request() {
+        let url = parse_url("https://example.invalid/").unwrap();
+        let mut cache = Some(FetchedPage {
+            requested_url: url.clone(),
+            final_url: url.clone(),
+            media: "text/plain".into(),
+            title: None,
+            text: "first\nsecond\nthird".into(),
+        });
+        let page = fetch(&mut cache, json!({"url":url.as_str(),"offset":1}))
+            .await
+            .unwrap();
+        assert_eq!(page["lines"][0]["text"], "second");
+        assert_eq!(page["lines"][0]["line"], 2);
+        assert!(page["next_offset"].is_null());
+    }
+
+    #[test]
+    fn a_page_of_short_lines_is_bounded_by_their_number() {
+        let url = parse_url("https://example.invalid/").unwrap();
+        let cached = FetchedPage {
+            requested_url: url.clone(),
+            final_url: url,
+            media: "text/plain".into(),
+            title: None,
+            text: "line\n".repeat(PAGE_LINES + 1),
+        };
+        let args = serde_json::from_value(json!({"url":"https://example.invalid/"})).unwrap();
+        let result = page(&cached, &args).unwrap();
+        assert_eq!(result["next_offset"], PAGE_LINES);
+        assert_eq!(result["lines"][0], json!({"line":1,"text":"line"}));
+    }
+
+    #[test]
+    fn extracts_page_content_and_preserves_code_indentation() {
+        let (title, text) = page_text("<title>Docs</title><nav>Menu</nav><main><h2>Config</h2><p>Useful <b>text</b>.</p><pre>one\n  two</pre><script>ignore</script></main>").unwrap();
+        assert_eq!(title.as_deref(), Some("Docs"));
+        assert_eq!(text, "Config\nUseful text.\none\n  two");
+    }
+
+    #[tokio::test]
+    async fn rejects_local_destinations_and_unapproved_workspace_writes() {
+        for url in [
+            "http://127.0.0.1/",
+            "http://[::1]/",
+            "http://169.254.169.254/",
+        ] {
+            let error = retrieve(parse_url(url).unwrap(), 10).await.unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<io::Error>().unwrap().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(directory.path()).unwrap();
+        let error = Downloads::default()
+            .download(
+                &workspace,
+                false,
+                json!({"url":"https://example.org/","path":"file.zip"}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(!directory.path().join("file.zip").exists());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires public internet access"]
+    async fn reads_a_live_page_and_verifies_downloads_before_publication() {
+        let url = "https://raw.githubusercontent.com/rust-lang/cargo/master/README.md";
+        let page = fetch(&mut None, json!({"url":url,"query":"Cargo"}))
+            .await
+            .unwrap();
+        assert!(!page["lines"].as_array().unwrap().is_empty());
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(directory.path()).unwrap();
+        let mut downloads = Downloads::default();
+        let downloaded = downloads
+            .download(&workspace, false, json!({"url":url}))
+            .await
+            .unwrap();
+        assert_eq!(downloaded["storage"], "session");
+        let bad = downloads
+            .download(
+                &workspace,
+                true,
+                json!({"url":url,"path":"cargo.md","sha256":"0".repeat(64)}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            bad.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(!directory.path().join("cargo.md").exists());
+        let saved = downloads
+            .download(
+                &workspace,
+                true,
+                json!({"url":url,"path":"cargo.md","sha256":downloaded["sha256"]}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(saved["sha256_verified"], true);
+        assert!(directory.path().join("cargo.md").exists());
+    }
 }

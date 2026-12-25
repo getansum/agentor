@@ -2,6 +2,7 @@ use std::{error::Error, fs, path::Path};
 
 use agentor_runtime::{
     BootstrapOptions, PermissionMode,
+    application::{EnvironmentRoot, SessionServices, environment_at},
     interactive::{InteractiveSessions, LaunchSession},
     read_only_policy,
 };
@@ -32,9 +33,11 @@ id='other'
                 config_path: Some(Path::new("config.toml")),
                 profile: None,
                 policy: read_only_policy(),
-                environment: None,
             },
-            Default::default(),
+            SessionServices {
+                environment: environment_at(EnvironmentRoot::at(root.join("environment"))).ok(),
+                ..Default::default()
+            },
             mode,
             false,
             selection,

@@ -42,8 +42,8 @@ mod prompt;
 mod yandex;
 
 pub use config::{
-    AgentProfile, ApiKeySource, Config, EditConflictStrategy, EditFormat, ModelConfig, Protocol,
-    ProviderConfig, ProviderKind,
+    AgentProfile, ApiKeySource, Config, EditConflictStrategy, EditFormat, ModelConfig,
+    OutputLimitField, Protocol, ProviderConfig, ProviderKind, TransportConfig,
 };
 pub use error::{ConfigError, PromptFileError};
 pub use layers::project_root;

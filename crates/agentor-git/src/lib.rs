@@ -11,7 +11,7 @@ mod worktree;
 pub use agentor_process::CancellationToken;
 pub use check_worktree::CheckWorktreeError;
 pub use commit_file::{CommitEntryKind, CommitFile, CommitReader, ReadCommitFileError};
-pub use oid::{CommitOid, InvalidCommitOid};
+pub use oid::{CommitOid, CommitPrefix, InvalidCommitOid, InvalidCommitPrefix};
 pub use path::{InvalidRepositoryPath, RepositoryPath};
 pub use repository::{AddWorktreeError, GitError, GitOperation, GitRead, Repository};
 pub use status::{

@@ -1,5 +1,5 @@
 //! Draft behavior independent of the editor, window and transport.
-use crate::contracts::Attachment;
+use crate::contracts::{Attachment, Unsent};
 use agentor_protocol::ReasoningEffort;
 use std::collections::HashMap;
 
@@ -20,8 +20,12 @@ pub struct Props {
     pub models: Vec<ModelOption>,
     pub profiles: Vec<String>,
     pub effort: Option<ReasoningEffort>,
+    /// The model of new chats; `None` where it cannot be changed.
+    pub default_model: Option<crate::default_model::Props>,
     pub ack: u64,
     pub error: bool,
+    /// The latest message to put back into its draft.
+    pub unsent: Option<Unsent>,
 }
 
 /// Available effort levels for a concrete model, independent of current selection.
@@ -102,6 +106,8 @@ pub enum Event {
     Stop,
     Mode(Mode),
     Model(ModelSelection),
+    /// A change of the model of new chats; this chat keeps its own.
+    DefaultModel(crate::default_model::Change),
     Profile(Option<String>),
 }
 
@@ -115,6 +121,7 @@ pub struct ViewModel {
     pub props: Props,
     pub notice: Option<String>,
     submitted: Option<Submission>,
+    returned: u64,
     attachments: HashMap<i64, Vec<Attachment>>,
 }
 
@@ -144,6 +151,27 @@ impl ViewModel {
         }
         self.attachments.remove(&sent.session);
         Some(sent)
+    }
+
+    /// The refused message to put back, once, after [`Self::sync`]. Its
+    /// attachments return to the draft here; the editor owns the text.
+    pub fn take_unsent(&mut self) -> Option<Submission> {
+        let unsent = self.props.unsent.as_ref()?;
+        if unsent.sequence <= self.returned {
+            return None;
+        }
+        self.returned = unsent.sequence;
+        let (session, text) = (unsent.session, unsent.text.clone());
+        let attachments = unsent.attachments.clone();
+        if !self.props.sessions.contains(&session) {
+            return None;
+        }
+        let files = self.attachments.entry(session).or_default();
+        // The draft may still hold them when its receipt was an error.
+        if *files != attachments {
+            files.splice(0..0, attachments);
+        }
+        Some(Submission { session, text })
     }
 
     pub fn attach(&mut self, n: i64, items: impl IntoIterator<Item = Attachment>) {
@@ -309,6 +337,35 @@ mod tests {
         assert_eq!(vm.attachments().len(), 1);
         vm.sync(Props { ack: 1, ..ready() });
         assert!(vm.attachments().is_empty());
+    }
+
+    #[test]
+    fn a_refused_message_returns_to_its_own_draft_once() {
+        let mut vm = ViewModel::new(ready());
+        let refused = Props {
+            current: Some(2),
+            unsent: Some(Unsent {
+                sequence: 1,
+                session: 1,
+                text: "prompt".into(),
+                attachments: vec![Attachment::File("one".into())],
+            }),
+            ..ready()
+        };
+        vm.sync(refused.clone());
+        let draft = vm.take_unsent().unwrap();
+        assert_eq!((draft.session, draft.text.as_str()), (1, "prompt"));
+        assert!(vm.attachments().is_empty(), "the visible chat is another");
+        vm.sync(refused.clone());
+        assert!(
+            vm.take_unsent().is_none(),
+            "a repeated snapshot adds nothing"
+        );
+        vm.sync(Props {
+            current: Some(1),
+            ..refused
+        });
+        assert_eq!(vm.attachments().len(), 1);
     }
 
     #[test]

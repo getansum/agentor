@@ -5,7 +5,10 @@ mod tests;
 use super::*;
 use crate::projects::{self, Registry};
 use agentor_desktop_model::sessions::Group;
-use agentor_runtime::application::{WorkspaceTrustDecision, set_workspace_trust, workspace_trust};
+use agentor_runtime::application::{
+    EnvironmentError, EnvironmentRoot, WorkspaceTrustDecision, set_workspace_trust,
+    user_environment, workspace_trust,
+};
 use agentor_runtime::interactive::LaunchSession;
 
 pub(super) enum Navigation {
@@ -43,7 +46,7 @@ impl Folders {
             this.add(&this.empty.clone(), path, w, cx);
         }
         match directory_result {
-            Ok(dir) => this.restore(dir, w, cx),
+            Ok(dir) => this.restore(dir, user_environment, w, cx),
             Err(error) => Self::error(&this.empty, error.to_string(), w, cx),
         }
         this
@@ -65,14 +68,22 @@ impl Folders {
         }
     }
 
-    fn restore(&mut self, dir: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
+    /// `environment` opens the store of saved sessions, off the UI thread.
+    fn restore(
+        &mut self,
+        dir: PathBuf,
+        environment: impl FnOnce() -> Result<EnvironmentRoot, EnvironmentError> + Send + 'static,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.removed_during_restore = Some(Default::default());
         let scan = cx.background_spawn(async move {
-            let mut registry = Registry::open(&dir)?;
+            let environment = environment()?;
+            let registry = Registry::open(&dir)?;
             let groups = registry
-                .restore(&dir)?
+                .folders()?
                 .into_iter()
-                .map(projects::group)
+                .map(|directory| projects::group(&environment, directory))
                 .collect::<Vec<_>>();
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>((groups, registry.focus()?))
         });
@@ -144,7 +155,8 @@ impl Folders {
             Registry::open(&dir)
                 .and_then(|db| db.register(&path))
                 .map_err(|error| error.to_string())?;
-            Ok::<_, String>(projects::group(path))
+            let environment = user_environment().map_err(|error| error.to_string())?;
+            Ok::<_, String>(projects::group(&environment, path))
         });
         cx.spawn_in(w, async move |folders, cx| {
             let result = register.await;
@@ -497,16 +509,19 @@ impl Folders {
         let Some(number) = host.state.current else {
             return;
         };
-        let Ok((_, entries)) = agentor_runtime::project_data::sessions(&host.directory) else {
-            return;
-        };
-        let Some(entry) = entries.into_iter().find(|entry| entry.number == number) else {
+        // A preview has no live session yet: its focus is saved once it opens.
+        let Some(session_id) = host
+            .state
+            .view
+            .as_ref()
+            .and_then(|view| view.state.session_id.clone())
+        else {
             return;
         };
         let focus = projects::Focus {
             directory: host.directory.clone(),
             number,
-            session_id: entry.id.as_str().into(),
+            session_id,
         };
         if let Err(error) = Registry::remember_focus(dir, &focus) {
             agentor_diagnostics::warn!(event = "desktop_focus_not_saved", %error);

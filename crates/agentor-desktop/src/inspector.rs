@@ -4,6 +4,7 @@ mod goal;
 use crate::{
     agents::{Agents, render_heading as agents_heading},
     context,
+    decision_card::DecisionCard,
     permission::Permissions,
     questions::Questions,
     tasks,
@@ -11,17 +12,17 @@ use crate::{
 };
 use agentor_desktop_model::{
     activity::{CriterionStatus, Goal, GoalStatus},
-    agents, context as budget, permissions, questions, tasks as jobs,
+    agents, context as budget, default_model, next_model, permissions, questions, tasks as jobs,
 };
-use agentor_protocol::{
-    AnswerQuestion, PermissionRequest, Question, SessionPhase, SessionSnapshot,
-};
+use agentor_protocol::{AnswerQuestion, PermissionRequest, Question, SessionPhase};
 use gpui::{prelude::*, *};
 
 #[derive(Clone)]
 pub enum Event {
     Resolve(permissions::Event),
     Answer(AnswerQuestion),
+    NextModel(next_model::Decision),
+    DefaultModel(next_model::Decision),
     Agent(agents::Event),
     CancelTask(agentor_protocol::TaskIdentity),
 }
@@ -29,32 +30,48 @@ pub enum Event {
 pub struct Props {
     requests: Vec<PermissionRequest>,
     question: Option<Question>,
+    offer: Option<next_model::Offer>,
+    setting: Option<default_model::Offer>,
     agents: agents::Props,
     goal: Option<Goal>,
     tasks: jobs::Props,
     context: budget::Props,
 }
 impl Props {
-    pub fn from_snapshot(
-        snapshot: Option<&SessionSnapshot>,
+    pub fn new(
+        phase: Option<&SessionPhase>,
         requests: Vec<PermissionRequest>,
         agents: agents::Props,
         context: budget::Props,
         goal: Option<Goal>,
         tasks: jobs::Props,
     ) -> Self {
-        let question = snapshot.and_then(|s| match &s.phase {
-            SessionPhase::WaitingForAnswer(q) => Some(q.clone()),
+        let question = match phase {
+            Some(SessionPhase::WaitingForAnswer(question)) => Some(question.clone()),
             _ => None,
-        });
+        };
         Self {
             requests,
             question,
+            offer: None,
+            setting: None,
             agents,
             goal,
             tasks,
             context,
         }
+    }
+
+    /// Only the main conversation may be offered a one-time model or a
+    /// change of the project setting.
+    pub fn with_offers(
+        mut self,
+        offer: Option<next_model::Offer>,
+        setting: Option<default_model::Offer>,
+    ) -> Self {
+        self.offer = offer;
+        self.setting = setting;
+        self
     }
 }
 pub struct Inspector {
@@ -62,6 +79,8 @@ pub struct Inspector {
     pending: bool,
     permissions: Entity<Permissions>,
     questions: Entity<Questions>,
+    next_model: Entity<DecisionCard<next_model::Offer>>,
+    default_model: Entity<DecisionCard<default_model::Offer>>,
     agents: Entity<Agents>,
     work: ListState,
     agent_rows: usize,
@@ -73,6 +92,8 @@ impl Inspector {
     pub fn new(w: &mut Window, cx: &mut Context<Self>) -> Self {
         let permissions = cx.new(|cx| Permissions::new(w, cx));
         let questions = cx.new(|cx| Questions::new(w, cx));
+        let next_model = cx.new(|_| DecisionCard::default());
+        let default_model = cx.new(|_| DecisionCard::default());
         let agents = cx.new(|_| Agents::default());
         cx.subscribe(&permissions, |_, _, e: &permissions::Event, cx| {
             cx.emit(Event::Resolve(e.clone()))
@@ -80,6 +101,14 @@ impl Inspector {
         .detach();
         cx.subscribe(&questions, |_, _, e: &AnswerQuestion, cx| {
             cx.emit(Event::Answer(e.clone()))
+        })
+        .detach();
+        cx.subscribe(&next_model, |_, _, e: &next_model::Decision, cx| {
+            cx.emit(Event::NextModel(e.clone()))
+        })
+        .detach();
+        cx.subscribe(&default_model, |_, _, e: &next_model::Decision, cx| {
+            cx.emit(Event::DefaultModel(e.clone()))
         })
         .detach();
         cx.subscribe(&agents, |_, _, e: &agents::Event, cx| {
@@ -91,6 +120,8 @@ impl Inspector {
             pending: false,
             permissions,
             questions,
+            next_model,
+            default_model,
             agents,
             // Agents heading, empty agents, Tasks heading, empty tasks.
             work: ListState::new(4, ListAlignment::Top, px(120.)),
@@ -105,6 +136,8 @@ impl Inspector {
             Props {
                 requests: permissions::example(),
                 question: Some(questions::example()),
+                offer: None,
+                setting: None,
                 agents: agents::example(),
                 goal: Some(Goal {
                     outcome: "Verify the new Activity layout".into(),
@@ -131,6 +164,10 @@ impl Inspector {
             .update(cx, |view, cx| view.sync(props.requests.clone(), cx));
         self.questions
             .update(cx, |view, cx| view.sync(props.question.clone(), cx));
+        self.next_model
+            .update(cx, |view, cx| view.sync(props.offer.clone(), cx));
+        self.default_model
+            .update(cx, |view, cx| view.sync(props.setting.clone(), cx));
         self.agents.update(cx, |view, cx| {
             view.sync(std::mem::take(&mut props.agents), cx);
         });
@@ -187,7 +224,9 @@ impl Inspector {
     pub fn decisions(&self) -> Option<Stateful<Div>> {
         let permission = !self.props.requests.is_empty();
         let question = self.props.question.is_some();
-        (!self.pending && (permission || question)).then(|| {
+        let offer = self.props.offer.is_some();
+        let setting = self.props.setting.is_some();
+        (!self.pending && (permission || question || offer || setting)).then(|| {
             div()
                 .id("chat-decisions")
                 .mx(px(16.))
@@ -196,6 +235,8 @@ impl Inspector {
                 .overflow_y_scroll()
                 .when(permission, |s| s.child(self.permissions.clone()))
                 .when(question, |s| s.child(self.questions.clone()))
+                .when(offer, |s| s.child(self.next_model.clone()))
+                .when(setting, |s| s.child(self.default_model.clone()))
         })
     }
 }

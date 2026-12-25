@@ -7,6 +7,14 @@ use agentor_model::{
 };
 use thiserror::Error;
 
+/// Output cap of a short tool-free answer. Providers count hidden reasoning against
+/// the cap, so it is far larger than the answer itself: `max_response_bytes` bounds
+/// the visible text. A known window keeps the cap near an eighth of it, so that a
+/// small window still has room for the input the answer is about.
+pub fn short_answer_output_cap(window: Option<NonZeroU32>) -> u32 {
+    window.map_or(4096, |window| (window.get() / 8).clamp(1024, 8192))
+}
+
 /// A single user message with caller-selected model settings and no tool access.
 pub struct TextRequest {
     pub model: String,
@@ -27,7 +35,7 @@ impl TextRequest {
     pub fn prepare(self) -> PreparedTextRequest {
         PreparedTextRequest {
             request: ModelRequest {
-                continuations: Vec::new(),
+                cache_key: None,
                 images: Default::default(),
                 model: self.model,
                 instructions: self.instructions,

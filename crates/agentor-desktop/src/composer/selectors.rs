@@ -71,6 +71,7 @@ impl Selectors {
             || old.models != new.models
             || old.profiles != new.profiles
             || old.effort != new.effort
+            || old.default_model != new.default_model
             || old.enabled != new.enabled
         {
             self.update(new, window, cx);

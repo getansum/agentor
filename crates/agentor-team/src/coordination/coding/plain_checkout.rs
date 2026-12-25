@@ -58,7 +58,7 @@ impl PlainCheckout {
             checkout,
             git: None,
             plain: Some(plain),
-            storage: Some(storage.to_owned()),
+            storage: storage.to_owned(),
         })
     }
 

@@ -120,11 +120,19 @@ impl Kind {
         }
     }
 
+    /// Default name of a new connection of this kind.
     pub fn name(self) -> &'static str {
         match self {
-            Self::OpenAi => "openai",
             Self::Opencodex => "opencodex",
-            Self::Compatible | Self::Zai => "openai-compatible",
+            _ => self.config_type(),
+        }
+    }
+
+    /// Value of the connection's `type` field; it parses back to [`Self::config_kind`].
+    fn config_type(self) -> &'static str {
+        match self {
+            Self::OpenAi => "openai",
+            Self::Opencodex | Self::Compatible | Self::Zai => "openai-compatible",
             Self::Yandex => "yandex-ai-studio",
             Self::Ollama => "ollama",
             Self::LlamaCpp => "llama-cpp",
@@ -344,7 +352,7 @@ async fn login_inner(
         doc.data["providers"][name] = Item::Table(Table::new());
     }
     let p = &mut doc.data["providers"][name];
-    p["type"] = value(kind.name());
+    p["type"] = value(kind.config_type());
     p["base_url"] = value(url);
     setup.apply(p);
     p["protocol"] = value(protocol);

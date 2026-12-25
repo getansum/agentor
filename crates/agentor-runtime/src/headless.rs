@@ -1,6 +1,7 @@
 //! Runs one turn using the same session and tools as the console.
 
 use std::{
+    collections::HashMap,
     fmt::Display,
     io,
     path::{Path, PathBuf},
@@ -8,7 +9,10 @@ use std::{
 
 use agentor_core::{Session, SessionError};
 use agentor_model::{CancellationToken, ModelError, ModelProvider};
-use agentor_protocol::{CommandResult, FinishReason, Progress, Question};
+use agentor_protocol::{
+    CommandResult, FinishReason, ModelPayload, Payload, Question, Record, ToolsPayload,
+};
+use agentor_session_store::{SessionTape, TapeFollower};
 use agentor_storage::SessionId;
 use agentor_tools::Workspace;
 use serde::Serialize;
@@ -16,8 +20,7 @@ use serde::Serialize;
 use crate::{
     BootstrapOptions,
     bootstrap::bootstrap_async,
-    execution::{OneShot, OneShotError, QuestionCheckpointError, SaveError, run_once},
-    journal::Journal,
+    execution::{OneShot, OneShotError, run_once},
     memory::LocalMemory,
     project_data, tools,
 };
@@ -32,34 +35,40 @@ pub struct Options<'a> {
     pub home: Option<&'a Path>,
     pub config_path: Option<&'a Path>,
     pub profile: Option<&'a str>,
-    pub session_id: &'a SessionId,
-    /// Лента сессии: своя среда или разделяемое хранилище.
-    pub environment: Option<crate::runtime::TapeSource>,
+    /// The saved session the turn belongs to, created by its first prompt.
+    /// Without one the turn is ephemeral and leaves nothing.
+    pub session: Option<SavedSession>,
+}
+
+/// A session of the working directory in an environment.
+pub struct SavedSession {
+    pub environment: agentor_storage::EnvironmentRoot,
+    pub id: SessionId,
 }
 
 pub enum Command {
     SendImages {
         prompt: String,
         paths: Vec<PathBuf>,
-        database: Option<PathBuf>,
     },
-    /// A missing database path selects an ephemeral turn.
     Send {
         prompt: String,
-        database: Option<PathBuf>,
     },
     /// Continue an answered question without adding a new prompt.
-    Resume { database: PathBuf },
+    Resume,
 }
 
-/// Borrowed progress deliberately excludes tool arguments and returned data.
+/// What a record of the turn tells the caller. Tool arguments and returned data
+/// are deliberately left out.
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event<'a> {
     TextDelta {
         text: &'a str,
     },
-    ToolStarted {
+    /// The model asked for a tool. A call that never ran has no
+    /// `tool_finished`.
+    ToolCalled {
         tool_call_id: &'a str,
         name: &'a str,
     },
@@ -127,20 +136,10 @@ impl Outcome {
     }
 }
 
-fn save_failure(error: SaveError, checkpoint: bool) -> Outcome {
-    let diagnostic = match error {
-        SaveError::RunConflict => "saved session changed while running",
-        SaveError::ResumeConflict => "saved session changed while resuming",
-        SaveError::Storage(_) if checkpoint => "could not save session question checkpoint",
-        SaveError::Storage(_) => "could not save completed session turn",
-    };
-    Outcome::failed(FailureCode::Session, diagnostic)
-}
-
-/// Runs one read-only turn. Only progress callback errors escape as I/O errors.
-/// A completed turn or question replaces the original snapshot conditionally;
-/// concurrent callers can contact the model before a conflict is detected.
-/// Cancellation before saving preserves the snapshot. An ongoing save finishes.
+/// Runs one read-only turn and reports its records as they are written. Only
+/// errors of `progress` escape as I/O errors; they stop the turn.
+/// A saved session is owned for the whole turn: a concurrent caller is refused
+/// before it contacts the model. A cancelled turn keeps the admitted prompt.
 /// Existing project memory for this workspace may contribute request-only context.
 pub async fn run(
     options: Options<'_>,
@@ -154,7 +153,6 @@ pub async fn run(
         config_path: options.config_path,
         profile: options.profile,
         policy: tools::read_only_policy(),
-        environment: None,
     });
     let setup = match tokio::select! {
         biased;
@@ -164,10 +162,39 @@ pub async fn run(
         Ok(setup) => setup,
         Err(error) => return Ok(Outcome::failed(FailureCode::Setup, error)),
     };
-    let id = options.session_id.as_str();
-    let open_failure = || Outcome::failed(FailureCode::Session, "could not open session journal");
-    let mut journal;
-    let existing;
+    // A saved session records its attempts on its tape: without one the turn
+    // could repeat an effect it cannot see, so it does not start. A new prompt
+    // opens the session's conversation; a resumed session has one.
+    let resuming = matches!(command, Command::Resume);
+    let tape = match options.session {
+        Some(saved) => {
+            let opened: Result<_, Box<dyn std::error::Error>> = if resuming {
+                SessionTape::of_session(&saved.environment, &saved.id, &setup.root)
+                    .map_err(Into::into)
+            } else {
+                crate::runtime::TapeSource::Root(saved.environment)
+                    .tape(&saved.id, &setup.root)
+                    .map(Some)
+            };
+            match opened {
+                Ok(tape) => tape,
+                Err(error) => {
+                    agentor_diagnostics::warn!(event = "session_tape_unavailable", %error);
+                    return Ok(Outcome::failed(
+                        FailureCode::Session,
+                        "could not open session tape",
+                    ));
+                }
+            }
+        }
+        None => None,
+    };
+    if resuming && tape.is_none() {
+        return Ok(Outcome::failed(
+            FailureCode::Session,
+            OneShotError::NoCheckpoint,
+        ));
+    }
     let images = if let Command::SendImages { paths, .. } = &command {
         let store = crate::media::MediaStore::new(setup.workspace.root());
         match paths
@@ -182,37 +209,47 @@ pub async fn run(
         vec![]
     };
     let input = match command {
-        Command::Send { prompt, database }
-        | Command::SendImages {
-            prompt, database, ..
-        } => {
-            let Ok(opened) = database
-                .map(|path| Journal::open(options.directory.join(path), id, setup.root))
-                .transpose()
-            else {
-                return Ok(open_failure());
-            };
-            journal = opened;
-            OneShot::Send {
-                images,
-                prompt,
-                journal: journal.as_mut(),
-            }
+        Command::Send { prompt } | Command::SendImages { prompt, .. } => {
+            OneShot::Send { images, prompt }
         }
-        Command::Resume { database } => {
-            let Ok(opened) =
-                Journal::open_existing(options.directory.join(database), id, setup.root)
-            else {
-                return Ok(open_failure());
-            };
-            existing = opened;
-            OneShot::Resume(&existing)
-        }
+        Command::Resume => OneShot::Resume,
     };
-    execute(
+    execute_as(
+        headless_origin(setup.origin),
         setup.session,
         setup.provider.as_ref(),
         (&setup.workspace, setup.skill_home),
+        (input, tape),
+        cancellation,
+        progress,
+    )
+    .await
+}
+
+/// A one-shot run has no operator to confirm anything.
+fn headless_origin(origin: agentor_protocol::SessionOrigin) -> agentor_protocol::SessionOrigin {
+    agentor_protocol::SessionOrigin {
+        client: agentor_protocol::ClientKind::Headless,
+        ..origin
+    }
+}
+
+/// [`execute_as`] for a session whose profile and model were not resolved by
+/// a bootstrap.
+#[cfg(test)]
+async fn execute(
+    session: Session,
+    provider: &dyn ModelProvider,
+    place: (&Workspace, Option<PathBuf>),
+    input: (OneShot, Option<SessionTape>),
+    cancellation: &CancellationToken,
+    progress: impl FnMut(Event<'_>) -> io::Result<()> + Send,
+) -> io::Result<Outcome> {
+    execute_as(
+        headless_origin(Default::default()),
+        session,
+        provider,
+        place,
         input,
         cancellation,
         progress,
@@ -220,11 +257,12 @@ pub async fn run(
     .await
 }
 
-async fn execute(
+async fn execute_as(
+    origin: agentor_protocol::SessionOrigin,
     mut session: Session,
     provider: &dyn ModelProvider,
     (workspace, skill_home): (&Workspace, Option<PathBuf>),
-    input: OneShot<'_>,
+    (input, tape): (OneShot, Option<SessionTape>),
     cancellation: &CancellationToken,
     mut progress: impl FnMut(Event<'_>) -> io::Result<()> + Send,
 ) -> io::Result<Outcome> {
@@ -247,20 +285,41 @@ async fn execute(
         workspace,
         tools::read_only_policy(),
         tools::Editing::default(),
+        origin,
     );
     dispatcher.set_skill_home(skill_home);
-    let result = run_once(
-        session,
-        provider,
-        &mut dispatcher,
-        input,
-        cancellation,
-        |event| match progress_event(event) {
-            Some(event) => progress(event),
-            None => Ok(()),
-        },
-    )
-    .await;
+    let tape = match tape.map_or_else(SessionTape::in_memory, Ok) {
+        Ok(tape) => tape,
+        Err(error) => return Ok(Outcome::failed(FailureCode::Session, error)),
+    };
+    let follower = tape
+        .head()
+        .and_then(|head| TapeFollower::new(tape.clone(), head));
+    let mut follower = match follower {
+        Ok(follower) => follower,
+        Err(error) => return Ok(Outcome::failed(FailureCode::Session, error)),
+    };
+    // The caller's stop request and a failed delivery end the turn the same way.
+    let turn = cancellation.child_token();
+    let mut report = Report::default();
+    let mut delivered = Ok(());
+    let result = {
+        let run = run_once(session, provider, &mut dispatcher, input, tape, &turn);
+        tokio::pin!(run);
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut run => break result,
+                () = follower.moved(), if delivered.is_ok() => {
+                    delivered = report.deliver(&mut follower, &mut progress);
+                    if delivered.is_err() {
+                        turn.cancel();
+                    }
+                }
+            }
+        }
+    };
+    delivered.and_then(|()| report.deliver(&mut follower, &mut progress))?;
     let mut result = outcome(result)?;
     if let Outcome::Completed { artifacts, .. } = &mut result {
         artifacts.extend(dispatcher.artifacts().map(|(id, text)| Artifact {
@@ -289,29 +348,57 @@ fn outcome(result: Result<CommandResult, OneShotError>) -> io::Result<Outcome> {
         Err(OneShotError::Session(error @ SessionError::Model(_))) => {
             Outcome::failed(FailureCode::Model, error)
         }
-        Err(OneShotError::Session(SessionError::ToolBatchCheckpoint(_))) => {
-            Outcome::failed(FailureCode::Session, "could not save completed tool batch")
-        }
-        Err(OneShotError::Save(error)) => save_failure(error, false),
-        Err(OneShotError::Checkpoint(QuestionCheckpointError::Save(error))) => {
-            save_failure(error, true)
-        }
         Err(error) => Outcome::failed(FailureCode::Session, error),
     })
 }
 
-fn progress_event(event: Progress<'_>) -> Option<Event<'_>> {
-    Some(match event {
-        Progress::TextDelta(text) => Event::TextDelta { text },
-        Progress::ToolStarted { id, name, .. } => Event::ToolStarted {
-            tool_call_id: id,
-            name,
-        },
-        Progress::ToolFinished { id, name, ok } => Event::ToolFinished {
-            tool_call_id: id,
-            name,
-            ok,
-        },
-        _ => return None,
-    })
+/// Turns the records of the turn into events. Results name their tool only by
+/// its call.
+#[derive(Default)]
+struct Report {
+    calls: HashMap<String, String>,
+}
+
+impl Report {
+    fn deliver(
+        &mut self,
+        follower: &mut TapeFollower,
+        progress: &mut impl FnMut(Event<'_>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        for record in follower.read().map_err(io::Error::other)? {
+            self.record(&record, progress)?;
+        }
+        Ok(())
+    }
+
+    fn record(
+        &mut self,
+        record: &Record,
+        progress: &mut impl FnMut(Event<'_>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        match &record.payload {
+            Payload::Model(ModelPayload::TextDelta(delta)) => {
+                progress(Event::TextDelta { text: &delta.text })
+            }
+            Payload::Tools(ToolsPayload::Call(call)) => {
+                self.calls.insert(call.call_id.clone(), call.name.clone());
+                progress(Event::ToolCalled {
+                    tool_call_id: &call.call_id,
+                    name: &call.name,
+                })
+            }
+            Payload::Tools(ToolsPayload::Result(result)) => {
+                match self.calls.remove(&result.call_id) {
+                    Some(name) => progress(Event::ToolFinished {
+                        tool_call_id: &result.call_id,
+                        name: &name,
+                        ok: result.ok,
+                    }),
+                    // The answer to a question asked by an earlier turn.
+                    None => Ok(()),
+                }
+            }
+            _ => Ok(()),
+        }
+    }
 }

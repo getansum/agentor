@@ -19,30 +19,34 @@ use crate::{
     ui::{control, icon},
 };
 use agentor_desktop_model::conversation::RecoveryNotice;
-use agentor_protocol::SessionSnapshot;
+use agentor_protocol::{RecordSeq, SessionView, TextState, TranscriptEntry, TranscriptItem};
 use gpui::{prelude::*, *};
 use gpui_component::IconName;
 use model::{Role, Row, ViewModel};
+use std::collections::{HashMap, HashSet};
 
-const PAGE_MESSAGES: usize = 256;
+const PAGE_ENTRIES: usize = 256;
+/// A pending question is not a transcript entry: no record has this position.
+const QUESTION: RecordSeq = RecordSeq(u64::MAX);
 
 pub struct Conversation {
     vm: ViewModel,
-    history: Option<SessionSnapshot>,
+    history: Option<SessionView>,
     recovery: RecoveryNotice,
     error: Option<String>,
     pub(crate) media_root: Option<std::path::PathBuf>,
     activity: agentor_desktop_model::activity::Activity,
-    message_start: usize,
+    /// The first transcript entry shown; earlier ones are loaded on demand.
+    first_entry: usize,
     has_loaded_older: bool,
     scroll: ListState,
     editing: Option<queue::Editor>,
     worker_controls: Option<bool>,
-    expanded_tools: std::collections::HashSet<usize>,
-    expanded_reads: std::collections::HashSet<usize>,
-    /// Reasoning blocks the user opened; collapsed by default.
-    expanded_thinking: std::collections::HashSet<usize>,
-    pub(crate) live_tools: std::collections::HashMap<String, [String; 2]>,
+    /// Calls and reasoning the user opened; collapsed by default.
+    expanded: HashSet<RecordSeq>,
+    /// Groups of reads, by their first call.
+    expanded_reads: HashSet<RecordSeq>,
+    pub(crate) live_tools: HashMap<String, [String; 2]>,
     reveal: reveal::Reveal,
     #[cfg(test)]
     rendered_rows: usize,
@@ -58,14 +62,13 @@ impl Default for Conversation {
             reveal: Default::default(),
             media_root: None,
             activity: Default::default(),
-            message_start: 0,
+            first_entry: 0,
             has_loaded_older: false,
             scroll: ListState::new(0, ListAlignment::Bottom, px(240.)),
             editing: None,
             worker_controls: None,
-            expanded_tools: Default::default(),
+            expanded: Default::default(),
             expanded_reads: Default::default(),
-            expanded_thinking: Default::default(),
             live_tools: Default::default(),
             #[cfg(test)]
             rendered_rows: 0,
@@ -109,57 +112,40 @@ impl Conversation {
     pub fn sync(
         &mut self,
         session: Option<i64>,
-        snapshot: Option<SessionSnapshot>,
+        view: Option<SessionView>,
         submitted: bool,
         cx: &mut Context<Self>,
     ) {
+        let instance = |view: Option<&SessionView>| view.map(|view| view.state.instance_id);
         let switched = self.vm.session != session
-            || self.history.as_ref().map(|snapshot| snapshot.instance_id)
-                != snapshot.as_ref().map(|snapshot| snapshot.instance_id);
-        let message_count = snapshot
+            || instance(self.history.as_ref()) != instance(view.as_ref());
+        let last_page = view
             .as_ref()
-            .map_or(0, |snapshot| snapshot.messages.len());
+            .map_or(0, |view| view.transcript.entries().len())
+            .saturating_sub(PAGE_ENTRIES);
         if switched {
             self.editing = None;
-            self.expanded_tools.clear();
+            self.expanded.clear();
             self.expanded_reads.clear();
-            self.expanded_thinking.clear();
             self.has_loaded_older = false;
-            self.message_start = message_count.saturating_sub(PAGE_MESSAGES);
+            self.first_entry = last_page;
         } else {
-            self.message_start = self
-                .message_start
-                .min(message_count.saturating_sub(PAGE_MESSAGES));
+            self.first_entry = self.first_entry.min(last_page);
         }
-        self.reveal
-            .receive(self.history.as_ref(), snapshot.as_ref(), switched);
-        self.history = snapshot;
+        self.reveal.receive(view.as_ref(), switched);
+        self.history = view;
         self.schedule_reveal(cx);
         self.reconcile_editor(session);
-        self.sync_rows(session, submitted, switched, None, cx);
+        self.sync_rows(session, submitted, switched, false, cx);
     }
 
     fn load_older(&mut self, cx: &mut Context<Self>) {
-        if self.message_start == 0 {
+        if self.first_entry == 0 {
             return;
         }
         self.has_loaded_older = true;
-        let first_message = self.message_start;
-        let old_index = self.message_row(first_message);
-        self.message_start = first_message.saturating_sub(PAGE_MESSAGES);
-        self.sync_rows(
-            self.vm.session,
-            false,
-            false,
-            old_index.map(|row| (first_message, row)),
-            cx,
-        );
-    }
-
-    fn message_row(&self, index: usize) -> Option<usize> {
-        self.vm.rows.iter().position(
-            |row| matches!(row, Row::Message(n, _, _) | Row::Media(n, _, _) if *n == index),
-        )
+        self.first_entry = self.first_entry.saturating_sub(PAGE_ENTRIES);
+        self.sync_rows(self.vm.session, false, false, true, cx);
     }
 
     fn sync_rows(
@@ -167,7 +153,7 @@ impl Conversation {
         session: Option<i64>,
         submitted: bool,
         switched: bool,
-        prepend: Option<(usize, usize)>,
+        prepend: bool,
         cx: &mut Context<Self>,
     ) {
         let old_count = self.scroll.item_count();
@@ -177,25 +163,20 @@ impl Conversation {
         self.vm.activity = self.activity.clone();
         let follow = self.vm.sync_window(
             session,
-            self.reveal.visible(self.history.clone()),
+            self.history.as_ref(),
             submitted,
             distance.into(),
-            self.message_start,
+            self.first_entry,
         );
         let count = self.vm.rows.len();
         if switched {
             self.scroll.reset(count);
-        } else if let Some((message, previous)) = prepend {
-            let inserted = self
-                .message_row(message)
-                .unwrap_or(previous)
-                .saturating_sub(previous)
-                .min(count);
-            self.scroll.splice(0..0, inserted);
+        } else if prepend {
+            // The rows that were there keep their measurements and position.
+            self.scroll.splice(0..0, count.saturating_sub(old_count));
             let measured = self.scroll.item_count();
-            let common = measured.min(count);
-            if measured != count {
-                self.scroll.splice(common..measured, count - common);
+            if measured > count {
+                self.scroll.splice(count..measured, 0);
             }
         } else if old_count != count {
             // Keep prior measurements and the reader's logical position. Visible
@@ -203,7 +184,7 @@ impl Conversation {
             let common = old_count.min(count);
             self.scroll.splice(common..old_count, count - common);
         }
-        if switched || (prepend.is_none() && (follow || old_offset.item_ix >= count)) {
+        if switched || (!prepend && (follow || old_offset.item_ix >= count)) {
             self.scroll.scroll_to(ListOffset {
                 item_ix: count,
                 offset_in_item: px(0.),
@@ -214,32 +195,17 @@ impl Conversation {
 
     fn render_row(&self, row: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let body = match &self.vm.rows[row] {
-            Row::Thinking(block) => self.thinking_block(block, cx).into_any_element(),
-            Row::Message(index, role, text) => message(
-                *index,
-                role,
-                text.clone().into(),
+            Row::Thinking(entry) => self.thinking_block(entry, cx).into_any_element(),
+            Row::Message(entry) => self.entry(entry, window, cx),
+            Row::Question(text) => self.message(
+                QUESTION,
+                Role::Question,
+                text.clone(),
                 None,
-                self.worker_controls.is_none(),
+                None,
                 window,
                 cx,
-            )
-            .into_any_element(),
-            Row::Media(index, text, refs) => {
-                let previews = images::previews(self.media_root.as_deref(), refs, window, cx);
-                div()
-                    .id(("media-message", *index))
-                    .child(message(
-                        *index,
-                        &Role::User,
-                        text.clone().into(),
-                        Some(previews),
-                        self.worker_controls.is_none(),
-                        window,
-                        cx,
-                    ))
-                    .into_any_element()
-            }
+            ),
             Row::Queued(position, item) => self.queue_card(*position, item, cx).into_any_element(),
             Row::Subagent(status, id, label) => {
                 let id = id.clone();
@@ -260,9 +226,7 @@ impl Conversation {
                     .into_any_element()
             }
             Row::Reads(group) => self.read_group(group, window, cx).into_any_element(),
-            Row::Tool(status, _, tool) => {
-                self.tool_row(tool, *status, window, cx).into_any_element()
-            }
+            Row::Tool(status, tool) => self.tool_row(tool, *status, window, cx).into_any_element(),
             Row::Progress(status, label) => {
                 use agentor_desktop_model::activity::Status;
                 let (mark, color) = match status {
@@ -313,6 +277,34 @@ impl Conversation {
             .child(body)
             .into_any_element()
     }
+
+    fn entry(
+        &self,
+        entry: &TranscriptEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (role, text, images, accepted) = match &entry.item {
+            TranscriptItem::User { text, images } => (Role::User, text.as_str(), &images[..], true),
+            TranscriptItem::Agent { text, state } => match state {
+                TextState::Streaming => (
+                    Role::Agent,
+                    self.reveal.visible(entry.seq, text),
+                    &[][..],
+                    false,
+                ),
+                TextState::Complete => (Role::Agent, text.as_str(), &[][..], true),
+                TextState::Partial => (Role::Interrupted, text.as_str(), &[][..], false),
+            },
+            _ => return div().into_any_element(),
+        };
+        let previews = (!images.is_empty())
+            .then(|| images::previews(self.media_root.as_deref(), images, window, cx));
+        // Only a message of the history can end a fork.
+        let fork = (accepted && self.worker_controls.is_none()).then_some(entry.last);
+        self.message(entry.seq, role, text.to_owned(), previews, fork, window, cx)
+    }
+
     fn recovery_summary(&self) -> Option<String> {
         self.history.as_ref().and_then(|_| self.recovery.summary())
     }
@@ -320,7 +312,7 @@ impl Conversation {
 
 impl Render for Conversation {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.message_start > 0 {
+        if self.first_entry > 0 {
             let view = cx.weak_entity();
             self.scroll.set_scroll_handler(move |event, _, cx| {
                 // GPUI holds the ListState borrow while delivering the scroll event.
@@ -350,20 +342,20 @@ impl Render for Conversation {
             .min_h_0()
             .flex()
             .flex_col()
-            .when(self.message_start > 0 || self.has_loaded_older, |panel| {
+            .when(self.first_entry > 0 || self.has_loaded_older, |panel| {
                 panel.child(
                     div()
                         .id("load-older")
                         .px(px(16.))
                         .py_1()
                         .text_size(px(13.))
-                        .when(self.message_start > 0, |bar| {
+                        .when(self.first_entry > 0, |bar| {
                             bar.text_color(rgb(ACCENT))
                                 .cursor_pointer()
                                 .child("Load older messages")
                                 .on_click(cx.listener(|this, _, _, cx| this.load_older(cx)))
                         })
-                        .when(self.message_start == 0, |bar| {
+                        .when(self.first_entry == 0, |bar| {
                             bar.text_color(rgb(MUTED)).child("Start of conversation")
                         }),
                 )
@@ -434,9 +426,10 @@ fn copy_button(label: &'static str, text: SharedString) -> impl IntoElement {
     })
 }
 
+/// Continue in a copy of the conversation that ends at the record `through`.
 pub struct Fork {
     pub session: i64,
-    pub index: usize,
+    pub through: RecordSeq,
 }
 impl gpui::EventEmitter<Fork> for Conversation {}
 
@@ -447,88 +440,97 @@ impl EventEmitter<OpenSubagent> for Conversation {}
 pub struct DismissRecovery(pub i64);
 impl EventEmitter<DismissRecovery> for Conversation {}
 
-fn message(
-    index: usize,
-    role: &Role,
-    source: SharedString,
-    previews: Option<Div>,
-    allow_fork: bool,
-    window: &mut Window,
-    cx: &mut Context<Conversation>,
-) -> impl IntoElement {
-    let (name, glyph) = model::author(role);
-    let user = matches!(role, Role::User);
-    let accent = match role {
-        Role::User => MUTED,
-        Role::Agent => ACCENT,
-        Role::Question => AMBER,
-    };
-    let has_text = !source.is_empty();
-    let body = markdown::render(index, &source, window, cx);
-    let actions = div()
-        .flex()
-        .items_center()
-        .gap_1()
-        .opacity(0.)
-        .group_hover("chat-message", |s| s.opacity(1.))
-        .when(allow_fork, |row| {
-            row.child(
+impl Conversation {
+    #[expect(clippy::too_many_arguments, reason = "one element with all its parts")]
+    fn message(
+        &self,
+        key: RecordSeq,
+        role: Role,
+        source: String,
+        previews: Option<Div>,
+        fork: Option<RecordSeq>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let index = key.0 as usize;
+        let source = SharedString::from(source);
+        let (name, glyph) = model::author(role);
+        let user = matches!(role, Role::User);
+        let accent = match role {
+            Role::User => MUTED,
+            Role::Agent => ACCENT,
+            Role::Question | Role::Interrupted => AMBER,
+        };
+        let has_text = !source.is_empty();
+        let body = markdown::render(index, &source, window, cx);
+        let actions = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .opacity(0.)
+            .group_hover("chat-message", |s| s.opacity(1.))
+            .when_some(fork, |row, through| {
+                row.child(
+                    div()
+                        .id("fork")
+                        .debug_selector(move || format!("fork-{index}"))
+                        .cursor_pointer()
+                        .text_color(rgb(MUTED))
+                        .hover(|s| s.text_color(rgb(ACCENT)))
+                        .px(px(5.))
+                        .child("⑂")
+                        .tooltip(|w, cx| {
+                            gpui_component::tooltip::Tooltip::new("Fork from this message")
+                                .build(w, cx)
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(session) = this.vm.session {
+                                cx.emit(Fork { session, through });
+                            }
+                        })),
+                )
+            })
+            .when(has_text, |s| s.child(copy_button("Copy message", source)));
+        let header = row(22.)
+            .text_size(px(13.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(div().flex().text_color(rgb(accent)).child(icon(glyph)))
+            .child(div().text_color(rgb(accent)).child(name))
+            .child(div().flex_1())
+            .child(actions);
+        // Keep Markdown paint local to the message even while the list reflows.
+        let content = div()
+            .min_w_0()
+            .overflow_hidden()
+            .when(user, |s| {
+                s.bg(rgba(0xffffff10))
+                    .rounded(px(14.))
+                    .rounded_tr(px(5.))
+                    .px(px(15.))
+                    .py(px(10.))
+            })
+            .when(has_text, |s| s.child(body))
+            .children(previews);
+        div()
+            .id(("message", index))
+            .group("chat-message")
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .pt(px(if user { 22. } else { 16. }))
+            .pb(px(12.))
+            .when(user, |s| s.items_end())
+            .child(
                 div()
-                    .id("fork")
-                    .cursor_pointer()
-                    .text_color(rgb(MUTED))
-                    .hover(|s| s.text_color(rgb(ACCENT)))
-                    .px(px(5.))
-                    .child("⑂")
-                    .tooltip(|w, cx| {
-                        gpui_component::tooltip::Tooltip::new("Fork from this message").build(w, cx)
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(session) = this.vm.session {
-                            cx.emit(Fork { session, index });
-                        }
-                    })),
+                    .min_w_0()
+                    .debug_selector(|| format!("chat-block-{index}"))
+                    .when(user, |s| s.max_w(relative(0.86)).min_w(px(128.)))
+                    .when(!user, |s| s.w_full())
+                    .child(header.mb(px(5.)))
+                    .child(content),
             )
-        })
-        .when(has_text, |s| s.child(copy_button("Copy message", source)));
-    let header = row(22.)
-        .text_size(px(13.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .child(div().flex().text_color(rgb(accent)).child(icon(glyph)))
-        .child(div().text_color(rgb(accent)).child(name))
-        .child(div().flex_1())
-        .child(actions);
-    // Keep Markdown paint local to the message even while the list reflows.
-    let content = div()
-        .min_w_0()
-        .overflow_hidden()
-        .when(user, |s| {
-            s.bg(rgba(0xffffff10))
-                .rounded(px(14.))
-                .rounded_tr(px(5.))
-                .px(px(15.))
-                .py(px(10.))
-        })
-        .when(has_text, |s| s.child(body))
-        .children(previews);
-    div()
-        .id(("message", index))
-        .group("chat-message")
-        .w_full()
-        .min_w_0()
-        .flex_shrink_0()
-        .flex()
-        .flex_col()
-        .pt(px(if user { 22. } else { 16. }))
-        .pb(px(12.))
-        .when(user, |s| s.items_end())
-        .child(
-            div()
-                .min_w_0()
-                .debug_selector(|| format!("chat-block-{index}"))
-                .when(user, |s| s.max_w(relative(0.86)).min_w(px(128.)))
-                .when(!user, |s| s.w_full())
-                .child(header.mb(px(5.)))
-                .child(content),
-        )
+            .into_any_element()
+    }
 }

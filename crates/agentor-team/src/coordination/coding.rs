@@ -14,9 +14,9 @@ use serde_json::{Value, json};
 
 use super::{AgentInstanceId, Coordination, ExternalActions};
 use crate::host::WorkerSelection;
-use agentor_storage::project_local;
 use agentor_core::{PermissionMode, PermissionPolicy, WorkspaceTrust};
 use agentor_model::CancellationToken;
+use agentor_storage::project_local;
 use agentor_workspace::{SnapshotPath, WorkspaceRoot};
 use agentor_workspace_change::snapshot_preview::{FrozenSnapshot, SnapshotBaseline};
 
@@ -261,17 +261,13 @@ impl CodingWork {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SavedBaseline {
-    #[serde(default)]
     selected: Vec<String>,
-    #[serde(default)]
     empty_initial: bool,
-    #[serde(default)]
     omitted: usize,
     item: WorkItemId,
     goal: Option<(agentor_core::GoalId, agentor_core::GoalRevision)>,
     session: String,
     initial: FrozenSnapshot,
-    #[serde(default)]
     selection: Option<WorkerSelection>,
 }
 
@@ -326,7 +322,7 @@ fn prepare_git_checkout(
                 commit: commit.as_str().into(),
             }),
             plain: None,
-            storage: Some(storage.to_owned()),
+            storage: storage.to_owned(),
         },
         startup
             .entries()
@@ -831,7 +827,6 @@ pub(super) struct FreezeResult {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SavedWork {
-    #[serde(default)]
     additional: Vec<String>,
     version: u8,
     attempt: AttemptId,
@@ -846,8 +841,8 @@ struct OwnedCheckout {
     checkout: PathBuf,
     git: Option<GitCheckout>,
     plain: Option<PlainCheckout>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    storage: Option<PathBuf>,
+    /// The directory Agentor created the checkout in.
+    storage: PathBuf,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]

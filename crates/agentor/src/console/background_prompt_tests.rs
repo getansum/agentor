@@ -48,6 +48,7 @@ fn completed(text: &str) -> ModelResponse {
         message: AssistantMessage {
             content: Some(text.into()),
             tool_calls: vec![],
+            continuation: None,
         },
         finish_reason: FinishReason::Stop,
         usage: None,
@@ -68,7 +69,8 @@ async fn only_start_sends_isolated_requests_and_wait_replays_sanitized_text() {
         assert_eq!(request.model, "current-model");
         assert!(request.instructions.is_none());
         assert!(request.tools.is_empty());
-        assert_eq!(request.generation.max_output_tokens, Some(1024));
+        // The fixture model has no known window.
+        assert_eq!(request.generation.max_output_tokens, Some(4096));
         assert!(matches!(
             request.messages.as_slice(),
             [Message::User { content }] if content == "fixture prompt  "

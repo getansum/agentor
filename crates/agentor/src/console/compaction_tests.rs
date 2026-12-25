@@ -4,11 +4,14 @@ use agentor_core::{CompactionSnapshot, Goal, GoalId, GoalSpec, Session};
 use agentor_model::{
     AssistantMessage, CancellationToken, Message, ModelProvider, ModelRequest, ModelStream,
 };
+use agentor_runtime::session_store::TapeEntry;
 use agentor_tools::Workspace;
-use agentor_workspace::WorkspaceRoot;
 
 use super::*;
-use crate::{console::tests::run as run_console, journal::Journal, tools};
+use crate::{
+    console::tests::run as run_console,
+    tools::{self, fixture_tape, save_dialogue},
+};
 
 #[tokio::test]
 async fn generated_summary_is_saved_without_creating_a_turn() {
@@ -26,6 +29,7 @@ async fn generated_summary_is_saved_without_creating_a_turn() {
                     message: AssistantMessage {
                         content: Some("generated summary".into()),
                         tool_calls: vec![],
+                        continuation: None,
                     },
                     finish_reason: FinishReason::Stop,
                     usage: None,
@@ -34,18 +38,7 @@ async fn generated_summary_is_saved_without_creating_a_turn() {
         }
     }
     let directory = tempfile::tempdir().unwrap();
-    let root = WorkspaceRoot::new(directory.path()).unwrap();
-    let workspace = Workspace::new(&root).unwrap();
-    let open_journal = || {
-        Journal::open(
-            directory.path().join("sessions.db"),
-            "fixture",
-            root.clone(),
-        )
-        .unwrap()
-    };
-    let new_session = || Session::new("fixture".into(), "instructions".into(), vec![]);
-    let mut session = new_session();
+    let workspace = Workspace::new(directory.path()).unwrap();
     let history = vec![
         Message::User {
             content: "original request".into(),
@@ -53,27 +46,24 @@ async fn generated_summary_is_saved_without_creating_a_turn() {
         Message::Assistant(AssistantMessage {
             content: Some("original response".into()),
             tool_calls: vec![],
+            continuation: None,
         }),
     ];
-    session.restore_history(history.clone()).unwrap();
+    save_dialogue(directory.path(), &history);
     let mut output = Vec::new();
     run_console(
-        session,
+        Session::new("fixture".into(), "instructions".into(), vec![]),
         Arc::new(Summarizer),
         &workspace,
         Cursor::new("/compact-generate 1\n/exit\n"),
         &mut output,
-        Some(open_journal()),
+        Some(fixture_tape(directory.path())),
     )
     .await
     .unwrap();
-    let mut restored = new_session();
-    assert!(open_journal().restore(&mut restored).unwrap().is_none());
-    assert_eq!(
-        restored.compaction_snapshot().unwrap().summary,
-        "generated summary"
-    );
-    assert!(restored.history().unwrap() == history);
+    let saved = fixture_tape(directory.path()).restore().unwrap();
+    assert_eq!(saved.compaction.unwrap().summary, "generated summary");
+    assert!(saved.history.messages == history);
     assert!(
         !String::from_utf8(output)
             .unwrap()
@@ -110,7 +100,6 @@ fn parses_explicit_summary_text_and_rejects_invalid_arguments() {
 
 #[test]
 fn displays_status_without_echoing_summary_or_modifying_history() {
-    let mut session = Session::new("model".into(), "instructions".into(), Vec::new());
     let history = vec![
         Message::User {
             content: "request".into(),
@@ -118,22 +107,20 @@ fn displays_status_without_echoing_summary_or_modifying_history() {
         Message::Assistant(AssistantMessage {
             content: Some("response".into()),
             tool_calls: Vec::new(),
+            continuation: None,
         }),
     ];
-    session.restore_history(history.clone()).unwrap();
-
     let directory = tempfile::tempdir().unwrap();
-    let root = WorkspaceRoot::new(directory.path()).unwrap();
-    let workspace = Workspace::new(&root).unwrap();
-    let database = directory.path().join("sessions.sqlite3");
-    let open_journal = || Journal::open(database.clone(), "fixture", root.clone()).unwrap();
+    let workspace = Workspace::new(directory.path()).unwrap();
+    save_dialogue(directory.path(), &history);
+    let saved = || fixture_tape(directory.path()).restore().unwrap();
     let session = SessionHandle::from_parts(
-        session,
+        Session::new("model".into(), "instructions".into(), Vec::new()),
         Arc::new(crate::console::tests::NoModel),
         workspace,
         tools::read_only_policy(),
         tools::Editing::default(),
-        Some(open_journal()),
+        Some(fixture_tape(directory.path())),
         None,
     )
     .unwrap();
@@ -146,27 +133,22 @@ fn displays_status_without_echoing_summary_or_modifying_history() {
     assert!(status.contains("only 1"));
     assert!(status.contains("Summary applied · 1 turns"));
     assert!(!status.contains("private text"));
-    let mut restored = Session::new("model".into(), "instructions".into(), Vec::new());
-    let journal = open_journal();
-    assert!(journal.restore(&mut restored).unwrap().is_none());
-    assert!(restored.history().unwrap() == history);
+    assert!(saved().history.messages == history);
     let mut output = Vec::new();
     clear("unexpected argument", &session, &mut output).unwrap();
-    assert!(journal.restore(&mut restored).unwrap().is_none());
-    assert!(restored.compaction_snapshot().is_some());
+    assert!(saved().compaction.is_some());
     clear("", &session, &mut output).unwrap();
-    assert!(journal.restore(&mut restored).unwrap().is_none());
-    assert!(restored.compaction_snapshot().is_none());
+    assert!(saved().compaction.is_none());
     clear("", &session, &mut output).unwrap();
     let output = String::from_utf8(output).unwrap();
     assert!(output.contains("Usage: /compact-clear"));
     assert!(output.contains("Summary cleared"));
     assert!(output.contains("No compaction summary is installed."));
-    assert!(restored.history().unwrap() == history);
+    assert!(saved().history.messages == history);
 }
 
 #[tokio::test]
-async fn compact_clear_survives_reopening_the_journal_and_preserves_history_and_goal() {
+async fn compact_clear_survives_reopening_the_session_and_preserves_history_and_goal() {
     struct NoModel;
 
     impl ModelProvider for NoModel {
@@ -176,10 +158,7 @@ async fn compact_clear_survives_reopening_the_journal_and_preserves_history_and_
     }
 
     let directory = tempfile::tempdir().unwrap();
-    let root = WorkspaceRoot::new(directory.path()).unwrap();
-    let workspace = Workspace::new(&root).unwrap();
-    let database = directory.path().join("sessions.sqlite3");
-    let new_session = || Session::new("fixture".into(), "instructions".into(), Vec::new());
+    let workspace = Workspace::new(directory.path()).unwrap();
     let history = vec![
         Message::User {
             content: "Inspect the project".into(),
@@ -187,6 +166,7 @@ async fn compact_clear_survives_reopening_the_journal_and_preserves_history_and_
         Message::Assistant(AssistantMessage {
             content: Some("Found the main module".into()),
             tool_calls: Vec::new(),
+            continuation: None,
         }),
         Message::User {
             content: "Inspect the tests".into(),
@@ -194,6 +174,7 @@ async fn compact_clear_survives_reopening_the_journal_and_preserves_history_and_
         Message::Assistant(AssistantMessage {
             content: Some("Found the console tests".into()),
             tool_calls: Vec::new(),
+            continuation: None,
         }),
     ];
     let goal = Goal::new(
@@ -204,30 +185,27 @@ async fn compact_clear_survives_reopening_the_journal_and_preserves_history_and_
         },
     );
     let expected_goal = goal.snapshot();
-    {
-        let mut session = new_session();
-        session.restore_history(history.clone()).unwrap();
-        session.set_goal(goal);
-        session
-            .restore_compaction(CompactionSnapshot {
-                covered_turns: 1,
-                summary: "Inspected the project".into(),
-            })
-            .unwrap();
-        let mut journal = Journal::open(database.clone(), "fixture", root.clone()).unwrap();
-        journal.save(&session).unwrap();
-    }
+    save_dialogue(directory.path(), &history);
+    let summary = CompactionSnapshot {
+        covered_messages: 2,
+        summary: "Inspected the project".into(),
+    };
+    fixture_tape(directory.path())
+        .commit(&[
+            TapeEntry::goal(&expected_goal, None).unwrap(),
+            TapeEntry::compaction(Some(&summary), None).unwrap(),
+        ])
+        .unwrap();
 
     {
-        let journal = Journal::open(database.clone(), "fixture", root.clone()).unwrap();
         let mut output = Vec::new();
         run_console(
-            new_session(),
+            Session::new("fixture".into(), "instructions".into(), Vec::new()),
             Arc::new(NoModel),
             &workspace,
             Cursor::new("/compact-clear\n/exit\n"),
             &mut output,
-            Some(journal),
+            Some(fixture_tape(directory.path())),
         )
         .await
         .unwrap();
@@ -238,10 +216,9 @@ async fn compact_clear_survives_reopening_the_journal_and_preserves_history_and_
         );
     }
 
-    let journal = Journal::open(database, "fixture", root).unwrap();
-    let mut restored = new_session();
-    assert!(journal.restore(&mut restored).unwrap().is_none());
-    assert!(restored.compaction_snapshot().is_none());
-    assert!(restored.history().unwrap() == history);
-    assert_eq!(restored.goal().unwrap().snapshot(), expected_goal);
+    let saved = fixture_tape(directory.path()).restore().unwrap();
+    assert!(saved.compaction.is_none());
+    assert!(saved.history.messages == history);
+    let goal = fixture_tape(directory.path()).goal().unwrap();
+    assert_eq!(goal, Some(expected_goal));
 }

@@ -8,7 +8,7 @@ impl MemoryStore {
     /// Use the same ID for successive decisions about that topic, a stable source
     /// reference for retries of the same observation, and the original observation time.
     /// Only a newer `User` observation may change an existing automatic entry. Manual
-    /// writes, deletions and all legacy v1 entries take precedence over automation.
+    /// writes and deletions take precedence over automation.
     pub fn apply_automatic(&self, entry: &MemoryEntry) -> Result<AutomaticOutcome, MemoryError> {
         let transaction = begin_write(&self.connection)?;
         let outcome = apply(&transaction, entry)?;
@@ -33,9 +33,6 @@ impl MemoryStore {
     /// Reports the storage-level automatic write preference for one exact scope.
     /// An unset preference enables writes; callers still enforce trust and permissions.
     pub fn automatic_enabled(&self, scope: &MemoryScope) -> Result<bool, MemoryError> {
-        if super::schema_identity(&self.connection)?.1 == super::LEGACY_SCHEMA_VERSION {
-            return Ok(true);
-        }
         automatic_enabled(&self.connection, scope)
     }
 
@@ -260,7 +257,6 @@ pub(super) fn protect_topic(
 }
 
 pub(super) fn initialize(connection: &Connection) -> Result<(), MemoryError> {
-    // No inference from legacy IDs or provenance: a v1 entry might have been edited.
     connection.execute_batch(
         "CREATE TABLE automatic_topics (
              scope_kind TEXT NOT NULL,

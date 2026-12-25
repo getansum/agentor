@@ -16,14 +16,16 @@ pub mod watchdog;
 pub use spool::{DiagnosticPage, LiveCapture, LiveOutputs};
 use thiserror::Error;
 
-use agentor_journal::{ExternalActionAttempt, ExternalActionError, ExternalActions};
 use agentor_protocol::{CommandExecution, ExternalActionStatus};
+use agentor_session_store::{
+    AttemptNumber, ExternalActionAttempt, ExternalActionError, ExternalActions,
+};
 
 use crate::permissions::{AuthorizedLocalCommand, PermissionError, PreparedLocalCommand};
 pub use agentor_process::{CancellationToken, ExecOutcome, ExecTermination, LocalExecError};
 pub use agentor_protocol::ExternalActionKind;
 
-/// Journal status of a finished local command. `success` follows the process
+/// Recorded status of a finished local command. `success` follows the process
 /// exit status; cancellation and timeouts keep their own status.
 pub fn action_status_from_termination(
     termination: ExecTermination,
@@ -102,8 +104,7 @@ pub fn process_summary(
 
 mod diagnostics;
 pub use diagnostics::{
-    AGENT_REPLY, LEGACY_OUTPUT, PROCESS_LOG, WORKER_PREVIEW_CHARS, output_args, output_tool,
-    read_diagnostic, retain_worker_reply,
+    AGENT_REPLY, PROCESS_LOG, output_args, output_tool, read_diagnostic, retain_worker_reply,
 };
 
 /// The caller's confirmation for this command and its working directory.
@@ -129,7 +130,7 @@ pub enum ProcessError {
         "attempt #{attempt}: observed {observed:?}, but could not save the outcome; do not rerun the command"
     )]
     UnrecordedOutcome {
-        attempt: i64,
+        attempt: AttemptNumber,
         observed: ExternalActionStatus,
         #[source]
         source: ExternalActionError,
@@ -269,7 +270,7 @@ impl LocalCommand {
     }
 }
 
-/// Authorizes an explicit session command before journaling its launch.
+/// Authorizes an explicit session command before recording its launch.
 pub async fn run_prepared(
     prepared: PreparedLocalCommand,
     scope: Option<&ExternalActions>,
@@ -295,7 +296,7 @@ pub async fn run_authorized(
 }
 
 pub struct RetainedDiagnostics {
-    pub attempt_id: i64,
+    pub attempt_id: AttemptNumber,
     pub stdout: Result<SavedStream, String>,
     pub stderr: Result<SavedStream, String>,
 }
@@ -317,7 +318,7 @@ pub async fn run_authorized_retained(
     let Some(mut attempt) = attempt else {
         return (command.run(cancellation, None).await, None);
     };
-    let attempt_id = attempt.id();
+    let attempt_id = attempt.number();
     let monitor = command.output();
     let slot = spool::slot(&cancellation).await;
     match slot.and_then(|slot| spool::SpoolWriter::pair(spool::COMMAND_CAP, Some(slot))) {
@@ -394,13 +395,13 @@ async fn record_command_result(
     let status = outcome
         .as_ref()
         .map_or(ExternalActionStatus::Failed, action_status_from_exec);
-    // Retry only the journal update, never the already executed command.
+    // Retry only saving the outcome, never the already executed command.
     attempt
         .persist_command(status, reason)
         .await
         .map_err(|source| {
             ProcessError::UnrecordedOutcome {
-                attempt: attempt.id(),
+                attempt: attempt.number(),
                 observed: status,
                 source,
             }
@@ -419,7 +420,7 @@ fn retain_spool(
         .retain_diagnostic(stream, complete, spool)
         .map_err(|e| e.to_string())?;
     if let Some(error) = capture_error {
-        agentor_diagnostics::warn!(event = "diagnostic_spool_incomplete", attempt_id = attempt.id(), stream, %error);
+        agentor_diagnostics::warn!(event = "diagnostic_spool_incomplete", attempt_id = attempt.number(), stream, %error);
     }
     Ok(SavedStream { bytes, complete })
 }

@@ -1,20 +1,26 @@
-//! Manual workflow runs and versioned snapshots. No steps are executed here.
+//! Manual workflow runs, saved on the session's tape, and versioned snapshot
+//! files. No steps are executed here.
 
 use std::path::Path;
 
 use agentor_core::{PermissionAction, PermissionDecision, PermissionPolicy};
 use agentor_tools::Workspace;
 pub use agentor_workflows::{
-    OwnedWorkflowRun, RunError, RunReplayError, RunTransition, StepId, StepOutcome, StepStatus,
-    Workflow, WorkflowSpec,
+    OwnedWorkflowRun, RunError, RunTransition, StepId, StepOutcome, StepStatus, Workflow,
+    WorkflowSpec,
 };
 use thiserror::Error;
 
+use crate::session_store::SessionTape;
 pub use crate::workflow_check::WorkflowCheckError;
 use crate::workflow_check::load_workflow;
 use crate::{RuntimeError, SessionHandle};
 
+mod journal;
 pub mod snapshot;
+
+use journal::JournaledRun;
+pub use journal::WorkflowJournalError;
 
 #[derive(Debug, Error)]
 #[error("a manual workflow run is already open")]
@@ -26,14 +32,8 @@ pub enum WorkflowOpenError {
     AlreadyOpen(#[from] WorkflowAlreadyOpen),
     #[error(transparent)]
     Check(#[from] WorkflowCheckError),
-}
-
-#[derive(Debug, Error)]
-pub enum WorkflowRestoreError {
     #[error(transparent)]
-    AlreadyOpen(#[from] WorkflowAlreadyOpen),
-    #[error(transparent)]
-    Replay(#[from] RunReplayError),
+    Journal(#[from] WorkflowJournalError),
 }
 
 #[derive(Debug, Error)]
@@ -42,6 +42,8 @@ pub enum WorkflowLoadError {
     AlreadyOpen(#[from] WorkflowAlreadyOpen),
     #[error(transparent)]
     Snapshot(#[from] snapshot::SnapshotError),
+    #[error(transparent)]
+    Journal(#[from] WorkflowJournalError),
 }
 
 #[derive(Debug, Error)]
@@ -54,6 +56,8 @@ pub enum WorkflowRunError {
     WriteDenied,
     #[error(transparent)]
     Transition(#[from] RunError),
+    #[error(transparent)]
+    Journal(#[from] WorkflowJournalError),
     #[error(transparent)]
     Snapshot(#[from] snapshot::SnapshotError),
 }
@@ -122,49 +126,32 @@ impl SessionHandle {
             self.workflow()?.execute(command, workspace, policy)
         })?
     }
-}
 
-struct JournaledRun {
-    run: OwnedWorkflowRun<String>,
-    transitions: Vec<RunTransition<String>>,
-}
-
-impl JournaledRun {
-    fn replay(
-        workflow: Workflow,
-        transitions: Vec<RunTransition<String>>,
-    ) -> Result<Self, RunReplayError> {
-        let run = OwnedWorkflowRun::replay(workflow, transitions.iter().cloned())?;
-        Ok(Self { run, transitions })
-    }
-
-    fn apply(&mut self, transition: RunTransition<String>) -> Result<(), RunError> {
-        let (step, action, result) = match &transition {
-            RunTransition::Start { step } => (step, "start", self.run.start(step)),
-            RunTransition::Finish { step, outcome } => {
-                (step, "finish", self.run.finish(step, outcome.clone()))
-            }
-        };
-        result.inspect_err(|error| agentor_diagnostics::warn!(event = "workflow_transition_rejected", step = step.as_str(), action, error = %error))?;
-        agentor_diagnostics::info!(
-            event = "workflow_transition_recorded",
-            step = step.as_str(),
-            action,
-            position = self.transitions.len()
-        );
-        self.transitions.push(transition);
-        Ok(())
+    /// The name of the manual run this session has open, also during a turn.
+    pub fn open_workflow(&self) -> Result<Option<String>, RuntimeError> {
+        Ok(self
+            .workflow()?
+            .active()
+            .map(|run| run.workflow().spec().workflow.name.clone()))
     }
 }
 
-/// Owns one manual run and its accepted transitions until the run is closed.
-#[derive(Default)]
+/// Owns the manual run of one session. Every accepted change is on the
+/// session's tape before it takes effect here, so a failed write changes
+/// nothing and a reopened session continues the same run.
 pub struct ManualWorkflowRuns {
+    tape: SessionTape,
     active: Option<JournaledRun>,
 }
 
 impl ManualWorkflowRuns {
-    /// Executes an operation for callers that own a standalone journal.
+    /// The runs of the session `tape` belongs to, with the one it left open.
+    pub fn of(tape: SessionTape) -> Result<Self, WorkflowJournalError> {
+        let active = journal::restore(&tape)?;
+        Ok(Self { tape, active })
+    }
+
+    /// Executes one operation.
     pub fn execute(
         &mut self,
         command: WorkflowCommand<'_>,
@@ -244,30 +231,21 @@ impl ManualWorkflowRuns {
     }
 
     /// Takes ownership of a validated graph. An existing run is kept intact.
-    pub fn open(&mut self, workflow: Workflow) -> Result<(), WorkflowAlreadyOpen> {
+    pub fn open(&mut self, workflow: Workflow) -> Result<(), WorkflowOpenError> {
         self.ensure_closed()?;
-        self.active = Some(JournaledRun {
-            run: OwnedWorkflowRun::from_workflow(workflow),
-            transitions: Vec::new(),
-        });
+        Ok(self.start(JournaledRun::new(workflow))?)
+    }
+
+    fn start(&mut self, run: JournaledRun) -> Result<(), WorkflowJournalError> {
+        journal::opened(&self.tape, &run)?;
+        self.active = Some(run);
         Ok(())
     }
 
     /// Reads and validates a bounded TOML definition into an empty run slot.
     pub fn open_path(&mut self, path: &Path) -> Result<(), WorkflowOpenError> {
         self.ensure_closed()?;
-        Ok(self.open(load_workflow(path)?)?)
-    }
-
-    /// Replays a journal in order. On error the current state is unchanged.
-    pub fn restore(
-        &mut self,
-        workflow: Workflow,
-        transitions: Vec<RunTransition<String>>,
-    ) -> Result<(), WorkflowRestoreError> {
-        self.ensure_closed()?;
-        self.active = Some(JournaledRun::replay(workflow, transitions)?);
-        Ok(())
+        self.open(load_workflow(path)?)
     }
 
     pub fn active(&self) -> Option<&OwnedWorkflowRun<String>> {
@@ -277,8 +255,7 @@ impl ManualWorkflowRuns {
     /// Loads a validated snapshot into an empty run slot without executing steps.
     pub fn load(&mut self, path: &Path) -> Result<(), WorkflowLoadError> {
         self.ensure_closed()?;
-        self.active = Some(snapshot::load_and_replay(path)?);
-        Ok(())
+        Ok(self.start(snapshot::load_and_replay(path)?)?)
     }
 
     /// Borrows the validated graph and journal in recording order.
@@ -289,11 +266,14 @@ impl ManualWorkflowRuns {
 
     /// Records a transition only if the run accepts it.
     pub fn apply(&mut self, transition: RunTransition<String>) -> Result<(), WorkflowRunError> {
-        let active = self.active.as_mut().ok_or(WorkflowRunError::NoRun)?;
-        Ok(active.apply(transition)?)
+        let mut next = self.active.clone().ok_or(WorkflowRunError::NoRun)?;
+        next.apply(transition.clone())?;
+        journal::advanced(&self.tape, &transition)?;
+        self.active = Some(next);
+        Ok(())
     }
 
-    /// Drops the graph and journal. Unfinished runs require explicit discard.
+    /// Closes the run; its records stay on the tape. Unfinished runs require explicit discard.
     pub fn close(&mut self, mode: CloseMode) -> Result<CloseOutcome, WorkflowRunError> {
         let active = self.active().ok_or(WorkflowRunError::NoRun)?;
         let outcome = match (active.is_finished(), mode) {
@@ -301,6 +281,7 @@ impl ManualWorkflowRuns {
             (false, CloseMode::DiscardUnfinished) => CloseOutcome::Discarded,
             (false, CloseMode::FinishedOnly) => return Err(WorkflowRunError::Unfinished),
         };
+        journal::closed(&self.tape)?;
         self.active = None;
         Ok(outcome)
     }

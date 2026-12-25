@@ -2,7 +2,7 @@
 use std::{
     error::Error,
     fs,
-    io::{self, Read, Write},
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
@@ -276,9 +276,6 @@ pub fn recover(
                     "publication manifest is missing; recorded history cannot be reconciled".into(),
                 );
             }
-            if !has_pending && !already_recorded {
-                recover_legacy(root, directory, recording)?;
-            }
             return Ok(Recovery::default());
         }
         Err(error) => return Err(error.into()),
@@ -292,7 +289,6 @@ pub fn recover(
 /// or confirmed write without its manifest is corruption, not failed setup.
 fn pending_without_manifest(directory: &Path) -> Result<bool> {
     let mut pending = false;
-    let mut legacy = false;
     for entry in fs::read_dir(directory)? {
         let name = entry?.file_name();
         let path = Path::new(&name);
@@ -303,19 +299,8 @@ fn pending_without_manifest(directory: &Path) -> Result<bool> {
                 );
             }
             Some("pending") => pending = true,
-            Some("json")
-                if path
-                    .file_stem()
-                    .and_then(|stem| stem.to_str()?.parse::<usize>().ok())
-                    .is_some() =>
-            {
-                legacy = true;
-            }
             _ => (),
         }
-    }
-    if pending && legacy {
-        return Err("mixed legacy and pending publication receipts without a manifest".into());
     }
     Ok(pending)
 }
@@ -492,71 +477,4 @@ fn record(
         .history
         .record(recording.change_set, recording.workspace, changes)?;
     Ok(Some(recording.change_set.clone()))
-}
-
-fn recover_legacy(
-    root: &WorkspaceRoot,
-    directory: &Path,
-    recording: HistoryRecording<'_>,
-) -> Result<()> {
-    #[derive(Deserialize)]
-    struct Legacy {
-        path: PathBuf,
-        before: Option<Vec<u8>>,
-        after: Option<Vec<u8>>,
-    }
-    // Retain the old serialized receipt guard; new manifests carry no content.
-    const LEGACY_LIMIT: u64 = 8 * 1024 * 1024;
-    let mut changes = Vec::new();
-    let mut paths = std::collections::BTreeSet::new();
-    let mut receipts = Vec::new();
-    for entry in fs::read_dir(directory)? {
-        let path = entry?.path();
-        if let Some(index) = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.strip_suffix(".json"))
-            .and_then(|stem| stem.parse::<usize>().ok())
-        {
-            receipts.push((index, path));
-        }
-    }
-    receipts.sort_unstable_by_key(|(index, _)| *index);
-    for (expected, (index, path)) in receipts.into_iter().enumerate() {
-        if expected != index
-            || path.file_name().and_then(|name| name.to_str()) != Some(&format!("{index}.json"))
-        {
-            return Err("legacy publication receipts do not form a complete prefix".into());
-        }
-        match path.symlink_metadata() {
-            Ok(meta) if meta.is_file() && meta.len() <= LEGACY_LIMIT => (),
-            _ => return Err("invalid legacy publication receipt".into()),
-        }
-        let mut bytes = Vec::new();
-        fs::File::open(path)?
-            .take(LEGACY_LIMIT + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > LEGACY_LIMIT {
-            return Err("legacy publication receipt too large".into());
-        }
-        let receipt: Legacy = serde_json::from_slice(&bytes)?;
-        let raw = SnapshotPath::new(&receipt.path)?;
-        if !paths.insert(raw.clone()) || receipt.before == receipt.after {
-            return Err("invalid legacy publication change".into());
-        }
-        let path = checked_path(root, raw.as_str())?;
-        let mut put = |bytes: Vec<u8>| -> Result<FileRevision> {
-            text(&bytes)?;
-            Ok(FileRevision {
-                path: path.clone(),
-                version: recording.versions.put(&bytes)?,
-            })
-        };
-        changes.push(transition(
-            receipt.before.map(&mut put).transpose()?,
-            receipt.after.map(&mut put).transpose()?,
-        ));
-    }
-    record(recording, &changes)?;
-    Ok(())
 }

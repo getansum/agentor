@@ -80,12 +80,24 @@ pub enum EnvironmentError {
     BlankConversationTitle,
     #[error("unknown conversation: {id}")]
     UnknownConversation { id: ConversationId },
+    /// В рабочем корне уже есть диалог с таким именем сессии.
+    #[error("session already exists in this workspace: {session}")]
+    SessionExists { session: String },
+    /// Выбранную сессию нельзя убрать из каталога.
+    #[error("select another session before deleting this one: {id}")]
+    SessionSelected { id: ConversationId },
     /// Диалог захвачен другим процессом или клиентом.
     #[error("conversation is owned by another client: {id}")]
     ConversationBusy { id: ConversationId },
     /// Ожидаемая ревизия не совпадает: токен конкурентного доступа устарел.
     #[error("session revision changed before this write; expected {expected}, found {found}")]
     RevisionConflict { expected: u64, found: u64 },
+    /// Настройка изменена после чтения: чужое решение не перетирается.
+    #[error("setting changed before this write; expected revision {expected}, found {found}")]
+    SettingConflict { expected: u64, found: u64 },
+    /// ID операции уже принадлежит другому изменению.
+    #[error("operation {operation} already recorded a different change")]
+    OperationConflict { operation: String },
     /// Байты под этим ID объекта отличаются от переданных.
     #[error("object {id} already exists with different bytes")]
     ObjectMismatch { id: ObjectId },

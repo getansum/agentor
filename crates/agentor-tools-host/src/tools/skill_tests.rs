@@ -47,18 +47,18 @@ async fn lists_metadata_and_loads_the_chosen_skill_by_its_existing_id() {
         json!({"names":["skills_list", "skill_read"]}),
     )
     .await;
-    assert_eq!(tools["tools"][0]["name"], "skills_list");
-    assert_eq!(tools["tools"][1]["name"], "skill_read");
+    assert_eq!(tools["loaded"], json!(["skills_list", "skill_read"]));
     let page = invoke(&mut dispatcher, "skills_list", json!({})).await;
-    assert_eq!(page["skills"], json!(["Testing_v2", "legacy"]));
-    assert_eq!(page["metadata"][0]["name"], "Rust testing");
-    assert_eq!(page["metadata"][0]["description"], "Run tests: проверка");
-    assert_eq!(page["metadata"][0]["provenance"]["source"], "agentor");
+    assert_eq!(
+        page["skills"][0],
+        json!({"id":"Testing_v2","name":"Rust testing","description":"Run tests: проверка"})
+    );
+    assert_eq!(page["skills"][1]["id"], "legacy");
     assert!(page["next_after"].is_null());
     let chosen = invoke(
         &mut dispatcher,
         "skill_read",
-        json!({"id":page["metadata"][0]["id"],"path":"SKILL.md","arguments":""}),
+        json!({"id":page["skills"][0]["id"],"path":"SKILL.md","arguments":""}),
     )
     .await;
     assert_eq!(chosen["id"], "Testing_v2");
@@ -129,16 +129,22 @@ async fn bounds_metadata_and_paginates_without_reading_skill_bodies() {
         json!({"after":first["next_after"]}),
     )
     .await;
+    let ids: Vec<_> = second["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|skill| skill["id"].as_str().unwrap())
+        .collect();
     assert_eq!(
-        second["skills"],
-        json!([
+        ids,
+        [
             "z2-long-name",
             "z3-long-description",
             "z4-control",
             "z6-body"
-        ])
+        ]
     );
-    assert_eq!(second["metadata"][3]["description"], "usable");
+    assert_eq!(second["skills"][3]["description"], "usable");
     assert!(second["next_after"].is_null());
 }
 
@@ -164,7 +170,6 @@ async fn does_not_discover_or_read_skill_files_outside_the_workspace() {
     let mut dispatcher = Dispatcher::new(&workspace, read_only_policy());
     let page = invoke(&mut dispatcher, "skills_list", json!({})).await;
     assert_eq!(page["skills"], json!([]));
-    assert_eq!(page["metadata"], json!([]));
     assert!(
         dispatcher
             .invoke(&call("skill_read", json!({"id":"linked"})))

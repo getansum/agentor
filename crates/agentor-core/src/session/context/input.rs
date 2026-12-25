@@ -1,11 +1,11 @@
 //! Estimate the normalized request, not the provider-specific wire framing.
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 
 use agentor_model::{Message, ModelRequest};
 use serde::Serialize;
 
 mod duplicates;
-mod freshness;
+pub(in crate::session) mod freshness;
 mod reads;
 
 pub(super) mod presentation;
@@ -45,6 +45,50 @@ mod counter_tests {
             .unwrap()
             .count_ordinary(&json) as u64;
         assert_eq!(Counter::new("provider/gpt-4").count(value).unwrap(), tokens);
+    }
+}
+
+/// Reduced results already sent to the model, by position in the full history.
+/// Request-only: the journal keeps the originals.
+#[derive(Clone, Default)]
+pub(in crate::session) struct Reduction {
+    shown: Arc<BTreeMap<usize, String>>,
+    /// The input budget `threshold` was derived from.
+    available: u64,
+    /// Estimated input above which the projection is recomputed.
+    threshold: u64,
+}
+
+impl Reduction {
+    /// Forget messages removed from the end of the history.
+    pub(in crate::session) fn truncate(&mut self, len: usize) {
+        if self.shown.range(len..).next().is_some() {
+            Arc::make_mut(&mut self.shown).split_off(&len);
+        }
+    }
+}
+
+/// The room a projection has and what occupies it besides the projected messages.
+#[derive(Clone, Copy)]
+pub(super) struct Space<'a> {
+    pub available: u64,
+    /// Share of `available`, in percent, above which old results are reduced.
+    pub reduce_at: u8,
+    /// Required messages of the active turn kept outside the projection.
+    pub fixed: u64,
+    /// Provider state replayed with each projected message.
+    pub replay: &'a [u64],
+}
+
+impl Space<'_> {
+    fn high(&self) -> u64 {
+        super::plan::share(self.available, self.reduce_at)
+    }
+
+    /// Tokens the projected messages from `start` on bring besides their own text.
+    fn extra(&self, start: usize) -> u64 {
+        let replay: u64 = self.replay.get(start..).unwrap_or_default().iter().sum();
+        self.fixed.saturating_add(replay)
     }
 }
 
@@ -89,19 +133,113 @@ impl Counter {
         Ok(cost)
     }
 
-    /// Only reduce the outgoing projection. Keep the user, tool calls, answers
-    /// to questions and effects intact. Prefer old observations to recent ones.
+    /// Project the conversation for one request. `reduction` holds what earlier
+    /// requests already showed in reduced form: it is reused verbatim, so that the
+    /// request prefix stays byte-identical, and is recomputed in one step only when
+    /// the conversation outgrows its threshold. `offset` is the position of `current`
+    /// in the full history.
     pub(super) fn fit<'a>(
         &self,
         envelope: &ModelRequest,
         current: &'a [Message],
-        available: u64,
+        space: Space<'_>,
+        active: usize,
+        offset: usize,
+        reduction: &mut Reduction,
+    ) -> serde_json::Result<(Cow<'a, [Message]>, u64)> {
+        let available = space.available;
+        let base = self.count(envelope)?.saturating_add(space.extra(0));
+        // The active turn cannot be dropped, so it alone must fit.
+        let active_cost = |projected: &[Message]| -> serde_json::Result<u64> {
+            Ok(self
+                .required(envelope, &projected[active..])?
+                .saturating_add(space.extra(active)))
+        };
+        // Later turns can be dropped, but this much is always sent.
+        let floor = self.count(envelope)?.saturating_add(space.extra(active));
+        let plain = presentation::project(current, current.into());
+        let mut projected = plain.clone();
+        for (index, content) in reduction.shown.range(offset..) {
+            if let Some(Message::Tool(_)) = projected.get(index - offset)
+                && let Message::Tool(tool) = &mut projected.to_mut()[index - offset]
+            {
+                tool.content.clone_from(content);
+            }
+        }
+        let mut cost = base.saturating_add(self.messages(&projected)?);
+        let high = space.high();
+        // The estimate is corrected as the provider reports usage. That must not
+        // rewrite results already shown while the conversation still fits.
+        let threshold = match reduction.available {
+            0 => high,
+            known if known == available => reduction.threshold,
+            known => {
+                let scaled = u128::from(reduction.threshold) * u128::from(available);
+                u64::try_from(scaled / u128::from(known)).unwrap_or(u64::MAX)
+            }
+        };
+        let overflow = cost > available && active_cost(&projected)? > available;
+        if (cost > threshold || overflow) && floor < available {
+            (projected, cost) = self.reduce(base, current, space, active)?;
+            let shown = plain
+                .iter()
+                .zip(projected.iter())
+                .enumerate()
+                .filter_map(|(index, (plain, shown))| match (plain, shown) {
+                    (Message::Tool(plain), Message::Tool(shown))
+                        if plain.content != shown.content =>
+                    {
+                        Some((offset + index, shown.content.clone()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            // When little can be reduced, let the conversation grow by a step
+            // instead of rewriting it on every request.
+            let next = cost.saturating_add(available / 12);
+            *reduction = Reduction {
+                shown: Arc::new(shown),
+                available,
+                threshold: if cost <= high {
+                    high
+                } else if cost <= available {
+                    next.min(available)
+                } else {
+                    next
+                },
+            };
+        }
+        // History can be dropped by the planner. Only resize if the active turn
+        // itself would overflow, and only in this request's projection.
+        if cost > available
+            && projected[active..]
+                .iter()
+                .any(|m| !m.image_refs().is_empty())
+            && active_cost(&projected)? > available
+        {
+            let text = base.saturating_add(self.count(&projected[active..])?);
+            fit_images(
+                &mut projected.to_mut()[active..],
+                available.saturating_sub(text),
+            );
+            cost = base.saturating_add(self.messages(projected.as_ref())?);
+        }
+        Ok((projected, cost))
+    }
+
+    /// Only reduce the outgoing projection. Keep the user, tool calls, answers
+    /// to questions and effects intact. Prefer old observations to recent ones.
+    fn reduce<'a>(
+        &self,
+        base: u64,
+        current: &'a [Message],
+        space: Space<'_>,
         active: usize,
     ) -> serde_json::Result<(Cow<'a, [Message]>, u64)> {
-        let base = self.count(envelope)?;
+        let available = space.available;
         // Leave headroom for further tool rounds. Keep the request prefix stable
         // between reductions rather than rewriting it for each small addition.
-        let target = available / 2;
+        let target = space.high() / 4 * 3;
         let mut projected = Cow::Borrowed(current);
         let latest = recent_batches(current, active, 1);
         let started = std::time::Instant::now();
@@ -121,6 +259,7 @@ impl Counter {
             }
         }
         let mut projected = presentation::project(current, projected);
+        freshness::annotate(current, &mut projected);
         // Only reference a later result if the entire active turn fits intact.
         // Otherwise let the pressure reducer work from the unreferenced originals.
         let replacements = duplicates::project(&current[active..], latest - active);
@@ -149,7 +288,7 @@ impl Counter {
             }
         }
         let mut cost = base.saturating_add(self.messages(projected.as_ref())?);
-        if cost <= available - available / 3 || base >= available {
+        if cost <= space.high() {
             return Ok((projected, cost));
         }
         let mut calls = &[][..];
@@ -218,23 +357,6 @@ impl Counter {
                 available
             );
         }
-        // History can be dropped by the planner. Only resize if the active turn
-        // itself would overflow, and only in this request's projection.
-        if cost > available
-            && projected[active..]
-                .iter()
-                .any(|m| !m.image_refs().is_empty())
-            && self.required(envelope, &projected[active..])? > available
-        {
-            let text = self
-                .count(envelope)?
-                .saturating_add(self.count(&projected[active..])?);
-            fit_images(
-                &mut projected.to_mut()[active..],
-                available.saturating_sub(text),
-            );
-            cost = base.saturating_add(self.messages(projected.as_ref())?);
-        }
         Ok((projected, cost))
     }
 }
@@ -244,7 +366,9 @@ fn fit_images(messages: &mut [Message], budget: u64) {
     let mut refs = Vec::new();
     for message in messages {
         match message {
-            Message::UserMedia { images, .. } => refs.extend(images.iter_mut()),
+            Message::UserMedia { images, .. } | Message::Steering { images, .. } => {
+                refs.extend(images.iter_mut())
+            }
             Message::Tool(tool) => refs.extend(tool.images.iter_mut()),
             _ => {}
         }

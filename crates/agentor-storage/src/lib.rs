@@ -1,31 +1,13 @@
-//! Локальные SQLite-хранилища снимков сессий, истории файлов, байтов версий
-//! и явных решений о доверии рабочим каталогам.
+//! Хранилища Agentor: среда с сессиями, история файлов, байты версий и явные
+//! решения о доверии рабочим каталогам.
 //!
-//! [`FileHistoryStore`] ведёт отдельную базу подтверждённых пакетов изменений.
-//! [`FileVersionStore`] хранит байты в другой базе и возвращает ссылки для
-//! журнала. Вызывающий код связывает запись версии с записью изменения и
-//! управляет рабочим деревом.
-//!
-//! Вызывающий код выбирает путь к выделенному файлу базы, присваивает ID сессии
-//! и определяет формат её снимка. Хранилище не интерпретирует содержимое.
-//! Оно хранит один снимок на ID и поддерживает ограниченный перебор снимков.
-//! Отдельные записи внешних действий сохраняют намерение и необязательный итог.
-//! Отсутствие итога не подтверждает, был ли внешний эффект совершён.
-//! История ревизий, ветвление и восстановление выполнения не входят в этот контракт.
-//! Снимок передаётся целиком, его размер ограничен доступной памятью и лимитами SQLite.
-//!
-//! ```no_run
-//! use agentor_storage::{SessionId, SessionPayload, SessionStore, StorageError};
-//!
-//! fn main() -> Result<(), StorageError> {
-//!     let mut store = SessionStore::open("sessions.sqlite3")?;
-//!     let id = SessionId::new("session-1")?;
-//!     let snapshot = SessionPayload { version: 1, bytes: b"snapshot".to_vec() };
-//!     store.save(&id, &snapshot)?;
-//!     assert_eq!(store.load(&id)?, Some(snapshot));
-//!     Ok(())
-//! }
-//! ```
+//! [`EnvironmentStore`] — единственный дом сохранённых сессий: проекты,
+//! рабочие корни, каталог сессий, их ленты и неизменяемые объекты
+//! (`docs/environment-storage.md`, `docs/session-event-log.md`).
+//! [`FileHistoryStore`] ведёт отдельную базу подтверждённых пакетов изменений
+//! проекта, [`FileVersionStore`] хранит байты в другой базе и возвращает
+//! ссылки для неё. Вызывающий код связывает запись версии с записью изменения
+//! и управляет рабочим деревом.
 
 mod database;
 mod environment;
@@ -34,7 +16,6 @@ mod history_store;
 mod observation_index;
 pub mod project_local;
 mod session;
-mod sqlite;
 mod version_store;
 mod workspace_trust;
 
@@ -44,18 +25,17 @@ pub use history::{
 };
 pub use history_store::FileHistoryStore;
 pub use observation_index::ObservationIndex;
-pub use session::{SessionId, SessionPayload, StorageError};
-pub use sqlite::{
-    DialogueCursor, DialoguePage, DialoguePageStart, DialogueProjection, ExternalActionRecord,
-    PendingExternalAction, SessionEntry, SessionStore,
-};
+pub use session::{InvalidSessionId, SessionId};
 pub use version_store::{FileVersionError, FileVersionStore};
 pub use workspace_trust::{WorkspaceTrustDecision, WorkspaceTrustError, WorkspaceTrustStore};
 mod embedding_cache;
 pub use embedding_cache::EmbeddingCache;
 pub use environment::{
     AttemptId, CommitId, ConversationFilter, ConversationId, ConversationLock, ConversationRecord,
-    ConversationScope, EnvironmentError, EnvironmentRoot, EnvironmentStore, GitContext, GitRef,
-    NewSessionRecord, NewSessionState, ObjectId, ProjectId, ProjectRecord, RecordKind, Seq,
-    SessionRecord, SessionStateEntry, SessionTimeline, StateKind, WorkspaceBinding, WorkspaceId,
+    ConversationScope, ENVIRONMENT_OVERRIDE, EnvironmentError, EnvironmentRoot, EnvironmentStore,
+    GitContext, GitRef, NewSession, NewSessionEntry, NewSessionRecord, NewSessionState, ObjectId,
+    ProjectId, ProjectRecord, RecordKind, Seq, SessionEntry, SessionPreferences, SessionRecord,
+    SessionScope, SessionStateEntry, SessionTimeline, SettingChange, SettingInitiator,
+    SettingNotice, SettingWrite, StateKind, StoredSetting, TitleSource, WorkspaceBinding,
+    WorkspaceId,
 };

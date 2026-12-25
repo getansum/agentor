@@ -1,27 +1,51 @@
-//! Stateless Responses requests. Keep opaque reasoning only on this connection,
-//! paired with the tool calls it preceded. Never put it in the portable journal.
+//! Stateless Responses requests. The opaque reasoning that preceded a tool request
+//! travels with the conversation as a [`Continuation`]: the session journals it next
+//! to the assistant message and sends it back, so it survives a restart and has no
+//! limit of its own. It never becomes part of the portable transcript.
 use crate::{
-    AssistantMessage, CancellationToken, FinishReason, Message, ModelError, ModelEvent,
-    ModelRequest, ModelResponse, TokenUsage, ToolCall,
+    AssistantMessage, CancellationToken, Continuation, FinishReason, Message, ModelError,
+    ModelEvent, ModelRequest, ModelResponse, TokenUsage, ToolCall,
 };
 use eventsource_stream::Eventsource;
 use futures_util::{StreamExt, stream::BoxStream};
 use serde_json::{Value, json};
-use std::{
-    collections::{HashSet, VecDeque},
-    sync::{Arc, Mutex},
-};
+use std::collections::HashSet;
 
-struct Entry {
-    model: String,
-    message: AssistantMessage,
-    items: Vec<Value>,
+/// Kind of the [`Continuation`] entries written by Responses connections: the output
+/// items of one assistant message, reasoning included, as the provider expects them back.
+const KIND: &str = "openai-responses/items/v1";
+
+/// The output items stored for `model`, or `None` when the entry belongs to another
+/// adapter or model.
+fn stored<'a>(entry: &'a Continuation, model: &str) -> Option<&'a [Value]> {
+    (entry.kind == KIND && entry.state["model"].as_str() == Some(model))
+        .then(|| entry.state["items"].as_array().map(Vec::as_slice))
+        .flatten()
 }
 
-#[derive(Clone, Default)]
+/// Size of the reasoning among the stored items. Text and calls repeat the message.
+pub(super) fn replayed_bytes(entry: &Continuation, model: &str) -> u64 {
+    stored(entry, model)
+        .into_iter()
+        .flatten()
+        .filter(|item| item["type"] == "reasoning")
+        .map(|item| super::decrypted_bytes(&item["encrypted_content"]))
+        .sum()
+}
+
+#[derive(Clone, Copy, Default)]
 pub(super) struct State {
-    history: Arc<Mutex<VecDeque<Entry>>>,
+    /// Fail an unfinished tool chain whose provider state the conversation lost.
     pub(super) require_live: bool,
+    /// Ask for reasoning summaries, so a long reasoning phase streams progress.
+    pub(super) summaries: bool,
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct Reasoning {
+    effort: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary: Option<&'static str>,
 }
 
 // A struct rather than a JSON map keeps growing input last regardless of map ordering.
@@ -38,11 +62,20 @@ pub(super) struct Request<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     top_p: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    reasoning: Option<super::wire::Reasoning>,
+    reasoning: Option<Reasoning>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_key: Option<&'a str>,
     tools: Vec<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     instructions: Option<&'a str>,
     input: Vec<Value>,
+}
+
+impl<'a> Request<'a> {
+    pub(super) fn with_cache_key(mut self, key: Option<&'a str>) -> Self {
+        self.prompt_cache_key = key;
+        self
+    }
 }
 
 impl State {
@@ -52,10 +85,6 @@ impl State {
             .iter()
             .rposition(|m| matches!(m, Message::User { .. } | Message::UserMedia { .. }))
             .unwrap_or(0);
-        let history = self
-            .history
-            .lock()
-            .map_err(|_| ModelError::ContinuationUnavailable)?;
         let mut input = Vec::new();
         for (index, message) in request.messages.iter().enumerate() {
             match message {
@@ -63,7 +92,7 @@ impl State {
                     input.push(json!({"role":"system","content":content}))
                 }
                 Message::User { content }
-                | Message::Steering { content }
+                | Message::Steering { content, .. }
                 | Message::UserMedia { content, .. } => {
                     if let Some(images) = request.images.get(&index) {
                         let mut parts = vec![json!({"type":"input_text","text":content})];
@@ -93,14 +122,12 @@ impl State {
                 }
                 Message::Assistant(a) => {
                     if !a.tool_calls.is_empty() {
-                        let mut entries = history
-                            .iter()
-                            .filter(|entry| entry.model == request.model && entry.message == *a);
-                        if let Some(entry) = entries.next() {
-                            if entries.any(|other| other.items != entry.items) {
-                                return Err(ModelError::ContinuationUnavailable);
-                            }
-                            input.extend(entry.items.iter().cloned());
+                        if let Some(items) = a
+                            .continuation
+                            .as_deref()
+                            .and_then(|entry| stored(entry, &request.model))
+                        {
+                            input.extend(items.iter().cloned());
                             continue;
                         }
                         if self.require_live && index >= active_start {
@@ -133,10 +160,12 @@ impl State {
             max_output_tokens: request.generation.max_output_tokens,
             temperature: request.generation.temperature,
             top_p: request.generation.top_p,
-            reasoning: request
-                .generation
-                .reasoning_effort
-                .map(super::wire::Reasoning::new),
+            reasoning: request.generation.reasoning_effort.map(|effort| Reasoning {
+                effort: effort.as_str(),
+                summary: (self.summaries && effort != crate::ReasoningEffort::None)
+                    .then_some("auto"),
+            }),
+            prompt_cache_key: None,
             tools,
             instructions: request.instructions.as_deref(),
             input,
@@ -214,31 +243,13 @@ impl State {
                 message: AssistantMessage {
                     content: (!text.is_empty()).then_some(text),
                     tool_calls: calls,
+                    continuation: None,
                 },
                 finish_reason,
                 usage,
             },
             items,
         ))
-    }
-
-    fn remember(
-        &self,
-        model: &str,
-        message: &AssistantMessage,
-        items: Vec<Value>,
-    ) -> Result<(), ModelError> {
-        let mut history = self
-            .history
-            .lock()
-            .map_err(|_| ModelError::ContinuationUnavailable)?;
-        history.push_front(Entry {
-            model: model.to_owned(),
-            message: message.clone(),
-            items,
-        });
-        history.truncate(32);
-        Ok(())
     }
 }
 
@@ -247,10 +258,11 @@ pub(super) fn read<'a>(
     state: &'a State,
     model: &'a str,
     token: CancellationToken,
+    activity: super::retry::Activity,
 ) -> BoxStream<'a, Result<Option<ModelEvent>, ModelError>> {
     Box::pin(async_stream::try_stream! {
         let response=tokio::select!{biased;()=token.cancelled()=>Err(ModelError::Cancelled),response=response=>response}?;
-        let mut events=response.bytes_stream().eventsource();
+        let mut events=response.bytes_stream().inspect(move |chunk| if chunk.is_ok() { activity.touch(); }).eventsource();
         let mut published=String::new();
         loop {
             let frame=tokio::select!{biased;()=token.cancelled()=>Err(ModelError::Cancelled),frame=events.next()=>frame.ok_or(ModelError::Interrupted)}?;
@@ -273,7 +285,10 @@ pub(super) fn read<'a>(
                     let suffix=response.message.content.as_deref().unwrap_or_default().strip_prefix(&published).ok_or(ModelError::Diverged)?;
                     if !suffix.is_empty(){yield Some(ModelEvent::TextDelta(suffix.into()));}
                     if !response.message.tool_calls.is_empty() {
-                        state.remember(model, &response.message, items)?;
+                        yield Some(ModelEvent::Continuation(Continuation {
+                            kind: KIND.to_owned(),
+                            state: json!({ "model": model, "items": items }),
+                        }));
                     }
                     yield Some(ModelEvent::Completed(response));return;
                 },

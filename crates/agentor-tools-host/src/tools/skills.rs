@@ -61,14 +61,15 @@ impl Skills {
             }
             self.discovered.insert(path.clone());
         }
+        // A skill found through a path stays listed: the list is part of the
+        // instructions, and changing it makes the provider re-read the conversation.
+        let paths: Vec<_> = self.discovered.iter().cloned().chain(paths).collect();
         let catalog = self.catalog(workspace, &paths);
-        let mut prompt = catalog.model_prompt();
-        if let Some((_, text)) = &self.manual {
-            prompt.push_str("\n\nThe user explicitly activated this skill. Apply it to the current request, subject to normal tool policy.\n");
-            prompt.push_str(text);
-        }
+        session.set_skill_context(catalog.model_prompt());
+        session.set_turn_instructions(self.manual.as_ref().map(|(_, text)| {
+            format!("The user explicitly activated this skill. Apply it to the current request, subject to normal tool policy.\n{text}")
+        }));
         self.visible = Some(catalog);
-        session.set_skill_context(prompt);
     }
 
     pub(super) fn user_catalog(&self, workspace: &Workspace) -> Value {

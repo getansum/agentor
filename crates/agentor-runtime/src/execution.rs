@@ -1,13 +1,16 @@
 //! Shared turn execution and checkpoint handling for runtime adapters.
 
 mod diagnostics;
+mod session_log;
 
 use std::{
-    error::Error,
     io,
     sync::atomic::{AtomicU64, Ordering},
     time::Instant,
 };
+
+pub(crate) use session_log::ResultDetail;
+pub use session_log::{RestoreError, SaveError, SessionLog};
 
 pub(crate) const REPORTED_BLOCKER: &str = "agent reported a blocker; see the turn history";
 
@@ -15,102 +18,103 @@ use agentor_core::{Session, SessionError, ToolOutcome, Turn, TurnEvent, TurnHost
 use agentor_diagnostics::Instrument;
 use agentor_diagnostics::{ArtifactKind, capture, capture_json};
 use agentor_model::{CancellationToken, Message, ModelError, ModelProvider, ToolCall, ToolResult};
-use agentor_protocol::{
-    AnswerQuestion, CommandId, CommandResult, FinishReason, Progress, QuestionId, ToolSummary,
-};
-use agentor_storage::SessionPayload;
+use agentor_protocol::{ActivatedSkill, CommandResult, FinishReason, ResumePoint, ToolSummary};
 use serde_json::{Value, json};
 
 use crate::{
     file_history::FileHistory,
     goal::{self, GoalSnapshot},
-    journal::{
-        ExistingJournal, ExternalActions, Journal, QuestionCheckpoint, SavedAnswer,
-        last_question_id,
-    },
+    session_store::{ExternalActions, QuestionCheckpoint, SessionTape},
     tools::{Dispatcher, HistoryDispatchError, ToolOutput},
 };
 
-fn tool_summary<'a>(
-    call: &'a ToolCall,
-    data: &'a Value,
-    changes: Option<ToolSummary<'a>>,
+/// The few words a client shows for a result. `None` when the call says it all.
+fn tool_summary(
+    call: &ToolCall,
+    data: &Value,
+    changes: Option<ToolSummary>,
     elapsed_ms: u64,
-) -> Progress<'a> {
-    let summary = if let Some(error) = data.get("error").and_then(Value::as_str) {
-        ToolSummary::Error(error)
-    } else if data["status"] == "publication_failed" {
-        ToolSummary::Error("Patch was only partially applied")
-    } else if process_failed(call, data) {
-        ToolSummary::ProcessFailed {
-            status: data["status"].as_str().unwrap_or("failed"),
-            exit_code: data["exit_code"].as_i64(),
-        }
-    } else if let Some(changes) = changes {
-        changes
-    } else if matches!(call.name.as_str(), "shell" | "exec") {
-        ToolSummary::Process {
-            id: data["id"].as_u64(),
-            elapsed_ms,
-        }
-    } else if let Some((count, unit)) = result_count(&call.name, data) {
-        ToolSummary::Count { count, unit }
-    } else if let (Some(status), Some(path)) = (data["status"].as_str(), data["path"].as_str()) {
-        ToolSummary::File { status, path }
-    } else {
-        ToolSummary::Done
+) -> Option<ToolSummary> {
+    let error = |message: &str| ToolSummary::Error {
+        message: message.to_owned(),
     };
-    Progress::ToolSummary {
-        id: &call.id,
-        name: &call.name,
-        summary,
-    }
+    Some(
+        if let Some(message) = data.get("error").and_then(Value::as_str) {
+            error(message)
+        } else if let Some(message) = data.get("history_error").and_then(Value::as_str) {
+            error(&format!(
+                "Published, but not in the undo history: {message}"
+            ))
+        } else if data["status"] == "publication_failed" {
+            error("Patch was only partially applied")
+        } else if process_failed(call, data) {
+            ToolSummary::ProcessFailed {
+                status: data["status"].as_str().unwrap_or("failed").to_owned(),
+                exit_code: data["exit_code"].as_i64(),
+            }
+        } else if let Some(changes) = changes {
+            changes
+        } else if matches!(call.name.as_str(), "shell" | "exec") {
+            ToolSummary::Process {
+                id: data["id"].as_u64(),
+                elapsed_ms,
+            }
+        } else if let Some(count) = result_count(&call.name, data) {
+            count
+        } else if let (Some(status), Some(path)) = (data["status"].as_str(), data["path"].as_str())
+        {
+            ToolSummary::File {
+                status: status.to_owned(),
+                path: path.to_owned(),
+            }
+        } else {
+            return None;
+        },
+    )
 }
 
-fn result_count(name: &str, data: &Value) -> Option<(usize, &'static str)> {
-    if data["truncated"].as_bool() == Some(true) {
-        return None;
-    }
-    if name == "grep" {
-        if let Some(files) = data["paths"]
-            .as_array()
-            .or_else(|| data["counts"].as_array())
-        {
-            return Some((files.len(), "files"));
-        }
-        return Some((
-            data["lines"]
-                .as_array()?
-                .iter()
-                .filter(|line| line["matched"] != false)
-                .count(),
-            "matches",
-        ));
-    }
-    let (field, unit) = match name {
-        "glob" => ("paths", "files"),
-        "project_map" => ("files", "files"),
-        "symbols" => ("symbols", "declarations"),
-        "references" => ("references", "locations"),
-        "semantic_search" => ("matches", "passages"),
-        "web_search" => ("results", "results"),
-        "github_search_repos" => ("repositories", "repositories"),
-        "memory_search" => ("matches", "matches"),
-        "skills_list" => ("skills", "skills"),
-        "artifact_list" => ("artifacts", "artifacts"),
-        "tool_list" | "tool_search" => ("tools", "tools"),
-        "git_log" => ("commits", "commits"),
-        "git_worktrees" => ("worktrees", "worktrees"),
-        "mcp_servers" => ("servers", "servers"),
-        "mcp_tools" => ("tools", "tools"),
-        "mcp_resources" => ("resources", "resources"),
-        "mcp_prompts" => ("prompts", "prompts"),
+fn result_count(name: &str, data: &Value) -> Option<ToolSummary> {
+    let list = |fields: &[&str]| fields.iter().find_map(|field| data[*field].as_array());
+    let (items, unit) = match name {
+        "read" if data["entries"].is_array() => (list(&["entries"])?, "entries"),
+        "read" => (list(&["lines"])?, "lines"),
+        "read_batch" => (list(&["results"])?, "files"),
+        "grep" => match list(&["paths", "counts"]) {
+            Some(files) => (files, "files"),
+            None => (list(&["lines"])?, "matches"),
+        },
+        "glob" => (list(&["paths"])?, "files"),
+        "project_map" => (list(&["files"])?, "files"),
+        "symbols" => (list(&["symbols"])?, "declarations"),
+        "references" | "definitions" => (list(&["result"])?, "locations"),
+        "diagnostics" => (list(&["result"])?, "issues"),
+        "semantic_search" => (list(&["matches"])?, "passages"),
+        "web_search" => (list(&["results"])?, "results"),
+        "github_search_repos" => (list(&["repositories"])?, "repositories"),
+        "memory_search" => (list(&["entries"])?, "entries"),
+        "skills_list" => (list(&["skills"])?, "skills"),
+        "artifact_list" => (list(&["artifacts"])?, "artifacts"),
+        "tool_search" => (list(&["loaded"])?, "tools"),
+        "tool_list" | "mcp_tools" => (list(&["tools"]).or_else(|| data.as_array())?, "tools"),
+        "git_log" => (list(&["commits"])?, "commits"),
+        "git_worktrees" => (list(&["worktrees"])?, "worktrees"),
+        "mcp_servers" => (list(&["servers"]).or_else(|| data.as_array())?, "servers"),
+        "mcp_resources" => (
+            list(&["resources"]).or_else(|| data.as_array())?,
+            "resources",
+        ),
+        "mcp_prompts" => (list(&["prompts"]).or_else(|| data.as_array())?, "prompts"),
         _ => return None,
     };
-    Some((
-        data[field].as_array().or_else(|| data.as_array())?.len(),
-        unit,
-    ))
+    Some(ToolSummary::Count {
+        // Search results carry the lines around a match too.
+        count: items.iter().filter(|item| item["matched"] != false).count(),
+        unit: unit.to_owned(),
+        partial: data["truncated"] == true
+            || ["next_line", "next_after", "next_offset", "next_page"]
+                .iter()
+                .any(|key| !data[*key].is_null()),
+    })
 }
 
 fn tool_succeeded(call: &ToolCall, data: &Value) -> bool {
@@ -121,51 +125,6 @@ fn tool_succeeded(call: &ToolCall, data: &Value) -> bool {
         && data.get("isError").and_then(Value::as_bool) != Some(true)
 }
 
-pub(crate) fn recorded_result(
-    call: &ToolCall,
-    content: &str,
-    outcome: Option<crate::journal::ExternalActionStatus>,
-    mut emit: impl FnMut(Progress<'_>),
-) {
-    use crate::journal::ExternalActionStatus;
-    emit(Progress::ToolDetail {
-        id: &call.id,
-        result: content,
-        diff: None,
-    });
-    let Ok(data) = serde_json::from_str::<Value>(content) else {
-        return;
-    };
-    let ok = tool_succeeded(call, &data);
-    let elapsed = data["elapsed_ms"].as_u64();
-    // Old foreground results may have no timing. Don't invent a zero duration.
-    if elapsed.is_some()
-        || !matches!(call.name.as_str(), "shell" | "exec")
-        || data["id"].is_number()
-        || !ok
-    {
-        emit(tool_summary(call, &data, None, elapsed.unwrap_or_default()));
-    }
-    let ok = if matches!(call.name.as_str(), "shell" | "exec")
-        && data["id"].is_number()
-        && matches!(data["status"].as_str(), Some("queued" | "running"))
-    {
-        match outcome {
-            Some(ExternalActionStatus::Exited { success, .. }) => success,
-            Some(ExternalActionStatus::Completed) => true,
-            Some(ExternalActionStatus::Failed | ExternalActionStatus::TimedOut) => false,
-            _ => return, // No recorded outcome: don't synthesize a completion.
-        }
-    } else {
-        ok
-    };
-    emit(Progress::ToolFinished {
-        id: &call.id,
-        name: &call.name,
-        ok,
-    });
-}
-
 fn process_failed(call: &ToolCall, data: &Value) -> bool {
     matches!(
         call.name.as_str(),
@@ -173,50 +132,52 @@ fn process_failed(call: &ToolCall, data: &Value) -> bool {
     ) && data["success"].as_bool() == Some(false)
 }
 
-struct Host<'a, 'journal, F> {
+/// What a turn is doing between its records, for the session's live state.
+pub(crate) enum Activity<'a> {
+    /// The model or a tool made progress: whatever was awaited is over.
+    Advanced,
+    Compacting,
+    McpProgress(&'a str),
+    ToolStarted(&'a ToolCall),
+    ToolFinished,
+}
+
+type ActivityObserver<'a> = dyn Fn(Activity<'_>) + Send + Sync + 'a;
+
+struct Host<'a> {
     input: &'a crate::PendingInput,
     dispatcher: &'a mut Dispatcher,
     history: Option<&'a mut FileHistory>,
-    progress: F,
+    activity: &'a ActivityObserver<'a>,
     context: Option<&'a tokio::sync::watch::Sender<Option<agentor_core::ContextReport>>>,
     goal_observer: Option<&'a GoalObserver>,
-    steering_observer: Option<&'a SteeringObserver>,
-    timeline: Option<&'a mut TurnRecorder>,
     gate: &'a mut goal::gate::Gate,
     yield_allowed: bool,
-    checkpoints: Option<&'a mut Checkpoints<'journal>>,
+    log: Option<&'a mut SessionLog>,
     reconfigure: Option<&'a mut crate::runtime::PendingReconfigure>,
 }
 
-impl<F> Host<'_, '_, F> {
+impl Host<'_> {
+    /// Records what clients show of a result, before the dialogue takes it.
+    fn describe(&mut self, call: &ToolCall, summary: Option<ToolSummary>, diff: String) {
+        if let Some(log) = self.log.as_deref_mut() {
+            log.describe_result(
+                &call.id,
+                ResultDetail {
+                    summary,
+                    diff: (!diff.is_empty()).then_some(diff),
+                },
+            );
+        }
+    }
+
     fn update_yield_permission(&mut self) {
         self.dispatcher
             .set_yield_allowed(self.yield_allowed && self.gate.candidate.is_none());
     }
 }
 
-use crate::runtime::timeline::{TurnRecorder, timeline_event};
-
-impl<F> TurnHost for Host<'_, '_, F>
-where
-    F: for<'event> FnMut(Progress<'event>) -> io::Result<()> + Send,
-{
-    fn before_tools(&mut self) -> Result<(), SessionError> {
-        if let Some(store) = &mut self.checkpoints {
-            store.set_recovery_marker(None)?;
-        }
-        Ok(())
-    }
-
-    fn tool_batch_completed(&mut self, session: &Session) -> Result<(), SessionError> {
-        if let Some(store) = &mut self.checkpoints {
-            store
-                .save(session, None)
-                .map_err(|error| SessionError::ToolBatchCheckpoint(error.to_string()))?;
-        }
-        Ok(())
-    }
-
+impl TurnHost for Host<'_> {
     fn before_model_provider(
         &mut self,
         session: &mut Session,
@@ -227,17 +188,42 @@ where
             Some(reconfigure) => reconfigure.apply(session, provider)?,
             None => None,
         };
-        if let Some(store) = &mut self.checkpoints
-            && let Some(attempt) = store.recoverable_attempt
+        // The provider of this request is final. State the conditions it runs
+        // under; the tool calls of its response read the same projection.
+        if let Some(origin) = self
+            .reconfigure
+            .as_deref()
+            .and_then(|reconfigure| reconfigure.applied_origin())
+            && origin != self.dispatcher.origin()
+        {
+            self.dispatcher.set_origin(origin.clone());
+        }
+        let projection = self.dispatcher.session_projection();
+        // An open proposal made under other conditions is stale now.
+        let conditions = agentor_tools_host::next_model::Conditions::of(&projection);
+        self.dispatcher.next_model().observe(&conditions);
+        // A one-time model leaves the conversation's own conditions in place.
+        if projection.model.source != agentor_protocol::ModelSource::Once {
+            self.dispatcher.settings().observe(&conditions);
+        }
+        if self.dispatcher.origin().control.informs() {
+            session.set_environment(crate::situation::live_facts(
+                &projection,
+                &crate::situation::utc_date(),
+            ));
+        }
+        if let Some(log) = &mut self.log
             && session.history_for_save().is_ok()
         {
-            store.set_recovery_marker(Some(crate::runtime::RecoveryMarker {
-                attempt,
+            log.step_started(|| ResumePoint {
                 model: session.model().to_owned(),
                 policy: format!("{:?}", self.dispatcher.policy()),
                 assignment: self.gate.engaged,
-                skill: self.dispatcher.skill_activation(),
-            }))?;
+                skill: self
+                    .dispatcher
+                    .skill_activation()
+                    .map(|(id, instructions)| ActivatedSkill { id, instructions }),
+            })?;
         }
         Ok(replacement)
     }
@@ -257,32 +243,20 @@ where
         self.gate
             .observe_pending(unread, (unsubmitted, counts.submitted));
         self.gate.observe_team(observation);
-        let observer = self.steering_observer;
         let guidance = self.input.admit_guidance(
             |guidance| -> Result<_, SessionError> {
                 for item in guidance {
                     session.steer_with_images(item.text.clone(), item.images.clone())?;
+                    if let Some(log) = self.log.as_deref_mut() {
+                        log.steering_admitted(&item.text, &item.images)?;
+                    }
                 }
-                if let Some(store) = &mut self.checkpoints {
-                    store
-                        .save(session, None)
-                        .map_err(|err| io::Error::other(err.to_string()))?;
-                }
-                observer
-                    .map(|_| session.history_for_save().map(crate::runtime::dialogue))
-                    .transpose()
+                Ok(())
             },
-            |messages| {
-                if let (Some(observe), Some(messages)) = (observer, messages) {
-                    observe(messages);
-                }
-            },
+            |()| {},
         )?;
         self.gate
             .before_model_with_input(session, !guidance.is_empty())?;
-        for item in guidance {
-            (self.progress)(Progress::Steering(&item.text))?;
-        }
         self.dispatcher.refresh_skills(session);
         Ok(())
     }
@@ -294,8 +268,8 @@ where
     }
 
     fn event(&mut self, event: TurnEvent<'_>) -> io::Result<()> {
-        if let Some(tape) = self.timeline.as_deref_mut() {
-            timeline_event(tape, &event);
+        if let Some(log) = self.log.as_deref_mut() {
+            log.observe(&event).map_err(io::Error::other)?;
         }
         if let Some(scope) = self.dispatcher.external_actions() {
             match &event {
@@ -308,29 +282,18 @@ where
                 _ => (),
             }
         }
-        (self.progress)(match event {
-            TurnEvent::TextDelta(text) => Progress::TextDelta(text),
-            // Display only: no checkpoint, history or snapshot receives reasoning.
-            TurnEvent::ReasoningDelta(text) => Progress::ReasoningDelta(text),
-            // Provider continuation state: taped by the recorder, not shown to clients.
-            TurnEvent::Continuation { .. } => return Ok(()),
-            TurnEvent::Compacting => Progress::Compacting,
-            TurnEvent::ModelStepEnded => Progress::ModelStepEnded,
-            TurnEvent::ToolStarted(call) => {
-                let arguments_json =
-                    serde_json::to_string(&call.arguments).map_err(io::Error::other)?;
-                return (self.progress)(Progress::ToolStarted {
-                    id: &call.id,
-                    name: &call.name,
-                    arguments_json: &arguments_json,
-                });
+        (self.activity)(match event {
+            TurnEvent::TextDelta(_) | TurnEvent::ReasoningDelta(_) | TurnEvent::ModelStepEnded => {
+                Activity::Advanced
             }
-            TurnEvent::ToolFinished { call, ok } => Progress::ToolFinished {
-                id: &call.id,
-                name: &call.name,
-                ok,
-            },
-        })
+            TurnEvent::Compacting => Activity::Compacting,
+            TurnEvent::ToolStarted(call) => Activity::ToolStarted(call),
+            TurnEvent::ToolFinished { .. } => Activity::ToolFinished,
+            TurnEvent::StepAccepted(_)
+            | TurnEvent::ResultSubmitted { .. }
+            | TurnEvent::Compacted(_) => return Ok(()),
+        });
+        Ok(())
     }
 
     fn waits_for_cleanup(&self, call: &ToolCall) -> bool {
@@ -389,7 +352,7 @@ where
             .map(|(call, result)| {
                 let (data, content) = result.map_err(io::Error::other)?;
                 self.gate.observe(call, &data);
-                (self.progress)(tool_summary(call, &data, None, 0))?;
+                self.describe(call, tool_summary(call, &data, None, 0), String::new());
                 Ok(ToolOutcome::Result {
                     ok: data.get("error").is_none(),
                     content,
@@ -441,10 +404,10 @@ where
                     let floor = self
                         .dispatcher
                         .external_actions()
-                        .map(|journal| journal.actions())
+                        .map(|attempts| attempts.actions())
                         .transpose()
                         .map_err(io::Error::other)?
-                        .and_then(|actions| actions.iter().map(|a| a.id).max());
+                        .and_then(|actions| actions.last().map(|action| action.number()));
                     // A series of commands before verification can jointly furnish evidence.
                     // After verification an opaque command may change the checked result.
                     if snapshot.verification.is_some()
@@ -498,7 +461,7 @@ where
                 call,
                 self.dispatcher.external_actions(),
                 self.dispatcher.report_workspace(),
-                |snapshot: &GoalSnapshot| persist_goal(&mut self.checkpoints, snapshot),
+                |snapshot: &GoalSnapshot| save_goal(&mut self.log, snapshot),
             )
         };
         if let Some(goal) = session
@@ -524,9 +487,7 @@ where
         }
         diagnostics::enrich(&mut data);
         if let Some(goal) = changed {
-            if let Some(checkpoints) = &self.checkpoints
-                && let JournalAccess::Owned(journal, _) = &checkpoints.storage
-            {
+            if let Some(log) = &self.log {
                 let title = call
                     .arguments
                     .get("title")
@@ -536,7 +497,7 @@ where
                     (call.arguments.get("action").and_then(Value::as_str) == Some("start"))
                         .then_some(goal.spec.outcome.as_str())
                 }) {
-                    journal.suggest_title(title);
+                    log.suggest_title(title);
                 }
             }
             self.dispatcher.update_action_goal(&goal);
@@ -570,12 +531,12 @@ where
             }
         }
         self.gate.observe(call, &data);
-        (self.progress)(tool_summary(
+        let elapsed = started.elapsed().as_millis() as u64;
+        self.describe(
             call,
-            &data,
-            None,
-            started.elapsed().as_millis() as u64,
-        ))?;
+            tool_summary(call, &data, None, elapsed),
+            String::new(),
+        );
         Ok(ToolOutcome::Result {
             ok: data.get("error").is_none(),
             content: tool_content(&data),
@@ -583,17 +544,14 @@ where
     }
 }
 
-impl<F> Host<'_, '_, F>
-where
-    F: for<'event> FnMut(Progress<'event>) -> io::Result<()> + Send,
-{
+impl Host<'_> {
     fn publish_goal(
         &mut self,
         session: &mut Session,
         goal: agentor_core::Goal,
     ) -> Result<(), String> {
         let snapshot = goal.snapshot();
-        persist_goal(&mut self.checkpoints, &snapshot)?;
+        save_goal(&mut self.log, &snapshot)?;
         session.set_goal(goal);
         self.dispatcher.update_action_goal(&snapshot);
         if let Some(observe) = self.goal_observer {
@@ -660,7 +618,7 @@ where
                     event=&mut wake=>break Ok(ToolOutput::Data(event)),
                     Ok(())=updates.changed(),if call.name.starts_with("mcp_")=>{
                         if let Some(op) = &tracking { op.activity(); }
-                        (self.progress)(Progress::McpProgress(&updates.borrow_and_update()))?;
+                        (self.activity)(Activity::McpProgress(&updates.borrow_and_update()));
                     }
                 }
             }
@@ -699,15 +657,12 @@ where
                 agentor_diagnostics::warn!(event = "tool_failed", stage = "before_publication", io_kind = ?io_error.map(io::Error::kind), os_code = io_error.and_then(io::Error::raw_os_error));
                 diagnostics::failure(call, error.as_ref())
             }
-            Err(
-                ref error @ HistoryDispatchError::AfterPublication {
-                    ref path,
-                    ref change_set,
-                    ref source,
-                },
-            ) => {
+            Err(HistoryDispatchError::AfterPublication {
+                path,
+                change_set,
+                source,
+            }) => {
                 agentor_diagnostics::warn!(event = "tool_failed", stage = "after_publication", path = %path.display(), change_set_id = change_set.as_str(), retry_safe = false);
-                (self.progress)(Progress::HistoryFailure(&error.to_string()))?;
                 json!({
                     "status": "published",
                     "path": path.to_string_lossy(),
@@ -733,48 +688,25 @@ where
                 has_report=data["reply"].is_string(), stale=data["stale"].as_bool(), phase=data["phase"].as_str(), status=data["status"].as_str());
         }
         let content = tool_content(&data);
-        (self.progress)(Progress::ToolDetail {
-            id: &call.id,
-            result: &content,
-            diff: (!diff.is_empty()).then_some(&diff),
-        })?;
         agentor_diagnostics::info!(
             event = "tool_finished",
             ok,
             result_bytes = content.len(),
             elapsed_ms = started.elapsed().as_millis() as u64
         );
-        (self.progress)(tool_summary(
-            call,
-            &data,
-            changes,
-            started.elapsed().as_millis() as u64,
-        ))?;
+        let elapsed = started.elapsed().as_millis() as u64;
+        self.describe(call, tool_summary(call, &data, changes, elapsed), diff);
         if (call.name == "view_image"
             || crate::media::image_read(call)
             || call.name.starts_with("mcp_"))
             && let Some(refs) = data.get("agentor_images")
         {
             let images: Vec<_> = serde_json::from_value(refs.clone())?;
-            (self.progress)(Progress::ToolImages {
-                id: &call.id,
-                images: &images,
-            })?;
             return Ok(ToolOutcome::Media {
                 content,
                 ok,
                 images,
             });
-        }
-        if let Some(tape) = self.timeline.as_deref_mut() {
-            // В ленту — проводная форма результата (та же, что в историю модели):
-            // JSON `data`, сериализованный в текст.
-            tape.tool_result(
-                &call.id,
-                ok,
-                &data.to_string(),
-                started.elapsed().as_millis() as u64,
-            );
         }
         Ok(ToolOutcome::Result { ok, content })
     }
@@ -789,7 +721,7 @@ fn tool_content(data: &Value) -> String {
 fn change_summary(
     files: &mut [agentor_tools::builtin::FileMutation],
     preview: &mut String,
-) -> ToolSummary<'static> {
+) -> ToolSummary {
     use agentor_tools::builtin::Versions;
     let deadline = Instant::now() + std::time::Duration::from_millis(100);
     let mut total = Some((0, 0));
@@ -961,6 +893,7 @@ async fn steering_at_stall_boundary_reaches_provider_once() {
                     message: AssistantMessage {
                         content: Some("OK".into()),
                         tool_calls: vec![],
+                        continuation: None,
                     },
                     finish_reason: FinishReason::Stop,
                     usage: None,
@@ -995,15 +928,13 @@ async fn steering_at_stall_boundary_reaches_provider_once() {
         input: &input,
         dispatcher: &mut dispatcher,
         history: None,
-        progress: |_: Progress<'_>| Ok(()),
+        activity: &|_| {},
         context: None,
         goal_observer: None,
-        steering_observer: None,
         gate: &mut gate,
         yield_allowed: false,
-        checkpoints: None,
+        log: None,
         reconfigure: None,
-        timeline: None,
     };
     let read = ToolCall {
         id: "read".into(),
@@ -1039,7 +970,7 @@ async fn steering_at_stall_boundary_reaches_provider_once() {
         requests[0]
             .messages
             .iter()
-            .filter(|m| matches!(m, Message::Steering { content } if content == "Use another file"))
+            .filter(|m| matches!(m, Message::Steering { content, .. } if content.starts_with("Use another file\n\n[Agentor status")))
             .count(),
         1
     );
@@ -1061,73 +992,51 @@ async fn steering_at_stall_boundary_reaches_provider_once() {
 
 #[cfg(test)]
 #[test]
-fn failed_steering_checkpoint_reopens_as_unconfirmed_without_replay() {
+fn steering_that_was_not_saved_reopens_as_unconfirmed_without_replay() {
+    use crate::test_support::{fixture_tape, refuse_records};
     let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("session.db");
-    let id = agentor_storage::SessionStore::open(&db)
-        .unwrap()
-        .register_session("test", None)
-        .unwrap()
-        .id;
-    let root = agentor_workspace::WorkspaceRoot::new(dir.path()).unwrap();
     let workspace = agentor_tools::Workspace::new(dir.path()).unwrap();
     let mut dispatcher = Dispatcher::new(&workspace, crate::tools::read_only_policy());
     let input = crate::PendingInput::default();
-    input.restore(&db, id.clone()).unwrap();
+    input.restore(fixture_tape(dir.path())).unwrap();
     let steering = input
         .push(crate::InputKind::Steer, "recover me".into())
         .unwrap();
     let mut session = Session::new("original-model".into(), String::new(), vec![]);
-    let mut journal = Journal::open(db.clone(), id.as_str(), root.clone()).unwrap();
-    let (mut checkpoint, _) = Checkpoints::restore(Some(&mut journal), &mut session).unwrap();
+    let (mut log, _) = SessionLog::restore(fixture_tape(dir.path()), &mut session).unwrap();
+    log.claim().unwrap();
+    let actions = log.external_actions(&session, None, None);
+    log.begin_turn(actions, None, false).unwrap();
     session.start_turn("original".into()).unwrap();
-    checkpoint.save(&session, None).unwrap();
-    // A concurrent checkpoint writer changes the CAS target before steering.
-    let mut concurrent = Session::new("other".into(), String::new(), vec![]);
-    concurrent.start_turn("other writer".into()).unwrap();
-    Journal::open(db.clone(), id.as_str(), root.clone())
-        .unwrap()
-        .save(&concurrent)
-        .unwrap();
+    log.user_message("original", &[]).unwrap();
+    refuse_records(dir.path(), "steering_admitted");
     let mut host = Host {
         input: &input,
         dispatcher: &mut dispatcher,
         history: None,
-        progress: |_: Progress<'_>| Ok(()),
+        activity: &|_| {},
         context: None,
         goal_observer: None,
-        steering_observer: None,
         gate: &mut goal::gate::Gate::default(),
-        timeline: None,
-        checkpoints: Some(&mut checkpoint),
+        log: Some(&mut log),
         yield_allowed: false,
         reconfigure: None,
     };
     assert!(host.before_model(&mut session).is_err());
     let restored = crate::PendingInput::default();
-    restored.restore(&db, id.clone()).unwrap();
+    restored.restore(fixture_tape(dir.path())).unwrap();
     assert!(restored.snapshot().0);
     assert_eq!(restored.unconfirmed()[0].id, steering);
     restored.pause(false);
     assert!(restored.guidance().unwrap().is_empty());
+    log.leave_turn();
     let mut switched = Session::new("different-model".into(), String::new(), vec![]);
-    let mut journal = Journal::open(db, id.as_str(), root).unwrap();
-    Checkpoints::restore(Some(&mut journal), &mut switched).unwrap();
+    SessionLog::restore(fixture_tape(dir.path()), &mut switched).unwrap();
     assert_eq!(switched.model(), "different-model");
-    assert!(
-        switched
-            .history()
-            .unwrap()
-            .iter()
-            .any(|m| matches!(m, Message::User { content } if content == "other writer"))
-    );
-    assert!(
-        !switched
-            .history()
-            .unwrap()
-            .iter()
-            .any(|m| matches!(m, Message::Steering { .. }))
-    );
+    assert!(matches!(
+        switched.history().unwrap(),
+        [Message::User { content }] if content == "original"
+    ));
 }
 
 #[cfg(test)]
@@ -1179,33 +1088,21 @@ async fn nonzero_shell_exit_reaches_model_and_progress_as_failure() {
     );
     let mut dispatcher = Dispatcher::new(&workspace, policy);
     dispatcher.attach_permissions(crate::permissions::PermissionRequests::default());
-    let mut exit_code = None;
+    let tape = SessionTape::in_memory().unwrap();
+    let mut session = Session::new("fixture".into(), String::new(), vec![]);
+    let (mut log, _) = SessionLog::restore(tape.clone(), &mut session).unwrap();
+    log.begin_turn(None, None, false).unwrap();
     let mut host = Host {
         input: &crate::PendingInput::default(),
         dispatcher: &mut dispatcher,
         history: None,
         context: None,
         goal_observer: None,
-        steering_observer: None,
-        checkpoints: None,
+        log: Some(&mut log),
         reconfigure: None,
         gate: &mut goal::gate::Gate::default(),
         yield_allowed: false,
-        timeline: None,
-        progress: |event: Progress<'_>| {
-            if let Progress::ToolSummary {
-                summary:
-                    ToolSummary::ProcessFailed {
-                        status: "exited",
-                        exit_code: code,
-                    },
-                ..
-            } = event
-            {
-                exit_code = code;
-            }
-            Ok(())
-        },
+        activity: &|_| {},
     };
     let call = ToolCall {
         id: "shell-exit".into(),
@@ -1220,7 +1117,30 @@ async fn nonzero_shell_exit_reaches_model_and_progress_as_failure() {
         serde_json::from_str::<Value>(&content).unwrap()["exit_code"],
         7
     );
-    assert_eq!(exit_code, Some(7));
+    let result = ToolResult {
+        images: vec![],
+        tool_call_id: call.id,
+        content,
+    };
+    host.event(TurnEvent::ResultSubmitted {
+        result: &result,
+        ok,
+        elapsed: std::time::Duration::ZERO,
+    })
+    .unwrap();
+    let records = tape.records(agentor_storage::Seq(0)).unwrap();
+    let Some(agentor_protocol::Payload::Tools(agentor_protocol::ToolsPayload::Result(recorded))) =
+        records.last().map(|record| &record.payload)
+    else {
+        panic!("expected a recorded result");
+    };
+    assert_eq!(
+        recorded.summary,
+        Some(ToolSummary::ProcessFailed {
+            status: "exited".into(),
+            exit_code: Some(7),
+        })
+    );
 }
 
 /// State of one turn, retained while it waits for user input.
@@ -1234,32 +1154,23 @@ pub struct Execution {
     external_actions: Option<ExternalActions>,
     context: Option<tokio::sync::watch::Sender<Option<agentor_core::ContextReport>>>,
     goal_observer: Option<Box<GoalObserver>>,
-    steering_observer: Option<Box<SteeringObserver>>,
     pub(crate) reconfigure: Option<crate::runtime::PendingReconfigure>,
 }
 
 type GoalObserver = dyn Fn(GoalSnapshot) + Send + Sync;
-type SteeringObserver =
-    dyn Fn(std::sync::Arc<Vec<agentor_protocol::DialogueMessage>>) + Send + Sync;
 
-fn persist_goal(
-    checkpoints: &mut Option<&mut Checkpoints<'_>>,
-    goal: &GoalSnapshot,
-) -> Result<(), String> {
-    match checkpoints {
-        Some(checkpoints) => checkpoints
-            .save_goal(goal)
-            .map_err(|error| error.to_string()),
+fn save_goal(log: &mut Option<&mut SessionLog>, goal: &GoalSnapshot) -> Result<(), String> {
+    match log {
+        Some(log) => log.save_goal(goal).map_err(|error| error.to_string()),
         None => Ok(()),
     }
 }
 
 #[derive(Default)]
-pub(crate) struct TurnStorage<'a, 'journal> {
+pub(crate) struct TurnStorage<'a> {
     pub history: Option<&'a mut FileHistory>,
-    pub checkpoints: Option<&'a mut Checkpoints<'journal>>,
-    /// Лента среды: наблюдения хода. Отказ записи не прерывает ход.
-    pub timeline: Option<&'a mut TurnRecorder>,
+    /// What the turn leaves on the session's tape. A failed write stops it.
+    pub log: Option<&'a mut SessionLog>,
 }
 
 impl Default for Execution {
@@ -1275,7 +1186,6 @@ impl Default for Execution {
             external_actions: None,
             context: None,
             goal_observer: None,
-            steering_observer: None,
             reconfigure: None,
         }
     }
@@ -1314,13 +1224,6 @@ impl Execution {
         self.goal_observer = Some(Box::new(observe));
     }
 
-    pub(crate) fn set_steering_observer(
-        &mut self,
-        observe: impl Fn(std::sync::Arc<Vec<agentor_protocol::DialogueMessage>>) + Send + Sync + 'static,
-    ) {
-        self.steering_observer = Some(Box::new(observe));
-    }
-
     pub(crate) fn set_context_observer(
         &mut self,
         context: tokio::sync::watch::Sender<Option<agentor_core::ContextReport>>,
@@ -1333,14 +1236,14 @@ impl Execution {
     }
 
     /// Continues until the model finishes, requests input, or an error occurs.
-    pub async fn advance(
+    pub(crate) async fn advance(
         &mut self,
         session: &mut Session,
         provider: &dyn ModelProvider,
         dispatcher: &mut Dispatcher,
-        storage: TurnStorage<'_, '_>,
+        storage: TurnStorage<'_>,
         cancellation: &CancellationToken,
-        progress: impl for<'event> FnMut(Progress<'event>) -> io::Result<()> + Send,
+        activity: &ActivityObserver<'_>,
     ) -> Result<TurnOutcome, SessionError> {
         dispatcher.set_cancellation(cancellation);
         let provider = crate::media::WithImages(provider, dispatcher.media_store());
@@ -1350,12 +1253,10 @@ impl Execution {
             input: &self.input,
             dispatcher,
             history: storage.history,
-            progress,
+            activity,
             context: self.context.as_ref(),
             goal_observer: self.goal_observer.as_deref(),
-            steering_observer: self.steering_observer.as_deref(),
-            checkpoints: storage.checkpoints,
-            timeline: storage.timeline,
+            log: storage.log,
             gate: &mut self.gate,
             yield_allowed: self.yield_allowed,
             reconfigure: self.reconfigure.as_mut(),
@@ -1452,471 +1353,38 @@ impl Execution {
     }
 }
 
-/// Connects a live session to its exact last committed snapshot. Writes are
-/// conditional; losing a write race never advances the baseline.
-#[derive(Default)]
-pub struct Checkpoints<'a> {
-    storage: JournalAccess<'a>,
-    last_id: u64,
-    pub(crate) recoverable_attempt: Option<i64>,
-}
-
-#[derive(Default)]
-enum JournalAccess<'a> {
-    #[default]
-    Disabled,
-    Run(&'a mut Journal, Option<SessionPayload>),
-    Owned(Journal, Option<SessionPayload>),
-    Resume(&'a ExistingJournal, SessionPayload),
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum SaveError {
-    #[error("saved session changed while running")]
-    RunConflict,
-    #[error("saved session changed while resuming")]
-    ResumeConflict,
-    #[error(transparent)]
-    Storage(Box<dyn Error>),
-}
-
-impl<'a> Checkpoints<'a> {
-    pub(crate) fn suggest_title(&mut self, title: &str) {
-        match &mut self.storage {
-            JournalAccess::Run(journal, _) => journal.suggest_title(title),
-            JournalAccess::Owned(journal, _) => journal.suggest_title(title),
-            JournalAccess::Disabled | JournalAccess::Resume(_, _) => {}
-        }
-    }
-
-    pub(crate) fn commit_model(
-        &mut self,
-        session: &Session,
-        changed: bool,
-        store: &mut agentor_storage::SessionStore,
-        workspace: &str,
-        entry: &mut agentor_storage::SessionEntry,
-    ) -> Result<(), Box<dyn Error>> {
-        let JournalAccess::Owned(journal, expected) = &mut self.storage else {
-            return Err("Missing session journal".into());
-        };
-        let replacement = changed
-            .then(|| journal.switch_payload(session, agentor_protocol::QuestionId(self.last_id)))
-            .transpose()?;
-        store.switch_model(workspace, entry, expected.as_ref(), replacement.as_ref())?;
-        if replacement.is_some() {
-            *expected = replacement;
-        }
-        Ok(())
-    }
-
-    fn save_goal(&mut self, goal: &GoalSnapshot) -> Result<(), SaveError> {
-        match &mut self.storage {
-            JournalAccess::Disabled => (),
-            JournalAccess::Run(journal, expected) => update_run_goal(journal, expected, goal)?,
-            JournalAccess::Owned(journal, expected) => update_run_goal(journal, expected, goal)?,
-            JournalAccess::Resume(journal, expected) => {
-                *expected = journal
-                    .update_goal(expected, goal)
-                    .map_err(SaveError::Storage)?
-                    .ok_or(SaveError::ResumeConflict)?;
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) fn external_actions(
-        &self,
-        session: &Session,
-        executor: Option<&str>,
-        command_id: Option<CommandId>,
-    ) -> Option<ExternalActions> {
-        match &self.storage {
-            JournalAccess::Disabled => None,
-            JournalAccess::Run(journal, _) => {
-                Some(journal.action_scope(session, executor, command_id))
-            }
-            JournalAccess::Owned(journal, _) => {
-                Some(journal.action_scope(session, executor, command_id))
-            }
-            JournalAccess::Resume(journal, _) => {
-                Some(journal.action_scope(session, executor, command_id))
-            }
-        }
-    }
-
-    pub(crate) fn begin_turn_attempt(
-        &self,
-        actions: &mut ExternalActions,
-        question: Option<QuestionId>,
-    ) -> Result<crate::journal::ExternalActionAttempt, crate::journal::ExternalActionError> {
-        let expected = match &self.storage {
-            JournalAccess::Disabled => None,
-            JournalAccess::Run(_, expected) | JournalAccess::Owned(_, expected) => {
-                expected.as_ref()
-            }
-            JournalAccess::Resume(_, expected) => Some(expected),
-        };
-        match (question, expected) {
-            (Some(question), Some(expected)) => actions.begin_continuation(question, expected),
-            _ => actions.begin_turn(question.is_some()),
-        }
-    }
-
-    pub(crate) fn is_persistent(&self) -> bool {
-        !matches!(self.storage, JournalAccess::Disabled)
-    }
-
-    pub(crate) fn recovery_lease(&self) -> Result<Option<std::fs::File>, crate::RuntimeError> {
-        let JournalAccess::Owned(journal, _) = &self.storage else {
-            return Ok(None);
-        };
-        journal
-            .recovery_lease()
-            .map(Some)
-            .map_err(|error| crate::RuntimeError::Persistence(error.to_string()))
-    }
-
-    pub(crate) fn recovery_marker(&self) -> Option<crate::runtime::RecoveryMarker> {
-        let JournalAccess::Owned(_, Some(payload)) = &self.storage else {
-            return None;
-        };
-        #[derive(serde::Deserialize)]
-        struct Recovery {
-            desktop_recovery: Option<crate::runtime::RecoveryMarker>,
-        }
-        serde_json::from_slice::<Recovery>(&payload.bytes)
-            .ok()?
-            .desktop_recovery
-    }
-
-    pub(crate) fn set_recovery_marker(
-        &mut self,
-        marker: Option<crate::runtime::RecoveryMarker>,
-    ) -> Result<(), SessionError> {
-        if marker.is_none() && self.recovery_marker().is_none() {
-            return Ok(());
-        }
-        let JournalAccess::Owned(journal, Some(expected)) = &mut self.storage else {
-            return Ok(());
-        };
-        let replacement = journal
-            .replace_recovery_marker(expected, marker.as_ref())
-            .map_err(|error| SessionError::ToolBatchCheckpoint(error.to_string()))?
-            .ok_or_else(|| SessionError::ToolBatchCheckpoint(SaveError::RunConflict.to_string()))?;
-        *expected = replacement;
-        Ok(())
-    }
-
-    pub fn restore(
-        journal: Option<&'a mut Journal>,
-        session: &mut Session,
-    ) -> Result<(Self, Option<QuestionCheckpoint>), Box<dyn Error>> {
-        let Some(journal) = journal else {
-            return Ok((Self::default(), None));
-        };
-        let (checkpoint, expected) = journal.restore_for_run(session)?;
-        let last_id = previous_question_id(expected.as_ref())?;
-        Ok((
-            Self {
-                storage: JournalAccess::Run(journal, expected),
-                last_id,
-                recoverable_attempt: None,
-            },
-            checkpoint,
-        ))
-    }
-
-    pub fn resume(
-        journal: &'a ExistingJournal,
-        session: &mut Session,
-    ) -> Result<Option<(Self, QuestionCheckpoint)>, Box<dyn Error>> {
-        let Some((checkpoint, expected)) = journal.restore_checkpoint(session)? else {
-            return Ok(None);
-        };
-        let last_id = last_question_id(&expected)?.0;
-        Ok(Some((
-            Self {
-                storage: JournalAccess::Resume(journal, expected),
-                last_id,
-                recoverable_attempt: None,
-            },
-            checkpoint,
-        )))
-    }
-
-    pub(crate) fn restore_owned(
-        journal: Option<Journal>,
-        session: &mut Session,
-    ) -> Result<(Checkpoints<'static>, Option<QuestionCheckpoint>), Box<dyn Error>> {
-        let Some(journal) = journal else {
-            return Ok((Checkpoints::default(), None));
-        };
-        let (checkpoint, expected) = journal.restore_for_run(session)?;
-        let last_id = previous_question_id(expected.as_ref())?;
-        Ok((
-            Checkpoints {
-                storage: JournalAccess::Owned(journal, expected),
-                last_id,
-                recoverable_attempt: None,
-            },
-            checkpoint,
-        ))
-    }
-
-    /// Returns whether persistence is enabled. A resume adapter does one save before exiting.
-    pub fn save(
-        &mut self,
-        session: &Session,
-        checkpoint: Option<&QuestionCheckpoint>,
-    ) -> Result<bool, SaveError> {
-        self.save_with_capture(session, checkpoint, None)
-    }
-
-    fn save_with_capture(
-        &mut self,
-        session: &Session,
-        checkpoint: Option<&QuestionCheckpoint>,
-        capture: Option<(&[u8; 32], &str, &[u8])>,
-    ) -> Result<bool, SaveError> {
-        let last_id = checkpoint.map_or(self.last_id, |checkpoint| {
-            self.last_id.max(checkpoint.question.id.0)
-        });
-        let saved = match &mut self.storage {
-            JournalAccess::Disabled => false,
-            JournalAccess::Run(journal, expected) => save_run(
-                journal,
-                expected,
-                session,
-                checkpoint,
-                QuestionId(last_id),
-                capture,
-            )?,
-            JournalAccess::Owned(journal, expected) => save_run(
-                journal,
-                expected,
-                session,
-                checkpoint,
-                QuestionId(last_id),
-                capture,
-            )?,
-            JournalAccess::Resume(journal, expected) => {
-                let published = journal
-                    .save_and_return_payload_with_last_question_id(
-                        session,
-                        checkpoint,
-                        expected,
-                        QuestionId(last_id),
-                        capture,
-                    )
-                    .map_err(SaveError::Storage)?
-                    .ok_or(SaveError::ResumeConflict)?;
-                *expected = published;
-                true
-            }
-        };
-        self.last_id = last_id;
-        Ok(saved)
-    }
-
-    pub(crate) fn capture_outbox(&self) -> Option<crate::journal::CaptureOutbox<'_>> {
-        match &self.storage {
-            JournalAccess::Disabled => None,
-            JournalAccess::Run(journal, _) => Some(journal.capture_outbox()),
-            JournalAccess::Owned(journal, _) => Some(journal.capture_outbox()),
-            JournalAccess::Resume(journal, _) => Some(journal.capture_outbox()),
-        }
-    }
-
-    pub(crate) fn finish_turn(
-        &mut self,
-        session: &mut Session,
-        cancellation: &CancellationToken,
-        verified_goal: Option<agentor_core::Goal>,
-        finish_reason: agentor_model::FinishReason,
-        dispatcher: &Dispatcher,
-    ) -> Result<Option<String>, FinishError> {
-        check_cancellation(cancellation)?;
-        let intent = if finish_reason == agentor_model::FinishReason::Stop {
-            dispatcher.prepare_memory(session.history()?, cancellation)
-        } else {
-            None
-        };
-        let payload = intent
-            .as_ref()
-            .filter(|_| self.is_persistent())
-            .and_then(|intent| {
-                serde_json::to_vec(intent)
-                    .inspect_err(|_| {
-                        agentor_diagnostics::warn!(
-                            event = "memory_capture_failed",
-                            stage = "outbox_encode"
-                        )
-                    })
-                    .ok()
-                    .map(|bytes| (&intent.scope, intent.turn.as_str(), bytes))
-            });
-        let result = self.finish_with_capture(
-            session,
-            cancellation,
-            verified_goal,
-            payload
-                .as_ref()
-                .map(|(scope, turn, bytes)| (*scope, *turn, bytes.as_slice())),
-        )?;
-        if !self.is_persistent()
-            && let Some(intent) = intent
-        {
-            dispatcher.enqueue_unsaved_memory(intent, cancellation);
-        }
-        if finish_reason == agentor_model::FinishReason::Stop {
-            dispatcher.resume_memory(self.capture_outbox(), cancellation);
-        }
-        Ok(result)
-    }
-
-    fn finish_with_capture(
-        &mut self,
-        session: &mut Session,
-        cancellation: &CancellationToken,
-        verified_goal: Option<agentor_core::Goal>,
-        capture: Option<(&[u8; 32], &str, &[u8])>,
-    ) -> Result<Option<String>, FinishError> {
-        let Some(Message::Assistant(message)) = session.history()?.last() else {
-            return Err(SessionError::InvalidResponse.into());
-        };
-        let text = message.content.clone();
-        check_cancellation(cancellation)?;
-        let previous = verified_goal.and_then(|goal| session.set_goal(goal));
-        if let Err(error) = self.save_with_capture(session, None, capture) {
-            if let Some(goal) = previous {
-                session.set_goal(goal);
-            }
-            return Err(error.into());
-        }
-        Ok(text)
-    }
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum FinishError {
-    #[error(transparent)]
-    Session(#[from] SessionError),
-    #[error(transparent)]
-    Save(#[from] SaveError),
-}
-
-fn previous_question_id(payload: Option<&SessionPayload>) -> Result<u64, serde_json::Error> {
-    Ok(payload
-        .map(last_question_id)
-        .transpose()?
-        .map_or(0, |id| id.0))
-}
-
-fn update_run_goal(
-    journal: &Journal,
-    expected: &mut Option<SessionPayload>,
-    goal: &GoalSnapshot,
-) -> Result<(), SaveError> {
-    let current = expected.as_ref().ok_or(SaveError::RunConflict)?;
-    let published = journal
-        .update_goal(current, goal)
-        .map_err(SaveError::Storage)?
-        .ok_or(SaveError::RunConflict)?;
-    *expected = Some(published);
-    Ok(())
-}
-
-fn save_run(
-    journal: &Journal,
-    expected: &mut Option<SessionPayload>,
-    session: &Session,
-    checkpoint: Option<&QuestionCheckpoint>,
-    last_id: QuestionId,
-    capture: Option<(&[u8; 32], &str, &[u8])>,
-) -> Result<bool, SaveError> {
-    let published = journal
-        .save_run_and_return_payload_with_last_question_id(
-            session,
-            checkpoint,
-            expected.as_ref(),
-            last_id,
-            capture,
-        )
-        .map_err(SaveError::Storage)?
-        .ok_or(SaveError::RunConflict)?;
-    *expected = Some(published);
-    Ok(true)
-}
-
-/// Assigns the next question ID and saves the question before clients can see it.
-pub fn checkpoint_question(
-    session: &Session,
-    checkpoints: &mut Checkpoints<'_>,
-    call_id: String,
-    mut question: agentor_protocol::Question,
-    assignment_attached: bool,
-    skill_activation: Option<(String, String)>,
-) -> Result<(QuestionCheckpoint, bool), QuestionCheckpointError> {
-    let id = QuestionId(
-        checkpoints
-            .last_id
-            .checked_add(1)
-            .ok_or(QuestionCheckpointError::IdLimit)?,
-    );
-    question.id = id;
-    let checkpoint = QuestionCheckpoint {
-        tool_call_id: call_id,
-        question,
-        answer: None,
-        assignment_attached: Some(assignment_attached),
-        skill_activation,
+/// Ends a completed turn: its verified goal and the memory it leaves are
+/// saved in the transaction that ends it. Returns the final answer.
+pub(crate) fn finish_turn(
+    log: &mut SessionLog,
+    session: &mut Session,
+    cancellation: &CancellationToken,
+    verified_goal: Option<agentor_core::Goal>,
+    finish_reason: agentor_model::FinishReason,
+    dispatcher: &Dispatcher,
+) -> Result<Option<String>, SessionError> {
+    check_cancellation(cancellation)?;
+    let captures = finish_reason == agentor_model::FinishReason::Stop;
+    let history = session.history()?;
+    let Some(Message::Assistant(message)) = history.last() else {
+        return Err(SessionError::InvalidResponse);
     };
-    let saved = checkpoints.save(session, Some(&checkpoint))?;
-    agentor_diagnostics::info!(
-        event = "question_checkpointed",
-        question_id = id.0,
-        tool_call_id = checkpoint.tool_call_id,
-        persisted = saved
-    );
-    Ok((checkpoint, saved))
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum QuestionCheckpointError {
-    #[error("question ID limit reached")]
-    IdLimit,
-    #[error(transparent)]
-    Save(#[from] SaveError),
-}
-
-/// Validates and records an answer before the pending tool call consumes it.
-pub fn record_answer(
-    session: &Session,
-    checkpoints: &mut Checkpoints<'_>,
-    checkpoint: &mut QuestionCheckpoint,
-    response: AnswerQuestion,
-) -> Result<(), Box<dyn Error>> {
-    if checkpoint.answer.is_some() {
-        return Err(io::Error::other("question already has an answer").into());
+    let text = message.content.clone();
+    let intent = captures
+        .then(|| dispatcher.prepare_memory(history, cancellation))
+        .flatten();
+    check_cancellation(cancellation)?;
+    log.complete_turn(verified_goal.as_ref(), intent.as_ref())?;
+    if let Some(goal) = verified_goal {
+        session.set_goal(goal);
     }
-    checkpoint.question.validate_answer(&response)?;
-    let answered = QuestionCheckpoint {
-        tool_call_id: checkpoint.tool_call_id.clone(),
-        question: checkpoint.question.clone(),
-        answer: Some(SavedAnswer::from(response.answer)),
-        assignment_attached: checkpoint.assignment_attached,
-        skill_activation: checkpoint.skill_activation.clone(),
-    };
-    let saved = checkpoints.save(session, Some(&answered))?;
-    agentor_diagnostics::info!(
-        event = "question_answer_recorded",
-        question_id = answered.question.id.0,
-        tool_call_id = answered.tool_call_id,
-        persisted = saved
-    );
-    *checkpoint = answered;
-    Ok(())
+    if let Some(intent) = intent.filter(|_| !log.is_persistent()) {
+        dispatcher.enqueue_unsaved_memory(intent, cancellation);
+    }
+    if captures {
+        dispatcher.resume_memory(log.capture_outbox(), cancellation);
+    }
+    Ok(text)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1925,6 +1393,8 @@ pub enum ContinueError {
     NoAnswer,
     #[error("could not encode saved question answer")]
     AnswerEncoding(#[from] serde_json::Error),
+    #[error(transparent)]
+    Save(#[from] SaveError),
     #[error(transparent)]
     Session(#[from] SessionError),
 }
@@ -1936,19 +1406,29 @@ pub(crate) fn recover_question(
     checkpoint: &QuestionCheckpoint,
     restored: bool,
     cancellation: &CancellationToken,
-    interrupted: Option<i64>,
+    log: &mut SessionLog,
 ) -> Result<(), ContinueError> {
+    let interrupted = log.interrupted_continuation();
     let answer = checkpoint.answer.as_ref().ok_or(ContinueError::NoAnswer)?;
     let mut content = serde_json::to_value(answer)?;
     if let Some(id) = interrupted {
         content = json!({"saved_answer":content,"recovery":format!("Attempt #{id} was interrupted. Operations may already have run. Inspect session actions and actual state; do not repeat uncertain operations.")});
     }
+    let mut submit = |session: &mut Session, ok, result: ToolResult| -> Result<(), ContinueError> {
+        session.submit_result(result.clone())?;
+        log.tool_result(&result, ok)?;
+        Ok(())
+    };
     check_cancellation(cancellation)?;
-    session.submit_result(ToolResult {
-        images: vec![],
-        tool_call_id: checkpoint.tool_call_id.clone(),
-        content: content.to_string(),
-    })?;
+    submit(
+        session,
+        true,
+        ToolResult {
+            images: vec![],
+            tool_call_id: checkpoint.tool_call_id.clone(),
+            content: content.to_string(),
+        },
+    )?;
     while let Some(call) = session
         .next_tool()
         .filter(|_| restored || interrupted.is_some())
@@ -1959,11 +1439,15 @@ pub(crate) fn recover_question(
             tool_call_id = call.id,
             tool = call.name
         );
-        session.submit_result(ToolResult {
-            images: vec![],
-            tool_call_id: call.id.clone(),
-            content: json!({"error": "interrupted"}).to_string(),
-        })?;
+        submit(
+            session,
+            false,
+            ToolResult {
+                images: vec![],
+                tool_call_id: call.id.clone(),
+                content: json!({"error": "interrupted"}).to_string(),
+            },
+        )?;
     }
     agentor_diagnostics::info!(
         event = "question_continued",
@@ -1978,16 +1462,6 @@ pub fn check_cancellation(cancellation: &CancellationToken) -> Result<(), Sessio
     if cancellation.is_cancelled() {
         return Err(ModelError::Cancelled.into());
     }
-    Ok(())
-}
-
-/// Ends a failed turn without retrying tools, preserving its consistent prefix.
-pub fn abort_and_save(
-    session: &mut Session,
-    checkpoints: &mut Checkpoints<'_>,
-) -> Result<(), Box<dyn Error>> {
-    session.interrupt_turn()?;
-    checkpoints.save(session, None)?;
     Ok(())
 }
 
@@ -2011,10 +1485,8 @@ pub(crate) fn completed(
 
 #[derive(Debug, thiserror::Error)]
 pub enum OneShotError {
-    #[error(transparent)]
-    ActionJournal(#[from] crate::journal::ExternalActionError),
     #[error("could not restore saved session")]
-    Restore,
+    Restore(#[source] RestoreError),
     #[error("saved session is awaiting interactive question resolution")]
     WaitingForAnswer,
     #[error("saved session has no question checkpoint")]
@@ -2024,190 +1496,153 @@ pub enum OneShotError {
     #[error(transparent)]
     Session(#[from] SessionError),
     #[error(transparent)]
-    Save(SaveError),
-    #[error(transparent)]
-    Checkpoint(QuestionCheckpointError),
+    Save(#[from] SaveError),
     #[error(transparent)]
     Catalog(#[from] crate::tools::SetPermissionModeError),
 }
 
 /// Starting point for single-turn clients. A saved reply is resumed without
 /// running the remaining tools from the restored batch.
-pub enum OneShot<'a> {
+pub enum OneShot {
     Send {
         images: Vec<agentor_model::ImageRef>,
         prompt: String,
-        journal: Option<&'a mut Journal>,
     },
-    Resume(&'a ExistingJournal),
+    Resume,
 }
 
-/// Journals a new prompt before model I/O, then conditionally publishes the result.
-/// Cancellation retains an admitted prompt. A writer racing this turn
-/// can prevent publication but cannot undo operations that already ran.
+/// Runs one turn of the session on `tape`, which a client can follow meanwhile.
+/// The conversation is owned for the whole turn, and a new prompt is on the
+/// tape before the model sees it: cancellation keeps an admitted prompt.
 pub async fn run_once(
     mut session: Session,
     provider: &dyn ModelProvider,
     dispatcher: &mut Dispatcher,
-    input: OneShot<'_>,
+    input: OneShot,
+    tape: SessionTape,
     cancellation: &CancellationToken,
-    progress: impl for<'event> FnMut(Progress<'event>) -> io::Result<()> + Send,
 ) -> Result<CommandResult, OneShotError> {
     check_cancellation(cancellation)?;
     // The dispatcher owns the catalog: host tools (goal, MCP) are part of it,
     // and a session prepared without the dispatcher must not lose them.
     dispatcher.install_catalog(&mut session)?;
-    let continuing = matches!(input, OneShot::Resume(_));
-    let (mut checkpoints, checkpoint, new_prompt) = match input {
-        OneShot::Send {
-            prompt,
-            journal,
-            images,
-        } => {
-            let (checkpoints, pending) =
-                Checkpoints::restore(journal, &mut session).map_err(|_| OneShotError::Restore)?;
-            dispatcher.resume_memory(checkpoints.capture_outbox(), cancellation);
-            if pending.as_ref().is_some_and(|q| q.answer.is_none()) {
-                return Err(OneShotError::WaitingForAnswer);
-            }
-            (checkpoints, pending, Some((prompt, images)))
-        }
-        OneShot::Resume(journal) => {
-            let restored =
-                Checkpoints::resume(journal, &mut session).map_err(|_| OneShotError::Restore)?;
-            dispatcher.resume_memory(Some(journal.capture_outbox()), cancellation);
-            let (checkpoints, checkpoint) = restored.ok_or(OneShotError::NoCheckpoint)?;
-            if checkpoint.answer.is_none() {
-                return Err(OneShotError::Continue(ContinueError::NoAnswer));
-            }
-            (checkpoints, Some(checkpoint), None)
-        }
+    let (mut log, checkpoint) =
+        SessionLog::restore(tape, &mut session).map_err(OneShotError::Restore)?;
+    dispatcher.resume_memory(log.capture_outbox(), cancellation);
+    let continuing = matches!(input, OneShot::Resume);
+    match checkpoint.as_ref().map(|saved| saved.answer.is_some()) {
+        Some(false) if continuing => return Err(OneShotError::Continue(ContinueError::NoAnswer)),
+        Some(false) => return Err(OneShotError::WaitingForAnswer),
+        None if continuing => return Err(OneShotError::NoCheckpoint),
+        _ => {}
+    }
+    let actions = log.external_actions(&session, None, None);
+    let question = checkpoint.as_ref().map(|saved| saved.question.id);
+    let actions = log.begin_turn(actions, question, false)?;
+    let result = run_once_turn(
+        (&mut session, &mut log, checkpoint),
+        provider,
+        dispatcher,
+        (input, actions),
+        cancellation,
+    )
+    .await;
+    let Err(error) = &result else {
+        return result;
     };
-    let mut actions = checkpoints.external_actions(&session, None, None);
-    let attempt = actions
-        .as_mut()
-        .map(|actions| {
-            checkpoints.begin_turn_attempt(actions, checkpoint.as_ref().map(|q| q.question.id))
-        })
-        .transpose()?;
-    let mut invoked_tool = false;
-    let mut progress = progress;
-    let mut result = async {
-        if let Some(checkpoint) = &checkpoint {
-            recover_question(
-                &mut session,
-                checkpoint,
-                true,
-                cancellation,
-                attempt.as_ref().and_then(|a| a.interrupted()),
-            )
-            .map_err(|error| match error {
+    use crate::session_store::ExternalActionStatus as Status;
+    let status = match error {
+        OneShotError::Session(
+            SessionError::IncompleteAssignment(_) | SessionError::NoProgress(_),
+        ) => {
+            // The turn is over; so is the question it continued from.
+            if question.is_some() {
+                log.question_dismissed()?;
+            }
+            Status::Failed
+        }
+        OneShotError::Save(_)
+        | OneShotError::Continue(ContinueError::Save(_))
+        | OneShotError::Session(SessionError::Persistence(_)) => {
+            log.leave_turn();
+            return result;
+        }
+        _ if continuing && log.invoked_tool() => Status::EffectsUnconfirmed,
+        OneShotError::Session(SessionError::Model(ModelError::Cancelled)) => Status::Cancelled,
+        _ => Status::Failed,
+    };
+    log.end_turn(status, &[])?;
+    result
+}
+
+async fn run_once_turn(
+    (session, log, checkpoint): (&mut Session, &mut SessionLog, Option<QuestionCheckpoint>),
+    provider: &dyn ModelProvider,
+    dispatcher: &mut Dispatcher,
+    (input, actions): (OneShot, Option<ExternalActions>),
+    cancellation: &CancellationToken,
+) -> Result<CommandResult, OneShotError> {
+    let mut execution = Execution::default();
+    if let Some(checkpoint) = &checkpoint {
+        recover_question(session, checkpoint, true, cancellation, log).map_err(
+            |error| match error {
                 ContinueError::Session(error) => OneShotError::Session(error),
                 error => OneShotError::Continue(error),
-            })?;
-        }
-        let continuing = new_prompt.is_none();
-        if let Some((prompt, images)) = new_prompt {
+            },
+        )?;
+        execution.resume_assignment(session, checkpoint);
+    }
+    match input {
+        OneShot::Send { prompt, images } => {
             check_cancellation(cancellation)?;
             if checkpoint.is_some() {
                 session.interrupt_turn()?;
             }
+            log.user_message(&prompt, &images)?;
             session.start_with_images(prompt, images)?;
-            checkpoints
-                .save(&session, None)
-                .map_err(OneShotError::Save)?;
             check_cancellation(cancellation)?;
         }
-        if continuing
-            && let Some(activation) = checkpoint.as_ref().and_then(|c| c.skill_activation.clone())
-        {
-            dispatcher.activate_skill(activation);
+        OneShot::Resume => {
+            if let Some(activation) = checkpoint.and_then(|saved| saved.skill_activation) {
+                dispatcher.activate_skill(activation);
+            }
         }
-        let mut execution = Execution::default();
-        if let Some(checkpoint) = &checkpoint {
-            execution.resume_assignment(&session, checkpoint);
-        }
-        execution.set_external_actions(actions);
-        match execution
-            .advance(
-                &mut session,
-                provider,
-                dispatcher,
-                TurnStorage {
-                    history: None,
-                    checkpoints: Some(&mut checkpoints),
-                    timeline: None,
-                },
+    }
+    execution.set_external_actions(actions);
+    let outcome = execution
+        .advance(
+            session,
+            provider,
+            dispatcher,
+            TurnStorage {
+                history: None,
+                log: Some(log),
+            },
+            cancellation,
+            &|_| {},
+        )
+        .await?;
+    match outcome {
+        TurnOutcome::Finished(finish_reason) => {
+            let text = finish_turn(
+                log,
+                session,
                 cancellation,
-                |event| {
-                    invoked_tool |= matches!(event, Progress::ToolStarted { .. });
-                    progress(event)
-                },
-            )
-            .await?
-        {
-            TurnOutcome::Finished(finish_reason) => {
-                let text = checkpoints
-                    .finish_turn(
-                        &mut session,
-                        cancellation,
-                        execution.take_verified_goal(),
-                        finish_reason,
-                        dispatcher,
-                    )
-                    .map_err(|error| match error {
-                        FinishError::Save(error) => OneShotError::Save(error),
-                        FinishError::Session(error) => OneShotError::Session(error),
-                    })?;
-                Ok(completed(text, finish_reason))
-            }
-            TurnOutcome::NeedsInput { call_id, question } => {
-                check_cancellation(cancellation)?;
-                let (checkpoint, _) = checkpoint_question(
-                    &session,
-                    &mut checkpoints,
-                    call_id,
-                    question,
-                    execution.assignment_attached(),
-                    dispatcher.skill_activation(),
-                )
-                .map_err(OneShotError::Checkpoint)?;
-                Ok(CommandResult::WaitingForAnswer(checkpoint.question))
-            }
+                execution.take_verified_goal(),
+                finish_reason,
+                dispatcher,
+            )?;
+            Ok(completed(text, finish_reason))
+        }
+        TurnOutcome::NeedsInput { call_id, question } => {
+            check_cancellation(cancellation)?;
+            let checkpoint = log.ask(
+                call_id,
+                question,
+                execution.assignment_attached(),
+                dispatcher.skill_activation(),
+            )?;
+            Ok(CommandResult::WaitingForAnswer(checkpoint.question))
         }
     }
-    .await;
-    if matches!(
-        result,
-        Err(OneShotError::Session(
-            SessionError::IncompleteAssignment(_) | SessionError::NoProgress(_)
-        ))
-    ) && let Err(error) = abort_and_save(&mut session, &mut checkpoints)
-    {
-        result = Err(OneShotError::Save(SaveError::Storage(error)));
-    }
-    if let Some(attempt) = attempt {
-        use crate::journal::ExternalActionStatus as Status;
-        let status = match &result {
-            Ok(CommandResult::Completed { .. }) => Some(Status::Completed),
-            Ok(CommandResult::WaitingForAnswer(_)) => Some(Status::NeedsInput),
-            Err(OneShotError::Session(
-                SessionError::IncompleteAssignment(_) | SessionError::NoProgress(_),
-            )) => Some(Status::Failed),
-            Err(_) if continuing && invoked_tool => Some(Status::EffectsUnconfirmed),
-            Err(OneShotError::Session(SessionError::Model(ModelError::Cancelled))) => {
-                Some(Status::Cancelled)
-            }
-            Err(
-                OneShotError::Save(_)
-                | OneShotError::Checkpoint(_)
-                | OneShotError::Session(SessionError::ToolBatchCheckpoint(_)),
-            ) => None,
-            Err(_) => Some(Status::Failed),
-        };
-        if let Some(status) = status {
-            attempt.finish_turn(status);
-        }
-    }
-    result
 }

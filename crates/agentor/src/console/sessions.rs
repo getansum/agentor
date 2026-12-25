@@ -1,3 +1,4 @@
+use agentor_protocol::RecordSeq;
 use agentor_runtime::{application::ConfiguredSession, interactive::InteractiveSessions};
 use agentor_tui::{PromptInput, TerminalEvent, TerminalRenderer};
 use std::{error::Error, io::Write};
@@ -161,6 +162,9 @@ pub(super) async fn handle(
         ("new" | "fork" | "switch" | "model" | "profile", _) => {
             let selected = (value != "default").then_some(value);
             let view = match action {
+                "fork" if let Ok(through) = value.parse() => {
+                    manager.fork_at(manager.current().number, RecordSeq(through))?
+                }
                 "new" | "fork" => manager.create(value, action == "fork")?,
                 "model" | "profile" => {
                     renderer.render(TerminalEvent::Divider(
@@ -182,7 +186,7 @@ pub(super) async fn handle(
         }
         _ => {
             return Err(concat!(
-                "Usage: /session list | new [name] | fork [name] | ",
+                "Usage: /session list | new [name] | fork [name|message] | ",
                 "switch <number> | rename <name> | delete <number>"
             )
             .into());

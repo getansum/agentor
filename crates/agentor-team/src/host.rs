@@ -29,14 +29,6 @@ pub struct WorkerBootstrap<'a> {
     pub config_path: Option<&'a Path>,
     pub profile: Option<&'a str>,
     pub policy: PermissionPolicy,
-    /// The owner's tape storage: the worker records its tape there.
-    pub environment: Option<crate::tape::SharedEnvironment>,
-}
-
-impl WorkerBootstrap<'_> {
-    pub fn shared_environment(&self) -> Option<crate::tape::SharedEnvironment> {
-        self.environment.clone()
-    }
 }
 
 /// A worker session the host opens from bootstrap options.
@@ -49,6 +41,9 @@ pub struct WorkerRequest<'a> {
     pub bootstrap: WorkerBootstrap<'a>,
     /// Whether the member rejoins an existing team instead of being added.
     pub reopen: bool,
+    /// The worker's own tape, for a worker of a saved owner. Without it the
+    /// session lives in memory only.
+    pub tape: Option<crate::tape::SessionTape>,
 }
 
 /// A host setup for a worker session, opaque to the team. The host that
@@ -65,6 +60,17 @@ impl PreparedSetup {
     }
 }
 
+/// How a prepared worker session runs and where it is saved.
+pub struct PreparedSession<'a> {
+    pub setup: PreparedSetup,
+    pub policy: PermissionPolicy,
+    /// The coordinator project a coding worker's edits refer to.
+    pub coding_project: Option<&'a Path>,
+    /// The worker's own tape, for a worker of a saved owner. Without it the
+    /// session lives in memory only.
+    pub tape: Option<crate::tape::SessionTape>,
+}
+
 /// A worker session the host registers from a prepared setup.
 pub struct PreparedWorker<'a> {
     pub team: Arc<Team>,
@@ -75,8 +81,9 @@ pub struct PreparedWorker<'a> {
     pub policy: PermissionPolicy,
     /// The coordinator project a coding worker's edits refer to.
     pub coding_project: Option<&'a Path>,
-    /// The owner's tape storage: the worker records its tape there.
-    pub environment: Option<crate::tape::SharedEnvironment>,
+    /// The worker's own tape, for a worker of a saved owner. Without it the
+    /// session lives in memory only.
+    pub tape: Option<crate::tape::SessionTape>,
 }
 
 /// The model and profile a worker runs with.
@@ -97,7 +104,7 @@ pub trait DelegationSettings: Send + Sync {
     fn knows_model(&self, model: &str) -> bool;
     /// Whether implementation workers may keep project-local state (checkouts,
     /// Undo history) in this project.
-    fn project_journal(&self) -> bool;
+    fn project_services(&self) -> bool;
     /// The home directory whose skills a worker loads.
     fn instructions_home(&self) -> Option<PathBuf>;
     /// Prepares the session setup of a coding worker in its checkout.

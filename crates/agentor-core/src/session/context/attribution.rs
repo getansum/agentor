@@ -7,8 +7,7 @@ pub(in crate::session) struct Layout {
     pub project_start: usize,
     pub base_end: usize,
     pub scoped_start: usize,
-    pub team_start: usize,
-    pub control_start: usize,
+    pub environment_start: usize,
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -51,7 +50,9 @@ impl Layout {
         self,
         request: &ModelRequest,
         goal: Option<&Goal>,
-        late_team: Option<&str>,
+        late_goal: bool,
+        // The trailing status message, still separate, and its team part.
+        status: Option<(&Message, &str)>,
         estimate: ContextInputEstimate,
         current_len: usize,
     ) -> Option<Parts> {
@@ -61,10 +62,9 @@ impl Layout {
         let mut parts = Parts {
             system: fragment(0, self.project_start)?,
             project: fragment(self.project_start, self.base_end)?
-                + fragment(self.scoped_start, self.team_start)?,
-            team: fragment(self.team_start, self.control_start)?,
+                + fragment(self.scoped_start, self.environment_start)?,
             control: fragment(self.base_end, self.scoped_start)?
-                + fragment(self.control_start, instructions.len())?,
+                + fragment(self.environment_start, instructions.len())?,
             ..Parts::default()
         };
         for tool in &request.tools {
@@ -73,13 +73,14 @@ impl Layout {
             }
             parts.schemas += bytes(&tool.parameters)?;
         }
-        if let Some(team) = late_team.filter(|team| !team.is_empty()) {
-            parts.team = bytes(&Message::System {
-                content: team.to_owned(),
-            })?;
+        let mut end = request.messages.len();
+        if let Some((message, team)) = status {
+            parts.team = bytes(team)?.checked_sub(2)?;
+            parts.control += bytes(message)?.checked_sub(parts.team)?;
+            end = end.checked_sub(1)?;
         }
         if goal.is_some_and(|goal| goal.status() == GoalStatus::Active) {
-            let message = if late_team.is_some() {
+            let message = if late_goal {
                 request.messages.iter().rev().find(|message| matches!(message, Message::System { content } if content.starts_with("Current user goal:\n")))?
             } else {
                 request.messages.first()?
@@ -87,7 +88,7 @@ impl Layout {
             parts.goal = bytes(message)?;
         }
         // A wakeup has no new user message. Use the assembled turn boundary.
-        let current = &request.messages[request.messages.len().checked_sub(current_len)?..];
+        let current = request.messages.get(end.checked_sub(current_len)?..end)?;
         for message in current {
             if matches!(message, Message::Tool(_)) {
                 parts.results += bytes(message)?;
@@ -138,7 +139,7 @@ mod tests {
         });
         request.messages = vec![user.clone(), result.clone(), user.clone(), result.clone()];
         let (assembled, report) =
-            build_request(&request, None, None, None, Some(&|_| vec!["note".into()])).unwrap();
+            build_request(&request, None, None, None, &["note".into()]).unwrap();
         let estimate = report.estimate.unwrap();
         assert!(
             estimate.optional_context_json_bytes > 0 && estimate.selected_history_json_bytes > 0
@@ -147,11 +148,12 @@ mod tests {
             project_start: 3,
             base_end: 4,
             scoped_start: 5,
-            team_start: 6,
-            control_start: 7,
+            environment_start: 6,
         };
-        let p = layout.measure(&assembled, None, None, estimate, 2).unwrap();
-        assert_eq!((p.system, p.project, p.control, p.team), (4, 2, 2, 1));
+        let p = layout
+            .measure(&assembled, None, false, None, estimate, 2)
+            .unwrap();
+        assert_eq!((p.system, p.project, p.control, p.team), (4, 2, 3, 0));
         assert_eq!((p.descriptions, p.schemas, p.goal), (2, 2, 0));
         assert_eq!(p.results, serde_json::to_vec(&result).unwrap().len() as u64);
         assert_eq!(p.current, serde_json::to_vec(&user).unwrap().len() as u64);

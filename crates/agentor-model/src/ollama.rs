@@ -23,6 +23,8 @@ pub struct Ollama {
     account: Option<agentor_auth::Account>,
     vision: Option<bool>,
     context_window: Option<NonZeroU32>,
+    /// Silence after which a request is abandoned as stalled.
+    idle_timeout: Duration,
 }
 
 impl Ollama {
@@ -53,6 +55,7 @@ impl Ollama {
             account: None,
             vision: None,
             context_window: None,
+            idle_timeout: crate::RetryPolicy::default().idle_timeout,
         })
     }
 
@@ -77,6 +80,13 @@ impl Ollama {
     /// Set `options.num_ctx` explicitly; `None` leaves the serving context to Ollama.
     pub fn with_context_window(mut self, window: Option<NonZeroU32>) -> Self {
         self.context_window = window;
+        self
+    }
+
+    /// Apply the waiting limit of `policy`. The native adapter never retries: a
+    /// local server answers a repeated request no differently.
+    pub fn with_retry_policy(mut self, policy: crate::RetryPolicy) -> Self {
+        self.idle_timeout = policy.idle_timeout;
         self
     }
 

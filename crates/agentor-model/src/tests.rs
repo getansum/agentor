@@ -82,6 +82,74 @@ async fn models_use_connection_auth_and_keep_partial_metadata() {
     assert_eq!(models["minimal"], crate::ModelMetadata::default());
 }
 
+/// A rejected output cap names the accepted one in several dialects. A message
+/// about anything else is not read for numbers.
+#[tokio::test]
+async fn extracts_the_output_limit_a_provider_names() {
+    for (message, limit) in [
+        (
+            "max_tokens is too large: 100000. This model supports at most 16384 completion tokens, whereas you provided 100000.",
+            Some(16384),
+        ),
+        (
+            "Invalid max_tokens value, the valid range of max_tokens is [1, 8192]",
+            Some(8192),
+        ),
+        (
+            "max_tokens: 100000 > 64000, which is the maximum allowed number of output tokens for this model",
+            Some(64000),
+        ),
+        ("temperature must be <= 2", None),
+    ] {
+        let url = serve(Router::new().route(
+            "/v1/chat/completions",
+            post(move || async move {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error":{"type":"invalid_request_error","message":message}})),
+                )
+            }),
+        ))
+        .await;
+        let client = OpenAiCompatible::new(&url, None).unwrap();
+        match (collect(&client, request()).await.as_slice(), limit) {
+            ([Err(ModelError::OutputLimit(found))], Some(limit)) => assert_eq!(found.get(), limit),
+            ([Err(ModelError::InvalidRequest)], None) => {}
+            (other, _) => panic!("{message}: {}", other.len()),
+        }
+    }
+}
+
+/// HTTP 403 of a valid key: moderation and a spending limit are not a bad credential.
+#[tokio::test]
+async fn forbidden_distinguishes_policy_and_budget_from_authentication() {
+    for (body, expected) in [
+        (
+            json!({"error":{"code":403,"message":"Input flagged","metadata":{"reasons":["violence"],"flagged_input":"..."}}}),
+            "blocked",
+        ),
+        (
+            json!({"error":{"code":403,"message":"Key limit exceeded","metadata":{"limit_usd":5,"limit_source":"key"}}}),
+            "quota",
+        ),
+        (json!({"error":{"code":403,"message":"Forbidden"}}), "auth"),
+    ] {
+        let url = serve(Router::new().route(
+            "/v1/chat/completions",
+            post(move || async move { (StatusCode::FORBIDDEN, Json(body)) }),
+        ))
+        .await;
+        let client = OpenAiCompatible::new(&url, None).unwrap();
+        let found = match collect(&client, request()).await.as_slice() {
+            [Err(ModelError::Blocked)] => "blocked",
+            [Err(ModelError::QuotaExceeded)] => "quota",
+            [Err(ModelError::Authentication)] => "auth",
+            _ => "other",
+        };
+        assert_eq!(found, expected);
+    }
+}
+
 #[tokio::test]
 async fn extracts_the_window_not_requested_tokens() {
     let url=serve(Router::new().route("/v1/chat/completions",post(||async {
@@ -140,7 +208,7 @@ async fn idle_reconnect_ignores_heartbeats_and_reconciles_visible_output() {
             );
         }
         tokio::time::pause();
-        for seconds in [30, 60, 90] {
+        for seconds in (1..10).map(|notice| notice * 30) {
             assert!(
                 matches!(events.next().await, Some(Ok(ModelEvent::Waiting { idle })) if idle.as_secs() == seconds)
             );
@@ -178,6 +246,46 @@ async fn idle_reconnect_ignores_heartbeats_and_reconciles_visible_output() {
         assert_eq!(log.len(), 2);
         assert_eq!(log[0], log[1]);
     }
+}
+
+/// A connection may opt in to treat keep-alive frames as life: the waiting notice
+/// still appears, but the attempt is not abandoned while the gateway keeps talking.
+#[tokio::test]
+async fn keep_alive_postpones_the_stall_only_when_the_policy_counts_it() {
+    let url = serve(Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            let body = async_stream::stream! {
+                for _ in 0..40 {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    yield Ok::<_, Infallible>(Bytes::from_static(b": OPENROUTER PROCESSING\n\n"));
+                }
+                yield Ok(Bytes::from_static(b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"));
+            };
+            sse(Body::from_stream(body))
+        }),
+    ))
+    .await;
+    let provider = OpenAiCompatible::new(&url, None)
+        .unwrap()
+        .with_retry_policy(crate::RetryPolicy {
+            count_keep_alive: true,
+            ..Default::default()
+        });
+    let mut events = provider.stream(request(), CancellationToken::new());
+    tokio::time::pause();
+    let mut notices = 0;
+    let response = loop {
+        match events.next().await {
+            Some(Ok(ModelEvent::Waiting { idle })) if !idle.is_zero() => notices += 1,
+            Some(Ok(ModelEvent::Waiting { .. } | ModelEvent::TextDelta(_))) => {}
+            Some(Ok(ModelEvent::Completed(response))) => break response,
+            other => panic!("unexpected {:?}", other.map(|event| event.is_ok())),
+        }
+    };
+    // 400 seconds of keep-alive outlast the 300-second stall without a retry.
+    assert!(notices >= 10);
+    assert_eq!(response.message.content.as_deref(), Some("ok"));
 }
 
 /// Reasoning is display only. A connection lost while the model is still
@@ -279,7 +387,7 @@ async fn idle_reconnect_publishes_regenerated_reasoning_and_reconciles_text() {
     let mut events = provider.stream(request(), CancellationToken::new());
     assert!(matches!(events.next().await, Some(Ok(ModelEvent::TextDelta(s))) if s == "Пр"));
     tokio::time::pause();
-    for seconds in [30, 60, 90] {
+    for seconds in (1..10).map(|notice| notice * 30) {
         assert!(
             matches!(events.next().await, Some(Ok(ModelEvent::Waiting { idle })) if idle.as_secs() == seconds)
         );
@@ -380,7 +488,7 @@ async fn stalled_tool_arguments_are_never_mixed_with_the_replacement_call() {
         Some(Ok(ModelEvent::ToolCallDelta(_)))
     ));
     tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(121)).await;
+    tokio::time::advance(Duration::from_secs(301)).await;
     assert!(matches!(
         events.next().await,
         Some(Ok(ModelEvent::Retrying {
@@ -412,18 +520,21 @@ async fn long_stream_with_progress_has_no_total_deadline() {
         sse(Body::from_stream(async_stream::stream! {
             for _ in 0..9 {
                 yield Ok::<_, Infallible>(Bytes::from_static(b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}]}\n\n"));
-                tokio::time::sleep(Duration::from_secs(20)).await;
+                tokio::time::sleep(RETRY_SECOND * 20).await;
             }
             yield Ok(Bytes::from_static(b"data: {\"choices\":[{\"index\":0,\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"));
         }))
     }))).await;
-    let provider = OpenAiCompatible::new(&url, None).unwrap();
+    // Nine pauses of 20 policy seconds add up to the whole recovery window,
+    // yet no single one reaches the idle notice.
+    let provider = OpenAiCompatible::new(&url, None)
+        .unwrap()
+        .with_retry_second(RETRY_SECOND);
     let mut events = provider.stream(request(), CancellationToken::new());
     assert!(matches!(
         events.next().await,
         Some(Ok(ModelEvent::TextDelta(_)))
     ));
-    tokio::time::pause();
     let mut text = String::new();
     while let Some(event) = events.next().await {
         match event.unwrap() {
@@ -490,7 +601,7 @@ async fn recovers_before_output_and_cancels_gateway_backoff() {
     assert_eq!(attempts.load(Ordering::Relaxed), 4);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn gateway_recovery_limits_attempts_and_retry_after() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     for (retry_after, expected_attempts) in [("1", 4), ("3600", 1)] {
@@ -509,7 +620,9 @@ async fn gateway_recovery_limits_attempts_and_retry_after() {
             }),
         ))
         .await;
-        let provider = OpenAiCompatible::new(&url, None).unwrap();
+        let provider = OpenAiCompatible::new(&url, None)
+            .unwrap()
+            .with_retry_second(RETRY_SECOND);
         let events: Vec<_> = provider
             .stream(request(), CancellationToken::new())
             .collect()
@@ -529,6 +642,11 @@ async fn gateway_recovery_limits_attempts_and_retry_after() {
     }
 }
 
+/// One second of the retry policy in tests that run it against a real socket
+/// in real time: long enough to absorb scheduling delays of a loaded test run,
+/// short enough for a whole recovery window to pass in a couple of seconds.
+pub(crate) const RETRY_SECOND: Duration = Duration::from_millis(10);
+
 async fn serve(app: Router) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -538,7 +656,7 @@ async fn serve(app: Router) -> String {
 
 fn request() -> ModelRequest {
     ModelRequest {
-        continuations: Vec::new(),
+        cache_key: None,
         images: Default::default(),
         model: "fixture-model".into(),
         instructions: Some("fixture instructions".into()),
@@ -739,9 +857,18 @@ async fn responses_stream_round_trips_tool_and_encrypted_reasoning() {
     }))).await;
     let provider = OpenAiCompatible::new(&url, None).unwrap().responses();
     let mut req = request();
-    let first = completed(collect(&provider, req.clone()).await.pop());
+    let mut events = collect(&provider, req.clone()).await;
+    let first = completed(events.pop());
     assert_eq!(first.finish_reason, FinishReason::ToolCalls);
-    req.messages.push(Message::Assistant(first.message));
+    // The provider state travels with the conversation, not with the adapter.
+    let Some(Ok(ModelEvent::Continuation(continuation))) = events.pop() else {
+        panic!("expected the provider state of the tool request")
+    };
+    req.messages
+        .push(Message::Assistant(crate::AssistantMessage {
+            continuation: Some(std::sync::Arc::new(continuation)),
+            ..first.message
+        }));
     req.messages.push(Message::Tool(ToolResult {
         images: vec![],
         tool_call_id: "c".into(),
@@ -762,7 +889,12 @@ async fn responses_stream_round_trips_tool_and_encrypted_reasoning() {
         collect(&fresh, restored).await.as_slice(),
         [Err(ModelError::ContinuationUnavailable)]
     ));
-    let mut events = collect(&provider.require_responses_state(), req).await;
+    // A fresh adapter continues the chain: it holds no state of its own.
+    let provider = OpenAiCompatible::new(&url, None)
+        .unwrap()
+        .responses()
+        .require_responses_state();
+    let mut events = collect(&provider, req).await;
     let last = completed(events.pop());
     assert_eq!(events.len(), 3);
     assert!(matches!(&events[0], Ok(ModelEvent::ReasoningDelta(text)) if text == "Planning"));
@@ -825,13 +957,16 @@ async fn deepseek_thinking_replays_private_fragments_and_rejects_restored_tool_h
         continuation.state,
         json!({"model": "fixture-model", "reasoning": "private-fixture"})
     );
-    req.messages.push(Message::Assistant(response.message));
+    req.messages
+        .push(Message::Assistant(crate::AssistantMessage {
+            continuation: Some(std::sync::Arc::new(continuation)),
+            ..response.message
+        }));
     req.messages.push(Message::Tool(ToolResult {
         tool_call_id: "c".into(),
         content: "ok".into(),
         images: vec![],
     }));
-    req.continuations = vec![None, Some(std::sync::Arc::new(continuation)), None];
     let portable = serde_json::to_string(&req).unwrap();
     assert!(!portable.contains("private-fixture"));
     // A request restored from the portable history carries nothing to replay.
@@ -949,14 +1084,17 @@ async fn automatic_replay_returns_observed_reasoning_to_the_provider() {
     let Some(Ok(ModelEvent::Continuation(continuation))) = events.pop() else {
         panic!("expected the continuation of the response")
     };
-    req.messages.push(Message::Assistant(response.message));
+    req.messages
+        .push(Message::Assistant(crate::AssistantMessage {
+            continuation: Some(std::sync::Arc::new(continuation)),
+            ..response.message
+        }));
     req.messages.push(Message::Tool(ToolResult {
         tool_call_id: "c".into(),
         content: "ok".into(),
         images: vec![],
     }));
     // A fresh adapter replays it as long as the request carries it.
-    req.continuations = vec![None, Some(std::sync::Arc::new(continuation)), None];
     assert_eq!(
         completed(
             collect(
@@ -1135,6 +1273,120 @@ async fn sends_partial_text_before_completion_and_cancels_a_waiting_stream() {
     assert!(events.next().await.is_none());
 }
 
+/// OpenRouter repeats the finish reason next to `usage` in a frame after the
+/// answer ended. That frame is accounting, not a second answer.
+#[tokio::test]
+async fn usage_frame_after_the_finish_reason_completes_the_answer() {
+    const BODY: &str = concat!(
+        ": OPENROUTER PROCESSING\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":\"stop\",\"native_finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":\"stop\",\"native_finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":6,\"cost\":0.000002}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let url = serve(Router::new().route(
+        "/v1/chat/completions",
+        post(|| async { sse(Body::from(BODY)) }),
+    ))
+    .await;
+    let response = completed(
+        collect(&OpenAiCompatible::new(&url, None).unwrap(), request())
+            .await
+            .pop(),
+    );
+    assert_eq!(response.finish_reason, FinishReason::Stop);
+    assert_eq!(response.message.content.as_deref(), Some("ok"));
+    assert_eq!(response.usage.unwrap().cost_microusd, Some(2));
+
+    // A frame that adds to the answer after it ended is still a broken stream.
+    let late = BODY.replace(
+        "\"content\":\"\"},\"finish_reason\":\"stop\",\"native_finish_reason\":\"stop\"}],\"usage\"",
+        "\"content\":\"late\"},\"finish_reason\":\"stop\",\"native_finish_reason\":\"stop\"}],\"usage\"",
+    );
+    let url = serve(Router::new().route(
+        "/v1/chat/completions",
+        post(move || async move { sse(Body::from(late)) }),
+    ))
+    .await;
+    let events = collect(&OpenAiCompatible::new(&url, None).unwrap(), request()).await;
+    assert!(matches!(
+        events.last(),
+        Some(Err(ModelError::InvalidStream))
+    ));
+}
+
+/// Compatible servers differ in how they frame a tool request: `stop` instead of
+/// `tool_calls`, no call index, no call id, the id repeated with every fragment,
+/// or no arguments for a call without parameters.
+#[tokio::test]
+async fn tolerates_tool_call_framing_of_compatible_servers() {
+    const BODY: &str = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"id\":\"call_a\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"item\\\":\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"id\":\"call_a\",\"function\":{\"arguments\":\"1}\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"id\":\"\",\"function\":{\"name\":\"lookup\",\"arguments\":\"\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let url = serve(Router::new().route(
+        "/v1/chat/completions",
+        post(|| async { sse(Body::from(BODY)) }),
+    ))
+    .await;
+    let response = completed(
+        collect(&OpenAiCompatible::new(&url, None).unwrap(), request())
+            .await
+            .pop(),
+    );
+    assert_eq!(response.finish_reason, FinishReason::ToolCalls);
+    let calls = &response.message.tool_calls;
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].id, "call_a");
+    assert_eq!(calls[0].arguments["item"], 1);
+    // Named after the request history length and the call position.
+    assert_eq!(calls[1].id, "call_1_1");
+    assert_eq!(calls[1].name, "lookup");
+    assert!(calls[1].arguments.is_empty());
+}
+
+/// A gateway reports an upstream failure inside a 200 stream with the HTTP
+/// status as a number. Before any output it is retried like the status itself.
+#[tokio::test]
+async fn numeric_error_code_in_the_stream_is_retried_before_output() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let count = std::sync::Arc::new(AtomicUsize::new(0));
+    let seen = count.clone();
+    let url = serve(Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let first = seen.fetch_add(1, Ordering::Relaxed) == 0;
+            async move {
+                sse(Body::from(if first {
+                    "data: {\"error\":{\"code\":502,\"message\":\"Provider disconnected unexpectedly\"},\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\"},\"finish_reason\":\"error\"}]}\n\n"
+                } else {
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                }))
+            }
+        }),
+    ))
+    .await;
+    let provider = OpenAiCompatible::new(&url, None)
+        .unwrap()
+        .with_retry_second(Duration::from_millis(1));
+    let mut events = collect(&provider, request()).await;
+    assert_eq!(
+        completed(events.pop()).message.content.as_deref(),
+        Some("ok")
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        Ok(ModelEvent::Retrying {
+            error: ModelError::HttpStatus(502),
+            ..
+        })
+    )));
+    assert_eq!(count.load(Ordering::Relaxed), 2);
+}
+
 #[tokio::test]
 async fn incomplete_and_invalid_tool_batches_never_complete() {
     const TOOL: &str = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\"}}]}}]}\n\n";
@@ -1255,7 +1507,7 @@ async fn responses_stream_reports_subscription_limit_without_retrying() {
     assert!(!message.contains(KEY));
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn exhausted_rate_limit_retries_preserve_the_reason() {
     use std::sync::{
         Arc,
@@ -1278,7 +1530,9 @@ async fn exhausted_rate_limit_retries_preserve_the_reason() {
             }),
         ))
         .await;
-        let provider = OpenAiCompatible::new(&url, None).unwrap();
+        let provider = OpenAiCompatible::new(&url, None)
+            .unwrap()
+            .with_retry_second(RETRY_SECOND);
         let events: Vec<_> = provider
             .stream(request(), CancellationToken::new())
             .collect()

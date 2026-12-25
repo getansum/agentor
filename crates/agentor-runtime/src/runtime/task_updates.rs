@@ -2,17 +2,10 @@
 
 use agentor_tasks::{TaskHandle, TaskStatus};
 
-use super::{SessionEventKind, TaskKey, View};
-use crate::journal::{ExternalActionAttempt, ExternalActionStatus};
+use super::{TaskKey, View};
 use crate::runtime::WirePayload;
+use crate::session_store::{ExternalActionAttempt, ExternalActionStatus};
 use crate::tasks::{TaskProjection, TaskState};
-
-/// Вид записи ленты для проводного имени из фиксированного каталога.
-fn kind_wire(name: &str) -> agentor_storage::RecordKind {
-    agentor_storage::RecordKind::new(name)
-        .map_err(|error| panic!("fixed timeline kind {name}: {error}"))
-        .unwrap_or_else(|_| unreachable!())
-}
 
 /// Only send bounded status metadata; output stays available via process_output.
 pub(super) fn process_context(registry: &crate::tasks::ProcessRegistry) -> Vec<String> {
@@ -155,66 +148,59 @@ impl View {
         // Состояние задач сохраняется в той же транзакции, где обновляется
         // снимок: клиент и лента видят один состав.
         let interrupted = status == TaskState::Interrupted;
-        self.publish_if(
-            SessionEventKind::TaskUpdated(agentor_protocol::TaskProjection {
-                id: task.id,
-                status: wire_task_status(status),
-            }),
-            |snapshot| {
-                let advances = if let Some(previous) = snapshot
-                    .tasks
-                    .iter_mut()
-                    .rev()
-                    .find(|item| item.id == task.id)
-                {
-                    let advances = match previous.status {
-                        TaskState::Queued => status != TaskState::Queued,
-                        TaskState::Running => {
-                            status == TaskState::Cancelling || status.is_terminal()
-                        }
-                        TaskState::Cancelling => status.is_terminal(),
-                        _ => false,
-                    };
-                    if advances {
-                        *previous = agentor_protocol::TaskProjection {
-                            id: task.id,
-                            status: wire_task_status(status),
-                        };
-                    }
-                    advances
-                } else {
-                    snapshot.tasks.push(agentor_protocol::TaskProjection {
+        self.update_if(|snapshot| {
+            let advances = if let Some(previous) = snapshot
+                .tasks
+                .iter_mut()
+                .rev()
+                .find(|item| item.id == task.id)
+            {
+                let advances = match previous.status {
+                    TaskState::Queued => status != TaskState::Queued,
+                    TaskState::Running => status == TaskState::Cancelling || status.is_terminal(),
+                    TaskState::Cancelling => status.is_terminal(),
+                    _ => false,
+                };
+                if advances {
+                    *previous = agentor_protocol::TaskProjection {
                         id: task.id,
                         status: wire_task_status(status),
-                    });
-                    true
-                };
-                if advances && let Some(timeline) = &self.timeline {
-                    if interrupted {
-                        timeline.append(
-                            kind_wire("task_interrupted"),
-                            WirePayload::Tasks(agentor_protocol::TasksPayload::Interrupted(
-                                agentor_protocol::TaskInterrupted {
-                                    task: agentor_protocol::TaskProjection {
-                                        id: task.id,
-                                        status: wire_task_status(status),
-                                    },
+                    };
+                }
+                advances
+            } else {
+                snapshot.tasks.push(agentor_protocol::TaskProjection {
+                    id: task.id,
+                    status: wire_task_status(status),
+                });
+                true
+            };
+            if advances {
+                let timeline = &self.timeline;
+                if interrupted {
+                    timeline.append(
+                        agentor_protocol::RecordKind::TaskInterrupted,
+                        WirePayload::Tasks(agentor_protocol::TasksPayload::Interrupted(
+                            agentor_protocol::TaskInterrupted {
+                                task: agentor_protocol::TaskProjection {
+                                    id: task.id,
+                                    status: wire_task_status(status),
                                 },
-                            )),
-                        );
-                    }
-                    let tasks = snapshot.tasks.clone();
-                    timeline.put_state(
-                        "tasks",
-                        None,
-                        None,
-                        WirePayload::Tasks(agentor_protocol::TasksPayload::Saved(
-                            agentor_protocol::TasksSaved { tasks },
+                            },
                         )),
                     );
                 }
-                advances
-            },
-        );
+                let tasks = snapshot.tasks.clone();
+                timeline.put_state(
+                    crate::session_store::TASKS_STATE,
+                    None,
+                    None,
+                    WirePayload::Tasks(agentor_protocol::TasksPayload::Saved(
+                        agentor_protocol::TasksSaved { tasks },
+                    )),
+                );
+            }
+            advances
+        });
     }
 }

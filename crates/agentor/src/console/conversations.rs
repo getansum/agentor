@@ -22,7 +22,7 @@ impl Conversations {
         notices: Notices,
         settings_pending: bool,
     ) {
-        let instance = session.snapshot().instance_id;
+        let instance = session.instance_id();
         let (resume, mut selected) = oneshot::channel();
         let worker = tokio::spawn(async move {
             let mut permissions = session.permissions().subscribe();
@@ -50,7 +50,18 @@ impl Conversations {
                             notices.push(format!("{label} · permission requested · /resume {number}"));
                         }
                     }
-                    Some(update) = live.updates.recv() => live.progress.observe(update),
+                    update = live.timeline.recv() => match update {
+                        Ok(Some(update)) => live.progress.observe(update),
+                        Ok(None) => {
+                            notices.push(format!("{label} · closed"));
+                            return None;
+                        }
+                        Err(error) => {
+                            live.receipt.cancel();
+                            notices.push(format!("{label} · {error} · /resume {number}"));
+                            return None;
+                        }
+                    },
                 }
             }
         });

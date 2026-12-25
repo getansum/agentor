@@ -1,4 +1,4 @@
-//! Advisory evidence diagnostics. Verification always checks the journal again.
+//! Advisory evidence diagnostics. Verification always checks the recorded attempts again.
 use super::*;
 use std::collections::BTreeMap;
 
@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 pub(super) fn describe(
     data: &mut Value,
     goal: Option<&GoalSnapshot>,
-    journal: Option<&ExternalActions>,
+    attempts: Option<&ExternalActions>,
     workspace: Option<&Workspace>,
 ) {
     let Some(goal) = goal.filter(|g| g.status == GoalStatus::Active) else {
@@ -18,13 +18,13 @@ pub(super) fn describe(
         return;
     };
     let mut actions = vec!["get", "revise", "continue", "blocked", "verify"];
-    if journal.is_some() {
+    if attempts.is_some() {
         actions.push("checks");
     }
     if !goal.acceptance().constraints.is_empty() || !goal.spec.constraints.is_empty() {
         actions.push("progress");
     }
-    let blocker = crate::goal::gate::eligible(goal, journal, workspace).err();
+    let blocker = crate::goal::gate::eligible(goal, attempts, workspace).err();
     if blocker.is_none() {
         actions.push("complete");
     }
@@ -47,7 +47,7 @@ pub(super) fn describe(
         "expected_coverage_entries":expected,
         "coverage_order":"Original outcome first, then original acceptance constraints, not the revised plan.",
         "checks_after":goal.checks_after,
-        "check_ids":if workspace.is_some() || journal.is_none() {"omit"} else {"optional; cite relevant eligible_check_ids only"},
+        "check_ids":if workspace.is_some() || attempts.is_none() {"omit"} else {"optional; cite relevant eligible_check_ids only"},
         "complete_requires":"Passing verification, resolved dependencies and a final turn-end check."
     });
     data["next_step"] = json!(if blocker.is_none() {
@@ -56,7 +56,7 @@ pub(super) fn describe(
         "Resolve the blocker and recheck evidence before requesting complete."
     } else if workspace.is_some() {
         "Verify with exact current sources and no check_ids when ready."
-    } else if journal.is_some() {
+    } else if attempts.is_some() {
         "Inspect checks before citing command results in verify."
     } else {
         "Verify with evidence when ready."
@@ -67,10 +67,10 @@ pub(super) fn describe(
 pub(super) fn recent_checks(
     data: &mut Value,
     goal: Option<&GoalSnapshot>,
-    journal: Option<&ExternalActions>,
+    attempts: Option<&ExternalActions>,
 ) {
     let readiness = &mut data["verification_readiness"];
-    let result = check_history(journal, goal).and_then(|history| {
+    let result = check_history(attempts, goal).and_then(|history| {
         let (page, next) = check_page(&history, None, &[]);
         readiness["next_before_check_id"] = json!(next);
         eligibility(readiness, goal, &page)
@@ -121,18 +121,21 @@ pub(super) fn eligibility(
     let mut unknown = vec![];
     for action in page {
         if action.status == ExternalActionStatus::OutcomeUnknown {
-            unknown.push(action.id);
+            unknown.push(action.number());
         }
         let reason = if action.goal != Some((goal.id, goal.revision)) {
             Some("different_goal_revision")
-        } else if goal.checks_after.is_some_and(|floor| action.id <= floor) {
+        } else if goal
+            .checks_after
+            .is_some_and(|floor| action.number() <= floor)
+        {
             Some("predates_later_operation")
         } else {
             None
         };
         if let Some(reason) = reason {
-            stale.push(action.id);
-            stale_reasons.insert(action.id, reason);
+            stale.push(action.number());
+            stale_reasons.insert(action.number(), reason);
         } else if matches!(
             action.status,
             ExternalActionStatus::Exited {
@@ -140,7 +143,7 @@ pub(super) fn eligibility(
                 exit_code: Some(0)
             }
         ) {
-            eligible.push(action.id);
+            eligible.push(action.number());
         }
     }
     data["eligible_check_ids"] = json!(eligible);
@@ -164,7 +167,7 @@ pub(super) fn verify(
     data: &mut Value,
     args: &Map<String, Value>,
     goal: Option<&GoalSnapshot>,
-    journal: Option<&ExternalActions>,
+    attempts: Option<&ExternalActions>,
     source_reports: bool,
 ) {
     let recovery = &mut data["recovery"];
@@ -184,7 +187,7 @@ pub(super) fn verify(
     if !source_reports && args.contains_key("sources") {
         recovery["prohibited_fields"] = json!(["sources"]);
     }
-    let Ok(actions) = checks(journal, goal) else {
+    let Ok(actions) = checks(attempts, goal) else {
         return;
     };
     let ids: Vec<_> = args
@@ -198,14 +201,14 @@ pub(super) fn verify(
     let selected: Vec<_> = actions
         .iter()
         .rev()
-        .filter(|a| ids.contains(&a.id))
+        .filter(|a| ids.contains(&a.number()))
         .collect();
     if eligibility(recovery, goal, &selected).is_ok()
         && let Some(stale) = recovery["stale_check_ids"].as_array_mut()
     {
         stale.extend(
             ids.iter()
-                .filter(|id| !selected.iter().any(|a| a.id == **id))
+                .filter(|id| !selected.iter().any(|a| a.number() == **id))
                 .map(|id| json!(id)),
         );
     }

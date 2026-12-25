@@ -9,6 +9,7 @@ use crate::{
 use agentor_desktop_model::activity::QueueId;
 use agentor_protocol::{
     AnswerQuestion, PermissionRequestId, PermissionResponse, SessionInstanceId, SessionPhase,
+    SessionView,
 };
 use gpui::{prelude::*, *};
 use gpui_component::{Disableable, button::Button};
@@ -69,6 +70,8 @@ impl Chat {
         cx.subscribe(
             &inspector,
             |this, _, event: &inspector::Event, cx| match event {
+                // Only the main conversation is offered a model.
+                inspector::Event::NextModel(_) | inspector::Event::DefaultModel(_) => {}
                 inspector::Event::Answer(answer) => this.run(Command::Answer(answer.clone()), cx),
                 inspector::Event::Resolve(event) => {
                     this.run(Command::Resolve(event.id, event.response.clone()), cx);
@@ -119,24 +122,26 @@ impl Chat {
         cx: &mut Context<Self>,
     ) {
         let mut next = state.cloned().unwrap_or_default();
-        if next.snapshot.is_none() {
-            next.snapshot.clone_from(&self.state.snapshot);
+        if next.view.is_none() {
+            next.view.clone_from(&self.state.view);
             next.activity = self.state.activity.clone();
             next.activity.queued.clear();
             next.coding = self.state.coding;
         }
         next.loading |= state.is_none() && pending && self.error.is_none();
-        let snapshot = next.snapshot.as_ref();
         self.conversation.update(cx, |view, cx| {
             view.set_worker_controls(next.available && !next.coding && !pending);
             view.activity(next.activity.clone());
             view.live_tools.clone_from(&next.live_tools);
-            view.sync(Some(SLOT), snapshot.cloned(), false, cx);
+            view.sync(Some(SLOT), next.view.clone(), false, cx);
         });
         self.inspector.update(cx, |view, cx| {
             view.sync(
-                inspector::Props::from_snapshot(
-                    snapshot.filter(|_| next.available),
+                inspector::Props::new(
+                    next.view
+                        .as_ref()
+                        .filter(|_| next.available)
+                        .map(|view| &view.state.phase),
                     next.requests.clone(),
                     Default::default(),
                     next.context.clone(),
@@ -186,21 +191,17 @@ impl Chat {
 
     pub(crate) fn busy(&self) -> bool {
         self.state.available
-            && self
-                .state
-                .snapshot
-                .as_ref()
-                .is_some_and(|s| s.phase == SessionPhase::Running || s.active_command.is_some())
+            && self.state.view.as_ref().is_some_and(|view| {
+                view.state.phase == SessionPhase::Running || view.state.active_command.is_some()
+            })
     }
 
     fn can_send(&self) -> bool {
         self.state.available
             && !self.state.coding
-            && self
-                .state
-                .snapshot
-                .as_ref()
-                .is_some_and(|s| matches!(s.phase, SessionPhase::Idle | SessionPhase::Running))
+            && self.state.view.as_ref().is_some_and(|view| {
+                matches!(view.state.phase, SessionPhase::Idle | SessionPhase::Running)
+            })
     }
 
     fn can_resume(&self) -> bool {
@@ -208,44 +209,42 @@ impl Chat {
             && !self.busy()
             && self
                 .state
-                .snapshot
+                .view
                 .as_ref()
-                .is_some_and(|snapshot| matches!(snapshot.phase, SessionPhase::AnswerRecorded(_)))
+                .is_some_and(|view| matches!(view.state.phase, SessionPhase::AnswerRecorded(_)))
     }
 
     fn run(&self, command: Command, cx: &mut Context<Self>) {
         if self.pending || !self.state.available {
             return;
         }
-        let Some(snapshot) = &self.state.snapshot else {
+        let Some(SessionView { state, .. }) = &self.state.view else {
             return;
         };
         let allowed = match &command {
             Command::Send(..) => self.can_send(),
             Command::Stop => self.busy(),
-            Command::CancelTask(id) => snapshot.tasks.iter().any(|task| task.id == *id),
+            Command::CancelTask(id) => state.tasks.iter().any(|task| task.id == *id),
             Command::Resume => self.can_resume(),
             Command::Queue(id, _) => {
                 !self.state.coding && self.state.activity.queued.iter().any(|q| q.id == *id)
             }
             Command::Answer(answer) => {
-                matches!(&snapshot.phase, SessionPhase::WaitingForAnswer(q) if q.id == answer.question_id)
+                matches!(&state.phase, SessionPhase::WaitingForAnswer(q) if q.id == answer.question_id)
             }
             Command::Resolve(id, _) => self.state.requests.iter().any(|request| request.id == *id),
         };
         if allowed {
-            cx.emit(Event::Run(snapshot.instance_id, command));
+            cx.emit(Event::Run(state.instance_id, command));
         }
     }
 
     pub fn needs_attention(&self) -> bool {
         self.state.available
             && (!self.state.requests.is_empty()
-                || self
-                    .state
-                    .snapshot
-                    .as_ref()
-                    .is_some_and(|s| matches!(s.phase, SessionPhase::WaitingForAnswer(_))))
+                || self.state.view.as_ref().is_some_and(|view| {
+                    matches!(view.state.phase, SessionPhase::WaitingForAnswer(_))
+                }))
     }
 
     pub fn status(&self) -> &'static str {
@@ -255,7 +254,7 @@ impl Chat {
         if !self.state.available {
             return "Unavailable";
         }
-        match self.state.snapshot.as_ref().map(|s| &s.phase) {
+        match self.state.view.as_ref().map(|view| &view.state.phase) {
             Some(SessionPhase::WaitingForAnswer(_)) => "Waiting for answer",
             Some(SessionPhase::AnswerRecorded(_)) => "Answer recorded",
             Some(SessionPhase::Failed) => "Failed",

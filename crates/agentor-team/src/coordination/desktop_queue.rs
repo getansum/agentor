@@ -88,13 +88,13 @@ impl Coordination {
         if matches!(phase, SessionPhase::Failed) {
             return Err(WorkerError::ReopenRequired.into());
         }
-        let snapshot = agent.handle.snapshot();
+        let state = agent.handle.session().state();
         let session = agent.handle.session();
         let (paused, _) = session.queued_input();
         if busy
             && phase == SessionPhase::Running
-            && snapshot.active_command == agent.turn.as_ref().map(|turn| turn.id)
-            && snapshot.queued_commands.is_empty()
+            && state.active_command == agent.turn.as_ref().map(|turn| turn.id)
+            && state.queued_commands.is_empty()
             && agent.queue.is_empty()
             && !paused
         {
@@ -240,7 +240,7 @@ impl Coordination {
         agent.queue.watched = Some(turn.id);
         let state = Arc::downgrade(state);
         let id = id.clone();
-        let instance = agent.handle.snapshot().instance_id;
+        let instance = agent.handle.session().instance_id();
         let turn = turn.clone();
         // The observer can wait through view switches but cannot own the worker
         // registry. Re-resolve instance and receipt under the lock before acting.
@@ -301,7 +301,7 @@ fn lookup_instance<'a>(
     instance: SessionInstanceId,
 ) -> Result<&'a mut ManagedAgent, CoordinationError> {
     let agent = lookup(agents, id)?;
-    if agent.handle.snapshot().instance_id != instance {
+    if agent.handle.session().instance_id() != instance {
         return Err(CoordinationError::StaleAgentSession);
     }
     Ok(agent)

@@ -1,4 +1,6 @@
-use std::{fs, process::Command};
+use std::fs;
+#[path = "support/binary.rs"]
+mod binary;
 
 #[test]
 fn mcp_edits_preserve_other_servers_and_layer_precedence() -> Result<(), Box<dyn std::error::Error>>
@@ -12,7 +14,7 @@ fn mcp_edits_preserve_other_servers_and_layer_precedence() -> Result<(), Box<dyn
         "# preserve me\n[servers.docs]\ntransport='stdio'\ncommand='private-command'\n",
     )?;
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_agentor"))
+        binary::agentor()
             .current_dir(&root)
             .env("HOME", sandbox.path())
             .env("USERPROFILE", sandbox.path())

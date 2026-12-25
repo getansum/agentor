@@ -36,6 +36,9 @@ pub struct GrepOptions {
     pub context: usize,
     pub before_context: Option<usize>,
     pub after_context: Option<usize>,
+    /// Longest text returned for one line. A longer matching line is cut around its
+    /// first match. `None` leaves only the page budget.
+    pub max_line_bytes: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

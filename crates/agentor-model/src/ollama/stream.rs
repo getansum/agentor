@@ -12,7 +12,6 @@ use crate::{
     ModelResponse, ModelStream, ToolCall, ToolCallDelta,
 };
 
-const IDLE: Duration = Duration::from_secs(180);
 const ERROR_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_RECORD: usize = 4 * 1024 * 1024;
 const MAX_OUTPUT: usize = 32 * 1024 * 1024;
@@ -33,7 +32,7 @@ pub(super) fn chat(
         capture_json(ArtifactKind::ModelRequest, &body);
         let outgoing = provider.client.post(provider.endpoint("chat")).json(&body);
         let response = cancellable(&cancellation, async {
-            timeout(IDLE, provider.send(outgoing)).await.map_err(|_| ModelError::Stalled)?
+            timeout(provider.idle_timeout, provider.send(outgoing)).await.map_err(|_| ModelError::Stalled)?
         }).await?;
         if !response.status().is_success() {
             let error = cancellable(&cancellation, async { Ok(http_error(response).await) }).await?;
@@ -41,7 +40,7 @@ pub(super) fn chat(
             return;
         }
 
-        let mut records = records(response);
+        let mut records = records(response, provider.idle_timeout);
         let mut text = String::new();
         let mut calls = Vec::new();
         let used_ids = wire::history_ids(&request);
@@ -117,8 +116,7 @@ pub(super) fn chat(
                 let response = ModelResponse {
                     message: AssistantMessage {
                         content: (!text.is_empty()).then_some(text),
-                        tool_calls: if finish_reason == FinishReason::ToolCalls { calls } else { Vec::new() },
-                    },
+                        tool_calls: if finish_reason == FinishReason::ToolCalls { calls } else { Vec::new() }, continuation: None, },
                     finish_reason,
                     usage: chunk.usage(),
                 };
@@ -158,10 +156,13 @@ fn add_output(size: &mut usize, additional: usize) -> Result<(), ModelError> {
 }
 
 // Byte framing before deserialization keeps multi-byte UTF-8 split across TCP chunks intact.
-fn records(mut response: Response) -> BoxStream<'static, Result<Vec<u8>, ModelError>> {
+fn records(
+    mut response: Response,
+    idle: Duration,
+) -> BoxStream<'static, Result<Vec<u8>, ModelError>> {
     Box::pin(async_stream::try_stream! {
         let mut pending = Vec::new();
-        let mut deadline = Instant::now() + IDLE;
+        let mut deadline = Instant::now() + idle;
         while let Some(chunk) = timeout_at(deadline, response.chunk()).await
             .map_err(|_| ModelError::Stalled)?.map_err(|_| ModelError::Interrupted)?
         {
@@ -177,7 +178,7 @@ fn records(mut response: Response) -> BoxStream<'static, Result<Vec<u8>, ModelEr
                     } else {
                         yield std::mem::take(&mut pending);
                         // Time the wait for the next record, not consumer processing time.
-                        deadline = Instant::now() + IDLE;
+                        deadline = Instant::now() + idle;
                     }
                 }
             }

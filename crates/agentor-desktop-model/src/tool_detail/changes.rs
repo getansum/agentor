@@ -72,12 +72,68 @@ fn patch(out: &mut Vec<Row>, patch: &str, git: bool) {
         out.push(Note("Preview limited to 1,200 lines".into()));
     }
 }
-pub(super) fn project(tool: &crate::activity::ToolDetail, args: &Value, data: &Value) -> Changes {
+/// A page of an agent's proposal, and of the project's own edits when both changed the file.
+pub(super) fn review(args: &Value, data: &Value) -> Changes {
+    let mut rows = vec![];
+    let path = data["path"].as_str().or_else(|| args["path"].as_str());
+    rows.extend(path.map(|path| File(path.into())));
+    let text = data["diff"].as_str().unwrap_or_default();
+    let mut lines = text.lines().peekable();
+    let (mut section, mut kind) = (String::new(), None);
+    // The proposal comes first; a second section holds the project's own edits.
+    let mut sections = args["offset"]
+        .as_u64()
+        .map_or(0, |offset| usize::from(offset > 0));
+    let mut flush = |kind: &mut Option<&str>, section: &mut String| {
+        if let Some(kind) = kind.take() {
+            rows.push(Note(kind.into()));
+        }
+        patch(&mut rows, section, false);
+        section.clear();
+    };
+    while let Some(line) = lines.next() {
+        let header = lines.peek().and_then(|next| {
+            let old = ["--- base/", "--- /dev/null"];
+            old.iter()
+                .any(|name| line.starts_with(name))
+                .then_some(())?;
+            match next.strip_prefix("+++ ")? {
+                "/dev/null" if sections == 0 => Some("Agent proposal: delete the file"),
+                "/dev/null" => Some("Deleted in project"),
+                name if name.starts_with("proposed/") => Some("Agent proposal"),
+                name if name.starts_with("project/") => Some("Changed in project"),
+                _ => None,
+            }
+        });
+        if header.is_some() {
+            flush(&mut kind, &mut section);
+            kind = header;
+            sections += 1;
+            lines.next();
+        } else {
+            section.push_str(line);
+            section.push('\n');
+        }
+    }
+    flush(&mut kind, &mut section);
+    if data["project_file"] == "same_as_proposal" {
+        rows.push(Note("The project already has these changes".into()));
+    }
+    if data["next_offset"].is_number() {
+        rows.push(Note("More changes follow".into()));
+    }
+    if let Some(error) = data["error"].as_str().or_else(|| data.as_str())
+        && !error.is_empty()
+    {
+        rows.push(Warning(error.into()));
+    }
+    Changes { rows }
+}
+pub(super) fn project(tool: &agentor_protocol::ToolEntry, args: &Value, data: &Value) -> Changes {
     let mut rows = vec![];
     let git = tool.name.starts_with("git_");
     if let Some(diff) = tool
-        .diff
-        .as_deref()
+        .diff()
         .or_else(|| data["text"].as_str().filter(|_| git))
     {
         patch(&mut rows, diff, git)
@@ -157,4 +213,33 @@ fn numbers_track_context() {
             ..
         }
     ));
+}
+#[test]
+fn review_separates_the_proposal_from_project_edits() {
+    let diff = "--- base/a.rs\n+++ proposed/a.rs\n@@ -1 +1 @@\n-old\n+agent\n--- base/a.rs\n+++ project/a.rs\n@@ -1 +1 @@\n-old\n+user\n";
+    let rows = review(
+        &Value::Null,
+        &serde_json::json!({"path":"a.rs","project_file":"changed","diff":diff}),
+    )
+    .rows;
+    let line = |sign, text: &str, old, new| Line {
+        old,
+        new,
+        sign,
+        text: text.into(),
+    };
+    assert_eq!(
+        rows,
+        [
+            File("a.rs".into()),
+            Note("Agent proposal".into()),
+            Note("…".into()),
+            line('-', "old", Some(1), None),
+            line('+', "agent", None, Some(1)),
+            Note("Changed in project".into()),
+            Note("…".into()),
+            line('-', "old", Some(1), None),
+            line('+', "user", None, Some(1)),
+        ]
+    );
 }

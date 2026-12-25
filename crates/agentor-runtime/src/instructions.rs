@@ -185,13 +185,13 @@ pub(crate) fn build(
         profile.map(|text| ("profile", text)),
         project.entries(),
     );
-    blocks.insert(0, workspace_context_block(&context));
+    // Last, because it differs between checkouts: workers share everything before it.
+    blocks.push(workspace_context_block(&context));
     render_with_boundary(&blocks)
 }
 
 fn command_workspace_context(root: &Path) -> String {
-    // Debug-quote the path so unusual directory names cannot add instruction lines.
-    format!("Session workspace: {root:?}")
+    crate::situation::start_block(root)
 }
 
 fn workspace_context_block(context: &str) -> Block<'_> {
@@ -223,7 +223,8 @@ pub(crate) fn inspect(
 ) -> PromptInspection {
     let context = command_workspace_context(root);
     let mut blocks = assemble(config, model, profile, project.entries());
-    blocks.insert(0, workspace_context_block(&context));
+    // Last, because it differs between checkouts: workers share everything before it.
+    blocks.push(workspace_context_block(&context));
     PromptInspection {
         system_text: render(&blocks),
         sections: blocks

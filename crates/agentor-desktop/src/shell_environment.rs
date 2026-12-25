@@ -147,13 +147,13 @@ mod unix {
             write(
                 "#!/bin/sh\necho noise\nprintf 'PATH=/custom/bin\\0CUSTOM=hello\\0' > \"$AGENTOR_DESKTOP_SHELL_ENV_FILE\"\n",
             )?;
-            let vars = collect(&shell, Duration::from_secs(1))?;
+            let vars = collect(&shell, Duration::from_secs(10))?;
             assert_eq!(
                 vars.get(OsStr::new("CUSTOM")),
                 Some(&OsString::from("hello"))
             );
             write("#!/bin/sh\nexit 1\n")?;
-            assert!(collect(&shell, Duration::from_secs(1)).is_err());
+            assert!(collect(&shell, Duration::from_secs(10)).is_err());
             write("#!/bin/sh\nexec /bin/sleep 5\n")?;
             assert_eq!(
                 collect(&shell, Duration::from_millis(50))

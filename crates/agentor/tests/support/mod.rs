@@ -8,6 +8,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod binary;
+
 pub const TIMEOUT: Duration = Duration::from_secs(10);
 
 pub trait FixtureCommand {

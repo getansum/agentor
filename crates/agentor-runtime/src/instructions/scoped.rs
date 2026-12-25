@@ -2,7 +2,7 @@ use std::{
     collections::BTreeSet,
     io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
 };
 
 use agentor_core::Session;
@@ -13,6 +13,9 @@ use serde_json::Value;
 #[cfg(test)]
 mod tests;
 
+/// Total size up to which rules found in earlier turns stay attached.
+const RETAINED_BYTES: usize = 32 * 1024;
+
 pub(crate) fn attach_scoped(
     session: &mut Session,
     workspace: &Workspace,
@@ -21,6 +24,9 @@ pub(crate) fn attach_scoped(
 ) {
     let workspace = workspace.clone();
     let startup = Arc::clone(startup);
+    // Directories whose rules were already sent. The rules are part of the
+    // instructions, so dropping them between turns would change the request prefix.
+    let attached = Mutex::new(BTreeSet::new());
     session.set_scoped_instructions(move |current| {
         // Pair only host-produced tool results with their original calls, including
         // the completed prefix restored from a question checkpoint.
@@ -52,20 +58,47 @@ pub(crate) fn attach_scoped(
                 _ => (),
             }
         }
-        let rules = startup.scoped(workspace.root(), directories, rebase).map_err(io::Error::other)?;
-        if rules.is_empty() {
-            return Ok(String::new());
+        let render = |directories| scoped_text(&startup, &workspace, directories, rebase);
+        let mut attached = attached.lock().unwrap_or_else(PoisonError::into_inner);
+        let known = attached
+            .union(&directories)
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        // Rules of earlier turns are a convenience. They must not exhaust the
+        // instruction limits or fail the turn, unlike the rules of this one.
+        if known != directories
+            && let Ok(text) = render(known.clone())
+            && text.len() <= RETAINED_BYTES
+        {
+            *attached = known;
+            return Ok(text);
         }
-
-        let blocks = rules
-            .iter()
-            .map(super::instruction_block)
-            .collect::<Vec<_>>();
-        Ok(format!(
-            "Apply each of these project instructions only within its scope and that directory's descendants. For AGENTS.md, the scope is the containing directory. More specific instructions take precedence within their scope.\n\n{}",
-            super::render(&blocks)
-        ))
+        let text = render(directories.clone())?;
+        *attached = directories;
+        Ok(text)
     });
+}
+
+fn scoped_text(
+    startup: &super::WorkspaceInstructions,
+    workspace: &Workspace,
+    directories: BTreeSet<PathBuf>,
+    rebase: bool,
+) -> io::Result<String> {
+    let rules = startup
+        .scoped(workspace.root(), directories, rebase)
+        .map_err(io::Error::other)?;
+    if rules.is_empty() {
+        return Ok(String::new());
+    }
+    let blocks = rules
+        .iter()
+        .map(super::instruction_block)
+        .collect::<Vec<_>>();
+    Ok(format!(
+        "Apply each of these project instructions only within its scope and that directory's descendants. For AGENTS.md, the scope is the containing directory. More specific instructions take precedence within their scope.\n\n{}",
+        super::render(&blocks)
+    ))
 }
 
 fn collect_read_scopes(

@@ -125,7 +125,7 @@ impl Fold<'_> {
         // tool arguments) use lossless, ordered JSON fragments instead.
         let text = match message {
             Message::User { content }
-            | Message::Steering { content }
+            | Message::Steering { content, .. }
             | Message::System { content } => Some(content.as_str()),
             Message::Tool(result) => Some(result.content.as_str()),
             Message::Assistant(a) if a.tool_calls.is_empty() => a.content.as_deref(),
@@ -137,7 +137,10 @@ impl Fold<'_> {
                 let temporary = match message {
                     Message::System { .. } => Message::System { content },
                     Message::User { .. } | Message::UserMedia { .. } => Message::User { content },
-                    Message::Steering { .. } => Message::Steering { content },
+                    Message::Steering { .. } => Message::Steering {
+                        content,
+                        images: Vec::new(),
+                    },
                     Message::Tool(result) => Message::Tool(agentor_model::ToolResult {
                         images: vec![],
                         tool_call_id: result.tool_call_id.clone(),
@@ -146,6 +149,7 @@ impl Fold<'_> {
                     Message::Assistant(_) => Message::Assistant(agentor_model::AssistantMessage {
                         content: Some(content),
                         tool_calls: vec![],
+                        continuation: None,
                     }),
                 };
                 fold.request(

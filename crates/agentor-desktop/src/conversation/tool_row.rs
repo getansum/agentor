@@ -1,10 +1,10 @@
 use super::*;
 use crate::theme::DIM;
 use agentor_desktop_model::{
-    activity::{Status, ToolDetail},
+    activity::Status,
+    conversation::Tool,
     tool_detail::{Strip, Summary},
 };
-use std::sync::Arc;
 
 fn glyph(name: &str) -> IconName {
     match name {
@@ -73,13 +73,14 @@ fn result(summary: Summary) -> Div {
 impl Conversation {
     pub(super) fn tool_row(
         &self,
-        tool: &ToolDetail,
+        tool: &Tool,
         status: Status,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let key = tool.key;
-        let open = self.expanded_tools.contains(&key);
+        let seq = tool.key();
+        let key = seq.0 as usize;
+        let open = self.expanded.contains(&seq);
         let row = Strip::new(&tool.name, &tool.arguments);
         let running = status == Status::Running;
         let color = match status {
@@ -134,7 +135,9 @@ impl Conversation {
                     }),
             )
             .map(|s| match status {
-                Status::Done => s.when_some(Summary::for_tool(tool), |s, v| s.child(result(v))),
+                Status::Done => s.when_some(tool.summary().and_then(Summary::new), |s, v| {
+                    s.child(result(v))
+                }),
                 Status::Running => s,
                 _ => s.child(
                     div()
@@ -151,8 +154,8 @@ impl Conversation {
             })
             .child(disclosure(open))
             .on_click(cx.listener(move |this, _, _, cx| {
-                if !this.expanded_tools.remove(&key) {
-                    this.expanded_tools.insert(key);
+                if !this.expanded.remove(&seq) {
+                    this.expanded.insert(seq);
                 }
                 cx.notify();
             }));
@@ -160,10 +163,10 @@ impl Conversation {
             .id(("tool-row", key))
             .debug_selector(|| format!("tool-row-{key}"))
             .child(header)
-            .when(!tool.images.is_empty(), |s| {
+            .when(!tool.images().is_empty(), |s| {
                 s.child(images::previews(
                     self.media_root.as_deref(),
-                    &tool.images,
+                    tool.images(),
                     window,
                     cx,
                 ))
@@ -173,20 +176,21 @@ impl Conversation {
 
     pub(super) fn read_group(
         &self,
-        group: &[Arc<ToolDetail>],
+        group: &[Tool],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let key = group[0].key;
-        let open = self.expanded_reads.contains(&key)
-            || group.iter().any(|t| self.expanded_tools.contains(&t.key));
+        let seq = group[0].key();
+        let key = seq.0 as usize;
+        let open = self.expanded_reads.contains(&seq)
+            || group.iter().any(|t| self.expanded.contains(&t.key()));
         let names = group
             .iter()
             .take(3)
             .map(|t| Strip::new(&t.name, &t.arguments).subject_parts(&t.name).0)
             .collect::<Vec<_>>()
             .join(", ");
-        let keys = group.iter().map(|t| t.key).collect::<Vec<_>>();
+        let keys = group.iter().map(Tool::key).collect::<Vec<_>>();
         div()
             .child(
                 line()
@@ -215,12 +219,12 @@ impl Conversation {
                     .child(disclosure(open))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if open {
-                            this.expanded_reads.remove(&key);
+                            this.expanded_reads.remove(&seq);
                             for k in &keys {
-                                this.expanded_tools.remove(k);
+                                this.expanded.remove(k);
                             }
                         } else {
-                            this.expanded_reads.insert(key);
+                            this.expanded_reads.insert(seq);
                         }
                         cx.notify();
                     })),
@@ -240,14 +244,17 @@ impl Conversation {
     /// opens it; a block that is still receiving fragments shows a spinner.
     pub(super) fn thinking_block(
         &self,
-        block: &Arc<agentor_desktop_model::activity::Reasoning>,
+        entry: &TranscriptEntry,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let key = block.key;
-        let open = self.expanded_thinking.contains(&key);
-        let running = block.running;
-        let preview: String = block
-            .text
+        let seq = entry.seq;
+        let key = seq.0 as usize;
+        let open = self.expanded.contains(&seq);
+        let (text, running) = match &entry.item {
+            TranscriptItem::Reasoning { text, running } => (text.as_str(), *running),
+            _ => ("", false),
+        };
+        let preview: String = text
             .lines()
             .map(str::trim)
             .find(|line| !line.is_empty())
@@ -283,10 +290,8 @@ impl Conversation {
                     )
                     .child(disclosure(open))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if open {
-                            this.expanded_thinking.remove(&key);
-                        } else {
-                            this.expanded_thinking.insert(key);
+                        if !this.expanded.remove(&seq) {
+                            this.expanded.insert(seq);
                         }
                         cx.notify();
                     })),
@@ -299,7 +304,7 @@ impl Conversation {
                         .py_1()
                         .text_size(px(12.5))
                         .text_color(rgb(MUTED))
-                        .child(block.text.clone()),
+                        .child(text.to_owned()),
                 )
             })
     }

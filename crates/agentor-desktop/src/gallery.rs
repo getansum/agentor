@@ -8,19 +8,44 @@ use crate::{
     theme::*,
     ui::{control, send},
 };
-use agentor_protocol::{DialogueMessage, SessionInstanceId, SessionPhase, SessionSnapshot};
+use agentor_desktop_model::{
+    activity::{Activity, QueueId, QueuedMessage},
+    fixtures::{self, Conversation as Script},
+};
+use agentor_protocol::{SessionInstanceId, SessionPhase};
 use gpui::{prelude::*, *};
 use gpui_component::{IconName, Root};
 
-fn synthetic_messages(count: usize) -> Vec<DialogueMessage> {
-    (0..count)
-        .map(|i| match i % 4 {
-            0 => DialogueMessage::User(format!("Message {i}: review the task.")),
-            1 => DialogueMessage::Agent(format!("## Result {i}\n\n- **First** check passed.\n- `Second` check passed.\n\nNo more changes.")),
-            2 => DialogueMessage::Agent(format!("Example {i}:\n\n```rust\nlet count = {i};\n```")),
-            _ => DialogueMessage::Agent(format!("Message {i}\n\n{}", "This paragraph wraps when the pane changes width. ".repeat(10))),
-        })
-        .collect()
+fn synthetic(count: usize) -> Script {
+    (0..count).fold(Script::default(), |script, i| match i % 4 {
+        0 => script.user(format!("Message {i}: review the task.")),
+        1 => script.reply(format!("## Result {i}\n\n- **First** check passed.\n- `Second` check passed.\n\nNo more changes.")),
+        2 => script.reply(format!("Example {i}:\n\n```rust\nlet count = {i};\n```")),
+        _ => script.reply(format!("Message {i}\n\n{}", "This paragraph wraps when the pane changes width. ".repeat(10))),
+    })
+}
+
+/// Messages that wait while a turn runs.
+fn queued(ids: impl IntoIterator<Item = QueueId>) -> Activity {
+    let texts = [
+        "Review the test results",
+        "Compare the screenshot with the previous layout",
+        "Check dark mode next.",
+    ];
+    Activity {
+        queued: ids
+            .into_iter()
+            .zip(texts)
+            .enumerate()
+            .map(|(images, (id, text))| QueuedMessage {
+                id,
+                text: text.into(),
+                images: images % 2,
+            })
+            .collect(),
+        working: true,
+        ..Activity::default()
+    }
 }
 
 pub fn open(cx: &mut App, rows: Option<usize>) {
@@ -42,7 +67,6 @@ pub fn open(cx: &mut App, rows: Option<usize>) {
 struct Gallery {
     _media: Option<tempfile::TempDir>,
     worker_workspace: Entity<crate::workspace::Workspace>,
-    diagnostics: Entity<crate::diagnostic_choice::Choice>,
     provider_setup: Entity<crate::setup::Wizard>,
     auth_setup: Entity<crate::setup::Wizard>,
     sessions: Entity<Sessions>,
@@ -51,7 +75,35 @@ struct Gallery {
     running: Entity<Composer>,
     feedback: String,
     inspector: Entity<Inspector>,
+    offers: Vec<AnyView>,
+    default_offers: Vec<AnyView>,
 }
+/// A card per example; a decision only reports itself.
+fn decision_cards<O: crate::decision_card::Decidable>(
+    offers: Vec<O>,
+    cx: &mut Context<Gallery>,
+) -> Vec<AnyView> {
+    offers
+        .into_iter()
+        .map(|offer| {
+            let card = cx.new(|cx| {
+                let mut card = crate::decision_card::DecisionCard::default();
+                card.sync(Some(offer), cx);
+                card
+            });
+            cx.subscribe(
+                &card,
+                |this, _, decision: &agentor_desktop_model::next_model::Decision, cx| {
+                    this.feedback = format!("{:?} preview — nothing changed", decision.choice);
+                    cx.notify();
+                },
+            )
+            .detach();
+            card.into()
+        })
+        .collect()
+}
+
 impl Gallery {
     fn new(w: &mut Window, cx: &mut Context<Self>, rows: Option<usize>) -> Self {
         let sessions = cx.new(|cx| {
@@ -136,7 +188,7 @@ impl Gallery {
         let conversation = cx.new(|cx| {
             let mut view = Conversation::default();
             view.media_root.clone_from(&media_root);
-            view.activity(crate::activity::example());
+            view.activity(queued([QueueId::Input(0), QueueId::Input(1)]));
             if rows.is_none() {
                 view.set_error(Some("model provider quota exhausted; check the provider's billing and usage limits".into()));
                 view.set_recovery(agentor_desktop_model::conversation::RecoveryNotice {
@@ -144,29 +196,18 @@ impl Gallery {
                     unknown_actions: 2,
                 });
             }
-            view.sync(
-                Some(1),
-                Some(SessionSnapshot {
-                    instance_id: SessionInstanceId(1),
-                    session_id: None,
-                    agent_id: None,
-                    tasks: agentor_desktop_model::tasks::example().tasks,
-                    active_command: None,
-                    queued_commands: vec![],
-                    revision: 1,
-                    phase: SessionPhase::Idle,
-                    messages: rows.map_or_else(|| (0..100).map(|_| DialogueMessage::Agent("Before\n\n- **Tasks** — новые задачи сверху.\n- **Agents** — список и статусы обновляются автоматически каждые 500 мс.\n- **Context** — закреплён сверху и остаётся видимым при прокрутке задач.\n\nAfter".into())).chain(vec![
-                        DialogueMessage::UserMedia { text: "Can you describe this image?".into(), images: sample.into_iter().collect() },
-                        DialogueMessage::Agent(
-                            "Готово. На Windows **Agentor Desktop запускается без терминального окна**, как обычное графическое приложение.\n\n- В EXE встроена иконка синего робота в 10 разрешениях от 16×16 до 256×256.\n- Иконка отображается в Проводнике и ярлыках.\n- CLI продолжает работать в терминале без изменений.\n\nПроверил прямой запуск приложения и извлечение иконки из EXE средствами Windows. Все 20 тестов Desktop, сборка и lint прошли.\n\n**Запускать двойным кликом:**\n`C:\\Dev\\agentor\\target\\debug\\agentor-desktop.exe`".into(),
-                        ),
-                    ]).chain((0..4).map(|_| DialogueMessage::User("Next".into()))).collect(), synthetic_messages).into(),
-                    partial_answer: String::new(),
-                    active_tool: None,
-                }),
-                false,
-                cx,
-            );
+            let shown = match rows {
+                Some(rows) => synthetic(rows).view(SessionPhase::Idle),
+                None => {
+                    let greeting = (0..100).fold(Script::default(), |script, _| {
+                        script.reply("Before\n\n- **Tasks** — новые задачи сверху.\n- **Agents** — список и статусы обновляются автоматически каждые 500 мс.\n- **Context** — закреплён сверху и остаётся видимым при прокрутке задач.\n\nAfter")
+                    })
+                    .media("Can you describe this image?", sample.into_iter().collect())
+                    .reply("Готово. На Windows **Agentor Desktop запускается без терминального окна**, как обычное графическое приложение.\n\n- В EXE встроена иконка синего робота в 10 разрешениях от 16×16 до 256×256.\n- Иконка отображается в Проводнике и ярлыках.\n- CLI продолжает работать в терминале без изменений.\n\nПроверил прямой запуск приложения и извлечение иконки из EXE средствами Windows. Все 20 тестов Desktop, сборка и lint прошли.\n\n**Запускать двойным кликом:**\n`C:\\Dev\\agentor\\target\\debug\\agentor-desktop.exe`");
+                    fixtures::example(greeting)
+                }
+            };
+            view.sync(Some(1), Some(shown), false, cx);
             view
         });
         let mut editor = |busy| {
@@ -196,6 +237,12 @@ impl Gallery {
                 ],
                 profiles: vec!["Reviewer".into()],
                 effort: busy.then_some(agentor_protocol::ReasoningEffort::High),
+                // Saved and usable / saved and gone: both in the model menu.
+                default_model: Some(agentor_desktop_model::default_model::Props {
+                    saved: Some("example/very-long-reasoning-model-name-2026-12-preview".into()),
+                    available: busy,
+                    candidate: busy.then(|| "example/long-context-instruct-preview".into()),
+                }),
                 ..Default::default()
             };
             let view = cx.new(|cx| Composer::new(props.clone(), w, cx));
@@ -219,6 +266,8 @@ impl Gallery {
         let worker_editor = editor(false);
         let running = editor(true);
         let editor = editor(false);
+        let offers = decision_cards(agentor_desktop_model::next_model::examples(), cx);
+        let default_offers = decision_cards(agentor_desktop_model::default_model::examples(), cx);
         let mut worker_tabs = Vec::new();
         for (index, id) in ["reviewer", "researcher", "unavailable"]
             .into_iter()
@@ -229,50 +278,32 @@ impl Gallery {
                 id: id.into(),
             };
             let chat = cx.new(|cx| {
-                use agentor_desktop_model::activity::{QueueId, QueuedMessage};
                 let mut chat = crate::agent_chat::Chat::new(w, cx);
                 let phase = if index == 0 {
                     SessionPhase::Running
                 } else {
                     SessionPhase::WaitingForAnswer(agentor_desktop_model::questions::example())
                 };
-                let mut activity = if index == 0 {
-                    crate::activity::example()
+                let script = Script::default()
+                    .turn()
+                    .user("Review accessibility.")
+                    .reply("I checked the navigation and contrast.")
+                    .read("styles", "src/theme.rs")
+                    .step();
+                let (activity, script) = if index == 0 {
+                    let ids = [QueueId::Input(1), QueueId::Input(2), QueueId::FollowUp(3)];
+                    (queued(ids), script.writing("Reviewing keyboard focus…"))
                 } else {
-                    Default::default()
+                    (Activity::default(), script)
                 };
-                if index == 0 {
-                    activity.queued.push(QueuedMessage {
-                        id: QueueId::FollowUp(3),
-                        text: "Check dark mode next.".into(),
-                        images: 0,
-                    });
-                }
+                let mut view = script.view(phase);
+                view.state.instance_id = SessionInstanceId(100 + index as u64);
+                view.state.agent_id = Some(id.into());
                 let state = crate::session::AgentChatState {
                     available: index != 2,
                     error: (index == 2).then(|| "This worker is no longer available.".into()),
                     activity,
-                    snapshot: (index != 2).then(|| SessionSnapshot {
-                        instance_id: SessionInstanceId(100 + index as u64),
-                        agent_id: Some(id.into()),
-                        session_id: None,
-                        tasks: vec![],
-                        active_command: None,
-                        queued_commands: vec![],
-                        revision: 1,
-                        phase,
-                        messages: vec![
-                            DialogueMessage::User("Review accessibility.".into()),
-                            DialogueMessage::Agent("I checked the navigation and contrast.".into()),
-                        ]
-                        .into(),
-                        partial_answer: if index == 0 {
-                            "Reviewing keyboard focus…".into()
-                        } else {
-                            String::new()
-                        },
-                        active_tool: None,
-                    }),
+                    view: (index != 2).then_some(view),
                     ..Default::default()
                 };
                 chat.sync(Some(&state), false, w, cx);
@@ -343,10 +374,11 @@ impl Gallery {
             conversation,
             editor,
             running,
-            diagnostics: cx.new(|_| crate::diagnostic_choice::Choice::default()),
             provider_setup: cx.new(|cx| crate::setup::Wizard::new(w, cx, true)),
             auth_setup: cx.new(|cx| crate::setup::Wizard::auth_preview(w, cx)),
             inspector: cx.new(|cx| Inspector::example(w, cx)),
+            offers,
+            default_offers,
             feedback: "Offline · no project connected".into(),
         }
     }
@@ -373,7 +405,6 @@ impl Render for Gallery {
                     .max_w_full()
                     .child(self.conversation.clone()),
             )
-            .child(div().h(px(480.)).child(self.diagnostics.clone()))
             .child(div().h(px(600.)).child(self.provider_setup.clone()))
             .child(heading().child("ChatGPT sign-in · waiting for browser"))
             .child(div().h(px(700.)).child(self.auth_setup.clone()))
@@ -426,6 +457,24 @@ impl Render for Gallery {
                 div()
                     .w(px(crate::layout::MIN_CHAT))
                     .child(self.running.clone()),
+            )
+            .child(
+                heading().child(
+                    "One-time model · pending / accepted / sent / expired / conflict / failed",
+                ),
+            )
+            .child(
+                div()
+                    .w(px(crate::layout::MIN_CHAT))
+                    .children(self.offers.iter().cloned()),
+            )
+            .child(
+                heading().child("Model of new chats · set / remove / saved / expired / conflict"),
+            )
+            .child(
+                div()
+                    .w(px(crate::layout::MIN_CHAT))
+                    .children(self.default_offers.iter().cloned()),
             )
             .child(heading().child("Context · before first request"))
             .child(crate::context::render(

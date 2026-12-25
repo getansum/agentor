@@ -1,6 +1,6 @@
 //! Dispatch by result semantics, never by arbitrary response keys.
 use super::{changes, collab, external, repository, sources, terminal};
-use crate::activity::ToolDetail;
+use agentor_protocol::ToolEntry;
 use serde_json::Value;
 
 pub enum Detail {
@@ -38,24 +38,24 @@ impl Block {
         }
     }
 }
-pub fn project(tool: &ToolDetail, live: Option<[&str; 2]>, running: bool) -> Detail {
+pub fn project(tool: &ToolEntry, live: Option<[&str; 2]>, running: bool) -> Detail {
     use Style::*;
     let name = tool.name.as_str();
     if matches!(name, "shell" | "exec") || name.starts_with("process_") {
         return Detail::Terminal(terminal::project(tool, live, running));
     }
-    let args: Value = serde_json::from_str(&tool.arguments).unwrap_or_default();
-    let raw = tool.result.as_deref().unwrap_or_default().trim();
+    let args = &tool.arguments;
+    let raw = tool.output().trim();
     if running
         && raw.is_empty()
-        && tool.diff.is_none()
+        && tool.diff().is_none()
         && !matches!(name, "edit" | "apply_patch" | "write" | "question")
     {
         return Detail::Sections(vec![Block::new(Empty, "", "Waiting for output…")]);
     }
     let data: Value = match serde_json::from_str(raw) {
         Ok(v) => v,
-        Err(_) if tool.diff.is_some() && raw.starts_with(['{', '[']) => Value::Null,
+        Err(_) if tool.diff().is_some() && raw.starts_with(['{', '[']) => Value::Null,
         Err(_) if raw.starts_with(['{', '[']) => {
             return Detail::Sections(vec![Block::new(
                 Warning,
@@ -76,23 +76,24 @@ pub fn project(tool: &ToolDetail, live: Option<[&str; 2]>, running: bool) -> Det
         | "file_undo"
         | "file_redo"
         | "delete"
-            if tool.diff.is_some() || name != "delete" =>
+            if tool.diff().is_some() || name != "delete" =>
         {
-            return Detail::Changes(changes::project(tool, &args, &data));
+            return Detail::Changes(changes::project(tool, args, &data));
         }
+        "agent_diff" => return Detail::Changes(changes::review(args, &data)),
         "read" | "read_batch" | "glob" | "grep" | "symbols" | "project_map" | "semantic_search"
         | "definitions" | "references" | "diagnostics" | "rename_symbol" => {
-            return Detail::Sources(sources::project(tool, &args, &data));
+            return Detail::Sources(sources::project(tool, args, &data));
         }
         "question" | "session_goal" | "memory_add" | "memory_search" => {
-            collab::project(tool, &args, &data)
+            collab::project(tool, args, &data)
         }
         n if n.starts_with("agent_") || n.starts_with("team_") => {
-            collab::project(tool, &args, &data)
+            collab::project(tool, args, &data)
         }
         "git_log" | "git_worktrees" | "git_status" | "file_history" | "move" | "delete"
-        | "mkdir" | "view_image" => repository::project(name, &args, &data),
-        _ => external::project(tool, &args, &data),
+        | "mkdir" | "view_image" => repository::project(name, args, &data),
+        _ => external::project(tool, args, &data),
     };
     for key in ["error", "warning", "history_error", "hint"] {
         if let Some(text) = data[key].as_str().or_else(|| data[key]["message"].as_str())
@@ -132,17 +133,14 @@ pub fn project(tool: &ToolDetail, live: Option<[&str; 2]>, running: bool) -> Det
     Detail::Sections(out)
 }
 #[cfg(test)]
-pub(super) fn fixture(name: &str, args: &str, raw: &str) -> ToolDetail {
-    ToolDetail {
-        key: 0,
-        id: String::new(),
-        name: name.into(),
-        arguments: args.into(),
-        result: Some(raw.into()),
-        diff: None,
-        summary: None,
-        images: vec![],
-    }
+pub(super) fn fixture(name: &str, args: &str, raw: &str) -> ToolEntry {
+    let view = crate::fixtures::Conversation::default()
+        .call("call", name, serde_json::from_str(args).unwrap())
+        .result("call", true, raw)
+        .view(agentor_protocol::SessionPhase::Idle);
+    crate::conversation::Tool::new(&view.transcript.entries()[0])
+        .map(|tool| (*tool).clone())
+        .unwrap()
 }
 #[cfg(test)]
 mod tests {

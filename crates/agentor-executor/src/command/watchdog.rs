@@ -16,7 +16,8 @@ use agentor_process::{
 use serde_json::{Value, json};
 use tokio::{io::AsyncWrite, time::Instant};
 
-const TAIL: usize = 2048;
+/// Covers the share of a failed command's output shown to the model from its end.
+const TAIL: usize = 12 * 1024;
 
 #[derive(Clone, Copy)]
 struct Policy {

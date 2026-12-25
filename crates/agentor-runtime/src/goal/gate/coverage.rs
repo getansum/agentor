@@ -75,9 +75,7 @@ impl Coverage {
                     }
                 }
             }
-            crate::process::PROCESS_LOG
-            | crate::process::AGENT_REPLY
-            | crate::process::LEGACY_OUTPUT => {
+            crate::process::PROCESS_LOG | crate::process::AGENT_REPLY => {
                 if let Some(stream) = value["stream"].as_str() {
                     let snippets = value["matches"]
                         .as_array()
@@ -117,7 +115,6 @@ impl Coverage {
                     | "grep"
                     | crate::process::PROCESS_LOG
                     | crate::process::AGENT_REPLY
-                    | crate::process::LEGACY_OUTPUT
             );
         }
         agentor_diagnostics::debug!(event = "source_coverage", lines = total, new_lines = new);

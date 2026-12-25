@@ -1,4 +1,6 @@
-use std::{error::Error, fs, process::Command};
+use std::{error::Error, fs};
+#[path = "support/binary.rs"]
+mod binary;
 
 use agentor_storage::{FileHistoryStore, FileVersionStore, HistoryPath, HistoryWorkspaceId};
 
@@ -19,7 +21,7 @@ fn snapshot_recover_reconciles_only_the_acknowledged_prefix() -> Result<(), Box<
         }
     }
     let snapshot = |action: &str| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_agentor"));
+        let mut command = binary::agentor();
         command.current_dir(root).args([
             "snapshot",
             action,
@@ -76,7 +78,7 @@ fn snapshot_recover_reconciles_only_the_acknowledged_prefix() -> Result<(), Box<
     assert!(!relocated.status.success(), "{relocated:?}");
     assert!(String::from_utf8(relocated.stderr)?.contains("different workspace"));
     fs::rename(root.join("relocated"), root.join("current"))?;
-    let unconfirmed = Command::new(env!("CARGO_BIN_EXE_agentor"))
+    let unconfirmed = binary::agentor()
         .current_dir(root)
         .args([
             "snapshot",

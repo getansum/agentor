@@ -5,13 +5,14 @@ use agentor_desktop_model::{
     conversation::RecoveryNotice,
 };
 use agentor_protocol::{
-    AnswerQuestion, QuestionAnswer, ReasoningEffort, SessionCommand, SessionPhase, SessionSnapshot,
+    AnswerQuestion, Payload, QuestionAnswer, ReasoningEffort, RecordSeq, SessionCommand,
+    SessionPhase, SessionView, TimelineUpdate,
 };
 use agentor_runtime::{
-    BootstrapOptions, SessionHandle,
+    BootstrapOptions, SessionHandle, SessionSubscription,
     application::SessionServices,
     interactive::{DesktopFollowUp, InteractiveSessions, LaunchSession, TurnChoices},
-    saved_sessions::{ExternalActionKind, ExternalActionStatus},
+    saved_sessions::{ExternalActionKind, ExternalActionStatus, Recovery},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -137,6 +138,11 @@ pub enum Action {
         PermissionResponse,
     ),
     Answer(agentor_protocol::AnswerQuestion),
+    NextModel(next_model::Decision),
+    /// The decision on a proposed change of the project setting.
+    DecideDefaultModel(next_model::Decision),
+    /// The operator's own change of the model of new chats.
+    ChangeDefaultModel(default_model::Change),
     Send(String, Vec<Attachment>),
     Mode(agentor_runtime::PermissionMode),
     Model(ModelSelection),
@@ -148,7 +154,7 @@ pub enum Action {
     Switch(i64),
     DismissNotification(i64),
     Create(String),
-    Fork(i64, usize),
+    Fork(i64, RecordSeq),
     Rename(i64, String),
     Delete(i64),
     Resolve(
@@ -161,7 +167,7 @@ pub enum Action {
 pub struct State {
     pub media_root: Option<PathBuf>,
     pub inbox: agentor_desktop_model::notifications::Inbox,
-    pub snapshot: Option<SessionSnapshot>,
+    pub view: Option<SessionView>,
     pub recovery: RecoveryNotice,
     pub agents: agentor_desktop_model::agents::Props,
     pub agent_chats: HashMap<Key, AgentChatState>,
@@ -185,6 +191,13 @@ pub struct State {
     pub profiles: Vec<String>,
     pub effort: Option<ReasoningEffort>,
     pub requests: Vec<agentor_protocol::PermissionRequest>,
+    /// The one-time model choice of the current session, open or just ended.
+    pub offer: Option<next_model::Offer>,
+    /// The model of new chats, and a change of it the session's model offers.
+    pub default_model: Option<default_model::Props>,
+    pub default_model_offer: Option<default_model::Offer>,
+    /// The latest message refused before anything was sent.
+    pub unsent: Option<Unsent>,
 }
 
 fn recovery_notice(
@@ -235,7 +248,12 @@ pub fn connect(
     std::thread::spawn(move || {
         let run = || -> Result<()> {
             tokio::runtime::Runtime::new()?.block_on(async {
-                let project = Project::launch(&directory, env::home_dir().as_deref(), selection)?;
+                let project = Project::launch(
+                    &directory,
+                    env::home_dir().as_deref(),
+                    agentor_runtime::application::user_environment()?,
+                    selection,
+                )?;
                 project.serve(rx, &updates).await
             })
         };
@@ -260,14 +278,14 @@ fn command(phase: &SessionPhase, text: String) -> SessionCommand {
     }
 }
 
-use agentor_desktop_model::activity::{Activity, Cursor, QueuedMessage};
-use agentor_protocol::CommandId;
-use std::sync::{Arc, Mutex};
+use agentor_desktop_model::activity::{Activity, QueuedMessage};
+use agentor_desktop_model::{contracts::Unsent, default_model, next_model};
+use agentor_protocol::{CommandId, SettingKey, SettingRequest};
+use agentor_runtime::{ProposalDecision, ProposalError, ProposalStatus, StaleReason};
 
 enum Notice {
-    Progress,
     Worker,
-    Finished(i64, CommandId, bool, Option<String>),
+    Finished(i64, CommandId, TurnEnd),
 }
 
 fn queued_message(entry: DesktopFollowUp) -> QueuedMessage {
@@ -284,6 +302,13 @@ fn queued_message(entry: DesktopFollowUp) -> QueuedMessage {
     }
 }
 
+struct TurnEnd {
+    completed: bool,
+    /// Refused before anything was sent; the message is still the operator's.
+    unsent: bool,
+    error: Option<String>,
+}
+
 enum TurnStop {
     Cancel,
     Suspend,
@@ -293,10 +318,45 @@ struct Receipt {
     stop: Option<oneshot::Sender<TurnStop>>,
     preview: String,
     choices: TurnChoices,
+    /// Kept only for a message that a one-time model may refuse.
+    draft: Option<(String, Vec<Attachment>)>,
+}
+
+/// The conversation in focus as its subscription delivers it.
+struct Feed {
+    subscription: SessionSubscription,
+    view: SessionView,
+    /// What the session left unsettled before it was opened.
+    recovery: Recovery,
+}
+
+impl Feed {
+    fn open(session: &SessionHandle) -> Result<Self> {
+        let mut subscription = session.subscribe()?;
+        let Some(TimelineUpdate::Timeline(timeline)) = subscription.try_recv()? else {
+            return Err("The session did not deliver its timeline".into());
+        };
+        Ok(Self {
+            subscription,
+            view: SessionView::from(*timeline),
+            recovery: session.recovery()?,
+        })
+    }
+
+    fn apply(&mut self, update: TimelineUpdate, session: &SessionHandle) -> Result<()> {
+        // An attempt may have been settled or reconciled.
+        let settled = matches!(&update, TimelineUpdate::Record(record)
+            if matches!(record.payload, Payload::Effect(_)));
+        self.view.apply(update);
+        if settled {
+            self.recovery = session.recovery()?;
+        }
+        Ok(())
+    }
 }
 
 struct Project {
-    activity: HashMap<i64, Arc<Mutex<Activity>>>,
+    feed: Feed,
     sessions: InteractiveSessions,
     media: agentor_runtime::media::MediaStore,
     current: SessionHandle,
@@ -309,19 +369,43 @@ struct Project {
     live_follow_ups: HashSet<i64>,
     // Notices the operator closed; they stay closed until the session is reopened.
     dismissed_recovery: HashSet<i64>,
+    // Closed model offers the operator has seen.
+    dismissed_offers: HashSet<next_model::Target>,
+    // Open sessions whose model offer waits for a decision.
+    offered: Vec<i64>,
     errors: HashMap<i64, String>,
     state: State,
     catalog_stamp: Option<(i64, u64)>,
     worker_watches: HashMap<Key, worker::Watch>,
 }
 
+/// The environment of a test, kept in its own data directory.
+#[cfg(test)]
+fn test_environment(data: &Path) -> Result<agentor_runtime::application::EnvironmentRoot> {
+    Ok(agentor_runtime::application::environment_at(
+        agentor_runtime::application::EnvironmentRoot::at(data.join(".test-environment")),
+    )?)
+}
+
 impl Project {
     #[cfg(test)]
     fn open(directory: &Path, home: Option<&Path>) -> Result<Self> {
-        Self::launch(directory, home, LaunchSession::Default)
+        Self::launch(
+            directory,
+            home,
+            test_environment(home.unwrap_or(directory))?,
+            LaunchSession::Default,
+        )
     }
 
-    fn launch(directory: &Path, home: Option<&Path>, selection: LaunchSession) -> Result<Self> {
+    /// `environment` is the Agentor Environment holding the sessions; the
+    /// caller chooses it, so a test never reaches the user's own.
+    fn launch(
+        directory: &Path,
+        home: Option<&Path>,
+        environment: agentor_runtime::application::EnvironmentRoot,
+        selection: LaunchSession,
+    ) -> Result<Self> {
         let resume_on_start = matches!(&selection, LaunchSession::Restore { .. });
         let (policy, _) =
             agentor_runtime::application::interactive_policy(directory, home, false, None, false)?;
@@ -332,26 +416,30 @@ impl Project {
                 config_path: None,
                 profile: None,
                 policy,
-                environment: None,
             },
-            SessionServices::default(),
+            SessionServices {
+                environment: Some(environment),
+                client: agentor_runtime::ClientKind::Desktop,
+                ..SessionServices::default()
+            },
             None,
             policy.workspace_trust() != agentor_runtime::WorkspaceTrust::Untrusted,
             selection,
         )?;
-        sessions.init_desktop_queue()?;
         let mut project = Self {
+            feed: Feed::open(&view.session)?,
             sessions,
             media: agentor_runtime::media::MediaStore::new(view.workspace.root()),
             current: view.session,
             resume_on_start,
-            activity: HashMap::new(),
             turns: HashMap::new(),
             enabled: HashMap::new(),
             sleeping: HashMap::new(),
             selected: HashMap::new(),
             live_follow_ups: HashSet::new(),
             dismissed_recovery: HashSet::new(),
+            dismissed_offers: HashSet::new(),
+            offered: Vec::new(),
             errors: HashMap::new(),
             state: State {
                 media_root: Some(view.workspace.root().to_owned()),
@@ -375,13 +463,14 @@ impl Project {
         Ok(TurnChoices {
             mode: self.sessions.mode(),
             model: self.sessions.model().ok_or("No selected model")?.to_owned(),
+            model_source: self.sessions.model_source(),
             profile: self.sessions.profile().map(str::to_owned),
             effort: self.sessions.reasoning_effort(),
         })
     }
 
     fn enable_wakeup(&mut self, number: i64, session: &SessionHandle) -> Result<()> {
-        let instance = session.snapshot().instance_id;
+        let instance = session.instance_id();
         if self.enabled.get(&number) != Some(&instance) && session.phase() == SessionPhase::Idle {
             session.enable_wakeup()?;
             self.enabled.insert(number, instance);
@@ -392,39 +481,6 @@ impl Project {
 
     fn refresh(&mut self) -> Result<()> {
         self.enable_wakeup(self.sessions.current().number, &self.current.clone())?;
-        // Load once per session, including switches and forks. Live callbacks
-        // append to the same log; never replay on top of a running command.
-        if let std::collections::hash_map::Entry::Vacant(slot) =
-            self.activity.entry(self.sessions.current().number)
-        {
-            let transcript = self.current.restored_transcript_with_tools()?;
-            // The live snapshot already holds the dialogue; only seed its tool overlay.
-            let log =
-                Activity::from_restored(transcript.entries().filter_map(|entry| match entry {
-                    agentor_runtime::RestoredEntry::Tool(tool) => {
-                        let detail = tool.details.as_ref().map(|detail| {
-                            agentor_desktop_model::activity::ToolDetail {
-                                key: 0,
-                                id: detail.id.clone(),
-                                name: tool
-                                    .label
-                                    .split_whitespace()
-                                    .next()
-                                    .unwrap_or_default()
-                                    .to_owned(),
-                                arguments: detail.arguments.clone(),
-                                result: detail.result.clone(),
-                                diff: None,
-                                summary: None,
-                                images: detail.images.clone(),
-                            }
-                        });
-                        Some((tool.after, tool.label.clone(), tool.outcome, detail))
-                    }
-                    agentor_runtime::RestoredEntry::Message(_) => None,
-                }));
-            slot.insert(Arc::new(Mutex::new(log)));
-        }
         self.sessions.update_models(false);
         self.state.models = self
             .sessions
@@ -436,6 +492,7 @@ impl Project {
             })
             .collect();
         self.state.profiles = self.sessions.profiles().map(str::to_owned).collect();
+        self.refresh_default_model();
         self.refresh_catalog()?;
         Ok(())
     }
@@ -445,6 +502,7 @@ impl Project {
         if self.catalog_stamp == Some(stamp) {
             return Ok(false);
         }
+        let default_changed = self.refresh_default_model();
         let entries = self.sessions.list()?;
         // Keep the stamp sampled before the read: an external commit racing
         // the SELECT must remain visible to the next poll. Never cache errors.
@@ -455,7 +513,7 @@ impl Project {
             .iter()
             .map(|e| (e.number, &e.title)))
         {
-            return Ok(false);
+            return Ok(default_changed);
         }
         self.state.entries = entries
             .into_iter()
@@ -522,6 +580,17 @@ impl Project {
         true
     }
 
+    /// Brings the feed to what the session has written by now.
+    fn follow(&mut self) -> Result<()> {
+        if self.feed.view.state.instance_id != self.current.instance_id() {
+            self.feed = Feed::open(&self.current)?;
+        }
+        while let Some(update) = self.feed.subscription.try_recv()? {
+            self.feed.apply(update, &self.current)?;
+        }
+        Ok(())
+    }
+
     fn publish(&mut self, updates: &watch::Sender<State>) {
         let current = self.sessions.current().number;
         if self.state.current != Some(current) {
@@ -540,14 +609,12 @@ impl Project {
         }
         self.state.busy = self.turns.contains_key(&current) || self.sleeping.contains_key(&current);
         self.state.error = self.errors.get(&current).cloned();
-        let (snapshot, pending, activity) = {
-            let log = self.activity.get(&current).map(|log| {
-                log.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-            });
-            let (snapshot, pending) = self.current.snapshot_with_pending_input();
-            (snapshot, pending, log.map(|log| log.clone()))
-        };
+        // The queue is read first: a message moves from it to the transcript.
+        let (_, pending) = self.current.queued_input();
+        if let Err(error) = self.follow() {
+            self.state.error.get_or_insert_with(|| error.to_string());
+        }
+        let view = self.feed.view.clone();
         let mut waiting = HashMap::new();
         for (number, session) in self.sessions.background_sessions() {
             waiting.insert(
@@ -557,13 +624,23 @@ impl Project {
         }
         waiting.insert(
             current,
-            matches!(snapshot.phase, SessionPhase::WaitingForAnswer(_)),
+            matches!(view.state.phase, SessionPhase::WaitingForAnswer(_)),
         );
         for r in &self.state.attention {
             waiting.insert(r.owner, true);
         }
         if !self.state.requests.is_empty() {
             waiting.insert(current, true);
+        }
+        self.state.offer = self.offer();
+        self.state.default_model_offer = self.default_model_offer();
+        let candidate = self.default_candidate();
+        if let Some(default) = &mut self.state.default_model {
+            default.candidate = candidate;
+        }
+        self.offered = self.pending_offers();
+        for &number in &self.offered {
+            waiting.insert(number, true);
         }
         for entry in &mut self.state.entries {
             entry.busy =
@@ -572,12 +649,8 @@ impl Project {
         }
         self.state.inbox.sync(current, &self.state.entries);
         let mut state = self.state.clone();
-        if let Some(activity) = activity {
-            state.activity = activity;
-        }
         state.activity.working = state.busy;
         state.activity.waiting_permission = !state.requests.is_empty();
-        state.activity.queued.clear();
         for input in pending {
             state
                 .activity
@@ -611,7 +684,7 @@ impl Project {
             .borrow()
             .as_ref()
             .map(crate::activity::goal);
-        state.tasks = agentor_desktop_model::tasks::Props::from_snapshot(&snapshot, |id| {
+        state.tasks = agentor_desktop_model::tasks::Props::new(&view.state, |id| {
             self.current.process_label(id)
         });
         state.recovery = if self.dismissed_recovery.contains(&current) {
@@ -621,9 +694,10 @@ impl Project {
             // was on record at open. Unknown tool outcomes stay until reviewed.
             let interrupted = !self.current.turn_started_after_open();
             recovery_notice(
-                interrupted && self.current.latest_cancelled_turn_at_open(),
-                self.current
-                    .unresolved_attempts_at_open()
+                interrupted && self.feed.recovery.latest_turn_cancelled,
+                self.feed
+                    .recovery
+                    .unsettled
                     .iter()
                     .filter(|attempt| {
                         interrupted
@@ -635,7 +709,7 @@ impl Project {
                     .map(|attempt| (attempt.kind, attempt.status)),
             )
         };
-        state.snapshot = Some(snapshot);
+        state.view = Some(view);
         updates.send_replace(state);
     }
 
@@ -650,7 +724,11 @@ impl Project {
             .ok_or_else(|| "Agent owner is no longer open".into())
     }
 
-    fn select_model(&mut self, choices: &mut TurnChoices, model: String) {
+    fn select_model(
+        &mut self,
+        choices: &mut TurnChoices,
+        (model, source): (String, agentor_runtime::ModelSource),
+    ) {
         if model != choices.model
             && let Some(effort) = choices.effort
             && !self.sessions.reasoning_efforts(&model).contains(&effort)
@@ -661,6 +739,168 @@ impl Project {
             ));
         }
         choices.model = model;
+        choices.model_source = source;
+    }
+
+    /// The current session's model offer, unless there is nothing to show or
+    /// its end was already seen.
+    fn offer(&self) -> Option<next_model::Offer> {
+        let number = self.sessions.current().number;
+        let title = self
+            .state
+            .entries
+            .iter()
+            .find(|entry| entry.number == number)
+            .map(|entry| entry.title.clone())
+            .unwrap_or_default();
+        let offer = next_model::Offer::new(
+            self.current.instance_id(),
+            title,
+            self.current.model_proposal()?,
+        );
+        (offer.card().is_some() && !self.dismissed_offers.contains(&offer.target)).then_some(offer)
+    }
+
+    fn default_model_offer(&self) -> Option<default_model::Offer> {
+        let offer =
+            default_model::Offer::new(self.current.instance_id(), self.current.setting_proposal()?);
+        (offer.card().is_some() && !self.dismissed_offers.contains(&offer.target)).then_some(offer)
+    }
+
+    /// The selected model, if the project may keep it: the runtime accepts
+    /// only models of the connection this conversation runs on.
+    fn default_candidate(&self) -> Option<String> {
+        let connection = |key: &str| key.split_once('/').map(|(name, _)| name.to_owned());
+        let running = connection(self.sessions.model()?)?;
+        let selected = self.selected_choices().ok()?.model;
+        (connection(&selected)? == running).then_some(selected)
+    }
+
+    /// Reads the project setting again; another client may have changed it.
+    fn refresh_default_model(&mut self) -> bool {
+        let next = match self.current.setting(SettingKey::ConversationDefaultModel) {
+            Ok(state) => Some(default_model::Props {
+                saved: state.stored,
+                available: state.available,
+                candidate: self.default_candidate(),
+            }),
+            Err(_) => None,
+        };
+        let changed = next != self.state.default_model;
+        self.state.default_model = next;
+        changed
+    }
+
+    fn change_default_model(&mut self, change: default_model::Change) -> Result<()> {
+        let key = SettingKey::ConversationDefaultModel;
+        let request = match change {
+            default_model::Change::Set(value) => SettingRequest::Set { value },
+            default_model::Change::Reset => SettingRequest::Reset {},
+        };
+        if let Some(changed) = self.current.change_setting(key, &request)? {
+            self.state.notice = Some(default_model::saved_notice(
+                &changed,
+                self.current.setting(key).ok().as_ref(),
+            ));
+        }
+        self.refresh_default_model();
+        Ok(())
+    }
+
+    /// Saves or refuses the change shown in this session's card.
+    fn decide_default_model(&mut self, decision: next_model::Decision) -> Result<()> {
+        use next_model::Choice;
+        let next_model::Decision { target, choice } = decision;
+        if self.current.instance_id() != target.instance {
+            return Err("This offer belongs to another session".into());
+        }
+        let answer = match choice {
+            Choice::Save => ProposalDecision::Accept,
+            Choice::Decline => ProposalDecision::Reject,
+            Choice::Dismiss => {
+                self.dismissed_offers.insert(target);
+                return Ok(());
+            }
+            Choice::Use | Choice::Keep | Choice::Cancel => {
+                return Err("This offer has no such choice".into());
+            }
+        };
+        self.current.resolve_setting(&target.proposal, answer)?;
+        self.refresh_default_model();
+        Ok(())
+    }
+
+    fn pending_offers(&self) -> Vec<i64> {
+        self.sessions
+            .background_sessions()
+            .into_iter()
+            .chain([(self.sessions.current().number, self.current.clone())])
+            .filter(|(_, session)| {
+                session
+                    .model_proposal()
+                    .is_some_and(|proposal| proposal.status == ProposalStatus::Pending)
+                    || session
+                        .setting_proposal()
+                        .is_some_and(|proposal| proposal.status == ProposalStatus::Pending)
+            })
+            .map(|(number, _)| number)
+            .collect()
+    }
+
+    /// The operator's decision goes to the runtime only, and only to the
+    /// session instance whose offer was shown.
+    fn decide_model(&mut self, number: i64, decision: next_model::Decision) -> Result<()> {
+        use next_model::Choice;
+        let target = decision.target;
+        if self.current.instance_id() != target.instance {
+            return Err("This model offer belongs to another session".into());
+        }
+        let id = &target.proposal;
+        match decision.choice {
+            Choice::Use => {
+                // The durable queue is the client's: the runtime does not see it.
+                if !self.sessions.desktop_follow_ups(number)?.is_empty() {
+                    return Err(ProposalError::Busy.into());
+                }
+                let selected = self.selected_choices()?;
+                self.note_selection(&self.applied_choices()?, &selected);
+                self.current
+                    .resolve_proposal(id, ProposalDecision::Accept)?;
+            }
+            Choice::Keep => {
+                self.current
+                    .resolve_proposal(id, ProposalDecision::Reject)?;
+            }
+            Choice::Cancel => {
+                self.current.cancel_proposal(id)?;
+            }
+            Choice::Dismiss => {
+                self.dismissed_offers.insert(target);
+            }
+            Choice::Save | Choice::Decline => {
+                return Err("This offer has no such choice".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// A selection applies with the next message, which would then meet other
+    /// conditions than the offer was made under: the offer ends at once.
+    fn note_selection(&self, before: &TurnChoices, after: &TurnChoices) {
+        let reason = if before.model != after.model || before.effort != after.effort {
+            StaleReason::ModelChanged
+        } else if before != after {
+            StaleReason::ConditionsChanged
+        } else {
+            return;
+        };
+        self.current.invalidate_proposal(reason);
+    }
+
+    fn select(&mut self, number: i64, choices: TurnChoices) -> Result<()> {
+        self.note_selection(&self.selected_choices()?, &choices);
+        self.selected.insert(number, choices);
+        Ok(())
     }
 
     async fn handle(&mut self, action: Action, notices: &mpsc::Sender<Notice>) -> Result<()> {
@@ -670,12 +910,11 @@ impl Project {
             Action::Mode(mode) => {
                 let mut choices = self.selected_choices()?;
                 choices.mode = mode;
-                self.selected.insert(number, choices);
-                Ok(())
+                self.select(number, choices)
             }
             Action::Model(ModelSelection { model, effort }) => {
                 let mut choices = self.selected_choices()?;
-                let model = self.sessions.resolve_turn_model(
+                let (model, source) = self.sessions.resolve_turn_model(
                     model.as_deref(),
                     choices.profile.as_deref(),
                     Some(&choices.model),
@@ -689,9 +928,9 @@ impl Project {
                 }
                 self.sessions.remember_model_selection(&model);
                 choices.model = model;
+                choices.model_source = source;
                 choices.effort = effort;
-                self.selected.insert(number, choices);
-                Ok(())
+                self.select(number, choices)
             }
             Action::Profile(profile) => {
                 let mut choices = self.selected_choices()?;
@@ -702,13 +941,15 @@ impl Project {
                 )?;
                 self.select_model(&mut choices, model);
                 choices.profile = profile;
-                self.selected.insert(number, choices);
-                Ok(())
+                self.select(number, choices)
             }
             Action::Agent(event) => {
                 crate::team_bridge::handle(&self.current, &mut self.state.agents, event).await
             }
             Action::CancelTask(id) => cancel_task(&self.current, id),
+            Action::NextModel(decision) => self.decide_model(number, decision),
+            Action::DecideDefaultModel(decision) => self.decide_default_model(decision),
+            Action::ChangeDefaultModel(change) => self.change_default_model(change),
             Action::WatchAgent(..)
             | Action::SendAgent(..)
             | Action::SendAgentImages(..)
@@ -746,9 +987,11 @@ impl Project {
             }
             Action::Send(..) | Action::Answer(_) => {
                 let phase = self.current.phase();
+                let mut draft = None;
                 let request = match action {
                     Action::Answer(answer) => SessionCommand::Answer(answer),
                     Action::Send(text, attachments) => {
+                        draft = Some((text.clone(), attachments.clone()));
                         if attachments.is_empty()
                             && matches!(phase, SessionPhase::Idle)
                             && !self.turns.contains_key(&number)
@@ -801,22 +1044,41 @@ impl Project {
                     _ => unreachable!(),
                 };
                 if matches!(request, SessionCommand::Answer(_) | SessionCommand::Resume) {
-                    let owner = self.current.clone();
                     let applied = self.applied_choices()?;
-                    let progress = self.progress(number, owner.clone(), notices.clone());
-                    let turn = self.sessions.submit_with_mode(request, None, progress)?;
+                    let turn = self.sessions.submit_with_mode(request, None)?;
                     self.track(number, turn, "Answer".into(), applied, notices);
                     return Ok(());
                 }
                 let choices = self.selected_choices()?;
                 let has_follow_ups = !self.sessions.desktop_follow_ups(number)?.is_empty();
+                let once = self
+                    .current
+                    .model_proposal()
+                    .filter(|proposal| proposal.status == ProposalStatus::Accepted)
+                    .filter(|_| {
+                        matches!(
+                            request,
+                            SessionCommand::Send(_) | SessionCommand::SendImages { .. }
+                        )
+                    });
+                // The current answer stays on its model, so neither steering it
+                // nor queueing behind it can use the choice.
+                if let Some(proposal) = &once
+                    && (has_follow_ups || self.turns.contains_key(&number))
+                {
+                    return Err(format!(
+                        "Wait for the current answer: {} takes the next message. Or cancel the choice.",
+                        proposal.to
+                    )
+                    .into());
+                }
                 if let Some(turns) = self.turns.get(&number) {
                     let pending = self.current.pending_input();
-                    let snapshot = self.current.snapshot();
+                    let state = self.current.state();
                     if !has_follow_ups
                         && !pending.is_paused()
-                        && snapshot.queued_commands.is_empty()
-                        && snapshot
+                        && state.queued_commands.is_empty()
+                        && state
                             .active_command
                             .and_then(|id| turns.get(&id))
                             .is_some_and(|turn| turn.stop.is_some() && turn.choices == choices)
@@ -852,7 +1114,16 @@ impl Project {
                     return Ok(());
                 }
                 let owner = self.prepare_message(number, &choices).await?;
-                self.start_message(number, owner, request, choices, notices)
+                let id = self.start_message(number, owner, request, choices, notices)?;
+                if once.is_some()
+                    && let Some(receipt) = self
+                        .turns
+                        .get_mut(&number)
+                        .and_then(|turns| turns.get_mut(&id))
+                {
+                    receipt.draft = draft;
+                }
+                Ok(())
             }
             other => self.handle_control(number, other).await,
         }
@@ -867,7 +1138,7 @@ impl Project {
             .sessions
             .change_turn_configuration_with_effort(
                 number,
-                &choices.model,
+                (&choices.model, choices.model_source),
                 choices.profile.as_deref(),
                 choices.effort,
             )
@@ -885,8 +1156,17 @@ impl Project {
         request: SessionCommand,
         choices: TurnChoices,
         notices: &mpsc::Sender<Notice>,
-    ) -> Result<()> {
+    ) -> Result<CommandId> {
         self.enable_wakeup(number, &owner)?;
+        // How an earlier offer ended is old news once another message starts.
+        if let Some(proposal) = owner.model_proposal()
+            && !proposal.status.is_open()
+        {
+            self.dismissed_offers.insert(next_model::Target {
+                instance: owner.instance_id(),
+                proposal: proposal.proposal_id,
+            });
+        }
         if self.sleeping.remove(&number).is_some() {
             owner.cancel_wakeup();
         }
@@ -894,23 +1174,18 @@ impl Project {
             SessionCommand::Send(text) | SessionCommand::SendImages { text, .. } => text.clone(),
             _ => "Skill".into(),
         };
-        let progress = self.progress(number, owner.clone(), notices.clone());
-        let turn = self.sessions.submit_recoverable_for_session(
-            number,
-            request,
-            Some(choices.mode),
-            progress,
-        )?;
+        let turn =
+            self.sessions
+                .submit_recoverable_for_session(number, request, Some(choices.mode))?;
+        let id = turn.id();
         self.track(number, turn, preview, choices, notices);
-        Ok(())
+        Ok(id)
     }
 
     fn resume_interrupted(&mut self, notices: &mpsc::Sender<Notice>) -> Result<()> {
         let number = self.sessions.current().number;
         let choices = self.applied_choices()?;
-        let owner = self.current.clone();
-        let progress = self.progress(number, owner.clone(), notices.clone());
-        if let Some(turn) = owner.try_resume_interrupted_with_progress(progress)? {
+        if let Some(turn) = self.current.try_resume_interrupted()? {
             self.track(
                 number,
                 turn,
@@ -938,6 +1213,7 @@ impl Project {
                 stop: Some(stop),
                 preview,
                 choices,
+                draft: None,
             },
         );
         let notices = notices.clone();
@@ -957,14 +1233,17 @@ impl Project {
                 .send(Notice::Finished(
                     number,
                     id,
-                    matches!(
-                        &result,
-                        Ok(agentor_protocol::CommandResult::Completed {
-                            finish_reason: agentor_protocol::FinishReason::Stop,
-                            ..
-                        })
-                    ),
-                    result.err().map(|e| e.to_string()),
+                    TurnEnd {
+                        completed: matches!(
+                            &result,
+                            Ok(agentor_protocol::CommandResult::Completed {
+                                finish_reason: agentor_protocol::FinishReason::Stop,
+                                ..
+                            })
+                        ),
+                        unsent: matches!(&result, Err(agentor_runtime::RuntimeError::NextModel(_))),
+                        error: result.err().map(|e| e.to_string()),
+                    },
                 ))
                 .await;
         });
@@ -976,10 +1255,10 @@ impl Project {
                 self.sleeping.remove(&number);
                 self.current.cancel_wakeup();
                 self.live_follow_ups.remove(&number);
-                let snapshot = self.current.snapshot();
-                if let Some(id) = snapshot
+                let state = self.current.state();
+                if let Some(id) = state
                     .active_command
-                    .or_else(|| snapshot.queued_commands.first().copied())
+                    .or_else(|| state.queued_commands.first().copied())
                     && let Some(receipt) = self
                         .turns
                         .get_mut(&number)
@@ -999,8 +1278,8 @@ impl Project {
                 self.dismissed_recovery.insert(target);
             }
             Action::Switch(target) => self.current = self.sessions.switch(target)?.session,
-            Action::Fork(source, index) => {
-                self.current = self.sessions.fork_at(source, index)?.session
+            Action::Fork(source, through) => {
+                self.current = self.sessions.fork_at(source, through)?.session
             }
             Action::Create(title) => self.current = self.sessions.create(&title, false)?.session,
             Action::Rename(target, title) => self.sessions.rename_number(target, &title)?,
@@ -1014,11 +1293,10 @@ impl Project {
                 self.selected.remove(&target);
                 self.live_follow_ups.remove(&target);
                 self.dismissed_recovery.remove(&target);
-                self.activity.remove(&target);
                 self.errors.remove(&target);
             }
             Action::Resolve(id, response) => {
-                let instance = self.current.snapshot().instance_id;
+                let instance = self.current.instance_id();
                 self.current
                     .permissions()
                     .resolve_for_session(instance, id, response)?;
@@ -1034,36 +1312,8 @@ impl Project {
         let receipt = turns.remove(&id)?;
         if turns.is_empty() {
             self.turns.remove(&number);
-            if let Some(log) = self.activity.get(&number) {
-                log.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .end_turn();
-            }
         }
         Some(receipt)
-    }
-
-    fn progress(
-        &mut self,
-        number: i64,
-        session: agentor_runtime::SessionHandle,
-        wake: mpsc::Sender<Notice>,
-    ) -> impl for<'a> FnMut(agentor_protocol::Progress<'a>) -> std::io::Result<()> + Send + 'static + use<>
-    {
-        let log = self.activity.entry(number).or_default().clone();
-        let mut cursor = Cursor::default();
-        move |event| {
-            cursor.record(
-                &mut log
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-                event,
-                || session.snapshot().messages.len(),
-                crate::activity::label,
-            );
-            let _ = wake.try_send(Notice::Progress);
-            Ok(())
-        }
     }
 
     // A final response has no further model step at which to consume steering.
@@ -1095,10 +1345,7 @@ impl Project {
             owner.cancel_wakeup();
         }
         if drain_steering && let Some(input) = owner.pending_input().take_next()? {
-            let turn = owner.try_submit_pending_with_progress(
-                input.id,
-                self.progress(number, owner.clone(), notices.clone()),
-            )?;
+            let turn = owner.try_submit_pending(input.id)?;
             self.track(number, turn, input.text, choices, notices);
             return Ok(());
         }
@@ -1130,9 +1377,8 @@ impl Project {
     }
 
     // Wait for any yielded conversation, including those no longer in focus.
-    async fn wait_wakeup(&self) -> i64 {
-        let mut waits: Vec<_> = self
-            .sleeping
+    async fn wait_wakeup(sleeping: &HashMap<i64, (SessionHandle, TurnChoices)>) -> i64 {
+        let mut waits: Vec<_> = sleeping
             .iter()
             .map(|(&number, (owner, _))| (number, Box::pin(owner.wait_wakeup())))
             .collect();
@@ -1158,10 +1404,11 @@ impl Project {
         let mut permissions = self
             .current
             .permissions()
-            .subscribe_for_session(self.current.snapshot().instance_id);
+            .subscribe_for_session(self.current.instance_id());
         self.state.requests = permissions.snapshot();
         let mut context = crate::context_bridge::subscribe(&self.current, &mut self.state.context);
-        let mut events = self.current.updates();
+        let mut proposals = self.current.subscribe_model_proposal();
+        let mut settings = self.current.subscribe_setting_proposal();
         // Workers can finish after the parent stops publishing events.
         let mut team_tick = tokio::time::interval(std::time::Duration::from_millis(500));
         team_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1176,9 +1423,16 @@ impl Project {
         }
         self.publish(updates);
         loop {
-            let instance = self.current.snapshot().instance_id;
+            let instance = self.current.instance_id();
             tokio::select! {
-                Some(_) = events.recv() => {}
+                // The rest of a burst is read when the state is published.
+                Ok(Some(update)) = self.feed.subscription.recv() => {
+                    if let Err(error) = self.feed.apply(update, &self.current) {
+                        self.errors.insert(self.sessions.current().number, error.to_string());
+                    }
+                }
+                Ok(()) = proposals.changed() => { proposals.borrow_and_update(); }
+                Ok(()) = settings.changed() => { settings.borrow_and_update(); }
                 Ok(()) = context.changed() => {
                     let Some(report) = *context.borrow_and_update() else { continue };
                     let next = crate::context_bridge::report(report);
@@ -1191,7 +1445,11 @@ impl Project {
                     // Other clients can change the catalog while this folder is idle.
                     let changed = self.refresh_catalog().unwrap_or(false) | self.refresh_agent_chats() | self.refresh_attention();
                     let live_tools = self.current.live_tool_output().into_iter().collect();
-                    if !changed && next == self.state.agents && live_tools == self.state.live_tools { continue; }
+                    // The offer's term runs, and other sessions make offers, without an event here.
+                    let offers = self.offer() != self.state.offer
+                        || self.default_model_offer() != self.state.default_model_offer
+                        || self.pending_offers() != self.offered;
+                    if !changed && !offers && next == self.state.agents && live_tools == self.state.live_tools { continue; }
                     self.state.live_tools = live_tools;
                     self.state.agents = next;
                 }
@@ -1207,14 +1465,13 @@ impl Project {
                     }
                     self.state.ack += 1;
                 }
-                number = self.wait_wakeup(), if !self.sleeping.is_empty() => {
+                number = Self::wait_wakeup(&self.sleeping), if !self.sleeping.is_empty() => {
                     if !actions.is_empty() || actions.is_closed() { continue; }
                     let Some((owner, choices)) = self.sleeping.remove(&number) else { continue };
-                    let progress = self.progress(number, owner.clone(), tx.clone());
                     if owner.pending_wakeup().is_none() {
                         self.state.inbox.finished(number, false);
                     } else {
-                        match owner.try_submit_wakeup_with_progress(progress) {
+                        match owner.try_submit_wakeup() {
                             Ok(turn) => self.track(number, turn, "Wakeup".into(), choices, &tx),
                             Err(error) => {
                                 owner.cancel_wakeup();
@@ -1225,8 +1482,12 @@ impl Project {
                     }
                 }
                 Some(notice) = rx.recv() => {
-                    if let Notice::Finished(number, id, completed, mut error) = notice {
-                        let Some(receipt) = self.take_receipt(number, id) else { continue };
+                    if let Notice::Finished(number, id, TurnEnd { completed, unsent, mut error }) = notice {
+                        let Some(mut receipt) = self.take_receipt(number, id) else { continue };
+                        if unsent && let Some((text, attachments)) = receipt.draft.take() {
+                            let sequence = self.state.unsent.as_ref().map_or(0, |last| last.sequence) + 1;
+                            self.state.unsent = Some(Unsent { sequence, session: number, text, attachments });
+                        }
                         if !self.turns.contains_key(&number) {
                             let drain_steering = completed && receipt.stop.is_some() && !actions.is_closed();
                             if let Ok(owner) = self.agent_owner(number) {
@@ -1253,7 +1514,7 @@ impl Project {
                     }
                 }
             }
-            let next_instance = self.current.snapshot().instance_id;
+            let next_instance = self.current.instance_id();
             if next_instance != instance {
                 permissions = self
                     .current
@@ -1261,7 +1522,8 @@ impl Project {
                     .subscribe_for_session(next_instance);
                 self.state.requests = permissions.snapshot();
                 self.state.live_tools = self.current.live_tool_output().into_iter().collect();
-                events = self.current.updates();
+                proposals = self.current.subscribe_model_proposal();
+                settings = self.current.subscribe_setting_proposal();
                 context = crate::context_bridge::subscribe(&self.current, &mut self.state.context);
             }
             self.refresh_agent_chats();
@@ -1279,7 +1541,7 @@ impl Project {
             let _ = stop.send(TurnStop::Suspend);
         }
         while !self.turns.is_empty() {
-            if let Some(Notice::Finished(number, id, _, _)) = rx.recv().await {
+            if let Some(Notice::Finished(number, id, _)) = rx.recv().await {
                 self.take_receipt(number, id);
             }
         }
@@ -1290,6 +1552,8 @@ impl Project {
     }
 }
 
+#[cfg(test)]
+mod next_model_tests;
 #[cfg(test)]
 mod queue_tests;
 
@@ -1337,7 +1601,12 @@ mod tests {
             config.join("config.toml"),
             "[defaults]\nmodel='fixture/default'\n[providers.fixture]\ntype='openai-compatible'\nbase_url='http://127.0.0.1:1/v1'\ndiscovery=false\napi_key='fixture'\n[providers.fixture.models.default]\nid='local'\n[providers.fixture.models.other]\nid='other'",
         )?;
-        Project::launch(project, Some(home), LaunchSession::New(String::new()))
+        Project::launch(
+            project,
+            Some(home),
+            test_environment(home)?,
+            LaunchSession::New(String::new()),
+        )
     }
 
     #[tokio::test]
@@ -1351,7 +1620,7 @@ mod tests {
         assert_eq!(state.borrow().current, Some(first));
         assert_eq!(desktop.state.entries.len(), 1);
         assert_eq!(desktop.state.entries[0].title, "Untitled");
-        assert!(desktop.current.snapshot().messages.is_empty());
+        assert!(desktop.current.transcript()?.is_empty());
         let (tx, _rx) = mpsc::channel(1);
         desktop.handle(Action::Create(String::new()), &tx).await?;
         desktop.publish(&updates);
@@ -1366,7 +1635,7 @@ mod tests {
                 .iter()
                 .all(|entry| entry.title == "Untitled")
         );
-        assert!(desktop.current.snapshot().messages.is_empty());
+        assert!(desktop.current.transcript()?.is_empty());
         Ok(())
     }
 
@@ -1398,6 +1667,7 @@ mod tests {
         let reopened = Project::launch(
             project.path(),
             Some(home.path()),
+            test_environment(home.path())?,
             LaunchSession::New(String::new()),
         )?;
         assert_eq!(reopened.applied_choices()?.model, "fixture/other");
@@ -1489,9 +1759,16 @@ mod tests {
                 "[defaults]\nmodel='fixture/default'\n[providers.fixture]\ntype='openai-compatible'\nbase_url='http://{address}/v1'\ndiscovery=false\napi_key='fixture'\n[providers.fixture.models.default]\nid='local'"
             ),
         )?;
+        // The recovery notice is read from the session's tape.
+        let environment = test_environment(home.path())?;
         let home = Some(home.path());
         let number = {
-            let desktop = Project::open(project.path(), home)?;
+            let desktop = Project::launch(
+                project.path(),
+                home,
+                environment.clone(),
+                LaunchSession::Default,
+            )?;
             let number = desktop.sessions.current().number;
             let (tx, rx) = mpsc::channel(1);
             let (updates, state) = watch::channel(State::default());
@@ -1537,7 +1814,12 @@ mod tests {
             number
         };
 
-        let mut desktop = Project::launch(project.path(), home, LaunchSession::Resume(number))?;
+        let mut desktop = Project::launch(
+            project.path(),
+            home,
+            environment.clone(),
+            LaunchSession::Resume(number),
+        )?;
         let (updates, state) = watch::channel(State::default());
         desktop.publish(&updates);
         assert_eq!(state.borrow().recovery.interrupted_turns, 1);
@@ -1554,7 +1836,12 @@ mod tests {
         drop(desktop);
 
         // Without a manual close, the notice goes away once a new command is running.
-        let mut desktop = Project::launch(project.path(), home, LaunchSession::Resume(number))?;
+        let mut desktop = Project::launch(
+            project.path(),
+            home,
+            environment,
+            LaunchSession::Resume(number),
+        )?;
         let (updates, state) = watch::channel(State::default());
         desktop.publish(&updates);
         assert_eq!(state.borrow().recovery.interrupted_turns, 1);
@@ -1589,13 +1876,81 @@ mod tests {
         let final_state = state.borrow();
         assert_eq!(final_state.recovery, RecoveryNotice::default());
         assert_eq!(
-            final_state.snapshot.as_ref().unwrap().messages.last(),
-            Some(&agentor_protocol::DialogueMessage::Agent(
-                "fresh reply".into()
-            ))
+            final_state.view.as_ref().unwrap().transcript.last_reply(),
+            Some("fresh reply")
         );
         fixture.join().map_err(|_| "local provider failed")??;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_worker_chat_follows_its_own_records() -> Result<()> {
+        use agentor_protocol::DialogueMessage;
+        use agentor_runtime::team::AgentInstanceId;
+        let project = tempfile::tempdir()?;
+        let home = tempfile::tempdir()?;
+        let mut desktop = fixture(project.path(), home.path())?;
+        let owner = desktop.current.clone();
+        owner.create_team("Review", None, None, None)?;
+        let id = AgentInstanceId("worker".into());
+        owner.coordination().open(
+            id.clone(),
+            BootstrapOptions {
+                directory: project.path(),
+                home: Some(home.path()),
+                config_path: None,
+                profile: None,
+                policy: agentor_runtime::read_only_policy(),
+            },
+            None,
+        )?;
+        let key = Key {
+            owner: desktop.sessions.current().number,
+            id: id.0.clone(),
+        };
+        let (tx, mut rx) = mpsc::channel(1);
+        desktop
+            .handle(Action::WatchAgent(key.clone(), true), &tx)
+            .await?;
+        assert!(desktop.refresh_agent_chats());
+        let chat = &desktop.state.agent_chats[&key];
+        assert!(chat.available && chat.view.as_ref().unwrap().transcript.is_empty());
+
+        // The provider does not answer; the accepted prompt is on record.
+        let instance = desktop.worker_watches[&key].instance();
+        desktop
+            .handle(
+                Action::SendAgent(key.clone(), instance, "review".into()),
+                &tx,
+            )
+            .await?;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                rx.recv().await.unwrap();
+                desktop.refresh_agent_chats();
+                let view = desktop.state.agent_chats[&key].view.clone().unwrap();
+                if view.transcript.messages() == [DialogueMessage::User("review".into())] {
+                    break;
+                }
+            }
+        })
+        .await?;
+        assert!(desktop.current.transcript()?.is_empty());
+
+        desktop
+            .handle(Action::StopAgent(key.clone(), instance), &tx)
+            .await?;
+        owner.coordination().close(&id)?;
+        assert!(desktop.refresh_agent_chats());
+        let chat = &desktop.state.agent_chats[&key];
+        assert!(!chat.available && chat.view.is_some());
+        Ok(())
+    }
+
+    /// The saved settings, whichever record they were last written in.
+    fn settings(sessions: &InteractiveSessions) -> Option<serde_json::Value> {
+        let (_, value) = sessions.current().settings.as_ref()?;
+        Some(value.clone())
     }
 
     #[tokio::test]
@@ -1693,7 +2048,8 @@ mod tests {
         let home = tempfile::tempdir()?;
         let root = project.path();
         let config = home.path().join(".config/agentor");
-        let home = Some(home.path());
+        let data = home.path();
+        let home = Some(data);
         std::fs::create_dir_all(&config)?;
         std::fs::write(
             config.join("config.toml"),
@@ -1709,9 +2065,11 @@ mod tests {
                     config_path: None,
                     profile: None,
                     policy: agentor_runtime::read_only_policy(),
-                    environment: None,
                 },
-                SessionServices::default(),
+                SessionServices {
+                    environment: Some(test_environment(data)?),
+                    ..SessionServices::default()
+                },
                 mode,
                 false,
             )
@@ -1725,7 +2083,7 @@ mod tests {
             .await?;
         drop(first_view);
         let first = original.current().number;
-        let initial = original.current().settings.clone();
+        let initial = settings(&original);
         drop(original);
 
         let dir = crate::projects::canonical_project(root)?;
@@ -1733,16 +2091,17 @@ mod tests {
         registry.register(&dir).map_err(|e| e.to_string())?;
         drop(registry);
         let paths = crate::projects::Registry::open(&config)
-            .and_then(|mut db| db.restore(&config))
+            .and_then(|db| db.folders())
             .map_err(|e| e.to_string())?;
         assert_eq!(paths, [dir]);
-        let group = crate::projects::group(paths.into_iter().next().unwrap());
+        let group =
+            crate::projects::group(&test_environment(data)?, paths.into_iter().next().unwrap());
         assert_eq!(group.entries.len(), 1);
         assert_eq!(group.entries[0].number, first);
 
         let mut desktop = Project::open(root, home)?;
         assert_eq!(desktop.current.permission_policy()?.mode(), elevated);
-        assert_eq!(desktop.current.snapshot().messages.len(), 2);
+        assert_eq!(desktop.current.transcript()?.messages().len(), 2);
         // A full read would replace the deliberately different cached title.
         let original = std::mem::replace(&mut desktop.state.entries[0].title, "cached only".into());
         assert!(!desktop.refresh_catalog()?);
@@ -1787,7 +2146,6 @@ mod tests {
                         config_path: None,
                         profile: None,
                         policy: agentor_runtime::read_only_policy(),
-                        environment: None,
                     },
                     Some("reviewer"),
                 )
@@ -1911,52 +2269,48 @@ mod tests {
                 .unwrap()
                 .unwrap();
             {
-                use agentor_desktop_model::conversation::{Role, Row, ViewModel};
-                use agentor_protocol::DialogueMessage;
+                use agentor_desktop_model::conversation::{Row, ViewModel};
+                use agentor_protocol::{DialogueMessage, TranscriptItem};
 
                 let steering = DialogueMessage::User("edited follow-up".into());
                 let s = tokio::time::timeout(
                     limit,
                     state.wait_for(|s| {
-                        s.snapshot
+                        s.view
                             .as_ref()
-                            .is_some_and(|snap| snap.messages.contains(&steering))
+                            .is_some_and(|view| view.transcript.messages().contains(&steering))
                     }),
                 )
                 .await
                 .expect("Desktop did not show steering before the second response")
                 .unwrap();
                 assert!(s.busy);
-                let snapshot = s.snapshot.clone().unwrap();
+                let view = s.view.clone().unwrap();
                 assert_eq!(
-                    &snapshot.messages[2..],
+                    &view.transcript.messages()[2..],
                     &[
                         DialogueMessage::User("continue".into()),
                         DialogueMessage::Agent("До".into()),
                         steering,
                     ]
                 );
-                assert!(snapshot.partial_answer.is_empty());
+                assert!(view.transcript.streaming_text().is_empty());
                 assert!(!s.activity.queued.iter().any(|item| item.id == id));
                 assert_eq!(s.activity.queued.len(), 2);
 
-                let mut chat = ViewModel::default();
-                chat.activity = s.activity.clone();
-                chat.sync(s.current, Some(snapshot), false, 0.);
-                let pos = chat
-                    .rows
-                    .iter()
-                    .position(|row| {
-                        matches!(row,
-                            Row::Message(3, Role::Agent, text) if text == "До"
-                        )
-                    })
-                    .unwrap();
+                let mut chat = ViewModel {
+                    activity: s.activity.clone(),
+                    ..ViewModel::default()
+                };
+                chat.sync(s.current, Some(&view), false, 0.);
+                let agent = |row: &Row, wanted: &str| {
+                    matches!(row, Row::Message(entry)
+                        if matches!(&entry.item, TranscriptItem::Agent { text, .. } if text == wanted))
+                };
+                let pos = chat.rows.iter().position(|row| agent(row, "До")).unwrap();
                 assert!(matches!(chat.rows[pos + 1], Row::Tool(..)));
-                assert!(
-                    matches!(&chat.rows[pos + 2], Row::Message(4, Role::User, text)
-                    if text == "edited follow-up")
-                );
+                assert!(matches!(&chat.rows[pos + 2], Row::Message(entry)
+                    if matches!(&entry.item, TranscriptItem::User { text, .. } if text == "edited follow-up")));
             }
             // Leave the running turn and let it drain its queue out of sight.
             actions.send(Action::Create(String::new())).await.unwrap();
@@ -1992,25 +2346,27 @@ mod tests {
         served?;
         assert!(final_state.error.is_none(), "{:?}", final_state.error);
         assert!(final_state.activity.queued.is_empty());
-        let messages = final_state.snapshot.unwrap().messages;
+        let shown = final_state.view.unwrap().transcript;
+        let messages = shown.messages();
         assert_eq!(messages.len(), 10);
         assert_eq!(
             messages[4],
             agentor_protocol::DialogueMessage::User("edited follow-up".into())
         );
         let mut desktop = Project::open(root, home)?;
-        assert_eq!(
-            final_state
-                .activity
-                .steps
-                .iter()
-                .map(|step| step.after)
-                .collect::<Vec<_>>(),
-            [1, 4]
-        );
+        // Reopening shows the entries the live session showed.
         let (published, restored) = watch::channel(State::default());
         desktop.publish(&published);
-        assert_eq!(restored.borrow().activity.steps, final_state.activity.steps);
+        assert_eq!(
+            restored
+                .borrow()
+                .view
+                .as_ref()
+                .unwrap()
+                .transcript
+                .entries(),
+            shown.entries()
+        );
         fixture.join().map_err(|_| "local provider failed")??;
         let (tx, _) = mpsc::channel(1);
         assert!(
@@ -2038,7 +2394,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert_eq!(desktop.sessions.current().settings, initial);
+        assert_eq!(settings(&desktop.sessions), initial);
         desktop
             .handle(Action::Profile(Some("reviewer".into())), &tx)
             .await?;
@@ -2055,24 +2411,32 @@ mod tests {
         assert_eq!(selected.profile.as_deref(), Some("reviewer"));
         assert_eq!(selected.model, "fixture/second");
         assert_eq!(selected.effort, Some(ReasoningEffort::High));
-        let saved = desktop.sessions.current().settings.clone();
-        assert_eq!(desktop.current.snapshot().messages.len(), 10);
+        let saved = settings(&desktop.sessions);
+        assert_eq!(desktop.current.transcript()?.messages().len(), 10);
         desktop
             .handle(Action::Rename(first, "Источник".into()), &tx)
             .await?;
-        let original_messages = desktop.current.snapshot().messages;
+        let original = desktop.current.transcript()?;
+        let original_messages = original.messages();
         assert!(original_messages.len() > 2);
         assert!(
             desktop
-                .handle(Action::Fork(first, original_messages.len()), &tx)
+                .handle(Action::Fork(first, RecordSeq(1)), &tx)
                 .await
                 .is_err()
         );
-        desktop.handle(Action::Fork(first, 1), &tx).await?;
+        let second = original
+            .entries()
+            .iter()
+            .filter(|entry| matches!(entry.item, agentor_protocol::TranscriptItem::Agent { .. }))
+            .map(|entry| entry.last)
+            .next()
+            .unwrap();
+        desktop.handle(Action::Fork(first, second), &tx).await?;
         let fork = desktop.sessions.current().number;
         assert_eq!(
-            desktop.current.snapshot().messages.as_slice(),
-            &original_messages[..2]
+            desktop.current.transcript()?.messages(),
+            original_messages[..2]
         );
         assert_ne!(first, fork);
         assert_eq!(desktop.current.permission_policy()?.mode(), elevated);
@@ -2080,7 +2444,6 @@ mod tests {
         let new = desktop.sessions.current().number;
         desktop.handle(Action::Delete(new), &tx).await?;
         assert_ne!(desktop.sessions.current().number, new);
-        assert!(!desktop.activity.contains_key(&new));
         desktop.handle(Action::Switch(first), &tx).await?;
         assert_eq!(desktop.current.permission_policy()?.mode(), elevated);
         desktop
@@ -2095,29 +2458,17 @@ mod tests {
         assert_eq!(desktop.state.entries.len(), 2);
         drop(desktop);
         // The history browser reads the same saved dialogue without a SessionHandle.
-        let mut page = agentor_runtime::project_data::saved_dialogue_page(root, first, None, 2)?;
-        assert_eq!(page.total, original_messages.len());
-        let mut pages = vec![page.messages];
-        while let Some(cursor) = page.older {
-            page =
-                agentor_runtime::project_data::saved_dialogue_page(root, first, Some(&cursor), 2)?;
-            pages.push(page.messages);
-        }
-        assert!(
-            pages
-                .into_iter()
-                .rev()
-                .flatten()
-                .eq(original_messages.iter().cloned())
+        let environment = test_environment(data)?;
+        assert_eq!(
+            agentor_runtime::project_data::saved_transcript(&environment, root, first)?.messages(),
+            original_messages
         );
         let (mut restored, view) = cli(None)?;
         assert_eq!(restored.current().title, "Источник");
-        assert_eq!(restored.current().settings, saved);
+        assert_eq!(settings(&restored), saved);
         assert_eq!(
-            view.session.snapshot().messages.last(),
-            Some(&agentor_protocol::DialogueMessage::Agent(
-                "from-desktop".into()
-            ))
+            view.session.transcript()?.last_reply(),
+            Some("from-desktop")
         );
         assert_eq!(view.session.permission_policy()?.mode(), elevated);
         restored.switch(fork)?;
@@ -2125,7 +2476,7 @@ mod tests {
         let reopened = Project::open(root, home)?;
         assert_eq!(
             reopened.sessions.current().title,
-            format!("Fork #{first} · 2")
+            format!("Fork #{first} · {}", second.0)
         );
         // A single switch also restores a cold session in an already open folder.
         let (requests, rx) = mpsc::channel(2);
@@ -2138,7 +2489,13 @@ mod tests {
                 assert_eq!(view.current, Some(first));
                 assert!(view.error.is_none());
                 assert_eq!(
-                    view.snapshot.as_ref().unwrap().messages.last().cloned(),
+                    view.view
+                        .as_ref()
+                        .unwrap()
+                        .transcript
+                        .messages()
+                        .last()
+                        .cloned(),
                     expected
                 );
             }
@@ -2154,9 +2511,14 @@ mod tests {
         completed?;
         served?;
         // Opening a folder at a saved session restores that session on launch.
-        let resumed = Project::launch(root, home, LaunchSession::Resume(first))?;
+        let resumed = Project::launch(
+            root,
+            home,
+            test_environment(data)?,
+            LaunchSession::Resume(first),
+        )?;
         assert_eq!(resumed.sessions.current().number, first);
-        assert_eq!(resumed.current.snapshot().messages, original_messages);
+        assert_eq!(resumed.current.transcript()?.messages(), original_messages);
         assert_eq!(resumed.state.entries.len(), 2);
         drop(resumed);
 
@@ -2166,7 +2528,7 @@ mod tests {
         reopened.handle(Action::Delete(fork), &tx).await?;
         assert_eq!(reopened.state.entries.len(), 1);
         assert_ne!(reopened.sessions.current().number, fork);
-        assert!(reopened.current.snapshot().messages.is_empty());
+        assert!(reopened.current.transcript()?.is_empty());
         Ok(())
     }
 

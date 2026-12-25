@@ -1,6 +1,6 @@
 //! Assign run-local operation IDs, including for explicitly parented parallel tasks.
 use crate::recording::active;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::{
     cell::RefCell,
     fmt,
@@ -49,9 +49,10 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for DiagnosticsLayer {
         };
         span.extensions_mut().insert(op);
         if let Some(recorder) = active() {
-            let mut fields = Fields(json!({"kind":span.name()}));
+            let mut fields = Fields::new(json!({"kind":span.name()}));
             attrs.record(&mut fields);
-            recorder.emit(op.id, parent, "operation_started", fields.0, None);
+            let content = fields.content();
+            recorder.emit(op.id, parent, "operation_started", fields.metadata, content);
         }
     }
     fn on_enter(&self, id: &Id, ctx: Context<'_, S>) {
@@ -78,16 +79,37 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for DiagnosticsLayer {
     fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
         let Some(recorder) = active() else { return };
         let (id, parent) = current();
-        let mut fields = Fields(json!({"level":event.metadata().level().as_str()}));
+        let mut fields = Fields::new(json!({"level":event.metadata().level().as_str()}));
         event.record(&mut fields);
-        recorder.emit(id, parent, event.metadata().name(), fields.0, None);
+        let content = fields.content();
+        recorder.emit(
+            id,
+            parent,
+            event.metadata().name(),
+            fields.metadata,
+            content,
+        );
     }
 }
 
-// Fail closed. In particular Debug/Display may be an error, path, tool arguments,
-// or entire provider response; never even format it in Standard.
-struct Fields(Value);
+/// The fields of one event. Only known names and categories are metadata, which
+/// a report shows as it is. Anything else may be an error, a path, tool
+/// arguments or a provider response: it is content.
+struct Fields {
+    metadata: Value,
+    content: Map<String, Value>,
+}
 impl Fields {
+    fn new(metadata: Value) -> Self {
+        Self {
+            metadata,
+            content: Map::new(),
+        }
+    }
+    fn content(&mut self) -> Option<Vec<u8>> {
+        let content = std::mem::take(&mut self.content);
+        (!content.is_empty()).then(|| Value::Object(content).to_string().into_bytes())
+    }
     fn metric(&mut self, field: &Field, value: Value) {
         if matches!(
             field.name(),
@@ -174,7 +196,9 @@ impl Fields {
                 | "restored"
                 | "output"
         ) {
-            self.0[field.name()] = value;
+            self.metadata[field.name()] = value;
+        } else {
+            self.content.insert(field.name().into(), value);
         }
     }
 }
@@ -247,8 +271,13 @@ impl Visit for Fields {
                         | "other"
                 )
         ) {
-            self.0[f.name()] = v.into();
+            self.metadata[f.name()] = v.into();
+        } else if f.name() != "event" {
+            self.content.insert(f.name().into(), v.into());
         }
     }
-    fn record_debug(&mut self, _: &Field, _: &dyn fmt::Debug) {}
+    fn record_debug(&mut self, f: &Field, v: &dyn fmt::Debug) {
+        self.content
+            .insert(f.name().into(), format!("{v:?}").into());
+    }
 }

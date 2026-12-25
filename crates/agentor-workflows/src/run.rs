@@ -119,7 +119,7 @@ pub type OwnedWorkflowRun<T> = Run<Workflow, T>;
 ///
 /// У каждого запуска собственное состояние. Переходы требуют исключительного
 /// доступа; порядок записи результатов определяет, какая ошибка первой блокирует шаг.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Run<G, T> {
     workflow: G,
     statuses: Vec<StepStatus<T>>,

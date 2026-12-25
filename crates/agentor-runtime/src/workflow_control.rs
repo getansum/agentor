@@ -1,6 +1,6 @@
 //! Workflow step execution, profile resolution, and graph checkpoints.
 
-use std::{borrow::Cow, num::NonZeroU32, path::Path};
+use std::{borrow::Cow, path::Path};
 
 use agentor_config::{AgentProfile, Config, ConfigError};
 use agentor_core::RequestBudgetError;
@@ -15,10 +15,10 @@ use thiserror::Error;
 
 use crate::{
     instructions,
-    journal::{
-        ExternalActionAttempt, ExternalActionError, ExternalActionStatus, ExternalActions, Journal,
-    },
     provider_setup::{self, ProviderSetupError},
+    session_store::{
+        ExternalActionAttempt, ExternalActionError, ExternalActionStatus, ExternalActions,
+    },
     text_generation::{self, TextGenerationError, TextRequest},
     workflow::snapshot::{SnapshotError, load_for_update},
     workflow_check::{WorkflowCheckError, load_workflow},
@@ -35,7 +35,6 @@ pub fn order(path: &Path) -> Result<Vec<StepId>, WorkflowCheckError> {
 
 const MAX_INPUT_BYTES: usize = 16 * 1024;
 const MAX_RESPONSE_BYTES: usize = 8 * 1024;
-const MAX_OUTPUT_TOKENS: NonZeroU32 = NonZeroU32::new(1024).unwrap();
 const MAX_PARALLEL_STEPS: usize = 4;
 const DEPENDENCY_INSTRUCTIONS: &str =
     include_str!("../prompts/tasks/workflow_dependencies.md").trim_ascii_end();
@@ -171,12 +170,6 @@ pub struct WorkflowRunSummary {
     pub blocked: usize,
 }
 
-/// Optional ownership for a workflow run recorded in the session operation journal.
-pub struct WorkflowRunJournal<'a> {
-    pub database: &'a Path,
-    pub session_id: &'a str,
-}
-
 /// A caller-approved MCP configuration and an independent trust database.
 pub struct WorkflowMcp<'a> {
     pub config: &'a Path,
@@ -193,37 +186,13 @@ pub struct WorkflowGraphOptions<'a> {
     pub delegate: bool,
     /// Caller confirmed the static MCP calls and this exact executable configuration.
     pub mcp: Option<WorkflowMcp<'a>>,
-    pub journal: Option<WorkflowRunJournal<'a>>,
-}
-
-/// Records a standalone graph run in the same journal read by `session actions`.
-/// Dropping this future leaves an unknown outcome and does not resume the run.
-pub async fn run_graph_journaled(
-    source: &Path,
-    config_path: &Path,
-    workspace: &Workspace,
-    output: &Path,
-    checkpoints: bool,
-    journal: WorkflowRunJournal<'_>,
-    cancellation: &CancellationToken,
-) -> Result<WorkflowRunSummary, Box<dyn std::error::Error>> {
-    run_graph_with_options(
-        source,
-        config_path,
-        workspace,
-        output,
-        WorkflowGraphOptions {
-            checkpoints,
-            journal: Some(journal),
-            ..Default::default()
-        },
-        cancellation,
-    )
-    .await
+    /// The conversation the run and its steps are recorded on, as attempts
+    /// read by `session actions`.
+    pub owner: Option<crate::session_store::SessionTape>,
 }
 
 /// Runs a graph from a validated snapshot with optional batch checkpoints and
-/// journal ownership. Caller confirms provider calls, the destination, and any
+/// an owner conversation. Caller confirms provider calls, the destination, and any
 /// inspection capability. Unpublished tool-enabled steps may be repeated from
 /// the last checkpoint because their declaration explicitly permits replay.
 pub async fn run_graph_with_options(
@@ -234,7 +203,7 @@ pub async fn run_graph_with_options(
     options: WorkflowGraphOptions<'_>,
     cancellation: &CancellationToken,
 ) -> Result<WorkflowRunSummary, Box<dyn std::error::Error>> {
-    let Some(journal) = &options.journal else {
+    let Some(owner) = options.owner.clone() else {
         return Ok(run_graph_inner(
             source,
             config_path,
@@ -250,9 +219,9 @@ pub async fn run_graph_with_options(
         return Err(WorkflowStepRunError::Cancelled.into());
     }
     workspace.check_create_path(output)?;
-    let root = crate::WorkspaceRoot::new(workspace.root())?;
-    let journal = Journal::open(journal.database.to_owned(), journal.session_id, root)?;
-    let mut scope = journal.operation_scope();
+    // Dropping this future leaves the run's outcome unknown; the run is not
+    // resumed.
+    let mut scope = ExternalActions::new(owner);
     let attempt = scope.begin_workflow()?;
     let result = run_graph_inner(
         source,
@@ -612,16 +581,16 @@ fn build_request(
         return Err(WorkflowStepRunError::InputTooLarge);
     }
 
+    let cap = text_generation::short_answer_output_cap(model.context_window);
     let max_output_tokens = model
         .max_output_tokens
-        .unwrap_or(MAX_OUTPUT_TOKENS)
-        .min(MAX_OUTPUT_TOKENS);
+        .map_or(cap, |limit| limit.get().min(cap));
     Ok(TextRequest {
         model: model.id.clone(),
         instructions: Some(instructions),
         prompt: prompt.into_owned(),
         generation: GenerationOptions {
-            max_output_tokens: Some(max_output_tokens.get()),
+            max_output_tokens: Some(max_output_tokens),
             ..GenerationOptions::default()
         },
         max_response_bytes: MAX_RESPONSE_BYTES,

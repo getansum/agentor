@@ -12,23 +12,18 @@ use crate::{
     agents::AgentMailbox,
     bootstrap,
     coordination::CoordinationError,
-    hooks_check,
-    journal::Journal,
-    mcp_check,
+    hooks_check, mcp_check,
     memory::{LocalMemory, MemoryScope},
     runtime::session_dispatcher,
+    session_store::SessionCatalog,
 };
 pub use agentor_config::ConfigError;
-pub use agentor_storage::{HistoryWorkspaceId, WorkspaceTrustDecision};
+pub use agentor_storage::{
+    EnvironmentError, EnvironmentRoot, HistoryWorkspaceId, WorkspaceTrustDecision,
+};
 use agentor_storage::{WorkspaceTrustError, WorkspaceTrustStore};
 use agentor_workspace::WorkspaceRootError;
 pub use agentor_workspace_change::HistoryOptions;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct JournalOptions {
-    pub database: PathBuf,
-    pub id: String,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemoryOptions {
@@ -36,10 +31,13 @@ pub struct MemoryOptions {
     pub scope: MemoryScope,
 }
 
-/// Without an explicit journal, use the project-local session catalog.
+/// The stores and tools of a session.
 #[derive(Clone, Default)]
 pub struct SessionServices {
-    pub journal: Option<JournalOptions>,
+    /// A session named by the caller, created on first use. It works in the
+    /// given directory itself and without the project's local services. Without
+    /// a name, the last selected session of the project is used.
+    pub session: Option<crate::SessionId>,
     pub history: Option<HistoryOptions>,
     pub memory: Option<MemoryOptions>,
     pub write_hooks: Option<PathBuf>,
@@ -47,8 +45,22 @@ pub struct SessionServices {
     pub lsp: Option<PathBuf>,
     pub embeddings: Option<(String, String)>,
     pub embeddings_database: Option<PathBuf>,
-    /// Лента сессии в среде: путь к каталогу среды (создание — явное).
-    pub environment: Option<agentor_storage::EnvironmentRoot>,
+    /// Where sessions are saved; it must exist ([`environment_at`]). Without an
+    /// environment a session stays in memory.
+    pub environment: Option<EnvironmentRoot>,
+    /// The kind of client that opens the session. The first known kind is
+    /// kept for the whole application; the model reads it as a fact about
+    /// where it runs. Leave unknown in fixtures and embedded use.
+    pub client: agentor_protocol::ClientKind,
+}
+
+/// What an interactive client's project provides to a session it opens. Both
+/// decide which tools the session has, so they are part of building it: the
+/// catalog cannot change once a saved question is restored.
+#[derive(Default)]
+pub(crate) struct ProjectHosts {
+    pub delegation: Option<Arc<dyn agentor_team::DelegationSettings>>,
+    pub settings: Option<Arc<dyn agentor_tools_host::HostSettings>>,
 }
 
 /// Cloning a view shares its session and scoped memory connection.
@@ -79,7 +91,9 @@ pub enum OpenError {
     #[error(transparent)]
     Memory(#[from] crate::memory::MemoryError),
     #[error(transparent)]
-    Storage(#[from] agentor_storage::StorageError),
+    Catalog(#[from] crate::session_store::CatalogError),
+    #[error("a saved session needs an available Agentor environment")]
+    NoEnvironment,
     #[error(transparent)]
     Persistence(#[from] Box<dyn Error>),
 }
@@ -93,14 +107,21 @@ impl Runtime {
     ) -> Result<ConfiguredSession, OpenError> {
         let home = options.home;
         let policy = options.policy;
-        let root = crate::project_data::workspace(options.directory, services.journal.is_some())?;
+        let root = crate::project_data::workspace(options.directory, services.session.is_some())?;
         let config = options.config_path.map(|path| options.directory.join(path));
         let setup = bootstrap(BootstrapOptions {
             directory: root.as_path(),
             config_path: config.as_deref(),
             ..options
         })?;
-        self.open_prepared(setup, home, policy, services, false, None)
+        self.open_prepared(
+            setup,
+            home,
+            policy,
+            services,
+            false,
+            ProjectHosts::default(),
+        )
     }
 
     pub(crate) fn open_prepared(
@@ -110,27 +131,42 @@ impl Runtime {
         policy: crate::PermissionPolicy,
         mut services: SessionServices,
         recall_memory: bool,
-        delegation: Option<Arc<dyn agentor_team::DelegationSettings>>,
+        ProjectHosts {
+            delegation,
+            settings,
+        }: ProjectHosts,
     ) -> Result<ConfiguredSession, OpenError> {
-        // Лента по умолчанию — среда пользователя; явный путь (tests,
-        // изолированный запуск) переопределяет. Создание среды — явная
-        // операция (initialize в точке входа); здесь только открытие.
-        if services.environment.is_none() {
-            services.environment = agentor_storage::EnvironmentRoot::user_default().ok();
-        }
+        // The client chooses the environment ([`user_environment`] or an
+        // explicit place through [`environment_at`]) and creates it: a library
+        // does not go into the user's directory on its own.
         let runtime = Arc::new(self.clone());
+        if services.client != agentor_protocol::ClientKind::Unknown {
+            self.identify_client(services.client);
+        }
         if let Some(root) = &services.environment {
             runtime.ensure_environment(root, false);
         }
-        let journal_options = match services.journal.take() {
-            Some(options) => options,
+        let id = match services.session.take() {
+            Some(id) => {
+                if runtime.environment().is_none() {
+                    return Err(OpenError::NoEnvironment);
+                }
+                id
+            }
             None => {
-                let mut project =
-                    crate::project_data::ProjectData::open(&setup.root, home, &mut services)?;
-                let entry = project.store.register_session(&project.catalog_key, None)?;
-                JournalOptions {
-                    database: project.database,
-                    id: entry.id.as_str().into(),
+                crate::project_data::attach_project(&setup.root, home, &mut services)?;
+                match runtime.environment() {
+                    Some(environment) => {
+                        SessionCatalog::open(
+                            environment,
+                            &setup.root,
+                            crate::project_data::git_context(&setup.root)?,
+                        )?
+                        .selected_or_new()?
+                        .id
+                    }
+                    None => crate::SessionId::new("memory")
+                        .map_err(|error| OpenError::Persistence(Box::new(error)))?,
                 }
             }
         };
@@ -141,8 +177,7 @@ impl Runtime {
             None => setup.workspace,
         };
         let root = setup.root.as_path().to_owned();
-        let journal = Journal::open(journal_options.database, &journal_options.id, setup.root)?;
-        let id = journal.id().clone();
+        let workspace_root = setup.root.clone();
         agentor_diagnostics::Span::current().record("session_id", id.as_str());
         let history = services.history.map(HistoryOptions::open).transpose()?;
         let memory = services
@@ -151,7 +186,15 @@ impl Runtime {
             .transpose()?;
         let model = setup.session.model().to_owned();
         let mut state = setup.session;
-        let mut dispatcher = session_dispatcher(&workspace, policy, setup.editing);
+        let mut dispatcher = session_dispatcher(
+            &workspace,
+            policy,
+            setup.editing,
+            self.origin(setup.origin.clone()),
+        );
+        if let Some(settings) = settings {
+            dispatcher.settings().attach(settings);
+        }
         dispatcher.set_skill_home(setup.skill_home);
         dispatcher.set_skill_directory(setup.skill_directory);
         if let Some((endpoint, model)) = services.embeddings {
@@ -198,14 +241,22 @@ impl Runtime {
         }
         let runtime = Arc::new(self.clone());
         // The owner conversation's tape: delegation, the team and the session
-        // write their records into it and read outcomes from it.
-        let coordination = runtime
-            .owner_tape(&id)
-            .map(|tape| runtime.coordination().with_tape(Some(tape)))
-            .unwrap_or_else(|| runtime.coordination());
+        // write their records into it and read outcomes from it. The board is
+        // restored from it before anything asks whether a team exists: the
+        // coordinator's mailbox, the reconciliation of saved workers and the
+        // collection of their checkouts all depend on it.
+        let owner_tape = runtime.owner_tape(&id, &workspace_root)?;
+        if recall_memory && let Some(tape) = &owner_tape {
+            runtime
+                .coordination()
+                .team()
+                .bind_tape(tape.clone())
+                .map_err(CoordinationError::from)?;
+        }
+        let coordination = runtime.coordination().with_tape(owner_tape.clone());
         let agent_id = if let Some(settings) = delegation {
             // Advertising agent_start must not create a board, shadow /team create
-            // or write to the journal when the user merely opens a conversation.
+            // or write to the tape when the user merely opens a conversation.
             let team = coordination.team();
             let mailbox = team
                 .exists()
@@ -239,37 +290,20 @@ impl Runtime {
         } else {
             None
         };
-        let queue_store = recall_memory.then(|| journal.pending_input_store());
-        // Лента сессии — из общей среды рантайма: та же связь, что у команды
-        // и воркеров. Диалог уже создан выше (`owner_tape`).
-        let tape = runtime.environment().and_then(|env| {
-            let conversation = agentor_storage::ConversationId::new(id.as_str()).ok()?;
-            crate::runtime::timeline::TurnTimeline::attach_shared(env, conversation).ok()
-        });
         let session = SessionHandle::restore(
             runtime,
             state,
             setup.provider,
             workspace.clone(),
             dispatcher,
-            Some(journal),
             history,
-            tape.clone(),
+            owner_tape.clone(),
         )?;
-        if let Some(store) = queue_store {
+        if recall_memory && let Some(tape) = owner_tape {
             session
                 .pending_input()
-                .restore_with_store(store, id.clone())
+                .restore(tape)
                 .map_err(|error| OpenError::Persistence(Box::new(error)))?;
-        }
-        // Лента сессии уже подключена к общей среде; команда получает ту же
-        // ленту через `session.owner_tape()` при каждом обращении.
-        if recall_memory && let Some(tape) = session.owner_tape() {
-            session
-                .coordination()
-                .team()
-                .bind_tape(tape)
-                .map_err(CoordinationError::from)?;
         }
         let session = self.register_configured(root, id, session, agent_id)?;
         Ok(ConfiguredSession {
@@ -290,17 +324,35 @@ pub enum TrustError {
 }
 
 /// The user's Agentor Environment, outside the project. The first launch
-/// initializes it; a later launch opens it without rewriting. A failure is a
-/// missing tape, never a second environment in the checkout.
-pub fn user_environment() -> Option<agentor_storage::EnvironmentRoot> {
-    let root = agentor_storage::EnvironmentRoot::user_default().ok()?;
-    if root.open().is_err()
-        && let Err(error) = root.initialize()
-    {
-        agentor_diagnostics::warn!(event = "environment_unavailable", %error);
-        return None;
+/// initializes it; a later launch opens it without rewriting. A failure is
+/// never a second environment in the checkout.
+pub fn user_environment() -> Result<EnvironmentRoot, EnvironmentError> {
+    environment_at(EnvironmentRoot::user_default()?)
+}
+
+/// The environment at an explicit location: opened when it exists,
+/// initialized when it has no database yet. An environment that exists and
+/// cannot be opened, such as one of another schema version, is an error and stays
+/// as it is. Clients with their own data directory and tests use it instead of
+/// [`user_environment`].
+pub fn environment_at(root: EnvironmentRoot) -> Result<EnvironmentRoot, EnvironmentError> {
+    match root.open() {
+        Ok(_) => {}
+        Err(EnvironmentError::MissingDatabase { .. }) => drop(root.initialize()?),
+        Err(error) => return Err(error),
     }
-    Some(root)
+    Ok(root)
+}
+
+/// The tape of the saved session `id` working in `directory`, for a client
+/// without a live runtime session (a one-shot command). The session's
+/// conversation is created in `environment` on first use.
+pub fn session_tape(
+    environment: EnvironmentRoot,
+    id: &crate::SessionId,
+    directory: &Path,
+) -> Result<agentor_session_store::SessionTape, Box<dyn Error>> {
+    crate::runtime::TapeSource::Root(environment).tape(id, &crate::WorkspaceRoot::new(directory)?)
 }
 
 /// Shared interactive launch defaults. Only explicit CLI overrides may change the
@@ -308,11 +360,11 @@ pub fn user_environment() -> Option<agentor_storage::EnvironmentRoot> {
 pub fn interactive_policy(
     directory: &Path,
     home: Option<&Path>,
-    explicit_journal: bool,
+    explicit_session: bool,
     database: Option<PathBuf>,
     confirm_delete: bool,
 ) -> Result<(crate::PermissionPolicy, Option<PathBuf>), Box<dyn Error>> {
-    let root = crate::project_data::workspace(directory, explicit_journal)?;
+    let root = crate::project_data::workspace(directory, explicit_session)?;
     let database = database.or_else(|| home.map(|home| home.join(".config/agentor/trust.sqlite3")));
     let trust = match database.as_deref() {
         Some(path) => workspace_trust(root.as_path(), path)?,

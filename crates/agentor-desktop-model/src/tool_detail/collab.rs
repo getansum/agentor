@@ -1,16 +1,15 @@
 //! Conversation, assignments and their evidence. Only project user-facing fields.
 use super::{Block, Style, title};
-use crate::activity::ToolDetail;
 use Style::*;
+use agentor_protocol::ToolEntry;
 use serde_json::Value;
 
-pub(super) fn project(tool: &ToolDetail, args: &Value, data: &Value) -> Vec<Block> {
+pub(super) fn project(tool: &ToolEntry, args: &Value, data: &Value) -> Vec<Block> {
     let mut out = vec![];
     match tool.name.as_str() {
         "question" => question(&mut out, args, data),
         "session_goal" => goal(&mut out, args, data),
         "memory_add" | "memory_search" => memory(&mut out, args, data),
-        "agent_diff" => versions(&mut out, args, data),
         name if name.starts_with("agent_") => agent(&mut out, name, args, data),
         name if name.starts_with("team_") => team(&mut out, name, args, data),
         _ => (),
@@ -47,42 +46,6 @@ fn heading(parts: &[&str]) -> String {
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join(" · ")
-}
-
-fn versions(out: &mut Vec<Block>, args: &Value, data: &Value) {
-    let path = data["path"].as_str().unwrap_or(text(&args["path"]));
-    push(out, Heading, "", path);
-    for (field, label, style) in [
-        ("base", "Original", Removed),
-        ("current", "In project", Code),
-        ("proposed", "Agent proposal", Added),
-    ] {
-        match data.get(field) {
-            Some(Value::String(s)) if s.is_empty() => out.push(Block::new(
-                Empty,
-                label,
-                if args["offset"].as_u64().unwrap_or_default() > 0 {
-                    "End of file"
-                } else {
-                    "Empty file"
-                },
-            )),
-            Some(Value::String(s)) => out.push(Block::new(style, label, s)),
-            Some(Value::Null) => out.push(Block::new(
-                Empty,
-                label,
-                if field == "proposed" {
-                    "File deleted"
-                } else {
-                    "File absent"
-                },
-            )),
-            _ => (),
-        }
-    }
-    if data["next_offset"].is_number() {
-        out.push(Block::new(Text, "", "More file content follows."));
-    }
 }
 
 fn agent(out: &mut Vec<Block>, name: &str, a: &Value, d: &Value) {
@@ -469,18 +432,6 @@ mod tests {
         );
         assert!(out[0].label.contains("Ada"));
         assert_eq!(out[0].body, "Fix tests\n• test.rs");
-    }
-    #[test]
-    fn reviews_distinguish_deletion_from_empty_content() {
-        let mut out = vec![];
-        versions(
-            &mut out,
-            &Value::Null,
-            &json!({"base":"","current":"abc","proposed":null}),
-        );
-        assert_eq!(out[0].body, "Empty file");
-        assert_eq!(out[1].style, Code);
-        assert_eq!(out[2].body, "File deleted");
     }
     #[test]
     fn verification_uses_criterion_position_not_delivery_order() {

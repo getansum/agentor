@@ -55,7 +55,7 @@ fn deepseek_hosts_are_detected_for_automatic_reasoning_replay() {
 #[test]
 fn zai_uses_documented_max_tokens_without_changing_effort() {
     let mut request = ModelRequest {
-        continuations: Vec::new(),
+        cache_key: None,
         model: "glm-5.4".into(),
         instructions: None,
         images: Default::default(),
@@ -102,10 +102,11 @@ fn responses_keeps_history_prefix_when_late_system_state_changes() {
         Message::Assistant(crate::AssistantMessage {
             content: Some("Earlier answer".into()),
             tool_calls: vec![],
+            continuation: None,
         }),
     ];
     let mut request = ModelRequest {
-        continuations: Vec::new(),
+        cache_key: None,
         model: "fixture".into(),
         instructions: Some("Trusted baseline".into()),
         images: Default::default(),
@@ -159,7 +160,7 @@ fn appending_history_keeps_everything_before_the_closing_array() {
         ]
     };
     let mut request = ModelRequest {
-        continuations: Vec::new(),
+        cache_key: None,
         model: "fixture".into(),
         instructions: Some("rules".into()),
         images: Default::default(),
@@ -180,4 +181,63 @@ fn appending_history_keeps_everything_before_the_closing_array() {
     for (first, next) in before.iter().zip(encode(&request)) {
         assert!(next.starts_with(first.strip_suffix(b"]}").unwrap()));
     }
+}
+
+/// The body `base` receives for `request`.
+fn body(base: &str, responses: bool, request: &ModelRequest) -> serde_json::Value {
+    let mut adapter = super::OpenAiCompatible::new(base, Some("key")).unwrap();
+    if responses {
+        adapter = adapter.responses();
+    }
+    let request = adapter.prepare(request).unwrap().build().unwrap();
+    serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap()
+}
+
+#[test]
+fn cache_routing_fields_reach_only_hosts_that_document_them() {
+    let user = |content: &str| Message::User {
+        content: content.into(),
+    };
+    let mut request = ModelRequest {
+        cache_key: Some("conversation".into()),
+        model: "anthropic/claude-sonnet-5.6".into(),
+        instructions: Some("rules".into()),
+        images: Default::default(),
+        tools: vec![],
+        generation: Default::default(),
+        messages: vec![user("first"), user("second"), user("third"), user("last")],
+    };
+    let openai = "https://api.openai.com/v1";
+    let openrouter = "https://openrouter.ai/api/v1";
+    for (base, responses, field) in [
+        (openai, false, Some("prompt_cache_key")),
+        (openai, true, Some("prompt_cache_key")),
+        (openrouter, false, Some("session_id")),
+        (openrouter, true, Some("prompt_cache_key")),
+        ("https://fixture.invalid/v1", false, None),
+        ("https://fixture.invalid/v1", true, None),
+    ] {
+        let body = body(base, responses, &request);
+        for name in ["prompt_cache_key", "session_id"] {
+            let expected = (field == Some(name)).then_some("conversation");
+            assert_eq!(
+                body.get(name).and_then(|key| key.as_str()),
+                expected,
+                "{base} responses: {responses} {name}"
+            );
+        }
+    }
+
+    // Claude caches only marked prefixes: the rules and two messages before the last.
+    let marked = |request: &ModelRequest| -> Vec<bool> {
+        body(openrouter, false, request)["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["content"][0]["cache_control"]["type"] == "ephemeral")
+            .collect()
+    };
+    assert_eq!(marked(&request), [true, false, true, true, false]);
+    request.model = "openai/gpt-5.6".into();
+    assert_eq!(marked(&request), [false; 5]);
 }

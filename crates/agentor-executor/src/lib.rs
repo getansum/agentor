@@ -3,7 +3,7 @@
 //!
 //! The executor never runs a model or a tool. It answers one question: given a
 //! policy and a confirmation, may this local command run, and what happened to
-//! it? Outcomes are journaled through `agentor-journal` when the caller binds
+//! it? Outcomes are recorded through `agentor-session-store` when the caller binds
 //! an [`ExternalActions`] scope.
 
 pub mod command;
@@ -17,7 +17,7 @@ pub use command::{
 pub use permissions::{PermissionError, PermissionRequests, PermissionSubscription, ProjectRules};
 pub use supervisor::{Operation, OperationSnapshot, OperationState, Supervisor};
 
-pub use agentor_journal::{ExternalActionError, ExternalActions};
+pub use agentor_session_store::{ExternalActionError, ExternalActions};
 pub use command::{CancellationToken, ExecOutcome, ExecTermination};
 
 #[cfg(test)]

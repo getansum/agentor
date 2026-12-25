@@ -1,7 +1,7 @@
 //! Exercise the same public API a second application view would use.
 use agentor_runtime::{
     BootstrapOptions, PermissionMode, RuntimeError,
-    application::{JournalOptions, MemoryOptions, SessionServices},
+    application::{EnvironmentRoot, MemoryOptions, SessionServices, environment_at},
     interactive::InteractiveSessions,
     memory::{MemoryId, MemoryScope, ScopeId},
     read_only_policy,
@@ -27,9 +27,12 @@ fn reopens_team_with_its_board_and_unread_mail_without_replaying_work() -> Resul
         config_path: Some(Path::new("config.toml")),
         profile: None,
         policy: read_only_policy(),
-        environment: None,
     };
-    let open = || InteractiveSessions::open(options(), SessionServices::default(), None);
+    let services = || SessionServices {
+        environment: environment_at(EnvironmentRoot::at(root.join("environment"))).ok(),
+        ..SessionServices::default()
+    };
+    let open = || InteractiveSessions::open(options(), services(), None);
     let (manager, session) = open()?;
     session
         .session
@@ -153,17 +156,16 @@ prompt = 'Inspect'
             config_path: Some(Path::new("config.toml")),
             profile: None,
             policy: read_only_policy(),
-            environment: None,
         },
         SessionServices {
             memory: Some(MemoryOptions {
                 database: root.join("memory.sqlite"),
                 scope: MemoryScope::Project(ScopeId::new("review")?),
             }),
-            journal: Some(JournalOptions {
-                database: root.join("sessions.sqlite"),
-                id: "first".into(),
-            }),
+            session: Some(agentor_runtime::SessionId::new("first")?),
+            environment: Some(environment_at(EnvironmentRoot::at(
+                root.join("environment"),
+            ))?),
             ..Default::default()
         },
         None,
@@ -178,7 +180,7 @@ prompt = 'Inspect'
     first
         .session
         .create_team("Review", None, Some("config.toml".into()), None)?;
-    let instance = first.session.snapshot().instance_id;
+    let instance = first.session.state().instance_id;
     first
         .session
         .workflow_command(WorkflowCommand::Open(path))?;
@@ -187,9 +189,9 @@ prompt = 'Inspect'
     let second = manager.create("Other", false)?;
     let other = manager.current().number;
     manager.change_mode(PermissionMode::ReadWrite)?;
-    assert_ne!(second.session.snapshot().instance_id, instance);
+    assert_ne!(second.session.state().instance_id, instance);
     assert!(!second.session.runtime().coordination().team().exists());
-    assert_eq!(second.session.snapshot().agent_id, None);
+    assert_eq!(second.session.state().agent_id, None);
     assert!(second.session.list_tasks()?.is_empty());
     assert!(manager.delete(number).is_err());
     assert!(matches!(
@@ -205,16 +207,16 @@ prompt = 'Inspect'
         second.session.permission_policy()?.mode(),
         PermissionMode::ReadWrite
     );
-    assert_eq!(restored.session.snapshot().instance_id, instance);
+    assert_eq!(restored.session.state().instance_id, instance);
     assert!(restored.session.workflow_task(key)?.is_some());
     assert!(
         matches!(restored.session.workflow_command(WorkflowCommand::Ready)?, WorkflowResponse::Ready(ids) if ids.len()==1)
     );
-    assert!(manager.change_model(None).await.is_err());
-    restored.session.workflow_command(WorkflowCommand::Close(
-        agentor_runtime::workflow::CloseMode::DiscardUnfinished,
-    ))?;
     let replacement = manager.change_model(None).await?;
+    assert!(
+        matches!(replacement.session.workflow_command(WorkflowCommand::Ready)?, WorkflowResponse::Ready(ids) if ids.len()==1),
+        "the replacement continues the open run"
+    );
     assert!(
         replacement
             .memory
@@ -229,7 +231,7 @@ prompt = 'Inspect'
         Err(RuntimeError::Closed)
     ));
     assert_eq!(
-        replacement.session.snapshot().agent_id.as_deref(),
+        replacement.session.state().agent_id.as_deref(),
         Some("local")
     );
     assert!(matches!(

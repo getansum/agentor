@@ -21,8 +21,6 @@ pub use capture::{CaptureAdmission, CaptureBatch};
 pub use consolidation::ConsolidationPreview;
 
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"AGMM");
-const LEGACY_SCHEMA_VERSION: i32 = 1;
-const CAPTURE_SCHEMA_VERSION: i32 = 3;
 const SCHEMA_VERSION: i32 = 4;
 
 /// Синхронное хранилище с одним SQLite-соединением.
@@ -56,7 +54,7 @@ impl MemoryStore {
             Duration::ZERO,
         )?;
         match schema_identity(&connection)? {
-            (APPLICATION_ID, LEGACY_SCHEMA_VERSION..=SCHEMA_VERSION) => Ok(Self { connection }),
+            (APPLICATION_ID, SCHEMA_VERSION) => Ok(Self { connection }),
             (APPLICATION_ID, found) => Err(MemoryError::UnsupportedSchemaVersion { found }),
             _ => Err(MemoryError::NotMemoryDatabase),
         }
@@ -245,11 +243,8 @@ impl MemoryStore {
         Ok(outcome)
     }
 
-    /// Missing, legacy and concurrently replaced observations are unverified.
+    /// Missing and concurrently replaced observations are unverified.
     pub fn source_digest(&self, entry: &MemoryEntry) -> Result<Option<[u8; 32]>, MemoryError> {
-        if schema_identity(&self.connection)?.1 < CAPTURE_SCHEMA_VERSION {
-            return Ok(None);
-        }
         let (kind, namespace, subject) = scope_key(&entry.scope);
         Ok(self.connection.query_row(
             "SELECT source_digest FROM entries WHERE scope_kind=?1 AND scope_namespace=?2 AND scope_subject=?3
@@ -417,13 +412,9 @@ fn schema_identity(connection: &Connection) -> rusqlite::Result<(i32, i32)> {
 
 fn initialize_schema(connection: &mut Connection) -> Result<(), MemoryError> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let identity = schema_identity(&transaction)?;
-    match identity {
-        (APPLICATION_ID, SCHEMA_VERSION) => return Ok(()),
-        (APPLICATION_ID, CAPTURE_SCHEMA_VERSION) => {}
-        (APPLICATION_ID, 2) => {}
-        (APPLICATION_ID, LEGACY_SCHEMA_VERSION) => automatic::initialize(&transaction)?,
-        (APPLICATION_ID, found) => return Err(MemoryError::UnsupportedSchemaVersion { found }),
+    match schema_identity(&transaction)? {
+        (APPLICATION_ID, SCHEMA_VERSION) => Ok(()),
+        (APPLICATION_ID, found) => Err(MemoryError::UnsupportedSchemaVersion { found }),
         (0, 0) => {
             let has_objects: bool = transaction.query_row(
                 "SELECT EXISTS (SELECT 1 FROM sqlite_schema)",
@@ -444,22 +435,20 @@ fn initialize_schema(connection: &mut Connection) -> Result<(), MemoryError> {
                      source TEXT NOT NULL CHECK (source IN ('user', 'code', 'hypothesis')),
                      source_reference TEXT,
                      recorded_at_unix_ms INTEGER NOT NULL,
+                     source_digest BLOB,
                      PRIMARY KEY (scope_kind, scope_namespace, scope_subject, id),
                      UNIQUE (scope_kind, scope_namespace, scope_subject, text)
                  ) STRICT;",
             )?;
-            transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
             automatic::initialize(&transaction)?;
+            capture::initialize(&transaction)?;
+            transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
+            transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            transaction.commit()?;
+            Ok(())
         }
-        _ => return Err(MemoryError::NotMemoryDatabase),
+        _ => Err(MemoryError::NotMemoryDatabase),
     }
-    if identity != (APPLICATION_ID, CAPTURE_SCHEMA_VERSION) {
-        capture::initialize(&transaction)?;
-    }
-    capture::initialize_permits(&transaction)?;
-    transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-    transaction.commit()?;
-    Ok(())
 }
 
 fn scope_key(scope: &MemoryScope) -> (&'static str, &str, &str) {

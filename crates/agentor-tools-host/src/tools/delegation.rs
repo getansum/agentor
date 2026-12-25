@@ -5,22 +5,44 @@ use agentor_core::PermissionPolicy;
 use agentor_tools::builtin::delegation::{Request, Requirement, status_output};
 use serde_json::{Value, json};
 
-use crate::host::{BoardRequest, DelegationError, HostDelegation, PublishRequest, WorkerStatus};
+use agentor_protocol::{ExternalActionKind, ExternalActionStatus};
+
+use crate::host::{
+    BoardRequest, DelegationError, GoalReference, HostDelegation, PublishRequest, SavedAttempt,
+    WorkerStatus,
+};
+
+/// What a delegation tool call runs with: the session's side of the request.
+pub(super) struct Invocation<'a> {
+    pub(super) host: &'a dyn HostDelegation,
+    pub(super) workspace: &'a agentor_tools::Workspace,
+    pub(super) cancellation: &'a agentor_model::CancellationToken,
+    pub(super) policy: PermissionPolicy,
+    pub(super) permissions: Option<&'a agentor_executor::permissions::PermissionRequests>,
+    /// The model's tool call ID.
+    pub(super) call: &'a str,
+    /// The goal the session's actions are attributed to, when one is active.
+    pub(super) goal: Option<GoalReference>,
+}
 
 pub(super) async fn invoke(
-    host: &dyn HostDelegation,
-    workspace: &agentor_tools::Workspace,
-    cancellation: &agentor_model::CancellationToken,
-    policy: PermissionPolicy,
-    permissions: Option<&agentor_executor::permissions::PermissionRequests>,
+    invocation: Invocation<'_>,
     request: Request,
-    journal: Option<(&agentor_journal::ExternalActions, &str)>,
 ) -> Result<Value, Box<dyn Error>> {
+    let Invocation {
+        host,
+        workspace,
+        cancellation,
+        policy,
+        permissions,
+        call,
+        goal,
+    } = invocation;
     match request {
         Request::Start(args) => {
             let id = AgentInstanceId(args.id.clone());
             let research_hints = args.item.is_none() && !args.paths.is_empty();
-            host.start(workspace, policy, args, journal)?;
+            host.start(workspace, policy, args, call, goal)?;
             let mut output = json!({"id":id.0,"status":"started","work":host.worker_work(&id)});
             if research_hints {
                 output["mode"] = json!("research");
@@ -30,32 +52,22 @@ pub(super) async fn invoke(
             }
             Ok(output)
         }
-        Request::Diff { id, path, offset } => {
-            let (scope, _) = journal.ok_or("review requires a saved conversation")?;
-            host.diff(
-                &AgentInstanceId(id),
-                workspace,
-                policy,
-                scope,
-                &path,
-                offset,
-            )
-            .map_err(Box::<dyn Error>::from)
-        }
+        Request::Diff { id, path, offset } => host
+            .diff(&AgentInstanceId(id), workspace, policy, goal, &path, offset)
+            .map_err(Box::<dyn Error>::from),
         Request::Publish {
             id,
             additional_paths,
             resolutions,
         } => {
             let id = AgentInstanceId(id);
-            let (scope, _) = journal.ok_or("publication requires a saved conversation")?;
             // One preparation serves the preview, the confirmation and the
             // publication, so the plan the operator approved is the one applied.
             host.publish(PublishRequest {
                 id: &id,
                 workspace,
                 policy,
-                scope,
+                goal,
                 additional_paths,
                 resolutions,
                 permissions,
@@ -68,22 +80,19 @@ pub(super) async fn invoke(
             id,
             additional_paths,
             reviewed_revision,
-        } => {
-            let (scope, _) = journal.ok_or("acceptance requires a saved conversation")?;
-            host.accept(
+        } => host
+            .accept(
                 &AgentInstanceId(id),
                 workspace,
                 policy,
-                scope,
+                goal,
                 reviewed_revision.as_deref(),
                 additional_paths,
             )
-            .map_err(Box::<dyn Error>::from)
-        }
+            .map_err(Box::<dyn Error>::from),
         Request::Cleanup(id) => {
-            let (scope, _) = journal.ok_or("cleanup requires a saved conversation")?;
             let id = AgentInstanceId(id);
-            let checkout = host.cleanup_target(&id, workspace, policy, scope)?;
+            let checkout = host.cleanup_target(&id, workspace, policy, goal)?;
             permissions
                 .ok_or("this host cannot approve checkout removal")?
                 .confirm_file_deletion(workspace.root().to_owned(), checkout.clone(), cancellation)
@@ -91,7 +100,7 @@ pub(super) async fn invoke(
             if cancellation.is_cancelled() {
                 return Err("cleanup cancelled".into());
             }
-            host.cleanup(&id, workspace, policy, scope, &checkout)
+            host.cleanup(&id, workspace, policy, goal, &checkout)
                 .map_err(Box::<dyn Error>::from)
         }
         Request::AcceptResearch { item, id } => {
@@ -101,11 +110,9 @@ pub(super) async fn invoke(
             })?;
             Ok(json!({"status":"completed"}))
         }
-        Request::Rework { item, id } => {
-            let (scope, _) = journal.ok_or("rework requires a saved conversation")?;
-            host.rework(&item, &AgentInstanceId(id), workspace, policy, scope)
-                .map_err(Box::<dyn Error>::from)
-        }
+        Request::Rework { item, id } => host
+            .rework(&item, &AgentInstanceId(id), workspace, policy, goal)
+            .map_err(Box::<dyn Error>::from),
         Request::Add(args) => {
             let requirement = match args.requirement {
                 Requirement::Implementation => "implementation",
@@ -124,14 +131,13 @@ pub(super) async fn invoke(
         Request::Cancel(id) => {
             let id = AgentInstanceId(id);
             host.cancel(&id).await?;
-            let work =
-                journal.and_then(|(scope, _)| host.saved_worker(&id, workspace, policy, scope));
+            let work = host.saved_worker(&id, workspace, policy, goal);
             Ok(json!({"status":"cancelled", "work":work}))
         }
         Request::Status(id) => {
             let id = AgentInstanceId(id);
             let status = host.status(&id).await;
-            worker_output(host, &id, status, journal, workspace, policy)
+            worker_output(host, &id, status, goal, workspace, policy)
         }
         Request::Wait(ids) => {
             use futures_util::{StreamExt, stream::FuturesUnordered};
@@ -147,7 +153,7 @@ pub(super) async fn invoke(
                 _ = cancellation.cancelled() => return Err("agent wait cancelled".into()),
                 result = waiting.next() => result.ok_or("empty agent list")?,
             };
-            worker_output(host, &id, status, journal, workspace, policy)
+            worker_output(host, &id, status, goal, workspace, policy)
         }
     }
 }
@@ -156,24 +162,26 @@ fn worker_output(
     host: &dyn HostDelegation,
     id: &AgentInstanceId,
     status: Result<WorkerStatus, DelegationError>,
-    journal: Option<(&agentor_journal::ExternalActions, &str)>,
+    goal: Option<GoalReference>,
     workspace: &agentor_tools::Workspace,
     policy: PermissionPolicy,
 ) -> Result<Value, Box<dyn Error>> {
+    let attempts = host.saved_attempts()?;
     let live = match status {
-        Ok(WorkerStatus::Live(snapshot)) => Some(status_output(&id.0, *snapshot)),
+        Ok(WorkerStatus::Live { phase, reply }) => {
+            Some(status_output(&id.0, phase, reply.as_deref()))
+        }
         Ok(WorkerStatus::Failed(error)) => Some(
             json!({"id":id.0, "phase":"stopped", "status":"blocked", "blocker":format!("{error}; inspect session_actions and team_board before retrying")}),
         ),
         // The live registry never saw it; the saved work is the only record.
-        Ok(WorkerStatus::Unknown) if journal.is_some() => None,
+        Ok(WorkerStatus::Unknown) if attempts.is_some() => None,
         Ok(WorkerStatus::Unknown) => return Err("unknown agent".into()),
         Err(error) => return Err(error.into()),
     };
-    let mut result = result_output(&id.0, live, journal)?;
+    let mut result = result_output(&id.0, live, attempts.as_deref(), goal)?;
     result["work"] = json!(
-        journal
-            .and_then(|(scope, _)| host.saved_worker(id, workspace, policy, scope))
+        host.saved_worker(id, workspace, policy, goal)
             .or_else(|| host.worker_work(id))
     );
     Ok(result)
@@ -184,7 +192,7 @@ fn worker_output(
 pub(super) fn require_reports(
     session: &agentor_core::Session,
     goal: &agentor_core::GoalSnapshot,
-    scope: &agentor_journal::ExternalActions,
+    attempts: &[SavedAttempt],
 ) -> Result<(), String> {
     use std::collections::BTreeSet;
     let mut latest = BTreeSet::new();
@@ -194,25 +202,21 @@ pub(super) fn require_reports(
         .filter_map(|(_, raw)| {
             let result: Value = serde_json::from_str(raw).ok()?;
             result["reply"].as_str()?;
-            result["attempt"]["id"].as_i64()
+            let id = &result["attempt"]["id"];
+            (!id.is_null()).then(|| id.to_string())
         })
         .collect();
-    for attempt in scope
-        .actions()
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .rev()
-    {
-        if attempt.kind != agentor_journal::ExternalActionKind::AgentTurn {
+    for attempt in attempts.iter().rev() {
+        if attempt.kind != ExternalActionKind::AgentTurn {
             continue;
         }
-        let Some(id) = attempt.executor else { continue };
+        let Some(id) = &attempt.worker else { continue };
         if latest.insert(id.clone())
             && attempt.goal == Some((goal.id, goal.revision))
-            && attempt.agent_reply.is_some()
-            && !seen.contains(&attempt.id)
+            && attempt.reply.is_some()
+            && !seen.contains(&attempt.record["id"].to_string())
         {
-            agentor_diagnostics::info!(event = "uncollected_report", attempt_id = attempt.id);
+            agentor_diagnostics::info!(event = "uncollected_report", attempt_id = %attempt.record["id"]);
             return Err(format!(
                 "review worker report via agent_status for {id:?} before verifying"
             ));
@@ -221,15 +225,22 @@ pub(super) fn require_reports(
     Ok(())
 }
 
+/// One status page of a worker. `attempts` are the saved attempts of the owner
+/// conversation (`None` when it is not saved) and `goal` the revision the
+/// current operation runs under: a reply recorded for another revision is
+/// shown as historical.
 pub(super) fn result_output(
     id: &str,
     live: Option<Value>,
-    journal: Option<(&agentor_journal::ExternalActions, &str)>,
+    attempts: Option<&[SavedAttempt]>,
+    goal: Option<GoalReference>,
 ) -> Result<Value, Box<dyn Error>> {
-    let Some((scope, _)) = journal else {
+    let Some(attempts) = attempts else {
         return live.ok_or_else(|| "unknown agent".into());
     };
-    let Some(attempt) = scope.latest_agent(id)? else {
+    let Some(attempt) = attempts.iter().rev().find(|attempt| {
+        attempt.kind == ExternalActionKind::AgentTurn && attempt.worker.as_deref() == Some(id)
+    }) else {
         return live
             .map(|mut output| {
                 output["reply"] = Value::Null;
@@ -237,15 +248,14 @@ pub(super) fn result_output(
             })
             .ok_or_else(|| "no recorded agent attempt".into());
     };
-    let stale = attempt.goal != scope.goal_reference();
+    let stale = attempt.goal != goal;
     let mut output = live.unwrap_or_else(|| json!({"id": id, "phase": "saved"}));
-    use agentor_journal::ExternalActionStatus;
     let blocker = match attempt.status {
         ExternalActionStatus::NeedsInput | ExternalActionStatus::EffectsUnconfirmed => {
-            Some(attempt.reconciliation_hint())
+            Some(attempt.reconciliation_hint)
         }
         ExternalActionStatus::OutcomeUnknown if output["phase"] == "saved" => {
-            Some(attempt.reconciliation_hint())
+            Some(attempt.reconciliation_hint)
         }
         ExternalActionStatus::Failed
         | ExternalActionStatus::Cancelled
@@ -262,30 +272,21 @@ pub(super) fn result_output(
     }
     output["goal"] = json!(attempt.goal);
     output["stale"] = json!(stale);
-    if attempt
-        .agent_reply
-        .as_ref()
-        .is_some_and(|text| text.chars().count() == agentor_executor::command::WORKER_PREVIEW_CHARS)
-    {
-        output["reply_diagnostics"] = match scope.diagnostic_page(attempt.id, "reply", 0, 0) {
-            Ok(Some((_, bytes, _))) => {
-                json!({"attempt_id": attempt.id, "stream":"reply", "bytes":bytes})
-            }
-            Ok(None) => Value::Null,
-            Err(error) => json!({"status":"unavailable", "error": error.to_string()}),
-        };
-    }
-    output["attempt"] = json!(attempt);
+    output["attempt"] = attempt.record.clone();
     output["reply"] = if stale {
         Value::Null
     } else {
-        json!(attempt.agent_reply)
+        json!(attempt.reply)
     };
     output["historical_reply"] = if stale {
-        json!(attempt.agent_reply)
+        json!(attempt.reply)
     } else {
         Value::Null
     };
+    if let (Some(preview), Some(bytes)) = (&attempt.reply, attempt.reply_bytes) {
+        output["reply_diagnostics"] =
+            json!({"attempt_id": attempt.number, "bytes": bytes, "next_cursor": preview.len()});
+    }
     Ok(output)
 }
 
@@ -293,49 +294,78 @@ pub(super) fn result_output(
 mod tests {
     use super::*;
     use agentor_core::{GoalId, GoalRevision};
-    use agentor_journal::{ExternalActionStatus, Journal};
-    use agentor_storage::SessionId;
-    use agentor_workspace::WorkspaceRoot;
+
+    fn turn(
+        id: u64,
+        worker: &str,
+        status: ExternalActionStatus,
+        reply: Option<&str>,
+    ) -> SavedAttempt {
+        let mut record = json!(status);
+        record["id"] = json!(id);
+        SavedAttempt {
+            number: id.cast_signed(),
+            record,
+            kind: ExternalActionKind::AgentTurn,
+            worker: Some(worker.into()),
+            goal: Some((GoalId(1), GoalRevision(1))),
+            status,
+            reply: reply.map(str::to_owned),
+            reply_bytes: None,
+            reconciliation_hint: "inspect before retrying",
+            unresolved: status != ExternalActionStatus::Completed,
+        }
+    }
 
     #[test]
     fn recovers_agent_attempts_without_mistaking_old_or_interrupted_work_for_a_result()
     -> Result<(), Box<dyn Error>> {
-        let dir = tempfile::tempdir()?;
-        let root = WorkspaceRoot::new(dir.path())?;
-        let db = dir.path().join("sessions.db");
-        let id = SessionId::new("owner")?;
-        let _store = agentor_storage::SessionStore::open(&db)?;
-        let scope = || Journal::operation_scope_at(&db, &id, &root);
-        let mut first = scope();
-        first.set_goal(GoalId(1), GoalRevision(1));
-        let reader = first.begin_agent("reader", None)?;
-        let checker = first.begin_agent("checker", None)?;
-        checker.finish_result(ExternalActionStatus::Completed, Some("checked".into()))?;
-        reader.finish_result(ExternalActionStatus::Completed, Some("found".into()))?;
-        let mut reopened = scope();
-        reopened.set_goal(GoalId(1), GoalRevision(1));
+        let current = Some((GoalId(1), GoalRevision(1)));
+        let mut attempts = vec![
+            turn(1, "reader", ExternalActionStatus::Completed, Some("found")),
+            turn(
+                2,
+                "checker",
+                ExternalActionStatus::Completed,
+                Some("checked"),
+            ),
+        ];
         assert_eq!(
-            result_output("reader", None, Some((&reopened, "call")))?["reply"],
+            result_output("reader", None, Some(&attempts), current)?["reply"],
             "found"
         );
-        reopened.set_goal(GoalId(1), GoalRevision(2));
-        let output = result_output("reader", None, Some((&reopened, "call")))?;
+        let whole = result_output("reader", None, Some(&attempts), current)?;
+        assert!(whole.get("reply_diagnostics").is_none());
+        attempts[0].reply_bytes = Some(9000);
+        let revised = Some((GoalId(1), GoalRevision(2)));
+        let output = result_output("reader", None, Some(&attempts), revised)?;
         assert_eq!(output["stale"], true);
         assert_eq!(output["historical_reply"], "found");
+        assert_eq!(
+            output["reply_diagnostics"],
+            json!({"attempt_id":1,"bytes":9000,"next_cursor":5})
+        );
         assert!(output["reply"].is_null());
-        let _interrupted = reopened.begin_agent("reader", None)?;
-        let output = result_output("reader", None, Some((&reopened, "call")))?;
+
+        let mut interrupted = turn(3, "reader", ExternalActionStatus::OutcomeUnknown, None);
+        interrupted.goal = revised;
+        attempts.push(interrupted);
+        let output = result_output("reader", None, Some(&attempts), revised)?;
         assert_eq!(output["attempt"]["status"], "outcome_unknown");
         assert_eq!(output["status"], "blocked");
         assert!(output["blocker"].is_string());
         let running = result_output(
             "reader",
             Some(json!({"phase":"running"})),
-            Some((&reopened, "call")),
+            Some(&attempts),
+            revised,
         )?;
         assert!(running["blocker"].is_null());
         assert!(output["reply"].is_null());
         assert!(output["historical_reply"].is_null());
+
+        // An unsaved owner knows only live workers.
+        assert!(result_output("reader", None, None, current).is_err());
         Ok(())
     }
 }

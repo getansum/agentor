@@ -19,11 +19,16 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-use crate::{ExternalActionStatus, Question, TaskProjection};
+use crate::{
+    ExternalActionExecution, ExternalActionKind, ExternalActionStatus, Question, QuestionId,
+    TaskProjection, WorkItemPublication,
+};
 
 /// Позиция записи в ленте сессии: порядок внутри диалога, не время.
 /// Прежние `attempt`/`revision` из внешних действий не заменяют `seq`.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize,
+)]
 #[serde(transparent)]
 pub struct RecordSeq(pub u64);
 
@@ -145,92 +150,78 @@ impl SessionRefWire {
     }
 }
 
-/// Вид записи. Объявлен `#[non_exhaustive]`: неизвестные виды пропускаются,
-/// а не ломают проекцию. Имя сериализуется как `snake_case`.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum RecordKind {
-    TurnStarted,
-    TurnEnded,
-    UserMessage,
-    SteeringAdmitted,
-    QuestionAsked,
-    QuestionAnswered,
-    AssistantText,
-    AssistantReasoning,
-    AssistantMessage,
-    ToolCall,
-    ToolResult,
-    SettingsChanged,
-    SkillsChanged,
-    ContextReported,
-    ContinuationUsed,
-    CompactionInstalled,
-    CompactionCleared,
-    ProjectMemoryChanged,
-    PermissionRequested,
-    PermissionDecided,
-    TitleChanged,
-    GoalChanged,
-    CommandQueued,
-    CommandEdited,
-    CommandRemoved,
-    CommandDispatched,
-    CommandCancelled,
-    TasksSaved,
-    TaskInterrupted,
-    WorkflowChanged,
-    EffectStarted,
-    EffectFinished,
-    AgentStarted,
-    AgentFinished,
-    TeamChanged,
-    TeamSaved,
+/// Объявляет виды записей одной таблицей: вариант и его имя на проводе.
+macro_rules! record_kinds {
+    ($($(#[$doc:meta])* $kind:ident => $name:literal,)+) => {
+        /// Вид записи. Объявлен `#[non_exhaustive]`: неизвестные виды пропускаются,
+        /// а не ломают проекцию.
+        #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+        #[non_exhaustive]
+        pub enum RecordKind {
+            $($(#[$doc])* #[serde(rename = $name)] $kind,)+
+        }
+
+        impl RecordKind {
+            /// Все виды, в порядке объявления.
+            pub const ALL: &[Self] = &[$(Self::$kind),+];
+
+            /// Имя вида на проводе; то же, что в сериализации.
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$kind => $name,)+
+                }
+            }
+        }
+    };
 }
 
-impl RecordKind {
-    /// Имя вида в проводном виде; совпадает с сериализацией `snake_case`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::TurnStarted => "turn_started",
-            Self::TurnEnded => "turn_ended",
-            Self::UserMessage => "user_message",
-            Self::SteeringAdmitted => "steering_admitted",
-            Self::QuestionAsked => "question_asked",
-            Self::QuestionAnswered => "question_answered",
-            Self::AssistantText => "assistant_text",
-            Self::AssistantReasoning => "assistant_reasoning",
-            Self::AssistantMessage => "assistant_message",
-            Self::ToolCall => "tool_call",
-            Self::ToolResult => "tool_result",
-            Self::SettingsChanged => "settings_changed",
-            Self::SkillsChanged => "skills_changed",
-            Self::ContextReported => "context_reported",
-            Self::ContinuationUsed => "continuation_used",
-            Self::CompactionInstalled => "compaction_installed",
-            Self::CompactionCleared => "compaction_cleared",
-            Self::ProjectMemoryChanged => "project_memory_changed",
-            Self::PermissionRequested => "permission_requested",
-            Self::PermissionDecided => "permission_decided",
-            Self::TitleChanged => "title_changed",
-            Self::GoalChanged => "goal_changed",
-            Self::CommandQueued => "command_queued",
-            Self::CommandEdited => "command_edited",
-            Self::CommandRemoved => "command_removed",
-            Self::CommandDispatched => "command_dispatched",
-            Self::CommandCancelled => "command_cancelled",
-            Self::TasksSaved => "tasks_saved",
-            Self::TaskInterrupted => "task_interrupted",
-            Self::WorkflowChanged => "workflow_changed",
-            Self::EffectStarted => "effect_started",
-            Self::EffectFinished => "effect_finished",
-            Self::AgentStarted => "agent_started",
-            Self::AgentFinished => "agent_finished",
-            Self::TeamChanged => "team_changed",
-            Self::TeamSaved => "team_saved",
-        }
-    }
+record_kinds! {
+    TurnStarted => "turn_started",
+    TurnEnded => "turn_ended",
+    UserMessage => "user_message",
+    SteeringAdmitted => "steering_admitted",
+    QuestionAsked => "question_asked",
+    QuestionAnswered => "question_answered",
+    /// Вопрос снят: ход прерван, продолжать с него нечего.
+    QuestionDismissed => "question_dismissed",
+    /// Запрос к модели начат: точка, с которой ход можно продолжить.
+    ModelStepStarted => "model_step_started",
+    AssistantText => "assistant_text",
+    AssistantReasoning => "assistant_reasoning",
+    AssistantMessage => "assistant_message",
+    ToolCall => "tool_call",
+    ToolResult => "tool_result",
+    /// Полные настройки сессии: состояние каталога.
+    SettingsSaved => "settings_saved",
+    ContinuationUsed => "continuation_used",
+    CompactionInstalled => "compaction_installed",
+    CompactionCleared => "compaction_cleared",
+    GoalChanged => "goal_changed",
+    CommandQueued => "command_queued",
+    CommandEdited => "command_edited",
+    CommandRemoved => "command_removed",
+    CommandDispatched => "command_dispatched",
+    CommandCancelled => "command_cancelled",
+    /// Правимая очередь ввода диалога целиком.
+    InputSaved => "input_saved",
+    /// Очередь следующих ходов клиента целиком.
+    FollowUpsSaved => "follow_ups_saved",
+    TasksSaved => "tasks_saved",
+    TaskInterrupted => "task_interrupted",
+    /// Открыт ручной запуск сценария.
+    WorkflowOpened => "workflow_opened",
+    WorkflowAdvanced => "workflow_advanced",
+    WorkflowClosed => "workflow_closed",
+    EffectStarted => "effect_started",
+    EffectFinished => "effect_finished",
+    EffectOutput => "effect_output",
+    AgentStarted => "agent_started",
+    AgentFinished => "agent_finished",
+    TeamSaved => "team_saved",
+    /// Наблюдения хода поставлены в очередь на запись в память.
+    MemoryCaptureQueued => "memory_capture_queued",
+    /// Память приняла наблюдения хода.
+    MemoryCaptureDelivered => "memory_capture_delivered",
 }
 
 impl fmt::Display for RecordKind {
@@ -239,28 +230,22 @@ impl fmt::Display for RecordKind {
     }
 }
 
-/// Уведомление подписчика ленты: запись или изменение состояния.
-/// Запись беседы фильтруется: служебные группы приходят как
-/// [`TimelineNotice::StateChanged`], содержимое читается через состояние.
+/// Лента и состояние сессии на один момент.
 #[derive(Clone, Debug, PartialEq)]
-pub enum TimelineNotice {
-    /// Новая запись с содержимым для клиента (диалог, модель, инструменты,
-    /// вопрос, разрешение).
-    Record(Box<Record>),
-    /// Обновилось состояние `state_kind` (очередь, задачи, цель,
-    /// компакция, продолжение); значение читается отдельно.
-    StateChanged(String),
+pub struct Timeline {
+    /// Позиция последней прочитанной записи: следующее чтение — после неё.
+    pub head: RecordSeq,
+    pub records: Vec<Record>,
+    pub state: crate::SessionState,
 }
 
-/// Начальная порция подписки на ленту: записи от `after_seq` до головы.
-/// Дальше клиент ждёт уведомления (канал runtime) и перечитывает ленту
-/// от `next_seq` — отставание не теряет данные.
+/// Что получает подписчик сессии: сначала лента целиком, затем каждая новая
+/// запись по порядку и каждое изменение состояния.
 #[derive(Clone, Debug, PartialEq)]
-pub struct RecordSubscription {
-    /// Позиция, с которой ждать следующую запись.
-    pub next_seq: RecordSeq,
-    /// Записи от `after_seq` (исключительно) до головы включительно.
-    pub initial: Vec<Record>,
+pub enum TimelineUpdate {
+    Timeline(Box<Timeline>),
+    Record(Box<Record>),
+    State(Box<crate::SessionState>),
 }
 
 /// Полезная нагрузка записи. Группа объявлена `#[non_exhaustive]`:
@@ -280,17 +265,13 @@ pub enum Payload {
     Tools(ToolsPayload),
     /// Контекст: настройки, навыки, отчёт о контексте, компакция.
     Context(ContextPayload),
-    /// Разрешения: запрос и решение.
-    Permission(PermissionPayload),
-    /// Название диалога.
-    Title(TitlePayload),
     /// Цель.
     Goal(GoalPayload),
     /// Очередь команд.
     Queue(QueuePayload),
     /// Задачи и пробуждения.
     Tasks(TasksPayload),
-    /// Ручные запуски сценариев.
+    /// Ручной запуск сценария.
     Workflow(WorkflowPayload),
     /// Действия вовне: намерение и исход внешнего эффекта.
     Effect(EffectPayload),
@@ -298,6 +279,8 @@ pub enum Payload {
     Agents(AgentsPayload),
     /// Команда: изменения состава, входящих и доски.
     Team(TeamPayload),
+    /// Доставка наблюдений хода в память проекта.
+    Memory(MemoryPayload),
 }
 
 /// Записи группы «Ход».
@@ -314,9 +297,35 @@ pub enum TurnPayload {
 pub struct TurnStarted {
     /// Прерванный ход определяется как `turn_started` без `turn_ended`.
     pub attempt: AttemptId,
-    /// Продолжает прерванный ход после остановки.
+    /// Попытка, под которой ход начат: принятая команда очереди.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_attempt: Option<AttemptId>,
+    /// Сохранённый вопрос, с которого ход продолжается.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continues: Option<QuestionId>,
+    /// Исполнитель хода: экземпляр агента в команде.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor: Option<String>,
+    /// Команда очереди runtime, принявшего ход.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<u64>,
+    /// Цель и её ревизия, под которыми ход начат.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<(u64, u64)>,
+}
+
+impl TurnStarted {
+    /// Начало хода без связей: только попытка.
+    pub fn new(attempt: AttemptId) -> Self {
+        Self {
+            attempt,
+            parent_attempt: None,
+            continues: None,
+            executor: None,
+            command: None,
+            goal: None,
+        }
+    }
 }
 
 /// Итог хода.
@@ -339,6 +348,9 @@ pub enum TurnOutcome {
     /// Пауза с незакрытым вопросом; ответ ссылается на попытку через
     /// `parent_attempt`.
     WaitingForInput,
+    /// Продолжение оборвалось после вызова инструмента, не сохранив новую
+    /// точку: операции могли выполниться.
+    EffectsUnconfirmed,
 }
 
 /// Записи группы «Диалог».
@@ -350,13 +362,15 @@ pub enum DialoguePayload {
     SteeringAdmitted(SteeringAdmitted),
     QuestionAsked(QuestionAsked),
     QuestionAnswered(QuestionAnswered),
+    /// Вопрос больше не ждёт ни ответа, ни продолжения.
+    QuestionDismissed,
 }
 
 /// Сообщение пользователя: текст или медиа-вопрос.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UserMessage {
     pub text: String,
-    /// Ссылки на медиа-вложения; содержимое в `objects/` среды.
+    /// Описания изображений; содержимое лежит в локальных данных проекта.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<crate::ImageRef>,
 }
@@ -365,6 +379,9 @@ pub struct UserMessage {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SteeringAdmitted {
     pub text: String,
+    /// Описания изображений подсказки; содержимое лежит в локальных данных проекта.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<crate::ImageRef>,
 }
 
 /// Модель задала вопрос: попытка ответа завершает её через `parent_attempt`.
@@ -375,6 +392,23 @@ pub struct QuestionAsked {
     /// открывает историю на границе вопроса.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub call_id: String,
+    /// Было ли к ходу приложено задание исполнителя, когда он остановился
+    /// на вопросе: продолжение хода не прикладывает его повторно. `None` —
+    /// вопрос записан до появления поля.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignment_attached: Option<bool>,
+    /// Навык, явно выбранный пользователем для этого хода: продолжение
+    /// после перезапуска работает с теми же инструкциями.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill: Option<ActivatedSkill>,
+}
+
+/// Навык, активированный на ход: точная идентичность и развёрнутые
+/// инструкции, как их получила модель.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivatedSkill {
+    pub id: String,
+    pub instructions: String,
 }
 
 /// Ответ на вопрос из [`DialoguePayload::QuestionAsked`].
@@ -388,6 +422,8 @@ pub struct QuestionAnswered {
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ModelPayload {
+    /// Запрос отправляется модели.
+    StepStarted(StepStarted),
     /// Дельта текста ответа; сохраняется как поток, не как итог.
     TextDelta(TextDelta),
     /// Дельта рассуждений. Хранится всегда; в запрос модели попадает,
@@ -443,14 +479,20 @@ pub struct ToolCallRecord {
 pub struct ToolResultRecord {
     pub call_id: String,
     pub ok: bool,
-    /// Содержимое или ссылка на файл в `objects/` среды.
+    /// Содержимое или ссылка на объект в `objects/` среды.
     pub content: ToolResultContent,
     /// Краткая сводка для ленты интерфейса.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary: Option<String>,
+    pub summary: Option<crate::ToolSummary>,
+    /// Правки файлов, сделанные вызовом: единый diff для показа.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
     /// Длительность вызова в миллисекундах, если измерена.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    /// Изображения результата: модель получает их вместе с содержимым.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<crate::ImageRef>,
 }
 
 /// Содержимое результата: текст или ссылка на содержимо-адресованный
@@ -478,55 +520,27 @@ pub enum ToolResultContent {
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ContextPayload {
-    SettingsChanged(SettingsChanged),
-    SkillsChanged(SkillsChanged),
-    ContextReported(ContextReported),
+    /// Полные настройки сессии; их вид определяет клиент каталога.
+    SettingsSaved(SettingsSaved),
     ContinuationUsed(ContinuationUsed),
     CompactionInstalled(CompactionInstalled),
     CompactionCleared(CompactionCleared),
-    ProjectMemoryChanged(ProjectMemoryChanged),
 }
 
-/// Изменение настроек исполнения: модель, усилие рассуждений, профиль,
-/// режим разрешений, фиксация каталога моделей.
+/// Полные настройки сессии для повторного открытия.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SettingsChanged {
-    pub settings: Vec<SettingChange>,
+pub struct SettingsSaved {
+    pub settings: serde_json::Value,
 }
 
-/// Одно изменение настройки: старое и новое значение в проводном виде.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SettingChange {
-    pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub previous: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub current: Option<serde_json::Value>,
-}
-
-/// Изменение набора активных навыков.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SkillsChanged {
-    pub activated: Vec<String>,
-    pub deactivated: Vec<String>,
-}
-
-/// Оценка контекста перед запросом.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ContextReported {
-    pub estimated_input_tokens: Option<u64>,
-    pub included_history_turns: u64,
-    pub omitted_history_turns: u64,
-    /// Точка начала текущего хода в истории.
-    pub current_turn_messages: u64,
-}
-
-/// Продолжение ответа после остановки: непрозрачное состояние провайдера,
-/// привязанное к сообщению ассистента, зафиксированному после этой записи.
-/// Восстановление возвращает его по позиции; в историю модели не входит.
+/// Непрозрачное состояние провайдера, выданное вместе с сообщением ассистента,
+/// которое зафиксировано после этой записи. Восстановление возвращает его этому
+/// сообщению.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ContinuationUsed {
-    /// Вид адаптера и версия формата, понимающие `state`.
+    /// Вид адаптера и версия формата, понимающие `state`. На проводе —
+    /// `adapter`: имя `kind` в записи занято видом нагрузки.
+    #[serde(rename = "adapter")]
     pub kind: String,
     /// Непрозрачно для хранилища и свёртки.
     pub state: serde_json::Value,
@@ -535,70 +549,17 @@ pub struct ContinuationUsed {
 /// Установлена компакция истории.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CompactionInstalled {
-    /// Сколько первых завершённых ходов закрыто сводкой.
-    pub covered_turns: u64,
+    /// Сколько первых сообщений истории закрыто сводкой. Граница может
+    /// проходить внутри хода, но не между вызовом инструмента и результатом.
+    pub covered_messages: u64,
     /// Текст сводки без заголовка запроса модели; восстановление
-    /// возвращает её как есть. Крупная сводка хранится объектом.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary: Option<String>,
-    /// Крупная сводка целиком — объект в `objects/` среды.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary_object: Option<String>,
+    /// возвращает его как есть.
+    pub summary: String,
 }
 
 /// Сводка компакции снята.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CompactionCleared {}
-
-/// Изменение проектной памяти в области сессии.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ProjectMemoryChanged {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub added: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub removed: Vec<String>,
-}
-
-/// Записи группы «Разрешения».
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum PermissionPayload {
-    Requested(PermissionRequested),
-    Decided(PermissionDecided),
-}
-
-/// Запрошено разрешение на действие.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PermissionRequested {
-    pub request_id: crate::PermissionRequestId,
-    /// Краткое описание действия без содержимого результата.
-    pub summary: String,
-}
-
-/// Решение по запросу [`PermissionPayload::Requested`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PermissionDecided {
-    pub request_id: crate::PermissionRequestId,
-    pub approved: bool,
-    /// Запомненное правило, если оператор выбрал запоминание.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remembered: Option<String>,
-}
-
-/// Запись группы «Название».
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum TitlePayload {
-    Changed(TitleChanged),
-}
-
-/// Название диалога изменилось.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct TitleChanged {
-    pub title: String,
-}
 
 /// Запись группы «Цель».
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -625,6 +586,10 @@ pub enum QueuePayload {
     Removed(CommandRemoved),
     Dispatched(CommandDispatched),
     Cancelled(CommandCancelled),
+    /// Полное состояние правимой очереди ввода.
+    InputSaved(QueueSaved),
+    /// Полное состояние очереди следующих ходов клиента.
+    FollowUpsSaved(QueueSaved),
 }
 
 /// Команда поставлена в очередь.
@@ -693,19 +658,36 @@ pub struct TaskInterrupted {
     pub task: TaskProjection,
 }
 
-/// Записи группы «Сценарии».
+/// Записи группы «Сценарии»: ручной запуск, который ведёт пользователь.
+/// Открытый запуск — последняя `workflow_opened` без `workflow_closed` после
+/// неё, его состояние — свёртка переходов между ними.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum WorkflowPayload {
-    Changed(WorkflowChanged),
+    Opened(WorkflowOpened),
+    Advanced(WorkflowAdvanced),
+    Closed(WorkflowClosed),
 }
 
-/// Состояние ручных запусков сценариев.
+/// Открыт запуск сценария.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct WorkflowChanged {
-    pub state: serde_json::Value,
+pub struct WorkflowOpened {
+    /// Определение графа целиком: файл сценария мог измениться. Формой
+    /// владеет `agentor-workflows`.
+    pub definition: serde_json::Value,
 }
+
+/// Запуск принял переход: шаг начат или завершён с результатом.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WorkflowAdvanced {
+    /// Формой владеет `agentor-workflows`.
+    pub transition: serde_json::Value,
+}
+
+/// Запуск закрыт или отброшен.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WorkflowClosed {}
 
 /// Записи группы «Эффекты».
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -714,22 +696,43 @@ pub struct WorkflowChanged {
 pub enum EffectPayload {
     Started(EffectStarted),
     Finished(EffectFinished),
+    Output(EffectOutput),
 }
 
-/// Внешнее действие началось: намерение зафиксировано до запуска.
-/// Отсутствие [`EffectPayload::Finished`] означает «исход неизвестен».
+/// Внешнее действие началось: намерение зафиксировано до запуска и
+/// содержит всё, что о попытке известно заранее. Отсутствие
+/// [`EffectPayload::Finished`] означает «исход неизвестен». Родительская
+/// попытка — поле `parent_attempt` записи, а не полезной нагрузки.
 ///
 /// Поле рода называется `effect_kind`, а не `kind`: `EffectPayload`
-/// различает варианты тегом `kind`, и второй `kind` внутри структуры
-/// делал запись `effect_started` нечитаемой.
+/// различает варианты тегом `kind`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EffectStarted {
     pub attempt: AttemptId,
-    /// Род эффекта: команда оболочки, процесс, публикация рабочего элемента.
     #[serde(rename = "effect_kind")]
-    pub kind: String,
-    /// Краткое описание намерения без содержимого результата.
-    pub summary: String,
+    pub kind: ExternalActionKind,
+    pub execution: ExternalActionExecution,
+    /// Исполнитель: экземпляр воркера, профиль шага сценария.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor: Option<String>,
+    /// Команда очереди runtime, принявшего попытку.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call: Option<String>,
+    /// Вопрос, на который попытка отвечает.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<QuestionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_step: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication: Option<WorkItemPublication>,
+    /// Цель и её ревизия, под которыми попытка запущена.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<(u64, u64)>,
+    /// Диалог воркера в среде, если попытка — ход воркера.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<String>,
 }
 
 /// Внешнее действие завершилось: исход записан отдельно от запуска.
@@ -737,6 +740,27 @@ pub struct EffectStarted {
 pub struct EffectFinished {
     pub attempt: AttemptId,
     pub status: ExternalActionStatus,
+    /// Начало ответа воркера; полный текст — в его диалоге.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<String>,
+    /// Вопрос, который попытка открыла.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opened_question: Option<QuestionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_reason: Option<String>,
+}
+
+/// Сохранённый поток вывода попытки: байты лежат объектом среды.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EffectOutput {
+    pub attempt: AttemptId,
+    /// Имя потока: `stdout`, `stderr`, `reply`.
+    pub stream: String,
+    /// Идентификатор объекта среды с байтами потока.
+    pub object: String,
+    pub bytes: u64,
+    /// Поток сохранён целиком, без потери байтов.
+    pub complete: bool,
 }
 
 /// Записи группы «Сабагенты».
@@ -768,18 +792,62 @@ pub struct AgentFinished {
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum TeamPayload {
-    Changed(TeamChanged),
     Saved(TeamSaved),
-}
-
-/// Изменение участника, входящих или доски.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct TeamChanged {
-    pub change: serde_json::Value,
 }
 
 /// Периодический снимок состояния команды.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TeamSaved {
     pub state: serde_json::Value,
+}
+
+/// Начало запроса к модели.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepStarted {
+    /// Условия, при которых прерванный здесь ход продолжается без повторной
+    /// отправки ввода и вызовов. `None` — клиент не продолжает такие ходы.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<ResumePoint>,
+}
+
+/// Условия запроса, которые должны совпасть при продолжении.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumePoint {
+    pub model: String,
+    /// Политика разрешений хода.
+    pub policy: String,
+    /// Ход был привязан к заданию цели.
+    pub assignment: bool,
+    /// Навык, явно включённый пользователем в этом ходе.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill: Option<ActivatedSkill>,
+}
+
+/// Очередь целиком: содержимое принадлежит её владельцу.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QueueSaved {
+    pub state: serde_json::Value,
+}
+
+/// Доставка наблюдений хода в память.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum MemoryPayload {
+    CaptureQueued(CaptureQueued),
+    CaptureDelivered(CaptureDelivered),
+}
+
+/// Наблюдения завершённого хода, прошедшие политику памяти.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CaptureQueued {
+    /// Область памяти, которой предназначены наблюдения.
+    pub scope: String,
+    pub intent: serde_json::Value,
+}
+
+/// Память приняла или окончательно отклонила наблюдения записи `capture`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureDelivered {
+    pub capture: RecordSeq,
 }

@@ -40,8 +40,8 @@ pub(super) fn show_policy(
     let workers = match manager {
         _ if policy.workspace_trust() == WorkspaceTrust::Untrusted => "disabled by workspace trust",
         Some(m) if m.automatic_delegation() => {
-            if !m.project_journal() {
-                "research only (coding requires the project journal)"
+            if !m.project_services() {
+                "research only (coding requires a project session, without --session)"
             } else {
                 match (policy.workspace_trust(), policy.mode()) {
                     (WorkspaceTrust::Trusted, PermissionMode::ReadOnly) => {
@@ -175,9 +175,11 @@ mod tests {
                 config_path: Some(Path::new("config.toml")),
                 profile: None,
                 policy: read_only_policy(),
-                environment: None,
             },
-            SessionServices::default(),
+            SessionServices {
+                environment: Some(crate::tools::fixture_environment(dir.path())),
+                ..SessionServices::default()
+            },
             None,
         )?;
         let mut out = Vec::new();
@@ -215,9 +217,11 @@ mod tests {
                 config_path: Some(Path::new("config.toml")),
                 profile: None,
                 policy: read_only_policy(),
-                environment: None,
             },
-            SessionServices::default(),
+            SessionServices {
+                environment: Some(crate::tools::fixture_environment(dir.path())),
+                ..SessionServices::default()
+            },
             None,
         )?;
         let first = manager.current().number;
@@ -263,9 +267,11 @@ mod tests {
                 config_path: Some(Path::new("config.toml")),
                 profile: None,
                 policy: read_only_policy(),
-                environment: None,
             },
-            SessionServices::default(),
+            SessionServices {
+                environment: Some(crate::tools::fixture_environment(dir.path())),
+                ..SessionServices::default()
+            },
             None,
         )?;
         set_workspace_trust(dir.path(), &db, WorkspaceTrustDecision::Untrusted)?;
@@ -287,9 +293,11 @@ mod tests {
                     config_path: Some(Path::new("config.toml")),
                     profile: None,
                     policy: read_only_policy().with_workspace_trust(trust),
-                    environment: None,
                 },
-                SessionServices::default(),
+                SessionServices {
+                    environment: Some(crate::tools::fixture_environment(dir.path())),
+                    ..SessionServices::default()
+                },
                 Some(PermissionMode::ReadOnly),
             )
         };

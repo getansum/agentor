@@ -165,6 +165,56 @@ async fn batch_pages_original_request_order_and_keeps_each_file_cursor() {
 }
 
 #[test]
+fn a_partial_page_reports_the_length_of_the_file() {
+    let (_dir, workspace, mut state) = fixture(&"line\n".repeat(900));
+    for format in [EditFormat::Exact, EditFormat::Hashline] {
+        let mut page = |args| state.read(&workspace, args, true, format).unwrap();
+        assert_eq!(page(json!({"path":"file"}))["total_lines"], 900);
+        let middle = page(json!({"path":"file","start_line":5,"end_line":6}));
+        assert_eq!(middle["total_lines"], 900);
+        let past = page(json!({"path":"file","start_line":901}));
+        assert_eq!(
+            (&past["lines"], &past["total_lines"]),
+            (&json!([]), &json!(900))
+        );
+        assert_eq!(
+            page(json!({"path":"file","start_line":2_000}))["total_lines"],
+            900
+        );
+        let tail = page(json!({"path":"file","start_line":890}));
+        assert!(tail.get("total_lines").is_none());
+    }
+}
+
+#[tokio::test]
+async fn batch_page_is_bounded_by_the_text_the_model_sees() {
+    let dir = tempfile::tempdir().unwrap();
+    // Tabs double in JSON but not in the page shown to the model.
+    let body = format!("{}\n", "\t".repeat(99)).repeat(300);
+    let paths: Vec<_> = (0..6).map(|n| format!("file{n}")).collect();
+    for path in &paths {
+        fs::write(dir.path().join(path), &body).unwrap();
+    }
+    let workspace = Workspace::new(dir.path()).unwrap();
+    let page = read_batch(&workspace, json!({"paths":paths}))
+        .await
+        .unwrap();
+    let rows = page["results"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(page["next_offset"], 3);
+    for row in rows {
+        assert_eq!(row["result"]["total_lines"], 300);
+        let text: usize = row["result"]["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|line| line["text"].as_str().unwrap().len())
+            .sum();
+        assert_eq!(text, BATCH_FILE_BYTES);
+    }
+}
+
+#[test]
 fn read_next_args_continue_a_line_page_without_widening_the_range() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("file"), "line\n".repeat(VIEW_LINES + 2)).unwrap();
@@ -265,6 +315,7 @@ fn ambiguous_matches_report_their_lines_and_at_line_selects_one() {
     )
     .unwrap_err();
     assert_eq!(err["reason"], "match_not_found");
+    assert_eq!(err["nearest"]["line"], 2);
     for bad in [Value::Null, json!(0)] {
         let invalid = edit(
             &mut state,
@@ -347,6 +398,78 @@ fn hashline_edits_use_labels_from_the_latest_read() {
     let data = file_error("edit", Some("file"), stale.as_ref()).unwrap();
     assert_eq!(data["code"], "invalid_input");
     assert!(data["error"].as_str().unwrap().contains("label"));
+}
+
+#[test]
+fn a_labeled_edit_returns_labels_for_the_next_edit() {
+    let text: String = (1..=30).map(|n| format!("line {n}\n")).collect();
+    let (dir, workspace, mut state) = fixture(&text);
+    let editing = Editing {
+        format: EditFormat::Hashline,
+    };
+    let page = state
+        .read(&workspace, json!({"path":"file"}), true, editing.format)
+        .unwrap();
+    let label = |rows: &Value, prefix: &str| {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["label"].clone())
+            .find(|label| label.as_str().unwrap().starts_with(prefix))
+            .unwrap()
+    };
+    let (third, fifth) = (label(&page["lines"], "3#"), label(&page["lines"], "5#"));
+    let mut edit = |changes: Value| {
+        state
+            .edit(
+                &workspace,
+                json!({"path":"file","changes":changes}),
+                editing,
+            )
+            .unwrap()
+            .into_output()
+    };
+    let first = edit(json!([{"first":third,"last":fifth,"new":"three to five\n"}]));
+    let texts: Vec<_> = first["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            "line 1\n",
+            "line 2\n",
+            "three to five\n",
+            "line 6\n",
+            "line 7\n"
+        ]
+    );
+    // No read in between: the labels belong to the published version.
+    let sixth = label(&first["lines"], "4#");
+    edit(json!([{"first":sixth,"last":sixth,"new":"six\n"}]));
+    let result = fs::read_to_string(dir.path().join("file")).unwrap();
+    assert!(result.starts_with("line 1\nline 2\nthree to five\nsix\nline 7\n"));
+
+    let large = edit_all(&mut state, &workspace, editing, &"new\n".repeat(500));
+    assert_eq!(large["lines"].as_array().unwrap().len(), 60);
+}
+
+fn edit_all(state: &mut Files, workspace: &Workspace, editing: Editing, new: &str) -> Value {
+    let page = state
+        .read(workspace, json!({"path":"file"}), true, editing.format)
+        .unwrap();
+    let rows = page["lines"].as_array().unwrap();
+    let change = json!({"first":rows[0]["label"],"last":rows[rows.len() - 1]["label"],"new":new});
+    state
+        .edit(
+            workspace,
+            json!({"path":"file","changes":[change]}),
+            editing,
+        )
+        .unwrap()
+        .into_output()
 }
 
 #[test]

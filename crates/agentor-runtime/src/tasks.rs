@@ -447,6 +447,7 @@ mod tests {
                 Message::Assistant(AssistantMessage {
                     content: Some("reply".into()),
                     tool_calls: vec![],
+                    continuation: None,
                 }),
             ])
             .unwrap();

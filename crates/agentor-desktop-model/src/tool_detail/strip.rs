@@ -1,5 +1,4 @@
-//! Compact action and subject for both live and restored calls. Never split a
-//! formatted journal label: it can contain process IDs or user-supplied separators.
+//! Compact action and subject of a call.
 use super::{Props, Value};
 
 pub struct Strip {
@@ -33,8 +32,7 @@ impl Strip {
         }
         (self.subject.clone(), None)
     }
-    pub fn new(name: &str, arguments: &str) -> Self {
-        let args: Value = serde_json::from_str(arguments).unwrap_or_default();
+    pub fn new(name: &str, args: &Value) -> Self {
         let text = |key: &str| args[key].as_str().unwrap_or_default();
         let many = |key: &str| {
             let Some(values) = args[key].as_array() else {
@@ -111,7 +109,7 @@ impl Strip {
             ),
             "mcp_call" => ("Call", pair(text("server"), text("name"))),
             _ => {
-                let props = Props::new(name, arguments);
+                let props = Props::new(name, args);
                 let subject = [
                     "path",
                     "paths",
@@ -207,7 +205,10 @@ mod tests {
             ),
             ("question", r#"{"question":"Where?"}"#, "Where?"),
         ] {
-            assert_eq!(Strip::new(name, args).subject, compact(subject));
+            assert_eq!(
+                Strip::new(name, &serde_json::from_str(args).unwrap()).subject,
+                compact(subject)
+            );
         }
     }
 }

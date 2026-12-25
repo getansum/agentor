@@ -82,12 +82,7 @@ fn guarded_graph_delegates_and_resumes_without_replaying_mcp() -> io::Result<()>
                 "--checkpoint-batches",
             ])
             .args(flags)
-            .args([
-                "--session-db",
-                "operations.db",
-                "--session",
-                "workflow-owner",
-            ])
+            .args(["--session", "workflow-owner"])
             .spawn_fixture()
     };
     let flags = [

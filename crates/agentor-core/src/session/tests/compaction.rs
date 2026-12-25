@@ -181,7 +181,7 @@ async fn restores_original_summary_with_full_history() {
     let candidate = source.prepare_compaction(1).unwrap();
     source.install_compaction(candidate, text.into()).unwrap();
     let snapshot = source.compaction_snapshot().unwrap();
-    assert_eq!(snapshot.covered_turns, 1);
+    assert_eq!(snapshot.covered_messages, 4);
     assert_eq!(snapshot.summary, text);
 
     let mut resumed = Session::new("model".into(), "instructions".into(), Vec::new());
@@ -313,7 +313,7 @@ fn invalid_compaction_snapshot_preserves_summary_and_candidates() {
     let mut session = Session::new("model".into(), "instructions".into(), Vec::new());
     session.restore_history(vec![user("old")]).unwrap();
     let installed = CompactionSnapshot {
-        covered_turns: 1,
+        covered_messages: 1,
         summary: "installed".into(),
     };
     session.restore_compaction(installed.clone()).unwrap();
@@ -321,25 +321,25 @@ fn invalid_compaction_snapshot_preserves_summary_and_candidates() {
 
     assert!(matches!(
         session.restore_compaction(CompactionSnapshot {
-            covered_turns: 1,
+            covered_messages: 1,
             summary: " \n\t".into(),
         }),
         Err(SessionError::EmptyCompactionSummary)
     ));
     assert!(matches!(
         session.restore_compaction(CompactionSnapshot {
-            covered_turns: 0,
+            covered_messages: 0,
             summary: "zero".into(),
         }),
         Err(SessionError::Compaction(CompactionError::EmptyPrefix))
     ));
     assert!(matches!(
         session.restore_compaction(CompactionSnapshot {
-            covered_turns: usize::MAX,
+            covered_messages: usize::MAX,
             summary: "oversized".into(),
         }),
-        Err(SessionError::Compaction(CompactionError::TooFewGroups {
-            required: usize::MAX,
+        Err(SessionError::Compaction(CompactionError::BeyondHistory {
+            messages: usize::MAX,
             available: 1,
         }))
     ));
@@ -383,12 +383,12 @@ async fn question_restore_excludes_the_active_turn_and_invalidates_the_previous_
     );
     assert!(matches!(
         session.restore_compaction(CompactionSnapshot {
-            covered_turns: 2,
+            covered_messages: 3,
             summary: "would cover the active turn".into(),
         }),
-        Err(SessionError::Compaction(CompactionError::TooFewGroups {
-            required: 2,
-            available: 1,
+        Err(SessionError::Compaction(CompactionError::BeyondHistory {
+            messages: 3,
+            available: 2,
         }))
     ));
     session.restore_compaction(snapshot).unwrap();
@@ -417,6 +417,7 @@ async fn an_oversized_saved_summary_restores_and_can_be_replaced_before_retrying
         Message::Assistant(AssistantMessage {
             content: Some("large tail".repeat(1000)),
             tool_calls: vec![],
+            continuation: None,
         }),
         user("recent"),
     ];
@@ -425,7 +426,7 @@ async fn an_oversized_saved_summary_restores_and_can_be_replaced_before_retrying
     session.restore_history(original.clone()).unwrap();
     session
         .restore_compaction(CompactionSnapshot {
-            covered_turns: 1,
+            covered_messages: 1,
             summary: "large summary".repeat(1000),
         })
         .unwrap();

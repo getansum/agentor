@@ -1,6 +1,6 @@
 use agentor_storage::{
     ChangeSetId, FileChange, FileHistoryError, FileHistoryStore, FileRevision, FileVersionId,
-    HistoryCoverage, HistoryPath, HistoryWorkspaceId, RecordedFileChange, SessionStore,
+    HistoryCoverage, HistoryPath, HistoryWorkspaceId, RecordedFileChange, WorkspaceTrustStore,
 };
 use rusqlite::Connection;
 
@@ -503,16 +503,21 @@ fn partial_sql_failure_discards_the_batch_and_leaves_the_id_available()
 #[test]
 fn history_schema_is_separate_and_versioned() -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
-    let sessions = directory.path().join("sessions.sqlite3");
-    drop(SessionStore::open(&sessions)?);
+    let root = agentor_workspace::WorkspaceRoot::new(directory.path())?;
+    let trust = directory.path().join("trust.sqlite3");
+    WorkspaceTrustStore::record(
+        &trust,
+        &root,
+        agentor_storage::WorkspaceTrustDecision::Trusted,
+    )?;
     assert!(matches!(
-        FileHistoryStore::open(&sessions),
+        FileHistoryStore::open(&trust),
         Err(FileHistoryError::NotHistoryDatabase)
     ));
 
     let history = directory.path().join("history.sqlite3");
     drop(FileHistoryStore::open(&history)?);
-    assert!(SessionStore::open(&history).is_err());
+    assert!(WorkspaceTrustStore::lookup(&history, &root).is_err());
     let connection = Connection::open(&history)?;
     connection.pragma_update(None, "user_version", 42)?;
     assert!(matches!(

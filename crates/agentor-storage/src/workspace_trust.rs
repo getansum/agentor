@@ -5,15 +5,18 @@ use rusqlite::{OpenFlags, OptionalExtension, TransactionBehavior, params};
 use thiserror::Error;
 
 use crate::database::{
-    DatabaseOpenError, connect, connect_read_only_if_present, initialize_database,
+    DatabaseOpenError, Schema, connect, connect_read_only_if_present, initialize_database,
     validate_database,
 };
 
-const APPLICATION_ID: i32 = i32::from_be_bytes(*b"AGWT");
-const SCHEMA: &str = "CREATE TABLE workspace_trust (
+const SCHEMA: Schema = Schema {
+    application_id: i32::from_be_bytes(*b"AGWT"),
+    version: 1,
+    sql: "CREATE TABLE workspace_trust (
     root BLOB PRIMARY KEY,
     decision INTEGER NOT NULL CHECK (decision IN (0, 1))
-) STRICT, WITHOUT ROWID;";
+) STRICT, WITHOUT ROWID;",
+};
 
 /// Явное решение пользователя о доверии рабочему каталогу.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,7 +44,7 @@ impl WorkspaceTrustStore {
             return Ok(None);
         };
         let transaction = connection.transaction()?;
-        validate_database(&transaction, APPLICATION_ID)?;
+        validate_database(&transaction, SCHEMA)?;
         let value = transaction
             .query_row(
                 "SELECT decision FROM workspace_trust WHERE root = ?1",
@@ -89,7 +92,7 @@ impl WorkspaceTrustStore {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
         )?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        initialize_database(&transaction, APPLICATION_ID, SCHEMA)?;
+        initialize_database(&transaction, SCHEMA)?;
         let value = match decision {
             WorkspaceTrustDecision::Untrusted => 0,
             WorkspaceTrustDecision::Trusted => 1,

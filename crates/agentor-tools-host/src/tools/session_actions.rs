@@ -2,11 +2,10 @@ use std::error::Error;
 
 use agentor_core::{PermissionAction, PermissionPolicy, WorkspaceTrust};
 use agentor_model::ToolDefinition;
-use agentor_storage::SessionId;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use agentor_journal::{ExternalActions, Journal};
+use agentor_session_store::{ExternalAction, ExternalActions};
 
 pub(super) const NAME: &str = "session_actions";
 const PAGE: usize = 25;
@@ -20,7 +19,7 @@ pub(super) fn available(policy: PermissionPolicy, local_only: bool) -> bool {
 pub(super) fn definition() -> serde_json::Result<ToolDefinition> {
     serde_json::from_value(json!({
         "name": NAME,
-        "description": "Omit session to list project sessions. Specify session to inspect recent same-process tool events, saved tool quality and journal actions, newest first. Events are observations, not proof of liveness. Compare worker goal [id, revision] to current_goal. No transcript or command output. Pass next_before_id as before_id for older actions.",
+        "description": "Omit session to list project sessions. Specify session to inspect recent same-process tool events, saved tool quality and recorded actions, newest first. Events are observations, not proof of liveness. Compare worker goal [id, revision] to current_goal. No transcript or command output. Pass next_before_id as before_id for older actions.",
         "parameters": {"type":"object", "additionalProperties":false, "required":[],
             "properties": {
                 "session":{"type":"string", "minLength":1},
@@ -42,43 +41,55 @@ struct Request {
 pub(super) fn read(scope: &ExternalActions, args: Value) -> Result<Value, Box<dyn Error>> {
     let request: Request = serde_json::from_value(args)?;
 
-    let root = scope.workspace_root();
-    let path = root.as_path().join(agentor_journal::SESSION_PATH);
-    if scope.project_owner(&path).is_none() || path.canonicalize()? != path {
-        return Err("session_actions requires the project journal".into());
-    }
+    let owner = scope.tape();
+    let root = owner
+        .project_root()?
+        .ok_or("session_actions requires the project session")?;
+    let project = root.as_path();
     let Some(session) = &request.session else {
-        let ids = Journal::list(&path, root)?;
-        let saved: Vec<_> = ids.iter().map(SessionId::as_str).collect();
-        return Ok(json!({"saved":saved,"recent":recent(&path,None)}));
+        let saved = owner.project_sessions()?;
+        return Ok(json!({"saved":saved,"recent":recent(project,None)}));
     };
-    let id = SessionId::new(session)?;
-    let quality = Journal::tool_quality(&path, &id, root)?;
-    let goal = Journal::saved_goal(&path, &id, root)?.map(|g| (g.id, g.revision));
-    let mut matches = Journal::external_actions(&path, &id, root)?
-        .into_iter()
+    let tape = agentor_storage::SessionId::new(session.as_str())
+        .ok()
+        .map(|session| owner.session(&session))
+        .transpose()?
+        .flatten()
+        .ok_or("no such session in this project")?;
+    let goal = tape.goal()?.map(|goal| (goal.id, goal.revision));
+    let quality = agentor_session_store::quality::of_tape(&tape)?;
+    let recorded = ExternalActions::new(tape).actions()?;
+    let number = |id: &agentor_protocol::AttemptId| {
+        recorded
+            .iter()
+            .find(|action| action.id == *id)
+            .map(ExternalAction::number)
+    };
+    let mut matches = recorded
+        .iter()
         .rev()
         .filter(|a| {
             request
                 .before_id
-                .is_none_or(|b| a.id.cast_unsigned() < b.get())
+                .is_none_or(|b| a.number().cast_unsigned() < b.get())
         })
         .filter(|a| request.executor.is_none() || request.executor == a.executor);
     let mut actions = Vec::new();
     let mut last = None;
     for a in matches.by_ref().take(PAGE) {
-        last = Some(a.id);
+        last = Some(a.number());
         let mut entry = serde_json::to_value(a.status)?;
-        entry["id"] = json!(a.id);
+        entry["id"] = json!(a.number());
         entry["kind"] = json!(a.kind);
         if matches!(
             a.kind,
-            agentor_journal::ExternalActionKind::Exec | agentor_journal::ExternalActionKind::Shell
-        ) && let Some(call) = a.tool_call_id
+            agentor_session_store::ExternalActionKind::Exec
+                | agentor_session_store::ExternalActionKind::Shell
+        ) && let Some(call) = &a.tool_call_id
         {
             entry["tool_call_id"] = json!(call);
         }
-        entry["parent_id"] = json!(a.parent_id);
+        entry["parent_id"] = json!(a.parent_id.as_ref().and_then(number));
         entry["executor"] = json!(a.executor);
         entry["goal"] = json!(a.goal);
         entry["publication"] = json!(a.publication);
@@ -87,7 +98,7 @@ pub(super) fn read(scope: &ExternalActions, args: Value) -> Result<Value, Box<dy
     let next = matches.next().and(last);
     Ok(
         json!({"session":session,"current_goal":goal,"actions":actions,"next_before_id":next,
-        "recent":recent(&path,Some(session)),"quality":quality}),
+        "recent":recent(project,Some(session)),"quality":quality}),
     )
 }
 
@@ -99,8 +110,8 @@ use std::{
 };
 
 struct Event {
-    database: PathBuf,
-    session: SessionId,
+    project: PathBuf,
+    session: String,
     at: Instant,
     data: Value,
 }
@@ -108,12 +119,14 @@ struct Event {
 // Bounded, process-local observations; never retain arbitrary tool arguments or output.
 static EVENTS: Mutex<VecDeque<Event>> = Mutex::new(VecDeque::new());
 
+/// Remembers a tool event of a project session for the coordinator's
+/// `session_actions` view. A conversation without a working root has no
+/// project to observe it from.
 pub fn record(scope: &ExternalActions, call: &agentor_model::ToolCall, ok: Option<bool>) {
-    let database = scope
-        .workspace_root()
-        .as_path()
-        .join(agentor_journal::SESSION_PATH);
-    let Some(session) = scope.project_owner(&database) else {
+    let Ok(Some(root)) = scope.tape().project_root() else {
+        return;
+    };
+    let Ok(Some(session)) = scope.tape().session_name() else {
         return;
     };
     let worker = matches!(
@@ -129,13 +142,13 @@ pub fn record(scope: &ExternalActions, call: &agentor_model::ToolCall, ok: Optio
     .flatten()
     .filter(|s| s.len() <= 64);
     let name = call.name.get(..call.name.len().min(80)).unwrap_or("other");
-    let data = json!({"session":session.as_str(),"tool":name,"worker":worker,"ok":ok,"goal":scope.goal_reference()});
+    let data = json!({"session":session,"tool":name,"worker":worker,"ok":ok,"goal":scope.goal_reference()});
     if let Ok(mut events) = EVENTS.lock() {
         if events.len() == 512 {
             events.pop_front();
         }
         events.push_back(Event {
-            database,
+            project: root.as_path().to_owned(),
             session,
             at: Instant::now(),
             data,
@@ -143,7 +156,7 @@ pub fn record(scope: &ExternalActions, call: &agentor_model::ToolCall, ok: Optio
     }
 }
 
-fn recent(path: &Path, session: Option<&str>) -> Vec<Value> {
+fn recent(project: &Path, session: Option<&str>) -> Vec<Value> {
     let Ok(events) = EVENTS.lock() else {
         return Vec::new();
     };
@@ -152,9 +165,9 @@ fn recent(path: &Path, session: Option<&str>) -> Vec<Value> {
         .iter()
         .rev()
         .filter(|e| {
-            e.database == path
+            e.project == project
                 && match session {
-                    Some(id) => e.session.as_str() == id,
+                    Some(id) => e.session == id,
                     None => seen.insert(e.session.as_str()),
                 }
         })
@@ -170,28 +183,39 @@ fn recent(path: &Path, session: Option<&str>) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agentor_journal::ExternalActionStatus;
+    use agentor_session_store::{ExternalActionStatus, SessionTape};
+    use agentor_storage::{EnvironmentRoot, GitContext};
     use agentor_workspace::WorkspaceRoot;
 
     #[test]
     fn session_actions_read_another_session_without_replies() -> Result<(), Box<dyn Error>> {
         let dir = tempfile::tempdir()?;
-        let root = WorkspaceRoot::new(dir.path())?;
-        let path = root.as_path().join(agentor_journal::SESSION_PATH);
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        let source = Journal::open(path.clone(), "1", root.clone())?;
-        let observer = Journal::open(path, "2", root)?;
-        let scope = source.operation_scope();
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project)?;
+        let root = WorkspaceRoot::new(&project)?;
+        let store = agentor_session_store::SharedEnvironment::new(
+            EnvironmentRoot::at(dir.path().join("environment")).initialize()?,
+        );
+        let session = |id: &str| -> Result<ExternalActions, Box<dyn Error>> {
+            Ok(ExternalActions::new(SessionTape::in_workspace(
+                store.clone(),
+                &agentor_storage::SessionId::new(id)?,
+                &root,
+                GitContext::None,
+            )?))
+        };
+        let scope = session("1")?;
+        let observer = session("2")?;
         for _ in 0..=PAGE {
-            scope.begin_agent("backend", None)?.finish_result(
+            scope.begin_agent("backend", None, None)?.finish_worker(
                 ExternalActionStatus::Completed,
                 Some("private reply".into()),
+                None,
             )?;
         }
         scope
-            .begin_agent("other", None)?
-            .finish_result(ExternalActionStatus::Completed, None)?;
-        let observer = observer.operation_scope();
+            .begin_agent("other", None, None)?
+            .finish(ExternalActionStatus::Completed)?;
         let call = agentor_model::ToolCall {
             id: "x".into(),
             name: "agent_accept".into(),
@@ -199,6 +223,7 @@ mod tests {
         };
         record(&scope, &call, None);
         let list = read(&observer, json!({}))?;
+        assert_eq!(list["saved"], json!(["2", "1"]));
         assert_eq!(list["recent"][0]["session"], "1");
         record(&scope, &call, Some(false));
         let mut args = json!({"session":"1","executor":"backend"});
@@ -212,6 +237,7 @@ mod tests {
         let second = read(&observer, args)?;
         assert_eq!(second["actions"].as_array().unwrap().len(), 1);
         assert!(second["next_before_id"].is_null());
+        assert!(read(&observer, json!({"session":"missing"})).is_err());
         Ok(())
     }
 }

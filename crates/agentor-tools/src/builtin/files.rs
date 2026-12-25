@@ -7,8 +7,8 @@ use std::{
 };
 
 use crate::{
-    DirectoryEntryKind, EditFile, MutationError, PlannedEdit, ReadOptions, ReadResult, Replacement,
-    StreamEdit, Workspace,
+    DirectoryEntryKind, EditFile, MutationError, OutputLimits, PlannedEdit, ReadOptions,
+    ReadResult, Replacement, StreamEdit, Workspace,
 };
 use agentor_config::EditFormat;
 use serde::Deserialize;
@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 use super::{Editing, Tool, decode, hashline};
 
+mod nearest;
 mod recovery;
 #[cfg(test)]
 mod tests;
@@ -25,8 +26,9 @@ const VIEW_LINES: usize = 200;
 /// Largest file whose complete version is remembered after a read. Larger files
 /// can still be read and edited, but not replaced, moved or deleted as a whole.
 const TRACKED_BYTES: u64 = 64 * 1024 * 1024;
-const BATCH_PAGE_BYTES: usize = 60 * 1024;
-const BATCH_FILE_BYTES: usize = 4 * 1024;
+/// Budget for the text the model sees, not for the JSON around it.
+const BATCH_PAGE_BYTES: usize = 32 * 1024;
+const BATCH_FILE_BYTES: usize = 8 * 1024;
 const BATCH_PATH_BYTES: usize = 4 * 1024;
 
 pub(super) fn read_definition(format: EditFormat) -> Value {
@@ -47,7 +49,7 @@ pub(super) fn read_definition(format: EditFormat) -> Value {
 pub(super) fn read_batch_definition() -> Value {
     json!({
         "name":Tool::ReadBatch.name(),
-        "description":"Read UTF-8 files in order, same 1-based inclusive range. Continue the batch at next_offset using the same paths and range. Use result.next_args with read for one file. partial:true indicates per-path errors; successful rows remain usable.",
+        "description":format!("Read UTF-8 files in order, same 1-based inclusive range, up to {VIEW_LINES} lines/{BATCH_FILE_BYTES} bytes each. Continue the batch at next_offset using the same paths and range. Use result.next_args with read for one file. partial:true indicates per-path errors; successful rows remain usable."),
         "parameters":{
             "type":"object", "required":["paths"], "additionalProperties":false,
             "properties":{
@@ -207,6 +209,8 @@ pub struct FileMutation {
     pub path: PathBuf,
     pub versions: Versions,
     requested_path: String,
+    /// Labeled lines of the new version, only in the Hashline format.
+    lines: Vec<Value>,
 }
 
 pub enum Versions {
@@ -238,7 +242,11 @@ impl FileMutation {
             }
             _ => "edited",
         };
-        json!({"status":status, "path":self.requested_path})
+        let mut output = json!({"status":status, "path":self.requested_path});
+        if !self.lines.is_empty() {
+            output["lines"] = json!(self.lines);
+        }
+        output
     }
 }
 
@@ -394,6 +402,7 @@ impl Files {
             output["next_line"] = json!(start);
             output["next_byte"] = json!(next_byte);
         }
+        report_total(&mut output, file.line_count()?);
         Ok(output)
     }
 
@@ -422,6 +431,7 @@ impl Files {
         let path = Path::new(&args.path);
         let mut base = self.capture(workspace, &args.path)?;
         let target = base.version().path().to_path_buf();
+        let mut line_changes = Vec::new();
         let result = match editing.format {
             EditFormat::Exact => {
                 #[derive(Deserialize)]
@@ -432,17 +442,31 @@ impl Files {
                 workspace
                     .plan_located_edit(path, &mut base, changes.iter().map(Change::located))
                     .and_then(|plan| workspace.publish_planned_edit(path, &base, plan))
+                    .map_err(|error| recovery::replacement(&mut base, error, &changes))
             }
             EditFormat::Hashline => {
-                let changes = hashline::decode_changes(args.changes)?;
-                workspace.edit_file_lines(path, &mut base, &hashline::line_edits(&changes))
+                line_changes = hashline::decode_changes(args.changes)?;
+                workspace
+                    .edit_file_lines(path, &mut base, &hashline::line_edits(&line_changes))
+                    .map_err(|error| recovery::replacement(&mut base, error, &[]))
             }
+        }?;
+        // The edit is already published: without fresh labels the model reads the file again.
+        let lines = if line_changes.is_empty() {
+            Vec::new()
+        } else {
+            workspace
+                .capture_edit_file(path)
+                .ok()
+                .filter(|file| file.version().digest() == result.after)
+                .and_then(|mut file| hashline::fresh_lines(&mut file, &line_changes).ok())
+                .unwrap_or_default()
         };
-        let result = result.map_err(|error| recovery::replacement(&mut base, error))?;
         // The session produced these bytes from a version it matched exactly.
         self.remember(target, Seen::Version(result.after));
         let path = result.path.clone();
         Ok(FileMutation {
+            lines,
             path,
             versions: streamed_versions(result),
             requested_path: args.path,
@@ -509,7 +533,7 @@ impl Files {
                     recovery::patch(
                         &group.path,
                         &group.origins,
-                        recovery::replacement(&mut base, error),
+                        recovery::replacement(&mut base, error, &group.changes),
                     )
                 })?;
             if !targets.insert(base.version().path().to_path_buf()) {
@@ -594,6 +618,7 @@ impl Files {
                     }
                     let path = edit.path.clone();
                     confirmed.push(FileMutation {
+                        lines: Vec::new(),
                         path,
                         versions: streamed_versions(edit),
                         requested_path: file,
@@ -626,6 +651,7 @@ impl Files {
         let (path, before) = workspace.delete_edit_file(Path::new(&args.path), &mut base)?;
         self.forget(&target);
         Ok(FileMutation {
+            lines: Vec::new(),
             path,
             versions: Versions::Deleted(before),
             requested_path: args.path,
@@ -653,6 +679,7 @@ impl Files {
             self.remember(moved, Seen::Version(digest));
         }
         Ok(FileMutation {
+            lines: Vec::new(),
             path,
             versions: Versions::Moved {
                 destination,
@@ -688,6 +715,7 @@ impl Files {
         self.remember(target, Seen::Version(result.after));
         let path = result.path.clone();
         Ok(FileMutation {
+            lines: Vec::new(),
             path,
             versions: streamed_versions(result),
             requested_path: args.path,
@@ -707,6 +735,7 @@ impl Files {
             self.remember(target, Seen::Version(blake3::hash(after.as_bytes())));
         }
         Ok(FileMutation {
+            lines: Vec::new(),
             path,
             versions: Versions::Created(after),
             requested_path: requested,
@@ -751,10 +780,11 @@ fn read_lines(workspace: &Workspace, args: &ReadArgs) -> io::Result<Value> {
         ReadOptions {
             start_line: args.start_line,
             end_line: args.end_line,
-            limits: crate::OutputLimits {
+            limits: OutputLimits {
                 max_items: VIEW_LINES,
                 max_bytes: VIEW_BYTES,
             },
+            count_lines: true,
         },
         offset,
     )?;
@@ -824,7 +854,11 @@ pub(super) async fn read_batch(workspace: &Workspace, args: Value) -> io::Result
     let options = ReadOptions {
         start_line: args.start_line,
         end_line: args.end_line,
-        ..ReadOptions::default()
+        limits: OutputLimits {
+            max_items: VIEW_LINES,
+            max_bytes: BATCH_FILE_BYTES,
+        },
+        count_lines: true,
     };
     let results = workspace.read_batch(&paths, options).await?;
     let mut rows: HashMap<_, _> = paths.into_iter().zip(results).collect();
@@ -838,31 +872,15 @@ pub(super) async fn read_batch(workspace: &Workspace, args: Value) -> io::Result
             let result = rows
                 .remove(path)
                 .ok_or_else(|| io::Error::other("missing read_batch result"))?;
-            let mut row = batch_row(workspace, path, args.end_line, result);
-            let mut size = row.to_string().len() + 1;
-            if size > BATCH_PAGE_BYTES {
-                // The normal per-file limits may exceed the aggregate budget,
-                // especially after JSON escaping. Retry just this file with a
-                // smaller limit so even a one-row page can advance.
-                let mut options = options;
-                options.limits.max_bytes = BATCH_FILE_BYTES;
-                row = batch_row(
-                    workspace,
-                    path,
-                    args.end_line,
-                    workspace.read(path, options),
-                );
-                size = row.to_string().len() + 1;
-            }
-            if size > BATCH_PAGE_BYTES {
-                return Err(io::Error::other("read_batch row exceeds its page budget"));
-            }
+            let row = batch_row(workspace, path, args.end_line, result);
+            let size = shown_bytes(&row);
             values.entry(path).or_insert((row, size))
         };
-        if *size > remaining {
+        // One row is bounded by the per-file limits, so a page always advances.
+        if *size > remaining && !page.is_empty() {
             break;
         }
-        remaining -= *size;
+        remaining = remaining.saturating_sub(*size);
         page.push(row.clone());
     }
     let next = args.offset + page.len();
@@ -877,6 +895,30 @@ pub(super) async fn read_batch(workspace: &Workspace, args: Value) -> io::Result
         ]);
     }
     Ok(output)
+}
+
+/// Size of a row as the model sees it: numbered source lines without JSON syntax.
+/// Text with control characters is still shown escaped.
+fn shown_bytes(row: &Value) -> usize {
+    const LINE_OVERHEAD: usize = 8;
+    let Some(lines) = row["result"]["lines"].as_array() else {
+        return row.to_string().len();
+    };
+    let text: usize = lines
+        .iter()
+        .map(|line| {
+            let text = line["text"].as_str().unwrap_or_default();
+            LINE_OVERHEAD
+                + if text.chars().any(|ch| ch.is_control() && ch != '\t') {
+                    line["text"].to_string().len()
+                } else {
+                    text.len()
+                }
+        })
+        .sum();
+    let path = row["path"].as_str().map_or(0, str::len);
+    // The path is repeated in the heading, the file line and next_args.
+    text + 3 * path + 128
 }
 
 fn batch_row(
@@ -902,6 +944,15 @@ fn capture_read<'a>(lines: impl Iterator<Item = &'a str>) {
     agentor_diagnostics::capture(agentor_diagnostics::ArtifactKind::FileRead, || {
         lines.collect::<String>().into_bytes()
     });
+}
+
+/// A page that reaches the end already shows the last line number. The total helps
+/// when more lines follow or the range starts past the end.
+fn report_total(output: &mut Value, total: usize) {
+    let past_end = output["lines"].as_array().is_some_and(Vec::is_empty) && total > 0;
+    if past_end || !output["next_line"].is_null() {
+        output["total_lines"] = json!(total);
+    }
 }
 
 fn read_output(path: &str, end_line: Option<usize>, result: ReadResult) -> Value {
@@ -936,6 +987,9 @@ fn read_output(path: &str, end_line: Option<usize>, result: ReadResult) -> Value
         })
         .collect::<Vec<_>>();
     let mut output = json!({"lines":lines, "next_line":result.next_line});
+    if let Some(total) = result.total_lines {
+        report_total(&mut output, total);
+    }
     if let Some((line, byte)) = cursor
         && end_line.is_none_or(|end| line <= end)
     {

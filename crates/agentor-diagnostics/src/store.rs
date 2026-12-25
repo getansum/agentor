@@ -6,63 +6,23 @@ mod tests;
 
 use crate::Record;
 use content::Key;
-use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::{fs, io, path::Path};
 
 const DB: &str = "diagnostics.sqlite3";
-const RETAIN: i64 = 20;
-/// Pages reclaimed per `incremental_vacuum` step, so a large database does not
-/// hold the write lock for the whole shrink on one open.
-const VACUUM_PAGES: i64 = 4096;
 
 pub(crate) struct Store {
     db: Connection,
     run: i64,
-    key: Option<Key>,
+    key: Key,
     /// Set by `fail_next_append`; consumed by the next `append`.
     #[cfg(test)]
     fail_next: bool,
 }
 
-/// Why a batch could not be stored.
-#[derive(Debug)]
-pub(crate) enum AppendError {
-    /// Any database failure; later batches may succeed again.
-    Io(io::Error),
-    /// The run row was deleted by retention or `clear`. Nothing more can be
-    /// written for this process, so the writer must stop instead of failing
-    /// on every batch.
-    RunRemoved,
-}
-
-impl From<io::Error> for AppendError {
-    fn from(error: io::Error) -> Self {
-        Self::Io(error)
-    }
-}
-
-/// Lets callers that only report `io::Error` propagate a failed write.
-impl From<AppendError> for io::Error {
-    fn from(error: AppendError) -> Self {
-        match error {
-            AppendError::Io(error) => error,
-            AppendError::RunRemoved => {
-                Self::new(io::ErrorKind::NotFound, "diagnostics run was removed")
-            }
-        }
-    }
-}
-
-/// A foreign key violation on insert can only mean the own `runs` row is gone:
-/// events and blobs reference exactly that row and are the only inserts.
-fn run_removed(error: &rusqlite::ffi::Error) -> bool {
-    error.code == ErrorCode::ConstraintViolation
-        && error.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY
-}
-
 impl Store {
-    pub(crate) fn open(dir: &Path, run: i64, full: bool) -> io::Result<Self> {
+    pub(crate) fn open(dir: &Path, run: i64) -> io::Result<Self> {
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -82,19 +42,6 @@ impl Store {
         .map_err(io::Error::other)?;
         db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;")
             .map_err(io::Error::other)?;
-        // Only a database without tables can switch to auto_vacuum; on an existing
-        // file the pragma is a no-op and the old layout is kept.
-        let fresh: bool = db
-            .query_row(
-                "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='runs')",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(io::Error::other)?;
-        if fresh {
-            db.execute_batch("PRAGMA auto_vacuum = FULL;")
-                .map_err(io::Error::other)?;
-        }
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(io::Error::other)?;
@@ -112,33 +59,11 @@ impl Store {
         ").map_err(io::Error::other)?;
         tx.execute("INSERT INTO runs(run) VALUES(?)", [run])
             .map_err(io::Error::other)?;
-        // A run without recording_closed may still be written by another live
-        // process; short CLI commands must never evict it. Keep the newest RETAIN
-        // closed runs and drop only older closed ones.
-        let removed = tx
-            .execute(
-                "WITH closed AS (
-                     SELECT seq FROM runs r
-                     WHERE EXISTS(SELECT 1 FROM events e WHERE e.run=r.run AND e.name='recording_closed'))
-                 DELETE FROM runs WHERE seq IN (
-                     SELECT seq FROM closed ORDER BY seq DESC LIMIT -1 OFFSET ?)",
-                [RETAIN],
-            )
+        let empty: bool = tx
+            .query_row("SELECT NOT EXISTS(SELECT 1 FROM blobs)", [], |r| r.get(0))
             .map_err(io::Error::other)?;
-        let key = if full {
-            let empty: bool = tx
-                .query_row("SELECT NOT EXISTS(SELECT 1 FROM blobs)", [], |r| r.get(0))
-                .map_err(io::Error::other)?;
-            Some(Key::load(dir, empty)?)
-        } else {
-            None
-        };
+        let key = Key::load(dir, empty)?;
         tx.commit().map_err(io::Error::other)?;
-        if removed > 0 {
-            // Frees pages back to the file in auto_vacuum databases; harmless no-op
-            // on legacy files. Runs outside the open transaction to keep it short.
-            let _ = db.execute_batch(&format!("PRAGMA incremental_vacuum({VACUUM_PAGES});"));
-        }
         Ok(Self {
             db,
             run,
@@ -148,55 +73,20 @@ impl Store {
         })
     }
 
-    pub(crate) fn append(&mut self, batch: &[Record]) -> Result<(), AppendError> {
+    /// Stores the whole batch or nothing.
+    pub(crate) fn append(&mut self, batch: &[Record]) -> io::Result<()> {
         #[cfg(test)]
         if std::mem::take(&mut self.fail_next) {
-            return Err(AppendError::Io(io::Error::other(
-                rusqlite::Error::SqliteFailure(
-                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
-                    None,
-                ),
-            )));
+            return Err(io::Error::other("disk is full"));
         }
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(io::Error::other)?;
-        // Every `?` here drops `tx`, which rolls the partial batch back.
-        {
-            let mut event = tx.prepare(
-                "INSERT INTO events(run,elapsed_us,operation,parent,name,fields,blob_id)
-                     VALUES(?,?,?,?,?,?,?)",
-            )?;
-            let mut exists =
-                tx.prepare("SELECT EXISTS(SELECT 1 FROM blobs WHERE run=? AND id=?)")?;
-            let mut put = tx.prepare("INSERT INTO blobs(run,id,data) VALUES(?,?,?)")?;
-            for record in batch {
-                let id = if let (Some(key), Some(bytes)) = (&self.key, &record.content) {
-                    let id = key.id(self.run, bytes);
-                    let found: bool =
-                        exists.query_row(params![self.run, id.as_ref()], |r| r.get(0))?;
-                    if !found {
-                        let data = key.seal(id.as_ref(), bytes)?;
-                        put.execute(params![self.run, id.as_ref(), data])?;
-                    }
-                    Some(id)
-                } else {
-                    None
-                };
-                event.execute(params![
-                    self.run,
-                    record.elapsed_us as i64,
-                    record.operation,
-                    record.parent,
-                    record.name,
-                    record.fields.to_string(),
-                    id.as_ref().map(|tag| tag.as_ref())
-                ])?;
-            }
+        for record in batch {
+            insert(&tx, &self.key, self.run, record)?;
         }
-        tx.commit()?;
-        Ok(())
+        tx.commit().map_err(io::Error::other)
     }
 
     /// Test hook: the next `append` fails with a plain database error, as if the
@@ -205,27 +95,43 @@ impl Store {
     pub(crate) fn fail_next_append(&mut self) {
         self.fail_next = true;
     }
-
-    /// Test hook: simulate another process pruning or clearing this run.
-    #[cfg(test)]
-    pub(crate) fn forget_run(&mut self, run: i64) {
-        self.db
-            .execute("DELETE FROM runs WHERE run = ?", [run])
-            .map_err(io::Error::other)
-            .unwrap_or_else(|error| panic!("cannot remove run: {error}"));
-    }
 }
 
-impl From<rusqlite::Error> for AppendError {
-    fn from(error: rusqlite::Error) -> Self {
-        if let rusqlite::Error::SqliteFailure(failure, _) = &error
-            && run_removed(failure)
-        {
-            Self::RunRemoved
-        } else {
-            Self::Io(io::Error::other(error))
+fn insert(db: &Connection, key: &Key, run: i64, record: &Record) -> io::Result<()> {
+    let id = match &record.content {
+        None => None,
+        Some(bytes) => {
+            let id = key.id(run, bytes);
+            let known: bool = db
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM blobs WHERE run=? AND id=?)")
+                .and_then(|mut query| query.query_row(params![run, id.as_ref()], |r| r.get(0)))
+                .map_err(io::Error::other)?;
+            if !known {
+                let data = key.seal(id.as_ref(), bytes)?;
+                db.prepare_cached("INSERT INTO blobs(run,id,data) VALUES(?,?,?)")
+                    .and_then(|mut put| put.execute(params![run, id.as_ref(), data]))
+                    .map_err(io::Error::other)?;
+            }
+            Some(id)
         }
-    }
+    };
+    db.prepare_cached(
+        "INSERT INTO events(run,elapsed_us,operation,parent,name,fields,blob_id)
+             VALUES(?,?,?,?,?,?,?)",
+    )
+    .and_then(|mut event| {
+        event.execute(params![
+            run,
+            record.elapsed_us as i64,
+            record.operation,
+            record.parent,
+            record.name,
+            record.fields.to_string(),
+            id.as_ref().map(|tag| tag.as_ref())
+        ])
+    })
+    .map(|_| ())
+    .map_err(io::Error::other)
 }
 
 fn reader(dir: &Path) -> io::Result<Option<Connection>> {

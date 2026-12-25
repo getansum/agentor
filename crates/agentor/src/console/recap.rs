@@ -1,8 +1,8 @@
 //! A scrollback preview only: never send restored messages back as fresh input.
 use std::io::{self, Write};
 
-use agentor_protocol::DialogueMessage;
-use agentor_runtime::{RestoredEntry, SessionHandle, goal::GoalSnapshot};
+use agentor_protocol::{TextState, ToolStatus, Transcript, TranscriptItem};
+use agentor_runtime::{SessionHandle, goal::GoalSnapshot};
 use agentor_tui::{TerminalEvent, TerminalRenderer, TerminalStatus};
 
 const RECENT_ENTRIES: usize = 40;
@@ -12,97 +12,103 @@ pub(super) fn show(
     output: &mut impl Write,
     status: Option<&TerminalStatus>,
 ) -> io::Result<()> {
-    let snapshot = session.snapshot();
     let mut renderer = TerminalRenderer::new(output);
     if let Some(line) = session.subscribe_goal().borrow().as_ref().map(goal_summary) {
         renderer.render(TerminalEvent::Result(&line))?;
     }
-    let unknown = session.unresolved_attempts_at_open().len();
-    if unknown != 0 {
+    let unsettled = session
+        .recovery()
+        .map_err(io::Error::other)?
+        .unsettled
+        .len();
+    if unsettled != 0 {
         renderer.render(TerminalEvent::Result(&format!(
-            "Saved actions: {unknown} with outcome_unknown at open (not replayed). \
+            "Saved actions: {unsettled} without a recorded outcome (not replayed). \
              They may still be running. See /tasks before retrying."
         )))?;
     }
-    let transcript = session.restored_transcript();
-    let (omitted, entries) = match &transcript {
-        Ok(transcript) => transcript.tail(RECENT_ENTRIES),
-        Err(_) => {
-            // A parked turn may still own the session. Its published dialogue is
-            // available without disturbing that turn or blocking the switch.
-            let omitted = snapshot.messages.len().saturating_sub(RECENT_ENTRIES);
-            let entries = snapshot.messages[omitted..]
-                .iter()
-                .map(RestoredEntry::Message)
-                .collect();
-            (omitted, entries)
-        }
-    };
-    render_history(&mut renderer, status, omitted, entries)?;
-    if let Some(tool) = snapshot.active_tool {
-        renderer.render(TerminalEvent::Result(&format!("Running: {}", tool.name)))?;
+    if let Some(name) = session.open_workflow().map_err(io::Error::other)? {
+        renderer.render(TerminalEvent::Result(&format!(
+            "Manual workflow run {name:?} is open. See /workflow-run show."
+        )))?;
     }
-    Ok(())
+    let transcript = session.transcript().map_err(io::Error::other)?;
+    render_history(&mut renderer, status, &transcript)
 }
 
-fn render_history<'a>(
+/// The dialogue and the tools it used. A plain terminal gets the position of
+/// every message `/fork` can end a copy at; the editor suggests them.
+fn render_history(
     renderer: &mut TerminalRenderer<impl Write>,
     status: Option<&TerminalStatus>,
-    omitted: usize,
-    entries: impl IntoIterator<Item = RestoredEntry<'a>>,
+    transcript: &Transcript,
 ) -> io::Result<()> {
-    let mut entries = entries.into_iter().peekable();
-    if entries.peek().is_none() {
+    let entries: Vec<_> = transcript
+        .entries()
+        .iter()
+        .filter(|entry| match &entry.item {
+            TranscriptItem::User { text, .. } | TranscriptItem::Agent { text, .. } => {
+                !text.trim().is_empty()
+            }
+            TranscriptItem::Tool(_) | TranscriptItem::Compacted => true,
+            TranscriptItem::Reasoning { .. } => false,
+        })
+        .collect();
+    if entries.is_empty() {
         return Ok(());
     }
     renderer.render(TerminalEvent::Result(
         "Resumed conversation · recent history",
     ))?;
+    let omitted = entries.len().saturating_sub(RECENT_ENTRIES);
     if omitted != 0 {
         renderer.render(TerminalEvent::Result("Earlier history is hidden"))?;
     }
-    for entry in entries {
-        match entry {
-            RestoredEntry::Message(message) => {
-                let (label, text) = match message {
-                    DialogueMessage::User(text) | DialogueMessage::UserMedia { text, .. } => {
-                        ("You", text)
+    for entry in &entries[omitted..] {
+        let at = entry.last.0;
+        match (&entry.item, status) {
+            (TranscriptItem::User { text, .. }, Some(screen)) => {
+                screen.restore_prompt(&super::pending_input::display_text(text))?;
+            }
+            (TranscriptItem::User { text, .. }, None) => {
+                renderer.render(TerminalEvent::TextDelta(&format!("[{at}] You: {text}\n")))?;
+            }
+            (TranscriptItem::Agent { text, state }, status) => {
+                match status {
+                    Some(screen) => screen.restore_response(text)?,
+                    None if *state == TextState::Complete => renderer.render(
+                        TerminalEvent::TextDelta(&format!("[{at}] Agentor: {text}\n")),
+                    )?,
+                    None => {
+                        renderer.render(TerminalEvent::TextDelta(&format!("Agentor: {text}\n")))?
                     }
-                    DialogueMessage::Agent(text) => ("Agentor", text),
-                };
-                if text.trim().is_empty() {
-                    continue;
                 }
-                match (status, message) {
-                    (
-                        Some(screen),
-                        DialogueMessage::User(_) | DialogueMessage::UserMedia { .. },
-                    ) => {
-                        screen.restore_prompt(&super::pending_input::display_text(text))?;
+                if *state == TextState::Partial {
+                    renderer.render(TerminalEvent::Result("• Reply interrupted"))?;
+                }
+            }
+            (TranscriptItem::Tool(tool), status) => {
+                let (detail, ok) = match tool.status {
+                    ToolStatus::Done => ("Done", Some(true)),
+                    ToolStatus::Failed => ("Failed", Some(false)),
+                    ToolStatus::Running => ("Running", None),
+                    ToolStatus::Stopped => ("Stopped", None),
+                    ToolStatus::Unknown => ("No recorded result", None),
+                };
+                let label = super::tool_progress::label(tool);
+                match status {
+                    Some(screen) => {
+                        screen.tool_result(&label, if ok.is_none() { detail } else { "" }, ok)?;
                     }
-                    (Some(screen), DialogueMessage::Agent(_)) => screen.restore_response(text)?,
-                    (None, _) => {
-                        renderer.render(TerminalEvent::TextDelta(&format!("{label}: {text}\n")))?
+                    None => {
+                        renderer.render(TerminalEvent::Result(&format!("{label} · {detail}")))?;
                     }
                 }
             }
-            RestoredEntry::Tool(tool) => {
-                let detail = match tool.outcome {
-                    Some(true) => "Done",
-                    Some(false) => "Failed",
-                    None => "No recorded result",
-                };
-                if let Some(screen) = status {
-                    screen.tool_result(
-                        &tool.label,
-                        if tool.outcome.is_none() { detail } else { "" },
-                        tool.outcome,
-                    )?;
-                } else {
-                    renderer
-                        .render(TerminalEvent::Result(&format!("{} · {detail}", tool.label)))?;
-                }
+            (TranscriptItem::Compacted, _) => {
+                renderer.render(TerminalEvent::Divider("Earlier history was summarized"))?;
             }
+            (TranscriptItem::Reasoning { .. }, _) => {}
         }
     }
     Ok(())
@@ -140,36 +146,69 @@ fn excerpt(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agentor_runtime::RestoredTool;
+    use agentor_protocol::{
+        DialoguePayload, ModelPayload, Payload, Record, RecordKind, RecordSeq, SessionRefWire,
+        StepCompleted, ToolCallRecord, ToolsPayload, UserMessage,
+    };
 
     #[test]
-    fn prints_committed_rows_in_order_with_neutral_missing_result() {
-        let prompt = DialogueMessage::User("Look at this".into());
-        let reply = DialogueMessage::Agent("Done inspecting".into());
-        let tool = RestoredTool {
-            after: 1,
-            label: "read README.md".into(),
-            outcome: None,
-            details: None,
+    fn prints_recorded_rows_in_order_with_neutral_missing_result() {
+        let user = |text: &str| {
+            let message = UserMessage {
+                text: text.into(),
+                images: Vec::new(),
+            };
+            (
+                RecordKind::UserMessage,
+                Payload::Dialogue(DialoguePayload::UserMessage(message)),
+            )
         };
+        let mut payloads: Vec<_> = (0..RECENT_ENTRIES).map(|_| user("Earlier")).collect();
+        payloads.push(user("Look at this"));
+        payloads.push((
+            RecordKind::ToolCall,
+            Payload::Tools(ToolsPayload::Call(ToolCallRecord {
+                call_id: "read".into(),
+                name: "read".into(),
+                arguments: serde_json::json!({"path": "README.md"}),
+            })),
+        ));
+        payloads.push((
+            RecordKind::AssistantMessage,
+            Payload::Model(ModelPayload::StepCompleted(StepCompleted {
+                text: Some("Done inspecting".into()),
+                finish_reason: agentor_protocol::FinishReason::Stop,
+                usage: None,
+                model: None,
+            })),
+        ));
+        let records: Vec<_> = (1..)
+            .zip(payloads)
+            .map(|(seq, (kind, payload))| Record {
+                session: SessionRefWire {
+                    conversation: "saved".into(),
+                    seq: RecordSeq(seq),
+                },
+                at_ms: 0,
+                kind,
+                attempt: None,
+                parent_attempt: None,
+                payload,
+            })
+            .collect();
         let mut bytes = Vec::new();
         render_history(
             &mut TerminalRenderer::new(&mut bytes),
             None,
-            2,
-            [
-                RestoredEntry::Message(&prompt),
-                RestoredEntry::Tool(&tool),
-                RestoredEntry::Message(&reply),
-            ],
+            &Transcript::saved(&records),
         )
         .unwrap();
         let text = String::from_utf8(bytes).unwrap();
         let ordered = [
             "Earlier history is hidden",
-            "You: Look at this",
-            "read README.md · No recorded result",
-            "Agentor: Done inspecting",
+            "[41] You: Look at this",
+            "Read README.md · No recorded result",
+            "[43] Agentor: Done inspecting",
         ]
         .map(|line| {
             text.find(line)

@@ -1,6 +1,6 @@
 //! Project-worker adapter. Poll summaries only: status consumes completed errors.
 use agentor_desktop_model::agents::{Agent, Event, Props, inspection};
-use agentor_protocol::SessionCommand;
+use agentor_protocol::{SessionCommand, SessionView};
 use agentor_runtime::{
     SessionHandle,
     coordination::CoordinationError,
@@ -48,10 +48,16 @@ pub async fn handle(
     let coordination = session.coordination();
     match event {
         Event::Inspect(id) => {
-            let status = coordination.status(&AgentInstanceId(id.clone())).await?;
+            let instance = AgentInstanceId(id.clone());
+            // Reports how the last turn failed, if it did.
+            coordination.status(&instance).await?;
+            let view = SessionView {
+                state: coordination.agent_view(&instance)?.state,
+                transcript: coordination.agent_transcript(&instance)?,
+            };
             if let Some(agent) = props.agents.iter_mut().find(|agent| agent.id == id) {
-                agent.inspection = Some(inspection(&status.snapshot));
-                agent.phase = status.snapshot.phase;
+                agent.inspection = Some(inspection(&view));
+                agent.phase = view.state.phase;
             }
         }
         Event::Start { id, prompt } => {

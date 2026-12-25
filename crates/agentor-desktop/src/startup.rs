@@ -1,37 +1,13 @@
-//! Routes first launch without constructing a workspace before both steps complete.
-use crate::{Recorder, begin, coordinator, diagnostic_choice, setup};
+//! Routes first launch without constructing a workspace before a provider is connected.
+use crate::{coordinator, setup};
 use agentor_runtime::auth::{self, Kind, Method};
 use gpui::{prelude::*, *};
 use gpui_component::Root;
 use std::path::PathBuf;
 
-pub fn root(
-    directory: Option<PathBuf>,
-    prompt: Option<Recorder>,
-    w: &mut Window,
-    cx: &mut App,
-) -> Entity<Root> {
-    if let Some(guard) = prompt {
-        let view = cx.new(|_| diagnostic_choice::Choice::default());
-        w.subscribe(
-            &view,
-            cx,
-            move |view, event: &diagnostic_choice::Continue, w, cx| {
-                if let Err(error) = agentor_diagnostics::preference::save(event.0) {
-                    view.update(cx, |view, cx| view.show_error(&error, cx));
-                    return;
-                }
-                begin(event.0, &guard);
-                let provider = provider_view(directory.clone(), w, cx);
-                w.replace_root(cx, |w, cx| Root::new(provider, w, cx));
-            },
-        )
-        .detach();
-        cx.new(|cx| Root::new(view, w, cx))
-    } else {
-        let provider = provider_view(directory, w, cx);
-        cx.new(|cx| Root::new(provider, w, cx))
-    }
+pub fn root(directory: Option<PathBuf>, w: &mut Window, cx: &mut App) -> Entity<Root> {
+    let provider = provider_view(directory, w, cx);
+    cx.new(|cx| Root::new(provider, w, cx))
 }
 
 fn workspace(directory: Option<PathBuf>, w: &mut Window, cx: &mut App) {

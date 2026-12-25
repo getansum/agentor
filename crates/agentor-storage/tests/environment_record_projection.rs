@@ -81,10 +81,9 @@ fn timeline_records_fold_into_model_history() -> Result<(), Box<dyn std::error::
         wire_record(
             "conv-1",
             RecordSeq(2),
-            Payload::Turn(TurnPayload::Started(TurnStarted {
-                attempt: AttemptId::new("turn-1")?,
-                parent_attempt: None,
-            })),
+            Payload::Turn(TurnPayload::Started(TurnStarted::new(AttemptId::new(
+                "turn-1",
+            )?))),
         ),
         wire_record(
             "conv-1",
@@ -106,12 +105,14 @@ fn timeline_records_fold_into_model_history() -> Result<(), Box<dyn std::error::
             "conv-1",
             RecordSeq(5),
             Payload::Tools(ToolsPayload::Result(ToolResultRecord {
+                images: Vec::new(),
                 call_id: "call-1".to_owned(),
                 ok: true,
                 content: ToolResultContent::Text {
                     text: "contents".to_owned(),
                 },
                 summary: None,
+                diff: None,
                 duration_ms: Some(9),
             })),
         ),
@@ -182,7 +183,7 @@ fn timeline_records_fold_into_model_history() -> Result<(), Box<dyn std::error::
         })
         .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
     let folded = project(&from_storage)?;
-    let history = folded.history_for_model()?;
+    let history = folded.history_for_model().messages;
     // Пакет вызов/результат закрыт и вошёл в историю; ход остался открыт
     // без turn_ended: исход неизвестен.
     assert_eq!(history.len(), 3);
@@ -213,14 +214,13 @@ fn timeline_records_fold_into_model_history() -> Result<(), Box<dyn std::error::
         })),
     ));
     let folded = project(&complete)?;
-    let history = folded.history_for_model()?;
-    // Итоговый шаг без текста и вызовов не добавляет сообщение: история
-    // остаётся ввод + ассистент с вызовом + результат. Пробельные и
-    // пустые шаги провайдера не создают пустых сообщений.
-    assert_eq!(history.len(), 3);
+    let history = folded.history_for_model().messages;
+    // Каждый принятый шаг — сообщение истории, даже без текста: живая
+    // сессия хранит его так же, и позиции продолжений провайдера совпадают.
+    assert_eq!(history.len(), 4);
     assert!(matches!(
         history.last(),
-        Some(agentor_model::Message::Tool(_))
+        Some(agentor_model::Message::Assistant(message)) if message.content.is_none()
     ));
     assert_eq!(folded.interrupted_turn(), None);
     assert_eq!(

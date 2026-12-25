@@ -2,6 +2,7 @@
 
 mod cli;
 mod console;
+mod default_model;
 mod diagnostics;
 mod headless;
 mod mcp;
@@ -24,14 +25,14 @@ use std::{
 
 use agentor_diagnostics::Instrument;
 use agentor_runtime::git_summary;
+#[cfg(test)]
+use agentor_runtime::test_support as tools;
 use agentor_runtime::{BootstrapOptions, saved_sessions::SavedSessions};
 use agentor_runtime::{
     CancellationToken, DeletionPolicy, PermissionPolicy, SessionId, Workspace, WorkspaceTrust,
     application::{self, ConfiguredSession, SessionServices},
     hooks_check,
 };
-#[cfg(test)]
-use agentor_runtime::{test_support as journal, test_support as tools};
 use agentor_tui::{TerminalEvent, TerminalInput, TerminalRenderer};
 
 use cli::{Command, GitTrust, SnapshotAction};
@@ -39,13 +40,7 @@ use cli::{Command, GitTrust, SnapshotAction};
 #[tokio::main]
 async fn main() -> ExitCode {
     let argv = env::args_os().skip(1).collect::<Vec<_>>();
-    let (mode, args) = match diagnostics::options(&argv) {
-        Ok(options) => options,
-        Err(error) => {
-            eprintln!("--diagnostics: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let args = argv.as_slice();
     if let [group, rest @ ..] = args
         && group == "diagnostics"
     {
@@ -60,13 +55,7 @@ async fn main() -> ExitCode {
     let command = cli::parse(args.iter().cloned());
     let _guard = match &command {
         Ok(Command::Help | Command::RenderedHelp(_)) => None,
-        _ => match diagnostics::choose(mode, matches!(command, Ok(Command::Interactive { .. }))) {
-            Ok(mode) => diagnostics::start(mode),
-            Err(error) => {
-                eprintln!("Diagnostics disabled: {error}");
-                None
-            }
-        },
+        _ => diagnostics::start(),
     };
     async {
         let started = std::time::Instant::now();
@@ -112,7 +101,7 @@ async fn run(
     match command {
         Command::Help => {
             if args.len() > 1 {
-                println!("{}", cli::legacy_help(args));
+                println!("{}", cli::help_for(args));
             } else {
                 println!("{}", cli::SHORT_HELP);
             }
@@ -123,7 +112,19 @@ async fn run(
             Ok(ExitCode::SUCCESS)
         }
         Command::ProjectSessions { json } => {
-            startup_sessions::list(&env::current_dir()?, json)?;
+            startup_sessions::list(
+                &application::user_environment()?,
+                &env::current_dir()?,
+                json,
+            )?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::DefaultModel { reset } => {
+            default_model::run(
+                &application::user_environment()?,
+                &env::current_dir()?,
+                reset,
+            )?;
             Ok(ExitCode::SUCCESS)
         }
         Command::PromptLicenses => {
@@ -143,7 +144,6 @@ async fn run(
                 config_path: config.as_deref(),
                 profile: agent.as_deref(),
                 policy: agentor_runtime::read_only_policy(),
-                environment: None,
             })?;
             if show_text {
                 let mut renderer = TerminalRenderer::new(io::stdout().lock());
@@ -197,13 +197,21 @@ async fn run(
             read_only_tools,
             delegate,
             mcp,
-            journal,
+            session,
         } => {
-            use agentor_runtime::workflow_control::{
-                self, WorkflowGraphOptions, WorkflowRunJournal,
-            };
+            use agentor_runtime::workflow_control::{self, WorkflowGraphOptions};
 
             let workspace = snapshot_output_workspace(&output, "run-snapshot")?;
+            // The run is recorded as attempts of the named session.
+            let owner = session
+                .map(|id| {
+                    application::session_tape(
+                        application::user_environment()?,
+                        &id,
+                        workspace.root(),
+                    )
+                })
+                .transpose()?;
             let cancellation = CancellationToken::new();
             let run = workflow_control::run_graph_with_options(
                 &snapshot,
@@ -220,10 +228,7 @@ async fn run(
                             config,
                             trust_database: trust,
                         }),
-                    journal: journal.as_ref().map(|journal| WorkflowRunJournal {
-                        database: &journal.database,
-                        session_id: &journal.id,
-                    }),
+                    owner,
                 },
                 &cancellation,
             );
@@ -277,53 +282,42 @@ async fn run(
             profiles_check::list(&path, &mut io::stdout().lock())?;
             Ok(ExitCode::SUCCESS)
         }
-        Command::SessionActions(options) => {
-            let id = SessionId::new(&options.id)?;
-            let saved = SavedSessions::new(&env::current_dir()?, options.database)?;
-            let actions = saved.external_actions(&id)?;
+        Command::SessionActions(id) => {
+            let actions = saved_sessions()?.external_actions(&id)?;
+            let actions = agentor_runtime::session_store::effects::listing(&actions)?;
             serde_json::to_writer(io::stdout().lock(), &actions)?;
             println!();
             Ok(ExitCode::SUCCESS)
         }
-        Command::SessionQuestion(options) => {
-            let id = SessionId::new(&options.id)?;
-            let question =
-                SavedSessions::new(&env::current_dir()?, options.database)?.question(&id)?;
+        Command::SessionQuestion(id) => {
+            let question = saved_sessions()?.question(&id)?;
             let mut stdout = io::stdout().lock();
             serde_json::to_writer(&mut stdout, &question)?;
             io::Write::write_all(&mut stdout, b"\n")?;
             Ok(ExitCode::SUCCESS)
         }
-        Command::SessionList { database } => {
-            let sessions = SavedSessions::new(&env::current_dir()?, database)?.list()?;
+        Command::SessionList => {
+            let sessions = saved_sessions()?.list()?;
             let ids = sessions.iter().map(SessionId::as_str).collect::<Vec<_>>();
             println!("{}", serde_json::to_string(&ids)?);
             Ok(ExitCode::SUCCESS)
         }
-        Command::SessionQuality(options) => {
-            let id = SessionId::new(&options.id)?;
-            let report =
-                SavedSessions::new(&env::current_dir()?, options.database)?.tool_quality(&id)?;
+        Command::SessionQuality(id) => {
+            let report = saved_sessions()?.tool_quality(&id)?;
             println!("{}", serde_json::to_string(&report)?);
             Ok(ExitCode::SUCCESS)
         }
-        Command::SessionStatus(options) => {
-            let id = SessionId::new(&options.id)?;
-            let status = SavedSessions::new(&env::current_dir()?, options.database)?.status(&id)?;
+        Command::SessionStatus(id) => {
+            let status = saved_sessions()?.status(&id)?;
             println!("{}", serde_json::to_string(&status)?);
             Ok(ExitCode::SUCCESS)
         }
         Command::SessionAnswer {
-            journal,
+            session,
             question_id,
             answer,
         } => {
-            let id = SessionId::new(&journal.id)?;
-            SavedSessions::new(&env::current_dir()?, journal.database)?.answer_text(
-                &id,
-                question_id,
-                &answer,
-            )?;
+            saved_sessions()?.answer_text(&session, question_id, &answer)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::HooksCheck { path } => {
@@ -446,18 +440,21 @@ async fn run(
             lsp,
             embeddings,
             embeddings_database,
-            journal,
+            session,
             history,
             memory,
             write_hooks,
         } => {
             agentor_diagnostics::info!(event = "mode_selected", mode = "interactive");
             let directory = env::current_dir()?;
+            let environment = application::user_environment()?;
             let selection = if pick_session
                 || (*selection == agentor_runtime::interactive::LaunchSession::Default
-                    && journal.is_none())
+                    && session.is_none())
             {
-                let Some(selection) = startup_sessions::pick(&directory, !pick_session)? else {
+                let Some(selection) =
+                    startup_sessions::pick(&environment, &directory, !pick_session)?
+                else {
                     return Ok(ExitCode::SUCCESS);
                 };
                 selection
@@ -465,11 +462,10 @@ async fn run(
                 *selection
             };
             let home = user_home();
-            let environment = agentor_runtime::application::user_environment();
             let (policy, trust_database) = application::interactive_policy(
                 &directory,
                 home.as_deref(),
-                journal.is_some(),
+                session.is_some(),
                 trust_database,
                 confirm_delete,
             )?;
@@ -496,10 +492,9 @@ async fn run(
                     config_path: config.as_deref(),
                     profile: agent.as_deref(),
                     policy,
-                    environment: None,
                 },
                 SessionServices {
-                    journal,
+                    session,
                     history: history.map(|options| *options),
                     memory: memory.map(|m| *m),
                     write_hooks,
@@ -507,7 +502,8 @@ async fn run(
                     lsp,
                     embeddings,
                     embeddings_database,
-                    environment,
+                    environment: Some(environment),
+                    client: agentor_runtime::ClientKind::Cli,
                 },
                 mode,
                 delegate.unwrap_or(trust != WorkspaceTrust::Untrusted),
@@ -545,10 +541,11 @@ async fn run(
             agent,
             format,
             prompt,
-            journal,
+            session,
         } => {
-            let session_id = match journal.as_ref() {
-                Some(options) => SessionId::new(&options.id)?,
+            let saved = session.is_some();
+            let session_id = match session {
+                Some(id) => id,
                 None => headless::new_session_id()?,
             };
             agentor_diagnostics::info!(event = "mode_selected", mode = "headless");
@@ -557,14 +554,13 @@ async fn run(
             let command = headless::Command::SendImages {
                 paths: images,
                 prompt,
-                database: journal.map(|j| j.database),
             };
             let outcome = await_headless_interrupt(
                 &cancellation,
                 Box::pin(headless::run(
                     config.as_deref(),
                     agent.as_deref(),
-                    command,
+                    (command, saved),
                     &mut output,
                     &cancellation,
                 )),
@@ -576,21 +572,17 @@ async fn run(
             config,
             agent,
             format,
-            journal,
+            session,
         } => {
-            let id = SessionId::new(&journal.id)?;
             agentor_diagnostics::info!(event = "mode_selected", mode = "resume");
-            let mut output = headless::Output::new(format, id, io::stdout());
+            let mut output = headless::Output::new(format, session, io::stdout());
             let cancellation = CancellationToken::new();
-            let command = headless::Command::Resume {
-                database: journal.database,
-            };
             let outcome = await_headless_interrupt(
                 &cancellation,
                 Box::pin(headless::run(
                     config.as_deref(),
                     agent.as_deref(),
-                    command,
+                    (headless::Command::Resume, true),
                     &mut output,
                     &cancellation,
                 )),
@@ -599,6 +591,14 @@ async fn run(
             Ok(finish_headless(output, &outcome)?)
         }
     }
+}
+
+/// The sessions saved for the current directory.
+fn saved_sessions() -> Result<SavedSessions, Box<dyn Error>> {
+    Ok(SavedSessions::new(
+        &env::current_dir()?,
+        application::user_environment()?,
+    )?)
 }
 
 fn git_trust(trust: GitTrust, directory: &Path) -> Result<WorkspaceTrust, Box<dyn Error>> {
@@ -715,26 +715,18 @@ async fn run_isolated(options: cli::IsolatedRunOptions) -> Result<ExitCode, Box<
             config_path: options.config.as_deref(),
             profile: options.agent.as_deref(),
             policy: policy(trust),
-            environment: None,
         },
         commit_oid: &options.commit_oid,
         checkout: &options.checkout,
         paths: &options.paths,
-        // Лента координатора резолвится внутри run_work_item по номеру
-        // сессии (n-й диалог каталога среды пользователя, новее выше).
-        environment: None,
+        // Лента координатора находится в среде пользователя; её диалог
+        // run_work_item определяет по номеру сессии в каталоге проекта.
+        environment: Some(application::user_environment()?),
         session_id: SessionId::new("isolated")?,
         prompt: options.prompt,
         mode: options.mode,
     };
-    // Номер сессии CLI резолвится внутри run_work_item: n-й диалог каталога
-    // среды (новее выше). Чистый старт: старые номера журнала не читаются.
-    let work_item = options
-        .work_item
-        .map(|item| agentor_runtime::isolated::WorkItemSelection {
-            owner_session: item.owner_session,
-            item: item.item,
-        });
+    let work_item = options.work_item;
     let run = async {
         Ok::<_, Box<dyn Error>>(match work_item {
             Some(item) => Run::WorkItem(Box::new(

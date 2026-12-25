@@ -1,292 +1,298 @@
+//! Paints a running turn from the records it writes.
+
 use std::io::{self, Write};
 
-use agentor_protocol::{Progress, ToolSummary};
+use agentor_protocol::{
+    DialoguePayload, ModelPayload, Payload, Record, TimelineUpdate, ToolEntry, ToolStatus,
+    ToolSummary, ToolsPayload, Transcript, TranscriptEntry, TranscriptItem, TurnActivity,
+    TurnOutcome, TurnPayload,
+};
 use agentor_tui::{TerminalEvent, TerminalRenderer, TerminalState, TerminalStatus};
+use serde_json::Value;
 
+/// What the terminal shows of the followed turn. The transcript starts where
+/// the console began to follow the session.
 #[derive(Default)]
 pub(super) struct ToolProgress {
-    active: Vec<ActiveTool>,
-    /// Reasoning bytes received since the last model step ended.
-    reasoning_bytes: usize,
-}
-
-struct ActiveTool {
-    id: String,
-    name: String,
-    label: String,
-    outcome: Option<(bool, String)>,
-}
-
-/// Display updates cross from the turn worker to the foreground console.
-pub(super) enum Update {
-    McpProgress(String),
-    Steering(String),
-    TextDelta(String),
-    /// Provider reasoning, display only: counted per step, never printed as the answer.
-    ReasoningDelta(usize),
-    Compacting,
-    ModelStepEnded,
-    ToolStarted {
-        id: String,
-        name: String,
-        arguments: String,
-    },
-    ToolFinished {
-        id: String,
-        ok: bool,
-    },
-    ToolSummary {
-        id: String,
-        name: String,
-        outcome: Option<(bool, String)>,
-    },
-    Ignored,
-    Error(String),
-}
-
-impl From<Progress<'_>> for Update {
-    fn from(event: Progress<'_>) -> Self {
-        match event {
-            Progress::McpProgress(detail) => Self::McpProgress(detail.to_owned()),
-            Progress::Steering(text) => Self::Steering(text.to_owned()),
-            Progress::TextDelta(text) => Self::TextDelta(text.to_owned()),
-            Progress::ReasoningDelta(text) => Self::ReasoningDelta(text.len()),
-            Progress::Compacting => Self::Compacting,
-            Progress::ModelStepEnded => Self::ModelStepEnded,
-            Progress::ToolStarted {
-                id,
-                name,
-                arguments_json,
-            } => Self::ToolStarted {
-                id: id.to_owned(),
-                name: name.to_owned(),
-                arguments: arguments_json.to_owned(),
-            },
-            Progress::ToolFinished { id, ok, .. } => Self::ToolFinished {
-                id: id.to_owned(),
-                ok,
-            },
-            Progress::ToolSummary { id, name, summary } => Self::ToolSummary {
-                id: id.to_owned(),
-                name: name.to_owned(),
-                outcome: match summary {
-                    ToolSummary::Error(error) => Some((false, preview(error))),
-                    ToolSummary::File { status, path } => {
-                        Some((true, format!("{} {}", title(status), preview(path))))
-                    }
-                    ToolSummary::Count { count, unit } => Some((
-                        true,
-                        format!("{count} {}", if count == 1 { singular(unit) } else { unit }),
-                    )),
-                    ToolSummary::Changes { files, lines } => {
-                        Some((true, change_detail(name, files, lines)))
-                    }
-                    ToolSummary::Process { id, elapsed_ms } => Some((
-                        true,
-                        id.map_or_else(
-                            || format!("{:.1}s", elapsed_ms as f64 / 1000.0),
-                            |id| format!("#{id} · Started"),
-                        ),
-                    )),
-                    ToolSummary::ProcessFailed { status, exit_code } => {
-                        let detail = match (status, exit_code) {
-                            ("exited", Some(code)) => format!("Exit {code}"),
-                            ("exited", None) => "terminated without an exit code".into(),
-                            ("timed_out", _) => "timed out".into(),
-                            (status, _) => status.into(),
-                        };
-                        Some((false, detail))
-                    }
-                    ToolSummary::Done => None,
-                },
-            },
-            Progress::ToolDetail { .. } | Progress::ToolImages { .. } => Self::Ignored,
-            Progress::HistoryFailure(error) => Self::Error(error.to_owned()),
-        }
-    }
+    transcript: Transcript,
+    activity: Option<TurnActivity>,
 }
 
 impl ToolProgress {
-    pub(super) fn finish_pending(
-        &mut self,
-        renderer: &mut TerminalRenderer<impl Write>,
-        state: &str,
-    ) -> io::Result<()> {
-        for tool in self.active.drain(..) {
-            if tool.name == "question" && state == "waiting for answer" {
-                continue;
-            }
-            renderer.render(TerminalEvent::Result(&format!(
-                "• {} · {state}",
-                tool.label
-            )))?;
-        }
-        Ok(())
-    }
-
-    /// Retain active tools while the conversation has no terminal attached.
-    pub(super) fn observe(&mut self, event: Update) {
-        match event {
-            Update::ToolStarted {
-                id,
-                name,
-                arguments,
-            } => self.active.push(ActiveTool {
-                id,
-                label: tool_label(&name, &arguments),
-                name,
-                outcome: None,
-            }),
-            Update::ToolFinished { id, .. } => self.active.retain(|tool| tool.id != id),
-            Update::ToolSummary { id, outcome, .. } => {
-                if let Some(tool) = self.active.iter_mut().find(|tool| tool.id == id) {
-                    tool.outcome = outcome;
+    /// Keeps up with a conversation that has no terminal attached.
+    pub(super) fn observe(&mut self, update: TimelineUpdate) {
+        match update {
+            TimelineUpdate::Timeline(timeline) => {
+                for record in &timeline.records {
+                    self.transcript.apply(record);
                 }
+                self.activity = timeline.state.activity;
             }
-            _ => (),
+            TimelineUpdate::Record(record) => self.transcript.apply(&record),
+            TimelineUpdate::State(state) => self.activity = state.activity,
         }
     }
 
     pub(super) fn render(
         &mut self,
         renderer: &mut TerminalRenderer<impl Write>,
-        event: Update,
+        update: TimelineUpdate,
         status: Option<&TerminalStatus>,
     ) -> io::Result<()> {
-        match (event, status) {
-            (Update::McpProgress(detail), Some(status)) => {
-                status.activity(TerminalState::RunningTool, Some(detail))
+        let activity = match update {
+            TimelineUpdate::Record(record) => return self.record(renderer, &record, status),
+            TimelineUpdate::Timeline(timeline) => {
+                for record in &timeline.records {
+                    self.record(renderer, record, status)?;
+                }
+                timeline.state.activity
             }
-            (Update::McpProgress(detail), None) => renderer.render(TerminalEvent::Result(&detail)),
-            (Update::Steering(text), Some(status)) => {
-                super::pending_input::show_delivery(status, &text)
-            }
-            (Update::Steering(text), None) => {
-                renderer.render(TerminalEvent::Result(&format!("You › {text}")))
-            }
-            (Update::TextDelta(text), Some(status)) => {
-                status.activity(TerminalState::Responding, None)?;
-                status.markdown_delta(&text)
-            }
-            (Update::Compacting, _) => {
+            TimelineUpdate::State(state) => state.activity,
+        };
+        if activity == self.activity {
+            return Ok(());
+        }
+        self.activity = activity;
+        match (&self.activity, status) {
+            (Some(TurnActivity::Compacting), _) => {
                 renderer.render(TerminalEvent::Divider("Compacting history…"))
             }
-            (Update::ReasoningDelta(bytes), _) => {
-                self.reasoning_bytes = self.reasoning_bytes.saturating_add(bytes);
-                Ok(())
+            (Some(TurnActivity::McpProgress { message }), Some(status)) => {
+                status.activity(TerminalState::RunningTool, Some(message.clone()))
             }
-            (Update::ModelStepEnded, Some(status)) => {
-                status.finish_markdown()?;
-                if self.reasoning_bytes > 0 {
-                    let chars = self.reasoning_bytes;
-                    self.reasoning_bytes = 0;
-                    renderer
-                        .render(TerminalEvent::Result(&format!("Thinking · {chars} chars",)))?;
-                }
-                status.activity(TerminalState::Working, None)
+            (Some(TurnActivity::McpProgress { message }), None) => {
+                renderer.render(TerminalEvent::Result(message))
             }
-            (event @ Update::ToolStarted { .. }, Some(status)) => {
-                self.observe(event);
-                self.show_tools(status)
-            }
-            (Update::ToolFinished { id, ok }, Some(status)) => {
-                if let Some(index) = self.active.iter().position(|tool| tool.id == id) {
-                    let tool = self.active.remove(index);
-                    let (success, detail) = tool.outcome.unwrap_or((ok, String::new()));
-                    self.show_tools(status)?;
-                    if success
-                        && matches!(
-                            tool.name.as_str(),
-                            "tool_list"
-                                | "process_wait"
-                                | "agent_wait"
-                                | "process_status"
-                                | "agent_status"
-                        )
-                    {
-                        return Ok(());
-                    }
-                    if success
-                        && matches!(tool.name.as_str(), "shell" | "exec")
-                        && detail.starts_with('#')
-                    {
-                        // The task monitor owns the active row and eventual result.
-                        return Ok(());
-                    }
-                    let mut label = tool.label;
-                    let mut detail = detail.as_str();
-                    if success
-                        && is_file_action(&tool.name)
-                        && !detail.is_empty()
-                        && !detail.starts_with('+')
-                        && !detail.contains(" files")
-                        && detail != "No changes"
-                    {
-                        label = detail.to_owned();
-                        detail = "";
-                    } else if success {
-                        label = completed_label(&tool.name, label);
-                    }
-                    return status.tool_result(&label, detail, Some(success));
-                }
-                self.show_tools(status)
-            }
-            (Update::TextDelta(text), None) => renderer.render(TerminalEvent::TextDelta(&text)),
-            (Update::ModelStepEnded, None) => {
-                self.reasoning_bytes = 0;
-                renderer.finish()
-            }
-            (Update::ToolStarted { name, .. }, None) => {
-                renderer.render(TerminalEvent::Result(&format!("{name} …")))
-            }
-            (Update::ToolFinished { .. }, None) => Ok(()),
-            (Update::ToolSummary { id, name, outcome }, status) => {
-                if status.is_some()
-                    && let Some(tool) = self.active.iter_mut().find(|tool| tool.id == id)
-                {
-                    tool.outcome = outcome;
-                    return Ok(());
-                }
-                match outcome {
-                    Some((true, detail)) => {
-                        renderer.render(TerminalEvent::Result(&format!("{name}: {detail}")))
-                    }
-                    Some((false, detail)) => {
-                        renderer.render(TerminalEvent::Error(&format!("{name}: {detail}")))
-                    }
-                    None => renderer.render(TerminalEvent::Result(&format!("{name}: done"))),
-                }
-            }
-            (Update::Ignored, _) => Ok(()),
-            (Update::Error(message), _) => renderer.render(TerminalEvent::Error(&message)),
+            (None, Some(status)) => self.show_tools(status),
+            (None, None) => Ok(()),
         }
     }
 
+    fn record(
+        &mut self,
+        renderer: &mut TerminalRenderer<impl Write>,
+        record: &Record,
+        status: Option<&TerminalStatus>,
+    ) -> io::Result<()> {
+        if record.session.seq <= self.transcript.head() {
+            return Ok(());
+        }
+        let writing = self.transcript.streaming().is_some();
+        if let Payload::Turn(TurnPayload::Ended(ended)) = &record.payload {
+            if writing {
+                finish_text(renderer, status)?;
+            }
+            self.leave_running(
+                renderer,
+                match ended.outcome {
+                    TurnOutcome::WaitingForInput => "waiting for answer",
+                    TurnOutcome::Cancelled => "cancelled",
+                    _ => "interrupted",
+                },
+            )?;
+        }
+        self.transcript.apply(record);
+        match &record.payload {
+            Payload::Dialogue(DialoguePayload::SteeringAdmitted(message)) => match status {
+                Some(status) => super::pending_input::show_delivery(status, &message.text),
+                None => renderer.render(TerminalEvent::Result(&format!("You › {}", message.text))),
+            },
+            // The text of a request that is sent again was never accepted.
+            Payload::Model(ModelPayload::StepStarted(_)) if writing => {
+                finish_text(renderer, status)
+            }
+            Payload::Model(ModelPayload::TextDelta(delta)) => {
+                write_text(renderer, status, &delta.text)
+            }
+            Payload::Model(ModelPayload::StepCompleted(step)) => {
+                if !writing
+                    && let Some(text) = step.text.as_deref().filter(|t| !t.trim().is_empty())
+                {
+                    write_text(renderer, status, text)?;
+                }
+                finish_text(renderer, status)?;
+                let Some(status) = status else {
+                    return Ok(());
+                };
+                let thought = self.changed_by(record).find_map(|entry| match &entry.item {
+                    TranscriptItem::Reasoning { text, .. } => Some(text.chars().count()),
+                    _ => None,
+                });
+                if let Some(chars) = thought {
+                    renderer.render(TerminalEvent::Result(&format!("Thinking · {chars} chars")))?;
+                }
+                status.activity(TerminalState::Working, None)
+            }
+            Payload::Tools(ToolsPayload::Call(call)) => match status {
+                Some(status) => self.show_tools(status),
+                None => renderer.render(TerminalEvent::Result(&format!("{} …", call.name))),
+            },
+            Payload::Tools(ToolsPayload::Result(_)) => {
+                if let Some(status) = status {
+                    self.show_tools(status)?;
+                }
+                match self.changed_by(record).find_map(tool) {
+                    Some(tool) => show_result(renderer, status, tool),
+                    None => Ok(()),
+                }
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The entries whose latest change is `record`.
+    fn changed_by(&self, record: &Record) -> impl Iterator<Item = &TranscriptEntry> {
+        let seq = record.session.seq;
+        self.transcript
+            .entries()
+            .iter()
+            .rev()
+            .map(|entry| &**entry)
+            .filter(move |entry| entry.last == seq)
+    }
+
+    fn running(&self) -> impl Iterator<Item = &ToolEntry> {
+        self.transcript
+            .entries()
+            .iter()
+            .filter_map(|entry| tool(entry))
+            .filter(|tool| tool.status == ToolStatus::Running)
+    }
+
+    /// Says what became of the calls the terminal stops showing as running.
+    pub(super) fn leave_running(
+        &self,
+        renderer: &mut TerminalRenderer<impl Write>,
+        state: &str,
+    ) -> io::Result<()> {
+        for tool in self.running() {
+            // The question itself is asked next.
+            if tool.name == "question" && state == "waiting for answer" {
+                continue;
+            }
+            renderer.render(TerminalEvent::Result(&format!(
+                "• {} · {state}",
+                label(tool)
+            )))?;
+        }
+        Ok(())
+    }
+
     pub(super) fn show_tools(&self, status: &TerminalStatus) -> io::Result<()> {
-        match self.active.as_slice() {
-            [] => status.activity(TerminalState::Working, None),
-            [first] => status.activity(
-                TerminalState::RunningTool,
-                Some(format!("  • {}", preview(&first.label))),
-            ),
-            [first, rest @ ..] => status.activity(
+        let mut running = self.running();
+        let Some(first) = running.next() else {
+            return status.activity(TerminalState::Working, None);
+        };
+        let first = preview(&label(first));
+        match running.count() {
+            0 => status.activity(TerminalState::RunningTool, Some(format!("  • {first}"))),
+            rest => status.activity(
                 TerminalState::RunningTools,
-                Some(format!(
-                    "  • {} tools · {}",
-                    rest.len() + 1,
-                    preview(&first.label)
-                )),
+                Some(format!("  • {} tools · {first}", rest + 1)),
             ),
         }
     }
 }
 
-fn singular(unit: &str) -> &str {
-    match unit {
-        "matches" => "match",
-        "repositories" => "repository",
-        _ => unit.strip_suffix('s').unwrap_or(unit),
+fn tool(entry: &TranscriptEntry) -> Option<&ToolEntry> {
+    match &entry.item {
+        TranscriptItem::Tool(tool) => Some(tool),
+        _ => None,
     }
+}
+
+fn write_text(
+    renderer: &mut TerminalRenderer<impl Write>,
+    status: Option<&TerminalStatus>,
+    text: &str,
+) -> io::Result<()> {
+    let Some(status) = status else {
+        return renderer.render(TerminalEvent::TextDelta(text));
+    };
+    status.activity(TerminalState::Responding, None)?;
+    status.markdown_delta(text)
+}
+
+fn finish_text(
+    renderer: &mut TerminalRenderer<impl Write>,
+    status: Option<&TerminalStatus>,
+) -> io::Result<()> {
+    match status {
+        Some(status) => status.finish_markdown(),
+        None => renderer.finish(),
+    }
+}
+
+fn show_result(
+    renderer: &mut TerminalRenderer<impl Write>,
+    status: Option<&TerminalStatus>,
+    tool: &ToolEntry,
+) -> io::Result<()> {
+    let (ok, detail) = outcome(tool);
+    let Some(status) = status else {
+        let detail = detail
+            .as_deref()
+            .unwrap_or(if ok { "done" } else { "failed" });
+        let line = format!("{}: {detail}", tool.name);
+        return renderer.render(if ok {
+            TerminalEvent::Result(&line)
+        } else {
+            TerminalEvent::Error(&line)
+        });
+    };
+    if !ok {
+        return status.tool_result(&label(tool), detail.as_deref().unwrap_or(""), Some(false));
+    }
+    let waiting = matches!(
+        tool.name.as_str(),
+        "tool_list" | "process_wait" | "agent_wait" | "process_status" | "agent_status"
+    );
+    // The task monitor owns the row and the eventual result of a process.
+    let background = matches!(
+        tool.summary(),
+        Some(ToolSummary::Process { id: Some(_), .. })
+    );
+    if waiting || background && matches!(tool.name.as_str(), "shell" | "exec") {
+        return Ok(());
+    }
+    match (tool.summary(), detail) {
+        // The outcome names the file: the call's label would repeat it.
+        (Some(ToolSummary::File { .. }), Some(detail))
+            if matches!(tool.name.as_str(), "write" | "edit" | "mkdir" | "delete") =>
+        {
+            status.tool_result(&detail, "", Some(true))
+        }
+        (_, detail) => status.tool_result(
+            &tool_label(&tool.name, &tool.arguments, true),
+            detail.as_deref().unwrap_or(""),
+            Some(true),
+        ),
+    }
+}
+
+/// Whether the call did what it was asked to, and a few words about it.
+fn outcome(tool: &ToolEntry) -> (bool, Option<String>) {
+    let detail = match tool.summary() {
+        None => return (tool.status == ToolStatus::Done, None),
+        Some(ToolSummary::Error { message }) => return (false, Some(preview(message))),
+        Some(ToolSummary::ProcessFailed { status, exit_code }) => {
+            let detail = match (status.as_str(), exit_code) {
+                ("exited", Some(code)) => format!("Exit {code}"),
+                ("exited", None) => "terminated without an exit code".into(),
+                ("timed_out", _) => "timed out".into(),
+                (status, _) => status.into(),
+            };
+            return (false, Some(detail));
+        }
+        Some(ToolSummary::File { status, path }) => format!("{} {}", title(status), preview(path)),
+        Some(ToolSummary::Changes { files, lines }) => change_detail(&tool.name, *files, *lines),
+        Some(ToolSummary::Process { id: Some(id), .. }) => format!("#{id} · Started"),
+        Some(ToolSummary::Process { elapsed_ms, .. }) => {
+            format!("{:.1}s", *elapsed_ms as f64 / 1000.0)
+        }
+        Some(count @ ToolSummary::Count { .. }) => count.to_string(),
+    };
+    (true, Some(detail))
 }
 
 fn change_detail(name: &str, files: usize, lines: Option<(usize, usize)>) -> String {
@@ -305,31 +311,6 @@ fn change_detail(name: &str, files: usize, lines: Option<(usize, usize)>) -> Str
     }
 }
 
-fn is_file_action(name: &str) -> bool {
-    matches!(name, "write" | "edit" | "mkdir" | "delete")
-}
-
-fn completed_label(name: &str, label: String) -> String {
-    let (from, to) = match name {
-        "edit" => ("Edit", "Edited"),
-        "write" => ("Write", "Created"),
-        "apply_patch" => ("Apply patch", "Applied patch"),
-        "apply_rename_symbol" => ("Rename", "Renamed"),
-        "mkdir" => ("Create directory", "Created directory"),
-        "move" => ("Move", "Moved"),
-        "delete" => ("Delete", "Deleted"),
-        "file_undo" => ("Undo changes in", "Undid changes in"),
-        "file_redo" => ("Reapply changes in", "Reapplied changes in"),
-        "file_restore" => ("Restore", "Restored"),
-        "artifact_write" | "memory_add" => ("Save", "Saved"),
-        "skill_read" | "mcp_get_prompt" => ("Load", "Loaded"),
-        "web_fetch" => ("Open", "Opened"),
-        "web_download" => ("Download", "Downloaded"),
-        _ => return label,
-    };
-    label.replacen(from, to, 1)
-}
-
 fn title(text: &str) -> String {
     let mut chars = text.chars();
     chars.next().map_or_else(String::new, |ch| {
@@ -337,15 +318,20 @@ fn title(text: &str) -> String {
     })
 }
 
-fn tool_label(name: &str, arguments: &str) -> String {
-    let Ok(fields) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(arguments)
-    else {
+/// The call in a few words: what it does and to what.
+pub(super) fn label(tool: &ToolEntry) -> String {
+    tool_label(&tool.name, &tool.arguments, false)
+}
+
+/// `done` says that the call has done what it was asked to.
+fn tool_label(name: &str, arguments: &Value, done: bool) -> String {
+    let Some(fields) = arguments.as_object() else {
         return format!("{name} · arguments unavailable");
     };
     let get = |key: &str| {
         fields
             .get(key)
-            .and_then(serde_json::Value::as_str)
+            .and_then(Value::as_str)
             .map(|text| shorten(text, 96))
     };
     let path = || get("path").unwrap_or_default();
@@ -356,6 +342,7 @@ fn tool_label(name: &str, arguments: &str) -> String {
             format!("{verb} {value}")
         }
     };
+    let verb = |doing, did| if done { did } else { doing };
     let query = |key| get(key).map_or_else(String::new, |text| format!("\"{text}\""));
     let list = |key| fields.get(key).map(argument_value).unwrap_or_default();
     let id = || fields.get("id").map(argument_value).unwrap_or_default();
@@ -367,7 +354,7 @@ fn tool_label(name: &str, arguments: &str) -> String {
     match name {
         "read" => target("Read", location()),
         "read_batch" => {
-            if let Some(paths) = fields.get("paths").and_then(serde_json::Value::as_array) {
+            if let Some(paths) = fields.get("paths").and_then(Value::as_array) {
                 let count = paths.len();
                 format!(
                     "Read {count} {} · {}",
@@ -380,10 +367,7 @@ fn tool_label(name: &str, arguments: &str) -> String {
         }
         "grep" => format!(
             "Search {} in {}",
-            if fields
-                .get("pattern")
-                .is_some_and(serde_json::Value::is_array)
-            {
+            if fields.get("pattern").is_some_and(Value::is_array) {
                 list("pattern")
             } else {
                 query("pattern")
@@ -393,13 +377,14 @@ fn tool_label(name: &str, arguments: &str) -> String {
                 .unwrap_or_else(|| ".".into())
         ),
         "glob" => target("Find", get("pattern").unwrap_or_default()),
-        "write" => target("Write", path()),
-        "edit" => target("Edit", path()),
-        "apply_patch" => "Apply patch".into(),
-        "mkdir" => target("Create directory", path()),
-        "delete" => target("Delete", path()),
+        "write" => target(verb("Write", "Created"), path()),
+        "edit" => target(verb("Edit", "Edited"), path()),
+        "apply_patch" => verb("Apply patch", "Applied patch").into(),
+        "mkdir" => target(verb("Create directory", "Created directory"), path()),
+        "delete" => target(verb("Delete", "Deleted"), path()),
         "move" => format!(
-            "Move {} → {}",
+            "{} {} → {}",
+            verb("Move", "Moved"),
             path(),
             get("destination").unwrap_or_default()
         ),
@@ -407,7 +392,7 @@ fn tool_label(name: &str, arguments: &str) -> String {
         "exec" => {
             let program = get("program").unwrap_or_default();
             let program = program.rsplit(['/', '\\']).next().unwrap_or(&program);
-            let args = fields.get("args").and_then(serde_json::Value::as_array);
+            let args = fields.get("args").and_then(Value::as_array);
             let mut command = program.to_owned();
             for arg in args.into_iter().flatten().take(4) {
                 let arg = argument_value(arg);
@@ -449,7 +434,7 @@ fn tool_label(name: &str, arguments: &str) -> String {
             if name == "rename_symbol" {
                 "Rename preview ·"
             } else {
-                "Rename"
+                verb("Rename", "Renamed")
             },
             path(),
             list("new_name")
@@ -458,7 +443,7 @@ fn tool_label(name: &str, arguments: &str) -> String {
         "git_status" => "Git status".into(),
         "git_diff" => format!(
             "Git diff · {}",
-            if fields.get("staged").and_then(serde_json::Value::as_bool) == Some(true) {
+            if fields.get("staged").and_then(Value::as_bool) == Some(true) {
                 "staged"
             } else {
                 "unstaged"
@@ -468,9 +453,9 @@ fn tool_label(name: &str, arguments: &str) -> String {
         "git_show" => target("Git commit", list("commit")),
         "git_worktrees" => "Git worktrees".into(),
         "file_history" => target("History ·", path()),
-        "file_undo" => target("Undo changes in", path()),
-        "file_redo" => target("Reapply changes in", path()),
-        "file_restore" => target("Restore", path()),
+        "file_undo" => target(verb("Undo changes in", "Undid changes in"), path()),
+        "file_redo" => target(verb("Reapply changes in", "Reapplied changes in"), path()),
+        "file_restore" => target(verb("Restore", "Restored"), path()),
         "session_goal" => match get("action").as_deref() {
             Some("checks") => "List goal checks",
             Some("start") => "Set session goal",
@@ -488,16 +473,16 @@ fn tool_label(name: &str, arguments: &str) -> String {
             get("query").unwrap_or_else(|| list("names")),
         ),
         "skills_list" => "Available skills".into(),
-        "skill_read" => target("Load skill", id()),
-        "artifact_write" => target("Save artifact", id()),
+        "skill_read" => target(verb("Load skill", "Loaded skill"), id()),
+        "artifact_write" => target(verb("Save artifact", "Saved artifact"), id()),
         "artifact_read" => target("Read artifact", id()),
         "artifact_list" => "Artifacts".into(),
         "web_search" => target("Web search", query("query")),
-        "web_fetch" => target("Open", list("url")),
+        "web_fetch" => target(verb("Open", "Opened"), list("url")),
         "github_search_repos" => target("GitHub search", query("query")),
-        "web_download" => target("Download", list("url")),
+        "web_download" => target(verb("Download", "Downloaded"), list("url")),
         "memory_search" => target("Memory search", query("query")),
-        "memory_add" => target("Save memory", id()),
+        "memory_add" => target(verb("Save memory", "Saved memory"), id()),
         "agent_start" => format!("Agent {} · {}", id(), list("prompt")),
         "agent_status" => target("Agent", id()),
         "agent_wait" => target("Wait for agent", get("id").unwrap_or_else(|| list("ids"))),
@@ -520,19 +505,24 @@ fn tool_label(name: &str, arguments: &str) -> String {
         "mcp_resource_templates" => target("MCP resource templates ·", list("server")),
         "mcp_prompts" => target("MCP prompts ·", list("server")),
         "mcp_read_resource" => format!("Read MCP resource · {} · {}", list("server"), list("uri")),
-        "mcp_get_prompt" => format!("Load MCP prompt · {} · {}", list("server"), list("name")),
+        "mcp_get_prompt" => format!(
+            "{} MCP prompt · {} · {}",
+            verb("Load", "Loaded"),
+            list("server"),
+            list("name")
+        ),
         "mcp_call" => format!("{} › {}", list("server"), list("tool")),
         _ => generic_label(name, fields),
     }
 }
 
-fn generic_label(name: &str, fields: serde_json::Map<String, serde_json::Value>) -> String {
+fn generic_label(name: &str, fields: &serde_json::Map<String, Value>) -> String {
     let mut fields = fields.into_iter().collect::<Vec<_>>();
     fields.sort_by_key(|(key, _)| !matches!(key.as_str(), "path" | "script" | "program"));
     let omitted = fields.len().saturating_sub(3);
     let mut parts = Vec::new();
     for (key, value) in fields.into_iter().take(3) {
-        let text = argument_value(&value);
+        let text = argument_value(value);
         parts.push(if matches!(key.as_str(), "path" | "script" | "program") {
             text
         } else {
@@ -549,9 +539,9 @@ fn generic_label(name: &str, fields: serde_json::Map<String, serde_json::Value>)
     }
 }
 
-fn argument_value(value: &serde_json::Value) -> String {
+fn argument_value(value: &Value) -> String {
     match value {
-        serde_json::Value::String(text) => {
+        Value::String(text) => {
             let mut lines = text.lines();
             let first = lines.next().unwrap_or_default();
             let mut display = shorten(first, 56);
@@ -561,16 +551,14 @@ fn argument_value(value: &serde_json::Value) -> String {
             }
             display
         }
-        serde_json::Value::Array(items) => {
+        Value::Array(items) => {
             let mut shown = items
                 .iter()
                 .take(2)
                 .map(|item| match item {
-                    serde_json::Value::String(text) => {
-                        shorten(text.lines().next().unwrap_or_default(), 34)
-                    }
-                    serde_json::Value::Array(items) => format!("[{} items]", items.len()),
-                    serde_json::Value::Object(fields) => format!("{{{} fields}}", fields.len()),
+                    Value::String(text) => shorten(text.lines().next().unwrap_or_default(), 34),
+                    Value::Array(items) => format!("[{} items]", items.len()),
+                    Value::Object(fields) => format!("{{{} fields}}", fields.len()),
                     _ => item.to_string(),
                 })
                 .collect::<Vec<_>>();
@@ -583,7 +571,7 @@ fn argument_value(value: &serde_json::Value) -> String {
                 shown.join(", ")
             }
         }
-        serde_json::Value::Object(fields) => format!("{{{} fields}}", fields.len()),
+        Value::Object(fields) => format!("{{{} fields}}", fields.len()),
         _ => value.to_string(),
     }
 }
@@ -604,15 +592,29 @@ fn preview(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_finished_call_says_what_it_did_whatever_its_target_is_called() {
+        let label = |done| {
+            tool_label(
+                "move",
+                &json!({"path":"Move.md","destination":"docs/Move.md"}),
+                done,
+            )
+        };
+        assert_eq!(label(false), "Move Move.md → docs/Move.md");
+        assert_eq!(label(true), "Moved Move.md → docs/Move.md");
+    }
 
     #[test]
     fn goal_checks_have_a_distinct_label() {
         assert_eq!(
-            tool_label("session_goal", r#"{"action":"get"}"#),
+            tool_label("session_goal", &json!({"action":"get"}), false),
             "Read session goal"
         );
         assert_eq!(
-            tool_label("session_goal", r#"{"action":"checks","id":1}"#),
+            tool_label("session_goal", &json!({"action":"checks","id":1}), false),
             "List goal checks"
         );
     }
@@ -622,25 +624,41 @@ mod tests {
         assert_eq!(
             tool_label(
                 "edit",
-                r#"{"path":"src/lib.rs","snapshot_id":"abc","changes":[{"old":"x","new":"y"}]}"#
+                &json!({"path":"src/lib.rs","snapshot_id":"abc","changes":[{"old":"x","new":"y"}]}),
+                false,
             ),
             "Edit src/lib.rs"
         );
         assert_eq!(
-            tool_label("read", r#"{"path":"docs/terminal.md"}"#),
+            tool_label("read", &json!({"path":"docs/terminal.md"}), false),
             "Read docs/terminal.md"
         );
         assert_eq!(
-            tool_label("exec", r#"{"args":["test","--locked"],"program":"cargo"}"#),
+            tool_label(
+                "exec",
+                &json!({"args":["test","--locked"],"program":"cargo"}),
+                false,
+            ),
             "cargo test --locked"
         );
-        assert_eq!(tool_label("tool_list", "{}"), "Available tools");
         assert_eq!(
-            tool_label("read_batch", r#"{"paths":["a.rs","b.rs","c.rs","d.rs"]}"#),
+            tool_label("tool_list", &json!({}), false),
+            "Available tools"
+        );
+        assert_eq!(
+            tool_label(
+                "read_batch",
+                &json!({"paths":["a.rs","b.rs","c.rs","d.rs"]}),
+                false,
+            ),
             "Read 4 files · a.rs, b.rs, +2 more"
         );
         assert_eq!(
-            tool_label("shell", r#"{"script":"cargo test\nnext command"}"#),
+            tool_label(
+                "shell",
+                &json!({"script":"cargo test\nnext command"}),
+                false
+            ),
             "cargo test (+1 lines)"
         );
     }

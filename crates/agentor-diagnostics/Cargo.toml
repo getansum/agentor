@@ -7,10 +7,9 @@ publish.workspace = true
 [dependencies]
 getrandom = "0.4"
 ring = "0.17"
-rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "cache"] }
 serde = "1"
 serde_json = "1"
-tempfile = "3"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
 

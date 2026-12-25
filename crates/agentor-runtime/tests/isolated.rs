@@ -4,6 +4,7 @@ use agentor_agents::{
     AgentInstanceId, AgentProfileId, Member, Team, TeamError, TeamId, WorkItemId, WorkItemSpec,
 };
 use agentor_protocol::FinishReason;
+use agentor_protocol::Payload;
 use agentor_runtime::{
     BootstrapOptions, CancellationToken, DeletionPolicy, PermissionMode, PermissionPolicy,
     SessionId, SnapshotPath, Workspace, WorkspaceTrust,
@@ -16,8 +17,13 @@ use agentor_runtime::{
         SnapshotApplyError, SnapshotTransferMode, history::SnapshotApplyWithHistoryError,
     },
 };
-use agentor_storage::{HistoryWorkspaceId, SessionEntry, SessionPayload, SessionStore};
-use agentor_team::WorkerError;
+use agentor_session_store::{SessionCatalog, SharedEnvironment};
+use agentor_storage::{GitContext, GitRef, HistoryWorkspaceId, SessionEntry, TitleSource};
+use agentor_team::{
+    SessionTape, WorkerError,
+    effects::{ExternalAction, ExternalActionKind, ExternalActionStatus, ExternalActions},
+    tape::TEAM_STATE,
+};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -26,15 +32,49 @@ use tokio::{
 };
 
 #[tokio::test]
+async fn project_conversations_are_bound_to_one_registered_working_root()
+-> Result<(), Box<dyn Error>> {
+    use agentor_runtime::interactive::InteractiveSessions;
+    use agentor_storage::{ConversationFilter, ConversationScope};
+    let fixture = Fixture::with_repository(false).await?;
+    for _ in 0..2 {
+        InteractiveSessions::open(
+            fixture.options()?.source,
+            fixture.services(),
+            Some(PermissionMode::ReadOnly),
+        )?;
+    }
+    let store = agentor_storage::EnvironmentRoot::at(fixture.directory.path().join("environment"))
+        .open()?;
+    assert_eq!(store.projects()?.len(), 1);
+    let root = agentor_workspace::WorkspaceRoot::new(&fixture.source)?;
+    let binding = store
+        .workspace_by_path(root.as_path())?
+        .ok_or("working root is not registered")?;
+    let conversations = store.conversations(ConversationFilter::All)?;
+    assert!(!conversations.is_empty());
+    for conversation in conversations {
+        assert_eq!(
+            conversation.scope,
+            ConversationScope::Workspace {
+                workspace: binding.workspace.clone(),
+                git: GitContext::None,
+            }
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn read_project_image_reaches_model_in_read_only_mode() -> Result<(), Box<dyn Error>> {
-    use agentor_runtime::{application::SessionServices, interactive::InteractiveSessions};
+    use agentor_runtime::interactive::InteractiveSessions;
     use base64::Engine;
     let fixture = Fixture::with_repository(false).await?;
     let path = fixture.source.join("drawing.png");
     image::RgbaImage::new(7, 4).save(&path)?;
     let (_manager, view) = InteractiveSessions::open(
         fixture.options()?.source,
-        SessionServices::default(),
+        fixture.services(),
         Some(PermissionMode::ReadOnly),
     )?;
     let turn = view.session.send_message("Read the drawing".into())?;
@@ -59,9 +99,7 @@ async fn read_project_image_reaches_model_in_read_only_mode() -> Result<(), Box<
 
 #[tokio::test]
 async fn attached_images_survive_reopen_after_source_removal() -> Result<(), Box<dyn Error>> {
-    use agentor_runtime::{
-        application::SessionServices, interactive::InteractiveSessions, media::MediaStore,
-    };
+    use agentor_runtime::{interactive::InteractiveSessions, media::MediaStore};
     let fixture = Fixture::with_repository(false).await?;
     let path = fixture.source.join("source.png");
     image::RgbaImage::new(12, 8).save(&path)?;
@@ -72,7 +110,7 @@ async fn attached_images_survive_reopen_after_source_removal() -> Result<(), Box
     for index in 0..2 {
         let (_manager, view) = InteractiveSessions::open(
             fixture.options()?.source,
-            SessionServices::default(),
+            fixture.services(),
             Some(PermissionMode::ReadOnly),
         )?;
         let turn = if index == 0 {
@@ -87,7 +125,7 @@ async fn attached_images_survive_reopen_after_source_removal() -> Result<(), Box
         let (stream, request) =
             timeout(Duration::from_secs(10), accept(&fixture.listener)).await??;
         assert!(matches!(
-            view.session.snapshot().messages.first(),
+            view.session.transcript()?.messages().first(),
             Some(agentor_protocol::DialogueMessage::UserMedia { text, images })
                 if text == "compare" && images == &[original.clone(), second.clone()]
         ));
@@ -119,7 +157,7 @@ async fn attached_images_survive_reopen_after_source_removal() -> Result<(), Box
 #[tokio::test]
 async fn mcp_search_and_image_reach_the_model_without_base64_in_history()
 -> Result<(), Box<dyn Error>> {
-    use agentor_runtime::{application::SessionServices, interactive::InteractiveSessions};
+    use agentor_runtime::interactive::InteractiveSessions;
     let fixture = Fixture::with_repository(false).await?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let project = fixture.source.join(".agentor");
@@ -133,7 +171,7 @@ async fn mcp_search_and_image_reach_the_model_without_base64_in_history()
     )?;
     let (mut manager, view) = InteractiveSessions::open(
         fixture.options()?.source,
-        SessionServices::default(),
+        fixture.services(),
         Some(PermissionMode::Bypass),
     )?;
     manager.trust_session()?;
@@ -214,7 +252,7 @@ async fn mcp_search_and_image_reach_the_model_without_base64_in_history()
 
 #[tokio::test]
 async fn mcp_layers_activate_only_after_session_trust() -> Result<(), Box<dyn Error>> {
-    use agentor_runtime::{application::SessionServices, interactive::InteractiveSessions};
+    use agentor_runtime::interactive::InteractiveSessions;
     let fixture = Fixture::with_repository(false).await?;
     let mut options = fixture.options()?.source;
     options.policy = options
@@ -230,11 +268,8 @@ async fn mcp_layers_activate_only_after_session_trust() -> Result<(), Box<dyn Er
     )?;
     let shared = project.join("mcp.toml");
     fs::write(&shared, "invalid")?;
-    let (mut manager, view) = InteractiveSessions::open(
-        options,
-        SessionServices::default(),
-        Some(PermissionMode::ReadWrite),
-    )?;
+    let (mut manager, view) =
+        InteractiveSessions::open(options, fixture.services(), Some(PermissionMode::ReadWrite))?;
     assert!(manager.trust_session().is_err());
     fs::write(
         &shared,
@@ -261,17 +296,14 @@ async fn mcp_layers_activate_only_after_session_trust() -> Result<(), Box<dyn Er
 #[tokio::test]
 async fn trust_refusal_allows_explicit_retry_on_same_item_and_worker() -> Result<(), Box<dyn Error>>
 {
-    use agentor_runtime::{application::SessionServices, interactive::InteractiveSessions};
+    use agentor_runtime::interactive::InteractiveSessions;
     let fixture = Fixture::with_repository(false).await?;
     let mut options = fixture.options()?.source;
     options.policy = options
         .policy
         .with_workspace_trust(WorkspaceTrust::Undecided);
-    let (mut manager, view) = InteractiveSessions::open(
-        options,
-        SessionServices::default(),
-        Some(PermissionMode::Bypass),
-    )?;
+    let (mut manager, view) =
+        InteractiveSessions::open(options, fixture.services(), Some(PermissionMode::Bypass))?;
     let args = json!({"id":"editor","prompt":"Edit body","item":"body","paths":["file"]});
     let listener = &fixture.listener;
     timeout(Duration::from_secs(20), async {
@@ -312,15 +344,12 @@ async fn trust_refusal_allows_explicit_retry_on_same_item_and_worker() -> Result
 
 #[tokio::test]
 async fn research_path_hints_never_grant_write_access() -> Result<(), Box<dyn Error>> {
-    use agentor_runtime::{application::SessionServices, interactive::InteractiveSessions};
+    use agentor_runtime::interactive::InteractiveSessions;
 
     for mode in [PermissionMode::ReadOnly, PermissionMode::Bypass] {
         let fixture = Fixture::with_repository(false).await?;
-        let (_manager, view) = InteractiveSessions::open(
-            fixture.options()?.source,
-            SessionServices::default(),
-            Some(mode),
-        )?;
+        let (_manager, view) =
+            InteractiveSessions::open(fixture.options()?.source, fixture.services(), Some(mode))?;
         let listener = &fixture.listener;
         timeout(Duration::from_secs(20), async {
             let run = view.session.send_message("Review the file".into())?;
@@ -364,11 +393,11 @@ async fn research_path_hints_never_grant_write_access() -> Result<(), Box<dyn Er
 
 #[tokio::test]
 async fn research_needs_review_and_cannot_replace_implementation() -> Result<(), Box<dyn Error>> {
-    use agentor_runtime::{application::SessionServices, interactive::InteractiveSessions};
+    use agentor_runtime::interactive::InteractiveSessions;
     let fixture = Fixture::with_repository(false).await?;
     let (_manager, view) = InteractiveSessions::open(
         fixture.options()?.source,
-        SessionServices::default(),
+        fixture.services(),
         Some(PermissionMode::ReadOnly),
     )?;
     let listener = &fixture.listener;
@@ -469,7 +498,7 @@ async fn interactive_delegation_publishes_without_a_git_repository() -> Result<(
 #[tokio::test]
 async fn clean_managed_checkout_is_collected_when_closed_or_reopened() -> Result<(), Box<dyn Error>>
 {
-    use agentor_runtime::{application::SessionServices, interactive::InteractiveSessions};
+    use agentor_runtime::interactive::InteractiveSessions;
 
     for reopen in [false, true] {
         let fixture = Fixture::new().await?;
@@ -487,7 +516,7 @@ async fn clean_managed_checkout_is_collected_when_closed_or_reopened() -> Result
         let open = || {
             InteractiveSessions::open(
                 fixture.options()?.source,
-                SessionServices::default(),
+                fixture.services(),
                 Some(PermissionMode::Bypass),
             )
         };
@@ -579,9 +608,65 @@ async fn clean_managed_checkout_is_collected_when_closed_or_reopened() -> Result
 }
 
 #[tokio::test]
+async fn coordinator_reads_the_rest_of_a_reply_longer_than_its_preview()
+-> Result<(), Box<dyn Error>> {
+    use agentor_runtime::interactive::InteractiveSessions;
+    let fixture = Fixture::new().await?;
+    let (_interactive, view) = InteractiveSessions::open(
+        fixture.options()?.source,
+        fixture.services(),
+        Some(PermissionMode::Bypass),
+    )?;
+    let run = view.session.send_message("Research".into())?;
+    let start = "н".repeat(agentor_protocol::REPLY_PREVIEW_CHARS);
+    let rest = "the conclusion comes last";
+    let model = async {
+        let (stream, _) = accept(&fixture.listener).await?;
+        tool(
+            stream,
+            "agent_start",
+            json!({"id":"reader","prompt":"Read file"}),
+        )
+        .await?;
+        let (owner, worker) = started(&fixture.listener).await?;
+        tool(owner.0, "agent_wait", json!({"id":"reader"})).await?;
+        reply(worker.0, &format!("{start}{rest}"), "stop").await?;
+        let (stream, request) = accept(&fixture.listener).await?;
+        let shown = tool_content(&request)?;
+        assert!(shown.contains(&start) && !shown.contains(rest));
+        let (_, call) = shown
+            .rsplit_once("read on with agent_reply(attempt_id=")
+            .ok_or_else(|| io::Error::other("no way to read on"))?;
+        let (attempt, cursor) = call
+            .trim_end_matches([')', ']', '\n'])
+            .split_once(", cursor=")
+            .ok_or_else(|| io::Error::other("missing cursor"))?;
+        let number = |text: &str| text.parse::<u64>().map_err(io::Error::other);
+        let args = json!({"attempt_id":number(attempt)?,"cursor":number(cursor)?});
+        assert!(
+            request["tools"]
+                .as_array()
+                .is_some_and(|tools| tools.iter().any(|t| t["function"]["name"] == "agent_reply"))
+        );
+        tool(stream, "agent_reply", args).await?;
+        let (stream, request) = accept(&fixture.listener).await?;
+        let page = tool_content(&request)?;
+        assert!(page.contains(rest) && !page.contains(&start), "{page}");
+        complete(stream, "stop").await
+    };
+    let (turn, checked) = timeout(Duration::from_secs(20), async {
+        tokio::join!(run.wait(), model)
+    })
+    .await?;
+    checked?;
+    turn?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn one_batch_starts_eight_workers_with_overlapping_directory_selections()
 -> Result<(), Box<dyn Error>> {
-    use agentor_runtime::{application::SessionServices, interactive::InteractiveSessions};
+    use agentor_runtime::interactive::InteractiveSessions;
     let fixture = Fixture::new().await?;
     let listener = &fixture.listener;
     fs::create_dir_all(fixture.source().join("src/builtin"))?;
@@ -602,7 +687,7 @@ async fn one_batch_starts_eight_workers_with_overlapping_directory_selections()
     fs::File::create(fixture.source().join("oversized.log"))?.set_len(12 * 1024 * 1024)?;
     let (_interactive, view) = InteractiveSessions::open(
         fixture.options()?.source,
-        SessionServices::default(),
+        fixture.services(),
         Some(PermissionMode::Bypass),
     )?;
     let batch = |stream, name: &'static str, members: Vec<usize>| {
@@ -641,7 +726,8 @@ async fn one_batch_starts_eight_workers_with_overlapping_directory_selections()
             }
             let mut roots = std::collections::BTreeSet::new();
             for message in request["messages"].as_array().unwrap().iter().rev().take(8) {
-                let result: Value = serde_json::from_str(message["content"].as_str().unwrap())?;
+                let result: Value =
+                    serde_json::from_str(without_status(message["content"].as_str().unwrap()))?;
                 assert_eq!(result["status"], "started", "{result}");
                 let checkout = Path::new(result["work"]["checkout"].as_str().unwrap());
                 assert_eq!(result["work"]["omitted_untracked"], 2);
@@ -666,7 +752,7 @@ async fn one_batch_starts_eight_workers_with_overlapping_directory_selections()
             let mut yielded = Vec::new();
             let messages = reply["messages"].as_array().unwrap();
             for (member, message) in pending.into_iter().rev().zip(messages.iter().rev()) {
-                let result: Value = serde_json::from_str(message["content"].as_str().unwrap())?;
+                let result = shown_result(without_status(message["content"].as_str().unwrap()))?;
                 if result["status"] == "wait_yielded" {
                     assert_eq!(result["cancelled"], false, "{result}");
                     yielded.push(member);
@@ -703,7 +789,7 @@ async fn one_batch_starts_eight_workers_with_overlapping_directory_selections()
 #[tokio::test]
 async fn directory_selection_freezes_existing_files_and_reviews_new_children()
 -> Result<(), Box<dyn Error>> {
-    use agentor_runtime::{application::SessionServices, interactive::InteractiveSessions};
+    use agentor_runtime::interactive::InteractiveSessions;
     for in_git in [true, false] {
         let fixture = Fixture::with_repository(in_git).await?;
         let source = fixture.source();
@@ -720,7 +806,7 @@ async fn directory_selection_freezes_existing_files_and_reviews_new_children()
         fs::write(source.join("src/.agentor/local/private"), "private")?;
         let (_interactive, view) = InteractiveSessions::open(
             fixture.options()?.source,
-            SessionServices::default(),
+            fixture.services(),
             Some(PermissionMode::Bypass),
         )?;
         let listener = &fixture.listener;
@@ -769,7 +855,7 @@ async fn directory_selection_freezes_existing_files_and_reviews_new_children()
 #[tokio::test]
 async fn extra_files_require_review_and_merged_files_require_revision_review()
 -> Result<(), Box<dyn Error>> {
-    use agentor_runtime::{application::SessionServices, interactive::InteractiveSessions};
+    use agentor_runtime::interactive::InteractiveSessions;
     let fixture = Fixture::with_repository(true).await?;
     fs::create_dir(fixture.source().join("extra"))?;
     for n in 0..135 {
@@ -782,7 +868,7 @@ async fn extra_files_require_review_and_merged_files_require_revision_review()
     fs::write(fixture.source().join("untracked.rs"), "coordinator\n")?;
     let (_interactive, view) = InteractiveSessions::open(
         fixture.options()?.source,
-        SessionServices::default(),
+        fixture.services(),
         Some(PermissionMode::Bypass),
     )?;
     let integrated = || -> io::Result<bool> {
@@ -835,9 +921,8 @@ async fn extra_files_require_review_and_merged_files_require_revision_review()
         tool(stream,"agent_diff",diff.clone()).await?;
         let (stream,reply)=accept(listener).await?;
         let preview=tool_result(&reply)?;
-        assert_eq!(preview["base"],"coordinator\n");
-        assert_eq!(preview["proposed"],"worker\n");
-        assert_eq!(preview["current"],"IDE\n");
+        assert_eq!(preview["project_file"],"changed");
+        assert_eq!(preview["diff"],"--- base/untracked.rs\n+++ proposed/untracked.rs\n@@ -1 +1 @@\n-coordinator\n+worker\n--- base/untracked.rs\n+++ project/untracked.rs\n@@ -1 +1 @@\n-coordinator\n+IDE\n");
         let merge=|version:&Value|json!({"id":"editor","additional_paths":paths,"resolutions":[{"path":"untracked.rs","revision":version,"merged":"worker + IDE 2\n"}]});
         fs::write(&current,"IDE 2\n")?;
         tool(stream,"agent_publish",merge(&preview["revision"])).await?;
@@ -892,14 +977,14 @@ async fn extra_files_require_review_and_merged_files_require_revision_review()
 #[tokio::test]
 async fn manually_integrated_rename_requires_both_paths_and_a_checked_revision()
 -> Result<(), Box<dyn Error>> {
-    use agentor_runtime::{application::SessionServices, interactive::InteractiveSessions};
+    use agentor_runtime::interactive::InteractiveSessions;
     let fixture = Fixture::with_repository(true).await?;
     let root = fixture.source();
     fs::remove_file(root.join("file"))?;
     fs::write(root.join("old.rs"), "original\n")?;
     let (_interactive, view) = InteractiveSessions::open(
         fixture.options()?.source,
-        SessionServices::default(),
+        fixture.services(),
         Some(PermissionMode::Bypass),
     )?;
     timeout(Duration::from_secs(30), async {
@@ -975,14 +1060,11 @@ const BODY_CHECK: &str = "if ((Get-Content file) -cnotcontains 'agent body') { e
 const BODY_CHECK: &str = "grep -Fx 'agent body' file";
 
 async fn verify_interactive_delegation(in_git: bool) -> Result<(), Box<dyn Error>> {
-    use agentor_runtime::{application::SessionServices, interactive::InteractiveSessions};
+    use agentor_runtime::interactive::InteractiveSessions;
     let fixture = Fixture::with_repository(in_git).await?;
     let options = fixture.options()?.source;
-    let (interactive, view) = InteractiveSessions::open(
-        options,
-        SessionServices::default(),
-        Some(PermissionMode::Bypass),
-    )?;
+    let (interactive, view) =
+        InteractiveSessions::open(options, fixture.services(), Some(PermissionMode::Bypass))?;
     let run = view.session.send_message("Coordinate this change".into())?;
     let model = async {
         let (stream, _) = accept(&fixture.listener).await?;
@@ -1117,12 +1199,8 @@ async fn verify_interactive_delegation(in_git: bool) -> Result<(), Box<dyn Error
         assert!(!fixture.source().join(".git").exists());
     }
     let local = fixture.source().join(".agentor/local");
-    let saved = agentor_runtime::saved_sessions::SavedSessions::new(
-        fixture.source(),
-        local.join("sessions.sqlite3"),
-    )?;
-    let first = saved
-        .external_actions(&interactive.current().id)?
+    let first = fixture
+        .actions(&interactive.current().id)?
         .into_iter()
         .find_map(|action| action.publication.filter(|p| p.work_item == "body"))
         .ok_or("missing body publication")?;
@@ -1160,7 +1238,7 @@ async fn managed_publication_creates_and_deletes_selected_files_with_history()
 }
 
 async fn verify_managed_file_transitions(in_git: bool) -> Result<(), Box<dyn Error>> {
-    use agentor_runtime::{application::SessionServices, interactive::InteractiveSessions};
+    use agentor_runtime::interactive::InteractiveSessions;
     let fixture = Fixture::with_repository(in_git).await?;
     let mut options = fixture.options()?.source;
     options.policy = PermissionPolicy::new(
@@ -1168,11 +1246,8 @@ async fn verify_managed_file_transitions(in_git: bool) -> Result<(), Box<dyn Err
         DeletionPolicy::RequireConfirmation,
         WorkspaceTrust::Trusted,
     );
-    let (interactive, view) = InteractiveSessions::open(
-        options,
-        SessionServices::default(),
-        Some(PermissionMode::ReadWrite),
-    )?;
+    let (interactive, view) =
+        InteractiveSessions::open(options, fixture.services(), Some(PermissionMode::ReadWrite))?;
     let run = view.session.send_message("Replace the old file".into())?;
     let permissions = view.session.permissions();
     let approve_delete = async |late_edit: bool| {
@@ -1272,12 +1347,8 @@ async fn verify_managed_file_transitions(in_git: bool) -> Result<(), Box<dyn Err
         );
     }
     let local = fixture.source().join(".agentor/local");
-    let saved = agentor_runtime::saved_sessions::SavedSessions::new(
-        fixture.source(),
-        local.join("sessions.sqlite3"),
-    )?;
-    let publication = saved
-        .external_actions(&interactive.current().id)?
+    let publication = fixture
+        .actions(&interactive.current().id)?
         .into_iter()
         .find_map(|entry| entry.publication)
         .ok_or("missing publication")?;
@@ -1299,11 +1370,11 @@ async fn verify_managed_file_transitions(in_git: bool) -> Result<(), Box<dyn Err
 
 #[tokio::test]
 async fn cancelled_implementation_worker_cannot_publish() -> Result<(), Box<dyn Error>> {
-    use agentor_runtime::{application::SessionServices, interactive::InteractiveSessions};
+    use agentor_runtime::interactive::InteractiveSessions;
     let fixture = Fixture::new().await?;
     let (_interactive, view) = InteractiveSessions::open(
         fixture.options()?.source,
-        SessionServices::default(),
+        fixture.services(),
         Some(PermissionMode::ReadWrite),
     )?;
     let policy = fixture.options()?.source.policy;
@@ -1333,8 +1404,10 @@ async fn cancelled_implementation_worker_cannot_publish() -> Result<(), Box<dyn 
         let preview = tool_result(&reply)?;
         assert_eq!(preview["source"], "checkout", "{preview}");
         assert_eq!(preview["partial"], true);
-        assert_eq!(preview["base"], INITIAL);
-        assert_eq!(preview["proposed"], EDITED);
+        assert_eq!(preview["project_file"], "same_as_base");
+        let diff_text = preview["diff"].as_str().unwrap_or_default();
+        assert!(diff_text.contains("+++ proposed/file\n"), "{preview}");
+        assert!(!diff_text.contains("+++ project/file\n"), "{preview}");
         let owner = view.session.coordination();
         let id = AgentInstanceId("editor".into());
         let changes = owner
@@ -1424,12 +1497,12 @@ async fn cancelled_implementation_worker_cannot_publish() -> Result<(), Box<dyn 
 
 #[tokio::test]
 async fn failed_worker_checkpoint_survives_reopen_and_late_edits() -> Result<(), Box<dyn Error>> {
-    use agentor_runtime::{application::SessionServices, interactive::InteractiveSessions};
+    use agentor_runtime::interactive::InteractiveSessions;
     let fixture = Fixture::with_repository(false).await?;
     let open = || {
         InteractiveSessions::open(
             fixture.options()?.source,
-            SessionServices::default(),
+            fixture.services(),
             Some(PermissionMode::ReadWrite),
         )
     };
@@ -1494,11 +1567,17 @@ async fn failed_worker_checkpoint_survives_reopen_and_late_edits() -> Result<(),
         let (stream, _) = accept(&fixture.listener).await?;
         tool(stream, "agent_diff", json!({"id":"editor","path":"file"})).await?;
         let (stream, reply) = accept(&fixture.listener).await?;
-        let diff = tool_result(&reply)?;
-        assert_eq!(diff["source"], "checkpoint", "{diff}");
-        assert_eq!(diff["base"], INITIAL);
-        assert_eq!(diff["current"], "new user edit");
-        assert_eq!(diff["proposed"], EDITED);
+        // A diff of several lines reaches the model as plain text, not JSON.
+        let diff = tool_content(&reply)?;
+        for line in [
+            "source: \"checkpoint\"",
+            "project_file: \"changed\"",
+            "+++ proposed/file",
+            "+agent body",
+            "+new user edit",
+        ] {
+            assert!(diff.lines().any(|shown| shown == line), "{line}: {diff}");
+        }
         let mut stream = stream;
         for action in ["agent_publish", "agent_accept"] {
             tool(stream, action, json!({"id":"editor"})).await?;
@@ -1528,9 +1607,7 @@ async fn failed_worker_checkpoint_survives_reopen_and_late_edits() -> Result<(),
 
 #[tokio::test]
 async fn resumes_saved_worker_question_with_original_baseline() -> Result<(), Box<dyn Error>> {
-    use agentor_runtime::{
-        application::SessionServices, interactive::InteractiveSessions, team::AgentInstanceId,
-    };
+    use agentor_runtime::{interactive::InteractiveSessions, team::AgentInstanceId};
     for (in_git, commit_only) in [(true, false), (false, false), (true, true)] {
         let fixture = Fixture::with_repository(in_git).await?;
         let config = fixture.directory.path().join("config.toml");
@@ -1555,7 +1632,7 @@ async fn resumes_saved_worker_question_with_original_baseline() -> Result<(), Bo
         let open = || {
             InteractiveSessions::open(
                 fixture.options()?.source,
-                SessionServices::default(),
+                fixture.services(),
                 Some(PermissionMode::ReadWrite),
             )
         };
@@ -1645,7 +1722,7 @@ async fn resumes_saved_worker_question_with_original_baseline() -> Result<(), Bo
                 {"index":0,"id":"call-followup-question","type":"function","function":{"name":"question","arguments":"{\"question\":\"Use the edited body?\"}"}}
             ]},"finish_reason":"tool_calls"}]})).await?;
             let second = owner.wait(&id).await?;
-            let agentor_protocol::SessionPhase::WaitingForAnswer(second) = second.snapshot.phase
+            let agentor_protocol::SessionPhase::WaitingForAnswer(second) = second.phase
             else {
                 return Err("missing second question".into());
             };
@@ -1659,25 +1736,20 @@ async fn resumes_saved_worker_question_with_original_baseline() -> Result<(), Bo
         })
         .await??;
         assert_eq!(fs::read_to_string(fixture.source().join("file"))?, INITIAL);
-        let saved = agentor_runtime::saved_sessions::SavedSessions::new(
-            fixture.source(),
-            fixture.source().join(".agentor/local/sessions.sqlite3"),
-        )?;
-        let attempts: Vec<_> = saved
-            .external_actions(&reopened.current().id)?
+        let attempts: Vec<_> = fixture
+            .actions(&reopened.current().id)?
             .into_iter()
             .filter(|attempt| {
                 attempt.executor.as_deref() == Some("editor")
-                    && attempt.kind
-                        == agentor_runtime::saved_sessions::ExternalActionKind::AgentTurn
+                    && attempt.kind == ExternalActionKind::AgentTurn
             })
             .collect();
         let [first, second, last] = attempts.as_slice() else {
             return Err(format!("expected three worker attempts, got {attempts:?}").into());
         };
-        assert_eq!(second.parent_id, Some(first.id));
+        assert_eq!(second.parent_id.as_ref(), Some(&first.id));
         assert_eq!(second.question_id, first.opened_question_id);
-        assert_eq!(last.parent_id, Some(second.id));
+        assert_eq!(last.parent_id.as_ref(), Some(&second.id));
         assert_eq!(last.question_id, second.opened_question_id);
         assert_eq!(last.goal, Some((goal.id, goal.revision)));
         let script = BODY_CHECK;
@@ -1701,7 +1773,7 @@ async fn resumes_saved_worker_question_with_original_baseline() -> Result<(), Bo
             let mail = tool_result(&reply)?;
             assert!(mail["messages"].as_array().is_some_and(|messages| messages.iter().any(|msg| {
                 msg["body"].as_str().and_then(|body| serde_json::from_str::<Value>(body).ok())
-                    .is_some_and(|body| body["status"] == "completed" && body["attempt"] == last.id && body["item"] == "body")
+                    .is_some_and(|body| body["status"] == "completed" && body["attempt"] == last.id.as_str() && body["item"] == "body")
             })), "{reply}");
             tool(stream,"agent_wait",json!({"id":"editor"})).await?;
             let (stream, _) = accept(&fixture.listener).await?;
@@ -1758,19 +1830,18 @@ async fn confirmed_plain_cleanup_preserves_changed_extra_and_replaced_entries()
 }
 
 async fn verify_reopened_publication_and_cleanup(in_git: bool) -> Result<(), Box<dyn Error>> {
-    use agentor_runtime::{application::SessionServices, interactive::InteractiveSessions};
+    use agentor_runtime::interactive::InteractiveSessions;
     let fixture = Fixture::with_repository(in_git).await?;
     let open = || {
         InteractiveSessions::open(
             fixture.options()?.source,
-            SessionServices::default(),
+            fixture.services(),
             Some(PermissionMode::ReadWrite),
         )
     };
     let (interactive, view) = open()?;
     let number = interactive.current().number;
     let owner_id = interactive.current().id.clone();
-    let database = fixture.source().join(".agentor/local/sessions.sqlite3");
     let run = view.session.send_message("Delegate body".into())?;
     let model = async {
         let (stream, _) = accept(&fixture.listener).await?;
@@ -1792,8 +1863,10 @@ async fn verify_reopened_publication_and_cleanup(in_git: bool) -> Result<(), Box
             .as_str()
             .ok_or_else(|| io::Error::other("missing checkout"))?
             .to_owned();
-        let (_, assigned) = SessionStore::open(&database)
-            .and_then(|store| store.load_team(b".", &owner_id))
+        let assigned = fixture
+            .tape(&owner_id)
+            .map_err(|error| io::Error::other(error.to_string()))?
+            .saved_value(TEAM_STATE)
             .map_err(io::Error::other)?
             .ok_or_else(|| io::Error::other("missing assigned board"))?;
         let (worker, reply) = fixture.edit(worker.0, "old body", "agent body").await?;
@@ -1813,14 +1886,8 @@ async fn verify_reopened_publication_and_cleanup(in_git: bool) -> Result<(), Box
     let (checkout, assigned) = checkout?;
     drop(view);
     drop(interactive);
-    // Crash after the result and journal committed, before board submission.
-    {
-        let mut store = SessionStore::open(&database)?;
-        let (revision, _) = store.load_team(b".", &owner_id)?.ok_or("missing board")?;
-        store
-            .save_team(b".", &owner_id, Some(revision), &assigned)?
-            .ok_or("board conflict")?;
-    }
+    // Crash after the result and the attempt committed, before board submission.
+    save_board(&fixture.tape(&owner_id)?, assigned)?;
     fs::write(
         Path::new(&checkout).join("file"),
         INITIAL.replace("old body", "late checkout edit"),
@@ -1879,13 +1946,12 @@ async fn verify_reopened_publication_and_cleanup(in_git: bool) -> Result<(), Box
         assert!(tool_result(&reply)?["error"].is_string(), "{reply}");
         // Model the durable history being available while an action outcome is not.
         let owner_id = &reopened.current().id;
-        let key = serde_json::to_vec(&(owner_id.as_str(), "body"))?;
-        let change_set = format!("work-item-{}", blake3::hash(&key));
-        let database = fixture.source().join(".agentor/local/sessions.sqlite3");
-        SessionStore::begin_external_action(
-            &database, owner_id, b".",
-            &serde_json::to_vec(&json!({"kind":"work_item_publication", "execution":"foreground", "executor":"editor", "publication":{"work_item":"body", "change_set":change_set}}))?,
-        ).map_err(io::Error::other)?;
+        let change_set = fixture
+            .change_set(owner_id, "body")
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        fixture
+            .interrupt_publication(owner_id, &change_set)
+            .map_err(|error| io::Error::other(error.to_string()))?;
         tool(stream, "agent_status", json!({"id":"editor"})).await?;
         let (stream, reply) = accept(&fixture.listener).await?;
         let report = tool_result(&reply)?;
@@ -1961,12 +2027,10 @@ async fn verify_reopened_publication_and_cleanup(in_git: bool) -> Result<(), Box
             fs::rename(original, target)?;
             stream
         };
-        let key = serde_json::to_vec(&(reopened.current().id.as_str(), "editor"))?;
         let lease = fs::OpenOptions::new().read(true).write(true).open(
             fixture
-                .source()
-                .join(".agentor/local")
-                .join(format!("coding-lease-{}.lock", blake3::hash(&key))),
+                .coding_lease(&reopened.current().id, "editor")
+                .map_err(|error| io::Error::other(error.to_string()))?,
         )?;
         lease.try_lock().map_err(io::Error::from)?;
         tool(stream, "agent_cleanup", json!({"id":"editor"})).await?;
@@ -1995,6 +2059,17 @@ async fn verify_reopened_publication_and_cleanup(in_git: bool) -> Result<(), Box
     model?;
     assert_eq!(fs::read_to_string(fixture.source().join("file"))?, EDITED);
     Ok(())
+}
+
+/// Saves `state` as the board of the conversation behind `tape`.
+fn save_board(tape: &SessionTape, state: Value) -> Result<(), agentor_team::TapeError> {
+    tape.save_state(
+        TEAM_STATE,
+        &Payload::Team(agentor_protocol::TeamPayload::Saved(
+            agentor_protocol::TeamSaved { state },
+        )),
+    )
+    .map(|_| ())
 }
 
 async fn started(listener: &TcpListener) -> io::Result<((TcpStream, Value), (TcpStream, Value))> {
@@ -2092,15 +2167,10 @@ async fn durable_items_publish_once_with_independent_undo_and_no_index_writes()
         .publish_confirmed(policy, &token)?
         .recorded_change_set
         .ok_or("missing first change set")?;
-    let saved = agentor_runtime::saved_sessions::SavedSessions::new(
-        fixture.source(),
-        fixture.source().join(".agentor/local/sessions.sqlite3"),
-    )?;
-    let actions = saved.external_actions(&session.id)?;
+    let actions = fixture.actions(&session.id)?;
     let [action] = actions.as_slice() else {
         panic!("expected only the confirmed publication: {actions:?}");
     };
-    use agentor_runtime::saved_sessions::{ExternalActionKind, ExternalActionStatus};
     assert_eq!(action.kind, ExternalActionKind::WorkItemPublication);
     assert_eq!(action.status, ExternalActionStatus::Completed);
     assert_eq!(action.executor.as_deref(), Some("body-worker"));
@@ -2157,7 +2227,7 @@ async fn durable_items_publish_once_with_independent_undo_and_no_index_writes()
         Err(WorkItemRunError::AlreadyAttempted(_))
     ));
     let retry = fixture.directory.path().join("retry");
-    let mut options = fixture.options()?;
+    let mut options = fixture.work_item_options()?;
     options.checkout = &retry;
     assert!(matches!(
         run_work_item(options, selection("body"), &token).await,
@@ -2214,19 +2284,10 @@ async fn verify_interrupted_reservation(stage: InterruptedAt) -> Result<(), Box<
         )
         .await?;
     // Simulate the durable state left by a crash before the history append.
-    let key = serde_json::to_vec(&(session.id.as_str(), "body"))?;
     let local = fixture.source().join(".agentor/local");
-    let change_set = format!("work-item-{}", blake3::hash(&key));
+    let change_set = fixture.change_set(&session.id, "body")?;
     if !matches!(stage, InterruptedAt::Reservation) {
-        drop(SessionStore::begin_external_action(
-            &local.join("sessions.sqlite3"),
-            &session.id,
-            b".",
-            &serde_json::to_vec(&json!({
-                "kind":"work_item_publication", "execution":"foreground", "executor":"editor",
-                "publication":{"work_item":"body", "change_set":change_set}
-            }))?,
-        )?);
+        fixture.interrupt_publication(&session.id, &change_set)?;
     }
     if !matches!(stage, InterruptedAt::Intent) {
         fs::File::create_new(local.join(format!("{change_set}.attempted")))?.sync_all()?;
@@ -2245,7 +2306,7 @@ async fn verify_interrupted_reservation(stage: InterruptedAt) -> Result<(), Box<
         Err(WorkItemRunError::AlreadyAttempted(_))
     ));
     let replacement = fixture.directory.path().join("replacement");
-    let mut options = fixture.options()?;
+    let mut options = fixture.work_item_options()?;
     options.checkout = &replacement;
     assert!(matches!(
         run_work_item(options, selection(), &token).await,
@@ -2255,9 +2316,7 @@ async fn verify_interrupted_reservation(stage: InterruptedAt) -> Result<(), Box<
     assert_eq!(fs::read_to_string(fixture.checkout.join("file"))?, EDITED);
     assert_eq!(fs::read_to_string(&file)?, expected);
     if matches!(stage, InterruptedAt::FileWritten) {
-        use agentor_runtime::saved_sessions::{ExternalActionStatus, SavedSessions};
-        let saved = SavedSessions::new(fixture.source(), local.join("sessions.sqlite3"))?;
-        let actions = saved.external_actions(&session.id)?;
+        let actions = fixture.actions(&session.id)?;
         let [publication] = actions.as_slice() else {
             panic!("expected one unreconciled publication: {actions:?}");
         };
@@ -2272,23 +2331,17 @@ async fn confirmed_publication_rejects_saved_goal_changes_before_writing()
     let fixture = Fixture::new().await?;
     let session = fixture.create_board(Some(agentor_agents::WorkGoal { id: 1, revision: 1 }))?;
     let local = fixture.source().join(".agentor/local");
-    let mut store = SessionStore::open(local.join("sessions.sqlite3"))?;
-    let goal = |revision, status| -> Result<SessionPayload, serde_json::Error> {
-        Ok(SessionPayload {
-            version: 1,
-            bytes: serde_json::to_vec(&json!({
-                "root": ".", "messages": [], "goal": {
-                    "id": 1, "revision": revision, "status": status,
-                    "spec": {"outcome": "Make independent edits", "constraints": []}
-                }
-            }))?,
+    let goal = |revision, status| {
+        json!({
+            "id": 1, "revision": revision, "status": status,
+            "spec": {"outcome": "Make independent edits", "constraints": []}
         })
     };
-    let initial = goal(1, "active")?;
+    let initial = goal(1, "active");
     let token = CancellationToken::new();
     let policy = fixture.options()?.source.policy;
     for (revision, status) in [(2, "active"), (2, "completed")] {
-        store.save(&session.id, &initial)?;
+        fixture.save_goal(&session.id, &initial)?;
         let result = fixture
             .plan_item(
                 WorkItemSelection {
@@ -2301,13 +2354,16 @@ async fn confirmed_publication_rejects_saved_goal_changes_before_writing()
                 &token,
             )
             .await?;
-        let changed = goal(revision, status)?;
-        store.save(&session.id, &changed)?;
+        let changed = goal(revision, status);
+        fixture.save_goal(&session.id, &changed)?;
         assert!(matches!(
             result.publish_confirmed(policy, &token),
             Err(WorkItemRunError::GoalChanged)
         ));
-        assert_eq!(store.load(&session.id)?, Some(changed));
+        assert_eq!(
+            fixture.tape(&session.id)?.goal()?,
+            Some(serde_json::from_value(changed)?)
+        );
         assert_eq!(fs::read_to_string(fixture.source().join("file"))?, INITIAL);
         assert!(!local.join("history.sqlite3").exists());
         assert!(!local.join("isolated-publication.lock").exists());
@@ -2480,17 +2536,119 @@ struct Fixture {
 }
 
 impl Fixture {
+    /// Session services with the fixture's own Agentor Environment, so the
+    /// session tape lives in the temporary directory and never in the user's.
+    fn services(&self) -> agentor_runtime::application::SessionServices {
+        agentor_runtime::application::SessionServices {
+            environment: self.environment(),
+            ..Default::default()
+        }
+    }
+
+    /// The fixture's Agentor Environment, initialized on first use.
+    fn environment(&self) -> Option<agentor_runtime::application::EnvironmentRoot> {
+        agentor_runtime::application::environment_at(
+            agentor_runtime::application::EnvironmentRoot::at(
+                self.directory.path().join("environment"),
+            ),
+        )
+        .ok()
+    }
+
+    /// The tape of a saved session of the source root, in the fixture's
+    /// environment.
+    fn tape(&self, session: &SessionId) -> Result<SessionTape, Box<dyn Error>> {
+        let environment = self.environment().ok_or("no fixture environment")?;
+        let root = agentor_workspace::WorkspaceRoot::new(&self.source)?;
+        Ok(SessionTape::of_session(&environment, session, &root)?
+            .ok_or("the session has no conversation in the fixture environment")?)
+    }
+
+    /// The change set a work item of the session's board publishes as: it is
+    /// named after the session's conversation and the item.
+    fn change_set(&self, session: &SessionId, item: &str) -> Result<String, Box<dyn Error>> {
+        let key = serde_json::to_vec(&(self.tape(session)?.conversation_id(), item))?;
+        Ok(format!("work-item-{}", blake3::hash(&key)))
+    }
+
+    /// The lock file an agent of the session holds while it works in its
+    /// checkout: like the change set, it is named after the conversation.
+    fn coding_lease(
+        &self,
+        session: &SessionId,
+        agent: &str,
+    ) -> Result<std::path::PathBuf, Box<dyn Error>> {
+        let key = serde_json::to_vec(&(self.tape(session)?.conversation_id(), agent))?;
+        Ok(self
+            .source()
+            .join(".agentor/local")
+            .join(format!("coding-lease-{}.lock", blake3::hash(&key))))
+    }
+
+    /// The attempts a saved session recorded on its tape, oldest first.
+    fn actions(&self, session: &SessionId) -> Result<Vec<ExternalAction>, Box<dyn Error>> {
+        Ok(ExternalActions::new(self.tape(session)?).actions()?)
+    }
+
+    /// Leaves the durable state of a crash between the publication intent
+    /// and its outcome: the intent is on the tape, the outcome is not.
+    fn interrupt_publication(
+        &self,
+        session: &SessionId,
+        change_set: &str,
+    ) -> Result<(), Box<dyn Error>> {
+        drop(
+            ExternalActions::new(self.tape(session)?).begin_work_item_publication(
+                agentor_team::effects::WorkItemPublication {
+                    work_item: "body".into(),
+                    change_set: change_set.into(),
+                },
+                "editor",
+                None,
+            )?,
+        );
+        Ok(())
+    }
+
+    /// Records `goal` as the session's current goal.
+    fn save_goal(&self, session: &SessionId, goal: &Value) -> Result<(), Box<dyn Error>> {
+        self.tape(session)?.append(
+            agentor_protocol::RecordKind::GoalChanged,
+            None,
+            None,
+            &Payload::Goal(agentor_protocol::GoalPayload::Changed(
+                agentor_protocol::GoalChanged { goal: goal.clone() },
+            )),
+        )?;
+        Ok(())
+    }
+
+    /// A saved coordinator session with a board of two assigned items: the
+    /// session is in the project catalog, its conversation is bound to the
+    /// source root in the fixture's environment, and the board and the goal
+    /// are on that conversation's tape.
     fn create_board(
         &self,
         goal: Option<agentor_agents::WorkGoal>,
     ) -> Result<SessionEntry, Box<dyn Error>> {
-        let local = self.source.join(".agentor/local");
-        fs::create_dir_all(&local)?;
-        let database = local.join("sessions.sqlite3");
-        let key = agentor_runtime::project_data::session_catalog_key(
-            &agentor_workspace::WorkspaceRoot::new(&self.source)?,
-        )?;
-        let session = SessionStore::open(&database)?.create_session(&key, "Fixture board", None)?;
+        let root = agentor_workspace::WorkspaceRoot::new(&self.source)?;
+        let environment = self.environment().ok_or("no fixture environment")?;
+        let git = match git(&self.source, &["symbolic-ref", "HEAD"]) {
+            Ok(branch) => GitContext::Branch(GitRef::new(branch.trim())?),
+            Err(_) => GitContext::None,
+        };
+        let session =
+            SessionCatalog::open(SharedEnvironment::new(environment.open()?), &root, git)?
+                .create(TitleSource::User("Fixture board"), &[])?;
+        if let Some(goal) = goal {
+            self.save_goal(
+                &session.id,
+                &json!({
+                    "id": goal.id, "revision": goal.revision, "status": "active",
+                    "spec": {"outcome": "Make independent edits", "constraints": []}
+                }),
+            )?;
+        }
         let coordinator = AgentInstanceId("local".into());
         let team = Team::new(
             TeamId("fixture".into()),
@@ -2517,14 +2675,10 @@ impl Fixture {
             })?;
             team.assign_work_item(&coordinator, &id, &worker)?;
         }
-        let id = session.id.clone();
+        let tape = self.tape(&session.id)?;
         team.with_persistence(move |snapshot| {
-            let bytes = serde_json::to_vec(snapshot).map_err(|_| TeamError::Persistence)?;
-            SessionStore::open(&database)
-                .and_then(|mut store| store.save_team(b".", &id, None, &bytes))
-                .map_err(|_| TeamError::Persistence)?
-                .ok_or(TeamError::Persistence)?;
-            Ok(())
+            let state = serde_json::to_value(snapshot).map_err(|_| TeamError::Persistence)?;
+            save_board(&tape, state).map_err(|_| TeamError::Persistence)
         })?;
         Ok(session)
     }
@@ -2537,7 +2691,7 @@ impl Fixture {
         new: &str,
         token: &CancellationToken,
     ) -> Result<IsolatedWorkItemRun, Box<dyn Error>> {
-        let mut options = self.options()?;
+        let mut options = self.work_item_options()?;
         options.checkout = checkout;
         options.source.profile = None;
         let prompt = format!("Update the {} only", item.item.0);
@@ -2625,7 +2779,16 @@ instructions = 'Use the configured isolated editor profile.'
         &self.source
     }
 
-    fn options(&self) -> Result<IsolatedOptions<'_>, agentor_storage::StorageError> {
+    /// Options of a run for an item of a saved board: the board is on a tape
+    /// of the fixture's environment.
+    fn work_item_options(&self) -> Result<IsolatedOptions<'_>, agentor_storage::InvalidSessionId> {
+        Ok(IsolatedOptions {
+            environment: self.environment(),
+            ..self.options()?
+        })
+    }
+
+    fn options(&self) -> Result<IsolatedOptions<'_>, agentor_storage::InvalidSessionId> {
         Ok(IsolatedOptions {
             source: BootstrapOptions {
                 directory: &self.source,
@@ -2637,7 +2800,6 @@ instructions = 'Use the configured isolated editor profile.'
                     DeletionPolicy::Deny,
                     WorkspaceTrust::Trusted,
                 ),
-                environment: None,
             },
             commit_oid: &self.commit,
             checkout: &self.checkout,
@@ -2717,7 +2879,36 @@ async fn accept(listener: &TcpListener) -> io::Result<(TcpStream, Value)> {
 }
 
 fn tool_result(request: &Value) -> io::Result<Value> {
-    Ok(serde_json::from_str(tool_content(request)?)?)
+    shown_result(tool_content(request)?)
+}
+
+fn shown_result(content: &str) -> io::Result<Value> {
+    serde_json::from_str(content).or_else(|_| worker_status(content))
+}
+
+/// A worker's status is shown to the model as text; read its fields back.
+fn worker_status(content: &str) -> io::Result<Value> {
+    let (heading, mut rest) = content.split_once('\n').unwrap_or((content, ""));
+    let id = heading
+        .strip_prefix("agent_wait ")
+        .or_else(|| heading.strip_prefix("agent_status "))
+        .ok_or_else(|| io::Error::other(format!("not a worker status: {content}")))?;
+    let mut status = json!({"id": serde_json::from_str::<Value>(id)?});
+    while let Some((line, tail)) = rest.split_once('\n') {
+        if let Some((key, _)) = line
+            .split_once(" (")
+            .filter(|_| line.ends_with(" UTF-8 bytes):"))
+        {
+            status[key] = json!(tail.trim_end_matches('\n'));
+            break;
+        }
+        let (key, value) = line
+            .split_once(": ")
+            .ok_or_else(|| io::Error::other(format!("unexpected line: {line}")))?;
+        status[key] = serde_json::from_str(value).unwrap_or_else(|_| json!(value));
+        rest = tail;
+    }
+    Ok(status)
 }
 
 fn tool_content(request: &Value) -> io::Result<&str> {
@@ -2725,13 +2916,21 @@ fn tool_content(request: &Value) -> io::Result<&str> {
         .as_array()
         .and_then(|messages| messages.last())
         .and_then(|message| message["content"].as_str())
+        .map(without_status)
         .ok_or_else(|| io::Error::other("missing tool result"))
+}
+
+/// The message without the request status the session adds to the last one.
+fn without_status(content: &str) -> &str {
+    content
+        .split_once("\n\n[Agentor status")
+        .map_or(content, |(content, _)| content)
 }
 
 fn assert_successful_command(request: &Value) -> io::Result<()> {
     let content = tool_content(request)?;
     assert!(
-        content.lines().any(|line| line == "exit_code: 0"),
+        content.lines().any(|line| line.starts_with("exit 0 (")),
         "{content}"
     );
     Ok(())
@@ -2749,7 +2948,15 @@ async fn tool(stream: TcpStream, name: &str, args: Value) -> io::Result<()> {
 }
 
 async fn complete(stream: TcpStream, reason: &str) -> io::Result<()> {
-    send(stream, json!({"choices":[{"index":0,"delta":{"content":"Fixture finished"},"finish_reason":reason}]})).await
+    reply(stream, "Fixture finished", reason).await
+}
+
+async fn reply(stream: TcpStream, text: &str, reason: &str) -> io::Result<()> {
+    send(
+        stream,
+        json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":reason}]}),
+    )
+    .await
 }
 
 async fn send(mut stream: TcpStream, chunk: Value) -> io::Result<()> {

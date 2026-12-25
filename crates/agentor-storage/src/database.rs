@@ -3,7 +3,15 @@ use std::time::Duration;
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior};
 
-const SCHEMA_VERSION: i32 = 1;
+/// What a store's database must be: its owner, the version of its layout and the
+/// statements that create it. Each store versions its own layout; raise `version`
+/// with every change of `sql`, there are no migrations.
+#[derive(Clone, Copy)]
+pub(crate) struct Schema {
+    pub application_id: i32,
+    pub version: i32,
+    pub sql: &'static str,
+}
 
 pub(crate) enum DatabaseOpenError {
     InvalidPath,
@@ -53,11 +61,7 @@ pub(crate) fn connect_read_only_if_present(
     }
 }
 
-pub(crate) fn open_database(
-    path: &Path,
-    application_id: i32,
-    schema: &str,
-) -> Result<Connection, DatabaseOpenError> {
+pub(crate) fn open_database(path: &Path, schema: Schema) -> Result<Connection, DatabaseOpenError> {
     let mut connection = connect(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
@@ -66,32 +70,32 @@ pub(crate) fn open_database(
 
     // Take the write lock before inspecting metadata or initializing a new database.
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    initialize_database(&transaction, application_id, schema)?;
+    initialize_database(&transaction, schema)?;
     transaction.commit()?;
     Ok(connection)
 }
 
 pub(crate) fn validate_database(
     transaction: &Transaction<'_>,
-    application_id: i32,
+    schema: Schema,
 ) -> Result<(), DatabaseOpenError> {
-    validate_header(database_header(transaction)?, application_id)
+    validate_header(database_header(transaction)?, schema)
 }
 
 fn validate_header(
     (found_id, found_version): (i32, i32),
-    application_id: i32,
+    schema: Schema,
 ) -> Result<(), DatabaseOpenError> {
-    if found_id != application_id {
+    if found_id != schema.application_id {
         agentor_diagnostics::warn!(
             event = "database_rejected",
             reason = "foreign_application",
-            application_id,
+            application_id = schema.application_id,
             found_id
         );
         return Err(DatabaseOpenError::ForeignDatabase);
     }
-    if found_version != SCHEMA_VERSION {
+    if found_version != schema.version {
         return Err(DatabaseOpenError::UnsupportedSchemaVersion {
             found: found_version,
         });
@@ -102,12 +106,11 @@ fn validate_header(
 /// Requires a write transaction; the caller commits both initialization and any writes.
 pub(crate) fn initialize_database(
     transaction: &Transaction<'_>,
-    application_id: i32,
-    schema: &str,
+    schema: Schema,
 ) -> Result<(), DatabaseOpenError> {
     let header = database_header(transaction)?;
     if header != (0, 0) {
-        return validate_header(header, application_id);
+        return validate_header(header, schema);
     }
     let has_objects: bool =
         transaction.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema)", [], |row| {
@@ -116,9 +119,9 @@ pub(crate) fn initialize_database(
     if has_objects {
         return Err(DatabaseOpenError::ForeignDatabase);
     }
-    transaction.execute_batch(schema)?;
-    transaction.pragma_update(None, "application_id", application_id)?;
-    transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    transaction.execute_batch(schema.sql)?;
+    transaction.pragma_update(None, "application_id", schema.application_id)?;
+    transaction.pragma_update(None, "user_version", schema.version)?;
     Ok(())
 }
 

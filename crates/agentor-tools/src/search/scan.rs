@@ -39,6 +39,7 @@ pub(super) fn file<M: Matcher>(
         mode,
         skip,
         remaining: limits,
+        max_line: options.max_line_bytes,
         count: 0,
         binary: false,
         pending: VecDeque::new(),
@@ -87,6 +88,7 @@ struct Hits<'a, M> {
     count: usize,
     binary: bool,
     remaining: OutputLimits,
+    max_line: Option<usize>,
     pending: VecDeque<TextLine>,
     pending_bytes: usize,
     omitted: bool,
@@ -126,20 +128,26 @@ impl<M: Matcher> Hits<'_, M> {
 
     fn hit(&mut self, number: usize, text: &str) -> io::Result<bool> {
         let path_len = self.path.as_os_str().len();
+        let max_line = self.max_line.unwrap_or(usize::MAX);
+        let wanted = text.len().min(max_line);
         if self.remaining.max_items == 0
-            || self.remaining.max_bytes < path_len + text.len() && !self.result.rows.is_empty()
+            || self.remaining.max_bytes < path_len + wanted && !self.result.rows.is_empty()
         {
             self.result.more = true;
             return Ok(false);
         }
-        self.reserve(path_len + text.len());
+        self.reserve(path_len + wanted);
         self.result.truncated |= self.omitted;
         self.omitted = false;
         while let Some(line) = self.pending.pop_front() {
             self.push(line, false);
         }
         self.pending_bytes = 0;
-        let capacity = self.remaining.max_bytes.saturating_sub(path_len);
+        let capacity = self
+            .remaining
+            .max_bytes
+            .saturating_sub(path_len)
+            .min(max_line);
         if path_len > self.remaining.max_bytes {
             self.result.more = true;
             return Ok(false);
@@ -152,7 +160,9 @@ impl<M: Matcher> Hits<'_, M> {
                 .map_err(|e| io::Error::other(e.to_string()))?
             && found.end() > capacity
         {
-            byte_offset = text.floor_char_boundary(found.start());
+            // A line cut by its own limit also keeps some text before the match.
+            let lead = self.max_line.map_or(0, |_| capacity / 4);
+            byte_offset = text.floor_char_boundary(found.start().saturating_sub(lead));
         }
         let end = text.floor_char_boundary(text.len().min(byte_offset.saturating_add(capacity)));
         self.push(
@@ -207,16 +217,17 @@ impl<M: Matcher> Sink for Hits<'_, M> {
         let Some(text) = source(ctx.bytes()) else {
             return Ok(true);
         };
-        let bytes = self.path.as_os_str().len() + text.len();
+        let end = text.floor_char_boundary(self.max_line.unwrap_or(usize::MAX).min(text.len()));
+        let bytes = self.path.as_os_str().len() + end;
         if bytes > self.remaining.max_bytes || self.remaining.max_items == 0 {
             self.result.truncated = true;
             return Ok(true);
         }
         let line = TextLine {
             number: ctx.line_number().unwrap_or(1) as usize,
-            text: text.to_owned(),
+            text: text[..end].to_owned(),
             byte_offset: 0,
-            truncated: false,
+            truncated: end < text.len(),
         };
         if matches!(ctx.kind(), SinkContextKind::Before) {
             self.pending.push_back(line);

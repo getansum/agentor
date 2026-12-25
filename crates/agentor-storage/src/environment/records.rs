@@ -50,21 +50,21 @@ pub struct SessionTimeline {
 }
 
 impl EnvironmentStore {
-    /// Добавляет запись и продвигает `revision` одной транзакцией.
+    /// Записывает пакет одной транзакцией: либо все записи и состояния, либо
+    /// ни одной. Позиции назначает хранилище; они идут подряд и возвращаются
+    /// в порядке пакета.
     ///
     /// `expected` — токен из последнего чтения; несовпадение даёт
-    /// [`EnvironmentError::RevisionConflict`] и запись не выполняется.
-    /// Позиция записи назначается хранилищем и возвращается.
-    pub fn append_record(
+    /// [`EnvironmentError::RevisionConflict`] и ничего не пишет. Весь пакет
+    /// продвигает `revision` на единицу.
+    pub fn commit(
         &mut self,
         conversation: &ConversationId,
         expected: u64,
-        record: NewSessionRecord,
-    ) -> Result<SessionRecord, EnvironmentError> {
-        let payload = payload_object(&record.payload)?;
+        entries: &[NewSessionEntry],
+    ) -> Result<Vec<Seq>, EnvironmentError> {
         let transaction = self.immediate()?;
         require_conversation(&transaction, conversation)?;
-        let head = conversation_head(&transaction, conversation)?;
         let revision = conversation_revision(&transaction, conversation)?;
         if revision != expected {
             return Err(EnvironmentError::RevisionConflict {
@@ -72,41 +72,57 @@ impl EnvironmentStore {
                 found: revision,
             });
         }
-        let seq = head
-            .seq
-            .0
-            .checked_add(1)
-            .and_then(|seq| i64::try_from(seq).ok())
-            .ok_or_else(corrupt_record)?;
-        transaction.execute(
-            "INSERT INTO session_records
-                (conversation_id, seq, at_ms, kind, attempt_id, parent_attempt_id, payload)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            rusqlite::params![
-                conversation.as_str(),
-                seq,
-                record.at_ms,
-                record.kind.as_str(),
-                record.attempt.as_ref().map(AttemptId::as_str),
-                record.parent_attempt.as_ref().map(AttemptId::as_str),
-                payload.to_string(),
-            ],
-        )?;
-        transaction.execute(
-            "UPDATE conversations
-             SET revision = revision + 1, head_seq = ?2
-             WHERE id = ?1",
-            rusqlite::params![conversation.as_str(), seq],
-        )?;
+        let positions = insert_entries(&transaction, conversation, entries)?;
         transaction.commit()?;
+        mirror(conversation, entries, &positions);
+        Ok(positions)
+    }
+
+    /// Добавляет одну запись; см. [`Self::commit`].
+    pub fn append_record(
+        &mut self,
+        conversation: &ConversationId,
+        expected: u64,
+        record: NewSessionRecord,
+    ) -> Result<SessionRecord, EnvironmentError> {
+        let entry = NewSessionEntry::Record(record.clone());
+        let seq = single(self.commit(conversation, expected, &[entry])?)?;
         Ok(SessionRecord {
-            seq: Seq(u64::try_from(seq).map_err(|_| corrupt_record())?),
+            seq,
             at_ms: record.at_ms,
             kind: record.kind,
             attempt: record.attempt,
             parent_attempt: record.parent_attempt,
-            payload,
+            payload: record.payload,
         })
+    }
+
+    /// Записи видов `kinds` после `after_seq`: выборка без чтения остальной
+    /// ленты.
+    pub fn records_of(
+        &self,
+        conversation: &ConversationId,
+        after_seq: Seq,
+        kinds: &[&str],
+    ) -> Result<Vec<SessionRecord>, EnvironmentError> {
+        let kinds = serde_json::to_string(kinds).map_err(EnvironmentError::InvalidRecordPayload)?;
+        let mut statement = self.connection.prepare(
+            "SELECT seq, at_ms, kind, attempt_id, parent_attempt_id, payload
+             FROM session_records
+             WHERE conversation_id = ?1 AND seq > ?2
+                AND kind IN (SELECT value FROM json_each(?3))
+             ORDER BY seq",
+        )?;
+        let mut rows = statement.query(rusqlite::params![
+            conversation.as_str(),
+            i64::try_from(after_seq.0).map_err(|_| corrupt_record())?,
+            kinds
+        ])?;
+        let mut records = Vec::new();
+        while let Some(row) = rows.next()? {
+            records.push(record_row(row)?);
+        }
+        Ok(records)
     }
 
     /// Лента от `after_seq` до текущей головы с актуальным токеном.
@@ -169,65 +185,20 @@ impl EnvironmentStore {
         Ok(records)
     }
 
-    /// Записывает состояние и обновляет кэш `session_state` той же
-    /// транзакцией. `expected` — токен конкурентного доступа.
+    /// Записывает одно состояние и обновляет кэш `session_state` той же
+    /// транзакцией; см. [`Self::commit`].
     pub fn put_state(
         &mut self,
         conversation: &ConversationId,
         expected: u64,
         state: NewSessionState,
     ) -> Result<SessionStateEntry, EnvironmentError> {
-        let payload = payload_value(&state.payload)?;
-        let transaction = self.immediate()?;
-        require_conversation(&transaction, conversation)?;
-        let revision = conversation_revision(&transaction, conversation)?;
-        if revision != expected {
-            return Err(EnvironmentError::RevisionConflict {
-                expected,
-                found: revision,
-            });
-        }
-        let head = conversation_head(&transaction, conversation)?;
-        let seq = head
-            .seq
-            .0
-            .checked_add(1)
-            .and_then(|seq| i64::try_from(seq).ok())
-            .ok_or_else(corrupt_record)?;
-        transaction.execute(
-            "INSERT INTO session_records
-                (conversation_id, seq, at_ms, kind, attempt_id, parent_attempt_id, payload)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            rusqlite::params![
-                conversation.as_str(),
-                seq,
-                state.at_ms,
-                state.kind.as_str(),
-                state.attempt.as_ref().map(AttemptId::as_str),
-                state.parent_attempt.as_ref().map(AttemptId::as_str),
-                payload.to_string(),
-            ],
-        )?;
-        transaction.execute(
-            "INSERT INTO session_state (conversation_id, kind, seq, payload)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(conversation_id, kind) DO UPDATE SET seq = ?3, payload = ?4",
-            rusqlite::params![
-                conversation.as_str(),
-                state.kind.as_str(),
-                seq,
-                payload.to_string(),
-            ],
-        )?;
-        transaction.execute(
-            "UPDATE conversations SET revision = revision + 1, head_seq = ?2 WHERE id = ?1",
-            rusqlite::params![conversation.as_str(), seq],
-        )?;
-        transaction.commit()?;
+        let entry = NewSessionEntry::State(state.clone());
+        let seq = single(self.commit(conversation, expected, &[entry])?)?;
         Ok(SessionStateEntry {
             kind: state.kind,
-            seq: Seq(u64::try_from(seq).map_err(|_| corrupt_record())?),
-            payload,
+            seq,
+            payload: state.payload,
         })
     }
 
@@ -316,6 +287,119 @@ pub struct NewSessionState {
     pub payload: serde_json::Value,
 }
 
+/// Элемент атомарного пакета [`EnvironmentStore::commit`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum NewSessionEntry {
+    Record(NewSessionRecord),
+    State(NewSessionState),
+}
+
+/// Повторяет зафиксированные записи в диагностике. Не ждёт и не отказывает:
+/// потерю считает сама диагностика.
+pub(super) fn mirror(
+    conversation: &ConversationId,
+    entries: &[NewSessionEntry],
+    positions: &[Seq],
+) {
+    for (entry, seq) in entries.iter().zip(positions) {
+        let (at_ms, kind, attempt, parent_attempt, payload) = entry.columns();
+        agentor_diagnostics::session_record(agentor_diagnostics::SessionRecord {
+            conversation: conversation.as_str(),
+            seq: seq.0,
+            at_ms,
+            kind,
+            attempt: attempt.map(AttemptId::as_str),
+            parent_attempt: parent_attempt.map(AttemptId::as_str),
+            payload,
+        });
+    }
+}
+
+impl NewSessionEntry {
+    /// Что записывается в строку ленты.
+    fn columns(
+        &self,
+    ) -> (
+        i64,
+        &str,
+        Option<&AttemptId>,
+        Option<&AttemptId>,
+        &serde_json::Value,
+    ) {
+        match self {
+            Self::Record(record) => (
+                record.at_ms,
+                record.kind.as_str(),
+                record.attempt.as_ref(),
+                record.parent_attempt.as_ref(),
+                &record.payload,
+            ),
+            Self::State(state) => (
+                state.at_ms,
+                state.kind.as_str(),
+                state.attempt.as_ref(),
+                state.parent_attempt.as_ref(),
+                &state.payload,
+            ),
+        }
+    }
+}
+
+/// Добавляет записи после головы ленты и продвигает её вместе с токеном.
+pub(super) fn insert_entries(
+    transaction: &rusqlite::Transaction<'_>,
+    conversation: &ConversationId,
+    entries: &[NewSessionEntry],
+) -> Result<Vec<Seq>, EnvironmentError> {
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut head = i64::try_from(conversation_head(transaction, conversation)?.seq.0)
+        .map_err(|_| corrupt_record())?;
+    let mut positions = Vec::with_capacity(entries.len());
+    for entry in entries {
+        head = head.checked_add(1).ok_or_else(corrupt_record)?;
+        let (at_ms, kind, attempt, parent_attempt, payload) = entry.columns();
+        if !payload.is_object() {
+            return Err(EnvironmentError::RecordPayloadNotObject);
+        }
+        let payload = payload.to_string();
+        transaction.execute(
+            "INSERT INTO session_records
+                (conversation_id, seq, at_ms, kind, attempt_id, parent_attempt_id, payload)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![
+                conversation.as_str(),
+                head,
+                at_ms,
+                kind,
+                attempt.map(AttemptId::as_str),
+                parent_attempt.map(AttemptId::as_str),
+                payload,
+            ],
+        )?;
+        if let NewSessionEntry::State(_) = entry {
+            transaction.execute(
+                "INSERT INTO session_state (conversation_id, kind, seq, payload)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(conversation_id, kind) DO UPDATE SET seq = ?3, payload = ?4",
+                rusqlite::params![conversation.as_str(), kind, head, payload],
+            )?;
+        }
+        positions.push(Seq(u64::try_from(head).map_err(|_| corrupt_record())?));
+    }
+    transaction.execute(
+        "UPDATE conversations SET revision = revision + 1, head_seq = ?2 WHERE id = ?1",
+        rusqlite::params![conversation.as_str(), head],
+    )?;
+    Ok(positions)
+}
+
+/// Позиция пакета из одного элемента.
+fn single(positions: Vec<Seq>) -> Result<Seq, EnvironmentError> {
+    positions.first().copied().ok_or_else(corrupt_record)
+}
+
 fn record_row(row: &rusqlite::Row<'_>) -> Result<SessionRecord, EnvironmentError> {
     let attempt = row
         .get::<_, Option<String>>(3)?
@@ -335,24 +419,8 @@ fn record_row(row: &rusqlite::Row<'_>) -> Result<SessionRecord, EnvironmentError
     })
 }
 
-fn parse_payload(text: &str) -> Result<serde_json::Value, EnvironmentError> {
+pub(super) fn parse_payload(text: &str) -> Result<serde_json::Value, EnvironmentError> {
     serde_json::from_str(text).map_err(EnvironmentError::RecordPayloadCorrupt)
-}
-
-fn payload_object(payload: &serde_json::Value) -> Result<serde_json::Value, EnvironmentError> {
-    if !payload.is_object() {
-        return Err(EnvironmentError::RecordPayloadNotObject);
-    }
-    Ok(payload.clone())
-}
-
-fn payload_value(payload: &serde_json::Value) -> Result<serde_json::Value, EnvironmentError> {
-    // State payloads may be any JSON value; the record log keeps objects.
-    if payload.is_object() {
-        Ok(payload.clone())
-    } else {
-        Err(EnvironmentError::RecordPayloadNotObject)
-    }
 }
 
 struct ConversationHead {

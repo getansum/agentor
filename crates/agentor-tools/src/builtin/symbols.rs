@@ -61,6 +61,68 @@ pub fn project_map(index: &WorkspaceSymbols, args: Value) -> Result<Value, Box<d
     Ok(json!({"files":results,"truncated":truncated}))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SymbolArgs {
+    path: PathBuf,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    offset: usize,
+}
+
+pub fn find(index: &WorkspaceSymbols, args: Value) -> Result<Value, Box<dyn Error>> {
+    find_in_file(index, super::decode(args)?)
+}
+
+fn find_in_file(index: &WorkspaceSymbols, args: SymbolArgs) -> Result<Value, Box<dyn Error>> {
+    let parsed = index.load(&args.path).map_err(|error| -> Box<dyn Error> {
+        match error {
+            LoadError::Read(ReadError::Extension) => {
+                io::Error::new(io::ErrorKind::InvalidInput, "expected a Rust source file").into()
+            }
+            LoadError::Read(ReadError::Read(error)) => error.into(),
+            LoadError::Read(ReadError::SourceLimit) => io::Error::new(
+                io::ErrorKind::InvalidData,
+                "source exceeds symbol lookup limits",
+            )
+            .into(),
+            LoadError::Index(error) => error.into(),
+        }
+    })?;
+
+    let update = parsed.update();
+    agentor_diagnostics::debug!(event = "symbol_source_loaded", path = %args.path.display(), declarations = update.symbol_count);
+    let mut matches = parsed
+        .symbols()
+        .iter()
+        .filter(|symbol| symbol.name.contains(&args.name))
+        .skip(args.offset);
+    let symbols = matches
+        .by_ref()
+        .take(200)
+        .map(|symbol| {
+            let range = symbol.declaration_range;
+            let (name_line, start_line) = (symbol.name_range.start.line + 1, range.start.line + 1);
+            let mut found = json!({
+                "name": symbol.name,
+                "kind": format!("{:?}", symbol.kind),
+                "start_line": start_line,
+                "end_line": range.end.line + usize::from(range.end.byte_column != 0),
+            });
+            if name_line != start_line {
+                found["line"] = json!(name_line);
+            }
+            found
+        })
+        .collect::<Vec<_>>();
+    let next = matches.next().map(|_| args.offset + symbols.len());
+    Ok(
+        json!({"symbols": symbols, "syntax_errors": update.has_syntax_errors,
+        "truncated": next.is_some(), "next_offset": next}),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use crate::Workspace;
@@ -81,7 +143,7 @@ mod tests {
         let result = find(&index, json!({"path":"lib.rs", "name":"select"})).unwrap();
         assert_eq!(
             result["symbols"],
-            json!([{"name":"selected", "kind":"Function", "line":2, "byte_column":4,"start_line":2,"end_line":2}])
+            json!([{"name":"selected", "kind":"Function", "start_line":2,"end_line":2}])
         );
         assert_eq!(result["truncated"], false);
     }
@@ -141,63 +203,4 @@ mod tests {
             assert_eq!(error.to_string(), message);
         }
     }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SymbolArgs {
-    path: PathBuf,
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    offset: usize,
-}
-
-pub fn find(index: &WorkspaceSymbols, args: Value) -> Result<Value, Box<dyn Error>> {
-    find_in_file(index, super::decode(args)?)
-}
-
-fn find_in_file(index: &WorkspaceSymbols, args: SymbolArgs) -> Result<Value, Box<dyn Error>> {
-    let parsed = index.load(&args.path).map_err(|error| -> Box<dyn Error> {
-        match error {
-            LoadError::Read(ReadError::Extension) => {
-                io::Error::new(io::ErrorKind::InvalidInput, "expected a Rust source file").into()
-            }
-            LoadError::Read(ReadError::Read(error)) => error.into(),
-            LoadError::Read(ReadError::SourceLimit) => io::Error::new(
-                io::ErrorKind::InvalidData,
-                "source exceeds symbol lookup limits",
-            )
-            .into(),
-            LoadError::Index(error) => error.into(),
-        }
-    })?;
-
-    let update = parsed.update();
-    agentor_diagnostics::debug!(event = "symbol_source_loaded", path = %args.path.display(), declarations = update.symbol_count);
-    let mut matches = parsed
-        .symbols()
-        .iter()
-        .filter(|symbol| symbol.name.contains(&args.name))
-        .skip(args.offset);
-    let symbols = matches
-        .by_ref()
-        .take(200)
-        .map(|symbol| {
-            let range = symbol.declaration_range;
-            json!({
-                "name": symbol.name,
-                "kind": format!("{:?}", symbol.kind),
-                "line": symbol.name_range.start.line + 1,
-                "byte_column": symbol.name_range.start.byte_column + 1,
-                "start_line": range.start.line + 1,
-                "end_line": range.end.line + usize::from(range.end.byte_column != 0),
-            })
-        })
-        .collect::<Vec<_>>();
-    let next = matches.next().map(|_| args.offset + symbols.len());
-    Ok(
-        json!({"symbols": symbols, "syntax_errors": update.has_syntax_errors,
-        "truncated": next.is_some(), "next_offset": next}),
-    )
 }

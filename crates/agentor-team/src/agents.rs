@@ -14,15 +14,13 @@ pub use agentor_agents::{DirectMessage, WorkItemId, WorkOutcome};
 use std::{collections::BTreeMap, sync::Arc};
 
 use agentor_agents::{AgentInstanceId, Member, Team, TeamError};
-use agentor_protocol::{
-    CommandId, CommandResult, SessionCommand, SessionEvent, SessionPhase, SessionSnapshot,
-};
+use agentor_protocol::{CommandId, CommandResult, SessionCommand, SessionPhase};
 use agentor_storage::SessionId;
-use tokio::sync::broadcast;
 
 use crate::{
-    host::{PreparedSetup, PreparedWorker, TeamHost, WorkerBootstrap, WorkerRequest},
+    host::{PreparedSession, PreparedWorker, TeamHost, WorkerBootstrap, WorkerRequest},
     session::{WorkerError, WorkerSession, WorkerTurn},
+    tape::SessionTape,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -61,22 +59,21 @@ impl BackgroundAgents {
     }
 
     /// Opens a distinct session and registers its agent instance. The supplied session
-    /// ID and workspace follow the same rules as other sessions; a persisted worker
-    /// reopens its saved conversation and rejoins an existing team, a fresh one is
-    /// added.
+    /// ID and workspace follow the same rules as other sessions; a worker with a
+    /// tape reopens its saved conversation and rejoins an existing team, a fresh one
+    /// is added.
     pub fn open(
         &mut self,
         member: Member,
         bootstrap: WorkerBootstrap<'_>,
         session_id: SessionId,
-        persisted: bool,
+        tape: Option<SessionTape>,
     ) -> Result<AgentHandle, AgentError> {
         if self.agents.contains_key(&member.instance_id) {
             return Err(TeamError::MemberExists(member.instance_id).into());
         }
-        let handle = AgentHandle::open(
-            &self.host, &self.team, member, bootstrap, session_id, persisted,
-        )?;
+        let handle =
+            AgentHandle::open(&self.host, &self.team, member, bootstrap, session_id, tape)?;
         self.agents
             .insert(handle.member.instance_id.clone(), handle.clone());
         Ok(handle)
@@ -113,11 +110,11 @@ impl AgentHandle {
         member: Member,
         bootstrap: WorkerBootstrap<'_>,
         session_id: SessionId,
-        persisted: bool,
+        tape: Option<SessionTape>,
     ) -> Result<Self, AgentError> {
         // A worker with a persistent identity or a saved conversation rejoins
         // the team as the same member instead of being added again.
-        let reopen = persisted || member.identity_id.is_some();
+        let reopen = tape.is_some() || member.identity_id.is_some();
         Self::open_with(
             team,
             member,
@@ -131,30 +128,33 @@ impl AgentHandle {
                     session_id,
                     bootstrap,
                     reopen,
+                    tape,
                 })
             },
         )
     }
 
-    /// Registers a prepared setup as the worker's session. The pair is the
-    /// worker's session key and whether its conversation is saved.
+    /// Registers a prepared setup as the worker's session. A worker with a
+    /// tape rejoins the team as the same member.
     #[doc(hidden)]
-    #[allow(clippy::too_many_arguments)]
     pub fn open_prepared(
         host: &Arc<dyn TeamHost>,
         team: &Arc<Team>,
         member: Member,
-        (session_id, persisted): (SessionId, bool),
-        setup: PreparedSetup,
-        policy: agentor_core::PermissionPolicy,
-        coding_project: Option<&std::path::Path>,
-        environment: Option<crate::tape::SharedEnvironment>,
+        session_id: SessionId,
+        session: PreparedSession<'_>,
     ) -> Result<Self, AgentError> {
+        let PreparedSession {
+            setup,
+            policy,
+            coding_project,
+            tape,
+        } = session;
         Self::open_with(
             team,
             member,
             session_id.clone(),
-            persisted,
+            tape.is_some(),
             |mailbox, member| {
                 host.open_prepared(PreparedWorker {
                     team: Arc::clone(team),
@@ -164,7 +164,7 @@ impl AgentHandle {
                     setup,
                     policy,
                     coding_project,
-                    environment,
+                    tape,
                 })
             },
         )
@@ -237,15 +237,6 @@ impl AgentHandle {
 
     pub fn mailbox(&self) -> &AgentMailbox {
         &self.mailbox
-    }
-
-    pub fn snapshot(&self) -> SessionSnapshot {
-        self.session.snapshot()
-    }
-
-    /// Subscribe before obtaining a snapshot. On lag, obtain another snapshot.
-    pub fn subscribe(&self) -> broadcast::Receiver<SessionEvent> {
-        self.session.subscribe()
     }
 
     /// Starts or continues a turn immediately; concurrent commands to this agent

@@ -7,7 +7,8 @@ publish.workspace = true
 [dependencies]
 agentor-core.workspace = true
 agentor-diagnostics.workspace = true
-agentor-journal.workspace = true
+agentor-session-store.workspace = true
+agentor-storage.workspace = true
 agentor-model.workspace = true
 agentor-process = { path = "../agentor-process" }
 agentor-protocol.workspace = true

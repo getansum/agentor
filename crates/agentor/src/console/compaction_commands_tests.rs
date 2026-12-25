@@ -5,13 +5,13 @@ use agentor_model::{
     AssistantMessage, CancellationToken, FinishReason, Message, ModelEvent, ModelProvider,
     ModelRequest, ModelResponse, ModelStream,
 };
+use agentor_runtime::session_store::SessionTape;
 use agentor_tools::Workspace;
-use agentor_workspace::WorkspaceRoot;
 use futures_util::{poll, stream};
 use tokio::sync::oneshot;
 
 use super::*;
-use crate::{journal::Journal, tools};
+use crate::tools::{self, fixture_tape};
 
 struct SummaryProvider(Mutex<Option<oneshot::Receiver<&'static str>>>);
 
@@ -23,6 +23,7 @@ impl ModelProvider for SummaryProvider {
                 message: AssistantMessage {
                     content: Some(response.await.unwrap().into()),
                     tool_calls: vec![],
+                    continuation: None,
                 },
                 finish_reason: FinishReason::Stop,
                 usage: None,
@@ -33,50 +34,43 @@ impl ModelProvider for SummaryProvider {
 
 fn setup() -> (
     SessionHandle,
-    Journal,
+    SessionTape,
     tempfile::TempDir,
     oneshot::Sender<&'static str>,
 ) {
     let (send, receive) = oneshot::channel();
     let directory = tempfile::tempdir().unwrap();
-    let root = WorkspaceRoot::new(directory.path()).unwrap();
-    let workspace = Workspace::new(&root).unwrap();
-    let open_journal = || {
-        Journal::open(
-            directory.path().join("sessions.db"),
-            "fixture",
-            root.clone(),
-        )
-        .unwrap()
-    };
-    let mut session = Session::new("fixture".into(), String::new(), vec![]);
-    session
-        .restore_history(vec![
+    let workspace = Workspace::new(directory.path()).unwrap();
+    tools::save_dialogue(
+        directory.path(),
+        &[
             Message::User {
                 content: "request".into(),
             },
             Message::Assistant(AssistantMessage {
                 content: Some("response".into()),
                 tool_calls: vec![],
+                continuation: None,
             }),
-        ])
-        .unwrap();
+        ],
+    );
     let session = SessionHandle::from_parts(
-        session,
+        Session::new("fixture".into(), String::new(), vec![]),
         Arc::new(SummaryProvider(Mutex::new(Some(receive)))),
         workspace,
         tools::read_only_policy(),
         tools::Editing::default(),
-        Some(open_journal()),
+        Some(fixture_tape(directory.path())),
         None,
     )
     .unwrap();
-    (session, open_journal(), directory, send)
+    let tape = fixture_tape(directory.path());
+    (session, tape, directory, send)
 }
 
 #[tokio::test]
 async fn wait_displays_completion_and_leaves_summary_available_for_install() {
-    let (session, journal, _directory, send) = setup();
+    let (session, tape, _directory, send) = setup();
     let (key, task) = session.start_compaction(NonZeroUsize::MIN).unwrap();
     let id = format!("#{}", task.id().0);
     let summary = "private summary text";
@@ -91,17 +85,15 @@ async fn wait_displays_completion_and_leaves_summary_available_for_install() {
     let line = String::from_utf8(output).unwrap();
     assert!(line.starts_with('─') && line.ends_with("─\n"));
     assert!(line.contains(&format!("Compaction {id} · Summary ready")));
-    let mut restored = Session::new("fixture".into(), String::new(), vec![]);
-    assert!(journal.restore(&mut restored).unwrap().is_none());
-    assert!(restored.compaction_snapshot().is_none());
+    assert!(tape.restore().unwrap().compaction.is_none());
     assert!(session.install_compaction(key).unwrap().is_some());
-    assert!(journal.restore(&mut restored).unwrap().is_none());
-    assert_eq!(restored.compaction_snapshot().unwrap().summary, summary);
+    let saved = tape.restore().unwrap().compaction.unwrap();
+    assert_eq!(saved.summary, summary);
 }
 
 #[tokio::test]
 async fn wait_displays_failure_for_a_finished_task() {
-    let (session, journal, _directory, send) = setup();
+    let (session, tape, _directory, send) = setup();
     let (_, task) = session.start_compaction(NonZeroUsize::MIN).unwrap();
     send.send("").unwrap();
     task.wait().await;
@@ -116,14 +108,12 @@ async fn wait_displays_failure_for_a_finished_task() {
     let output = String::from_utf8(output).unwrap();
     assert!(output.contains(&format!("Compaction #{id} · Failed")));
     assert!(output.ends_with("─\nError: compaction summary response is blank\n"));
-    let mut restored = Session::new("fixture".into(), String::new(), vec![]);
-    assert!(journal.restore(&mut restored).unwrap().is_none());
-    assert!(restored.compaction_snapshot().is_none());
+    assert!(tape.restore().unwrap().compaction.is_none());
 }
 
 #[tokio::test]
 async fn wait_rejects_missing_invalid_and_noncurrent_ids() {
-    let (session, _journal, _directory, _send) = setup();
+    let (session, _tape, _directory, _send) = setup();
     let (_, task) = session.start_compaction(NonZeroUsize::MIN).unwrap();
     let other_id = (task.id().0 + 1).to_string();
 

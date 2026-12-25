@@ -10,7 +10,11 @@ use super::{
     FileSnapshot, MutationError, Workspace, commit_lock, open_regular, preserve_permissions,
     stale_target,
 };
-use crate::{HashlineRef, Replacement, snapshot_publication::check_target, text::text_line};
+use crate::{
+    HashlineRef, Replacement,
+    snapshot_publication::check_target,
+    text::{remaining_lines, text_line},
+};
 
 const BUFFER: usize = 64 * 1024;
 
@@ -475,6 +479,12 @@ impl EditFile {
             text,
             strict_snapshot_path: false,
         })
+    }
+
+    /// Lines in the captured version, including an unterminated last one.
+    pub fn line_count(&mut self) -> io::Result<usize> {
+        self.bytes.rewind()?;
+        remaining_lines(&mut BufReader::new(&mut self.bytes))
     }
 
     /// Reads a window with a text byte budget. `start_byte` is relative to the

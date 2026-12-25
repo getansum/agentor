@@ -6,7 +6,7 @@ use std::{
     path::Path,
 };
 
-use agentor_runtime::{interactive::LaunchSession, project_data};
+use agentor_runtime::{application::EnvironmentRoot, interactive::LaunchSession, project_data};
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -17,8 +17,11 @@ struct Row {
     last_active: Option<i64>,
 }
 
-fn project(directory: &Path) -> Result<(String, Vec<Row>), Box<dyn Error>> {
-    let (root, entries) = project_data::sessions(directory)?;
+fn project(
+    environment: &EnvironmentRoot,
+    directory: &Path,
+) -> Result<(String, Vec<Row>), Box<dyn Error>> {
+    let (root, entries) = project_data::sessions(environment, directory)?;
     let mut rows = entries
         .into_iter()
         .map(|entry| Row {
@@ -39,8 +42,12 @@ fn project(directory: &Path) -> Result<(String, Vec<Row>), Box<dyn Error>> {
     Ok((root, rows))
 }
 
-pub(crate) fn list(directory: &Path, json: bool) -> Result<(), Box<dyn Error>> {
-    let (root, rows) = project(directory)?;
+pub(crate) fn list(
+    environment: &EnvironmentRoot,
+    directory: &Path,
+    json: bool,
+) -> Result<(), Box<dyn Error>> {
+    let (root, rows) = project(environment, directory)?;
     let mut output = io::stdout().lock();
     if json {
         serde_json::to_writer(&mut output, &rows)?;
@@ -52,6 +59,7 @@ pub(crate) fn list(directory: &Path, json: bool) -> Result<(), Box<dyn Error>> {
 }
 
 pub(crate) fn pick(
+    environment: &EnvironmentRoot,
     directory: &Path,
     default_launch: bool,
 ) -> Result<Option<LaunchSession>, Box<dyn Error>> {
@@ -59,7 +67,7 @@ pub(crate) fn pick(
     if default_launch && !terminal {
         return Ok(Some(LaunchSession::Default));
     }
-    let (root, rows) = project(directory)?;
+    let (root, rows) = project(environment, directory)?;
     if !default_launch && rows.is_empty() {
         return Err("No saved sessions. Run 'agentor new'.".into());
     }

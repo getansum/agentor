@@ -22,7 +22,7 @@ fn resolves_labels_only_for_the_encoded_line_and_snapshot() {
     let label = reference.to_string();
     let (number, digest) = label.split_once('#').unwrap();
     assert_eq!(number, "1");
-    assert_eq!(digest.len(), 32);
+    assert_eq!(digest.len(), 6);
     assert_eq!(source.resolve_label(&label), Some(reference));
     assert_eq!(
         Hashline::new("same\nsame\nchanged").resolve_label(&label),

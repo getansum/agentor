@@ -55,7 +55,7 @@ impl SessionHandle {
     }
 
     /// Request cancellation for the supplied conversations and their workers, then
-    /// allow bounded time for cleanup and journal updates. A timeout does not
+    /// allow bounded time for cleanup and saving the outcome. A timeout does not
     /// assert that work stopped.
     pub async fn shutdown_tasks(
         sessions: &[Self],

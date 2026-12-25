@@ -320,14 +320,16 @@ fn hashline_replacements_use_labels_of_the_captured_version() {
         "\u{feff}é\r\nupdated\r\nanchor\r\nlast"
     );
 
-    // A label is bound to the version it was issued from.
-    fs::write(&file, base.as_bytes()).unwrap();
+    // A label is bound to the version it was issued from: the labels of the
+    // original bytes do not address the edited file.
+    let edited = fs::read_to_string(&file).unwrap();
     let mut current = workspace.capture_edit_file(path).unwrap();
     assert!(matches!(
         workspace.edit_file_lines(path, &mut current, &changes[..1]),
         Err(MutationError::Io(error)) if error.kind() == io::ErrorKind::InvalidInput
     ));
-    assert_eq!(fs::read_to_string(&file).unwrap(), base);
+    assert_eq!(fs::read_to_string(&file).unwrap(), edited);
+    fs::write(&file, base.as_bytes()).unwrap();
 
     // A file changed after the capture is not published.
     let mut captured = workspace.capture_edit_file(path).unwrap();

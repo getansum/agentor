@@ -19,10 +19,16 @@ pub(super) struct Extensions {
     pub(super) delegation: bool,
     pub(super) automatic_delegation: bool,
     pub(super) worker_profiles: Vec<String>,
-    pub(super) project_journal: bool,
+    pub(super) project_services: bool,
     pub(super) embeddings: bool,
     pub(super) history: bool,
     pub(super) yield_enabled: bool,
+    /// Whether the session may read its own conditions with `session_inspect`.
+    pub(super) inspect: bool,
+    /// Whether the session may propose a model for one message.
+    pub(super) model_choice: bool,
+    /// Whether the session may propose a change of a project setting.
+    pub(super) settings: bool,
 }
 
 pub(super) fn research_submission(name: &str) -> bool {
@@ -144,6 +150,27 @@ impl Extensions {
                 "not_enabled",
                 "Not enabled in this session.",
                 "Use tool_list to find available alternatives.",
+            );
+        }
+        if name == super::session_inspect::NAME {
+            return (
+                "role_restricted",
+                "Only the primary agent of an interactive session can inspect it.",
+                "Rely on the Session environment status of this request.",
+            );
+        }
+        if super::session_models::handles(name) {
+            return (
+                "not_enabled",
+                "One-time model choice is not enabled in this session.",
+                "Tell the operator they can select a model in the client.",
+            );
+        }
+        if super::session_settings::handles(name) {
+            return (
+                "not_enabled",
+                "Project settings cannot be proposed in this session.",
+                "Tell the operator they can set the model of new conversations in the client.",
             );
         }
         (
@@ -274,6 +301,15 @@ pub(super) fn session_definitions(
     if super::session_actions::available(policy, extensions.local_only) {
         definitions.push(super::session_actions::definition()?);
     }
+    if extensions.inspect {
+        definitions.push(super::session_inspect::definition()?);
+    }
+    if extensions.model_choice {
+        definitions.extend(super::session_models::definitions()?);
+    }
+    if extensions.settings {
+        definitions.extend(super::session_settings::definitions()?);
+    }
     if extensions.yield_enabled && !extensions.local_only {
         definitions.push(serde_json::from_value(serde_json::json!({
             "name":"session_yield",
@@ -337,8 +373,8 @@ pub(super) fn session_definitions(
                 }
                 let reason = if !extensions.automatic_delegation {
                     Some("delegation is disabled for this launch")
-                } else if !extensions.project_journal {
-                    Some("implementation needs the default project journal")
+                } else if !extensions.project_services {
+                    Some("implementation needs a project session (launch without --session)")
                 } else if policy.workspace_trust() != agentor_core::WorkspaceTrust::Trusted {
                     Some("implementation needs workspace trust (/trust session) and write access")
                 } else if policy.mode() == agentor_core::PermissionMode::ReadOnly {
@@ -421,7 +457,7 @@ pub(super) fn install_catalog(
                 )
     });
     guide_tool_discovery(&mut core, &deferred);
-    agentor_diagnostics::info!(event="tool_catalog", mode=?policy.mode(), trust=?policy.workspace_trust(), worker=extensions.local_only, automatic=extensions.automatic_delegation, project_journal=extensions.project_journal,
+    agentor_diagnostics::info!(event="tool_catalog", mode=?policy.mode(), trust=?policy.workspace_trust(), worker=extensions.local_only, automatic=extensions.automatic_delegation, project_services=extensions.project_services,
         eager=?core.iter().map(|tool| &tool.name).collect::<Vec<_>>(),
         deferred=?deferred.iter().map(|tool| &tool.name).collect::<Vec<_>>());
     session.replace_tool_catalog(core, deferred)?;
@@ -487,6 +523,18 @@ pub(crate) fn guide_tool_discovery(core: &mut [ToolDefinition], deferred: &[Tool
         (
             "definitions",
             "For language-server navigation, load definitions.",
+        ),
+        (
+            "session_inspect",
+            "For the model answering now and why it was selected, access mode and workspace trust, load session_inspect.",
+        ),
+        (
+            "session_propose_model",
+            "To suggest another model of this connection for one message, load session_models and session_propose_model; only the operator decides.",
+        ),
+        (
+            "setting_propose",
+            "To keep a model for new conversations of this project, load setting_read and setting_propose; only the operator saves it.",
         ),
         (
             "apply_patch",

@@ -7,14 +7,18 @@ use super::{
 use agentor_core::{DeletionPolicy, PermissionMode, PermissionPolicy};
 use agentor_model::CancellationToken;
 use agentor_tasks::{TaskInfo, TaskKind, TaskOutcome, TaskOwner, TaskRegistry};
-use std::{path::PathBuf, time::Duration};
+use std::time::Duration;
 use tokio::sync::Mutex;
 
 #[derive(Default)]
 pub(super) struct GraphActions {
     tasks: TaskRegistry<(), ()>,
     mcp: Option<Mutex<agentor_mcp::McpClient>>,
-    intents: std::collections::HashMap<StepId, PathBuf>,
+    /// The conversation MCP call intents are recorded on, once a step with
+    /// such a call is admitted.
+    owner: Option<crate::session_store::ExternalActions>,
+    /// Steps whose MCP call was admitted for this run.
+    admitted: std::collections::HashSet<StepId>,
 }
 
 impl GraphActions {
@@ -37,7 +41,7 @@ impl GraphActions {
             return Ok(());
         };
         let permission = options.mcp.as_ref().ok_or(Error::ExtensionDenied)?;
-        let journal = options.journal.as_ref().ok_or(Error::ExtensionDenied)?;
+        let owner = options.owner.clone().ok_or(Error::ExtensionDenied)?;
         if !options.checkpoints
             || call.tool.trim().is_empty()
             || call.arguments.len() > 16384
@@ -65,19 +69,17 @@ impl GraphActions {
             .get_mut()
             .check_tool(&call.server, &call.tool)
             .map_err(|_| Error::InvalidMcp)?;
-        // Session and step identify the operation across snapshot revisions.
-        let mut hash = blake3::Hasher::new();
-        hash.update(workspace.root().as_os_str().as_encoded_bytes());
-        hash.update(
-            &serde_json::to_vec(&(journal.session_id, &step.id)).map_err(|_| Error::InvalidMcp)?,
-        );
-        let mut name = journal.database.as_os_str().to_owned();
-        name.push(format!(".{}.mcp-intent", hash.finalize().to_hex()));
-        let marker = PathBuf::from(name);
-        if marker.try_exists().map_err(|_| Error::McpFailed)? {
+        // The owner conversation and the step identify the operation across
+        // snapshot revisions.
+        let owner = crate::session_store::ExternalActions::new(owner);
+        if owner
+            .step_call_attempted(step.id.as_str())
+            .map_err(|_| Error::McpFailed)?
+        {
             return Err(Error::McpAlreadyAttempted);
         }
-        self.intents.insert(step.id.clone(), marker);
+        self.owner = Some(owner);
+        self.admitted.insert(step.id.clone());
         Ok(())
     }
 
@@ -135,19 +137,29 @@ impl GraphActions {
             .lock()
             .await;
         let arguments = serde_json::from_str(&call.arguments).map_err(|_| Error::InvalidMcp)?;
-        // Reserve before dispatch, even if the response or checkpoint is lost.
-        let marker = self.intents.get(id).ok_or(Error::ExtensionDenied)?;
-        std::fs::File::create_new(marker)
-            .and_then(|f| f.sync_all())
+        // Record the intent before dispatch, even if the response or the
+        // checkpoint is lost.
+        let owner = self
+            .owner
+            .as_ref()
+            .filter(|_| self.admitted.contains(id))
+            .ok_or(Error::ExtensionDenied)?;
+        let attempt = owner
+            .begin_step_call(id.as_str())
             .map_err(|_| Error::McpFailed)?;
         let reply = client
             .call(&call.server, call.tool.clone(), arguments)
             .await
-            .map_err(|_| Error::McpFailed)?;
-        if !reply["content"].is_array() || reply.get("isError").is_some_and(|v| v != false) {
-            return Err(Error::McpFailed);
-        }
-        Ok(reply.to_string())
+            .ok()
+            .filter(|reply| {
+                reply["content"].is_array() && reply.get("isError").is_none_or(|v| v == false)
+            });
+        attempt.finish_turn(if reply.is_some() {
+            crate::session_store::ExternalActionStatus::Completed
+        } else {
+            crate::session_store::ExternalActionStatus::Failed
+        });
+        reply.map(|reply| reply.to_string()).ok_or(Error::McpFailed)
     }
 }
 

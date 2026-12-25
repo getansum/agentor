@@ -11,14 +11,33 @@ use crate::{
     TokenUsage, ToolCall, ToolCallDelta,
 };
 
+/// How the stream of one connection is read: the dialect of the server and what the
+/// request needs back from the answer.
+pub(super) struct Dialect<'a> {
+    pub(super) llama_cpp: bool,
+    pub(super) zai: bool,
+    /// The thinking contract and the model whose reasoning is kept for replay.
+    pub(super) thinking: Option<(super::thinking::Mode, &'a str)>,
+    /// The model whose OpenRouter reasoning blocks are kept for replay.
+    pub(super) details_for: Option<&'a str>,
+    /// Messages in the request; makes the IDs given to unnamed tool calls unique.
+    pub(super) history_len: usize,
+}
+
 /// None denotes provider progress that must not be published as output.
 pub(super) fn read<'a>(
     response: impl Future<Output = Result<reqwest::Response, ModelError>> + Send + 'a,
     cancellation: CancellationToken,
-    llama_cpp: bool,
-    zai: bool,
-    thinking: Option<(super::thinking::Mode, &'a str)>,
+    dialect: Dialect<'a>,
+    activity: super::retry::Activity,
 ) -> futures_util::stream::BoxStream<'a, Result<Option<ModelEvent>, ModelError>> {
+    let Dialect {
+        llama_cpp,
+        zai,
+        thinking,
+        details_for,
+        history_len,
+    } = dialect;
     let stream = try_stream! {
         let started = std::time::Instant::now();
         let response = tokio::select! {
@@ -26,9 +45,17 @@ pub(super) fn read<'a>(
             () = cancellation.cancelled() => Err(ModelError::Cancelled),
             response = response => response,
         }?;
-        let mut events = response.bytes_stream().eventsource();
-        let mut completion = Completion::default();
+        let mut events = response
+            .bytes_stream()
+            .inspect(move |chunk| {
+                if chunk.is_ok() {
+                    activity.touch();
+                }
+            })
+            .eventsource();
+        let mut completion = Completion::new(history_len);
         let mut reasoning = String::new();
+        let mut details = super::reasoning_details::Details::default();
         let mut first_event = true;
         let mut first_text = true;
         let mut event_count = 0usize;
@@ -82,6 +109,15 @@ pub(super) fn read<'a>(
                     }
                     reasoning.push_str(fragment);
                 }
+                let mut choice = choice;
+                let mut progress = progress;
+                if details_for.is_some()
+                    && let Some(fragments) = choice.delta.as_mut().and_then(|d| d.reasoning_details.take())
+                {
+                    // Encrypted blocks come without display text, yet the model is at work.
+                    progress |= !fragments.is_empty();
+                    details.extend(fragments)?;
+                }
                 let changes = completion.apply(choice)?;
                 if progress && changes.is_empty() { yield None; }
                 if let Some(fragment) = thought {
@@ -118,6 +154,9 @@ pub(super) fn read<'a>(
                 state: serde_json::json!({ "model": model, "reasoning": reasoning }),
             }));
         }
+        if let Some(continuation) = details_for.and_then(|model| details.into_continuation(model)) {
+            yield Some(ModelEvent::Continuation(continuation));
+        }
         yield Some(ModelEvent::Completed(response));
     };
     Box::pin(
@@ -140,22 +179,50 @@ fn finish_reason(reason: &str) -> Result<FinishReason, ModelError> {
         "content_filter" | "sensitive" => FinishReason::ContentFilter,
         "model_context_window_exceeded" => return Err(ModelError::ContextLengthExceeded),
         "network_error" => return Err(ModelError::Interrupted),
+        // OpenRouter marks a stream its upstream provider failed; the frame
+        // normally carries an `error` object that is classified first.
+        "error" => return Err(ModelError::Provider),
         _ => FinishReason::Other,
     })
 }
 
-#[derive(Default)]
 struct Completion {
     text: Option<String>,
     tools: BTreeMap<u32, PendingTool>,
+    /// The call that fragments without an index continue.
+    last_tool: Option<u32>,
     reason: Option<FinishReason>,
     usage: Option<TokenUsage>,
+    /// Length of the request history, to name calls the server left without an id.
+    history_len: usize,
 }
 
 impl Completion {
+    fn new(history_len: usize) -> Self {
+        Self {
+            text: None,
+            tools: BTreeMap::new(),
+            last_tool: None,
+            reason: None,
+            usage: None,
+            history_len,
+        }
+    }
+
     fn apply(&mut self, choice: wire::Choice) -> Result<Vec<ModelEvent>, ModelError> {
-        if choice.index != 0 || self.reason.is_some() {
+        if choice.index != 0 {
             return Err(ModelError::InvalidStream);
+        }
+        if self.reason.is_some() {
+            // An accounting frame: OpenRouter repeats the finish reason next to
+            // `usage` after the answer ended. It may not add to the answer.
+            if choice.delta.as_ref().is_some_and(|delta| !delta.is_empty()) {
+                return Err(ModelError::InvalidStream);
+            }
+            if let Some(reason) = choice.finish_reason.as_deref() {
+                finish_reason(reason)?;
+            }
+            return Ok(Vec::new());
         }
         let mut events = Vec::new();
         if let Some(delta) = choice.delta {
@@ -164,13 +231,30 @@ impl Completion {
                 events.push(ModelEvent::TextDelta(text));
             }
             for delta in delta.tool_calls.unwrap_or_default() {
-                let delta = ToolCallDelta::try_from(delta)?;
+                // Without an index, a fragment that names another call starts
+                // the next one and any other continues the latest.
+                let index = match (delta.index(), self.last_tool) {
+                    (Some(index), _) => index,
+                    (None, Some(last))
+                        if !delta.names_call()
+                            || self
+                                .tools
+                                .get(&last)
+                                .is_some_and(|tool| delta.id() == Some(tool.id.as_str())) =>
+                    {
+                        last
+                    }
+                    (None, Some(last)) => last.checked_add(1).ok_or(ModelError::InvalidStream)?,
+                    (None, None) => 0,
+                };
+                let delta = delta.into_delta(index)?;
                 if [&delta.id, &delta.name, &delta.arguments]
                     .iter()
                     .all(|part| part.as_deref().unwrap_or_default().is_empty())
                 {
                     continue;
                 }
+                self.last_tool = Some(delta.index);
                 self.tools.entry(delta.index).or_default().apply(&delta);
                 events.push(ModelEvent::ToolCallDelta(delta));
             }
@@ -184,13 +268,18 @@ impl Completion {
     }
 
     fn finish(self) -> Result<ModelResponse, ModelError> {
-        let finish_reason = self.reason.ok_or(ModelError::Interrupted)?;
+        let finish_reason = match self.reason.ok_or(ModelError::Interrupted)? {
+            // Several compatible servers end a tool request with `stop`. The
+            // complete calls decide; an unknown reason still authorizes nothing.
+            FinishReason::Stop if !self.tools.is_empty() => FinishReason::ToolCalls,
+            reason => reason,
+        };
         let tool_calls = match finish_reason {
             FinishReason::ToolCalls if !self.tools.is_empty() => {
                 let mut ids = HashSet::new();
                 let mut tool_calls = Vec::with_capacity(self.tools.len());
-                for pending in self.tools.into_values() {
-                    let call = pending.finish()?;
+                for (index, pending) in self.tools {
+                    let call = pending.finish(self.history_len, index)?;
                     if !ids.insert(call.id.clone()) {
                         return Err(ModelError::InvalidStream);
                     }
@@ -207,6 +296,7 @@ impl Completion {
             message: AssistantMessage {
                 content: self.text,
                 tool_calls,
+                continuation: None,
             },
             finish_reason,
             usage: self.usage,
@@ -223,21 +313,36 @@ struct PendingTool {
 
 impl PendingTool {
     fn apply(&mut self, delta: &ToolCallDelta) {
-        self.id.push_str(delta.id.as_deref().unwrap_or_default());
-        self.name
-            .push_str(delta.name.as_deref().unwrap_or_default());
+        // Identity may arrive in fragments, or whole again with every fragment.
+        for (whole, fragment) in [(&mut self.id, &delta.id), (&mut self.name, &delta.name)] {
+            let fragment = fragment.as_deref().unwrap_or_default();
+            if whole.is_empty() || whole != fragment {
+                whole.push_str(fragment);
+            }
+        }
         self.arguments
             .push_str(delta.arguments.as_deref().unwrap_or_default());
     }
 
-    fn finish(self) -> Result<ToolCall, ModelError> {
-        if self.id.trim().is_empty() || self.name.trim().is_empty() {
+    /// `history_len` and `index` name a call the server left without an id: the
+    /// history grows with every step, so the name does not repeat an earlier one.
+    fn finish(self, history_len: usize, index: u32) -> Result<ToolCall, ModelError> {
+        if self.name.trim().is_empty() {
             return Err(ModelError::InvalidStream);
         }
-        let arguments =
-            serde_json::from_str(&self.arguments).map_err(|_| ModelError::InvalidStream)?;
+        let id = if self.id.trim().is_empty() {
+            format!("call_{history_len}_{index}")
+        } else {
+            self.id
+        };
+        // A call without parameters may carry no arguments at all.
+        let arguments = if self.arguments.trim().is_empty() {
+            serde_json::Map::new()
+        } else {
+            serde_json::from_str(&self.arguments).map_err(|_| ModelError::InvalidStream)?
+        };
         Ok(ToolCall {
-            id: self.id,
+            id,
             name: self.name,
             arguments,
         })

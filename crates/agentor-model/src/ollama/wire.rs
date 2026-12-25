@@ -120,10 +120,8 @@ pub(super) fn encode(
         }
         let encoded = match message {
             Message::System { content } => ChatMessage::text("system", content),
-            Message::User { content } | Message::Steering { content } => {
-                ChatMessage::text("user", content)
-            }
-            Message::UserMedia { content, .. } => ChatMessage {
+            Message::User { content } => ChatMessage::text("user", content),
+            Message::UserMedia { content, .. } | Message::Steering { content, .. } => ChatMessage {
                 images,
                 ..ChatMessage::text("user", content)
             },

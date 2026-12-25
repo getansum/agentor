@@ -94,7 +94,7 @@ pub struct LocalMemory {
     scope: MemoryScope,
 }
 
-pub use agentor_journal::{CaptureCandidate, CaptureIntent};
+pub use agentor_session_store::{CaptureCandidate, CaptureIntent};
 
 /// A local review tied to the originating database and its exact scope.
 pub struct LocalMemoryConsolidation {
@@ -750,11 +750,13 @@ mod tests {
         };
         let steer = |text: &str| Message::Steering {
             content: text.into(),
+            images: Vec::new(),
         };
         let assistant = |text: &str| {
             Message::Assistant(AssistantMessage {
                 content: Some(text.into()),
                 tool_calls: vec![],
+                continuation: None,
             })
         };
         let exchange = |name: &str, text: &str| {
@@ -766,6 +768,7 @@ mod tests {
                         name: name.into(),
                         arguments: Default::default(),
                     }],
+                    continuation: None,
                 }),
                 Message::Tool(ToolResult {
                     images: vec![],
@@ -833,8 +836,7 @@ mod tests {
         for store in [&memory, &memory, &user] {
             store.remember_completed(&[agentor_model::Message::Assistant(agentor_model::AssistantMessage {
                 tool_calls: Vec::new(),
-                content: Some("```\nProject decision: sqlite example\n```\nРешение проекта: sqlite journal\nProject decision: sqlite password".into()),
-            })], "fixture");
+                content: Some("```\nProject decision: sqlite example\n```\nРешение проекта: sqlite journal\nProject decision: sqlite password".into()), continuation: None, })], "fixture");
         }
         let limit = NonZeroU32::new(5).unwrap();
         let rows = memory.search("sqlite", limit)?;

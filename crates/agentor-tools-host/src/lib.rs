@@ -13,14 +13,16 @@ pub mod host;
 pub mod media;
 pub mod memory;
 pub(crate) mod memory_capture;
+pub mod next_model;
 pub mod project_map;
 pub mod project_memory;
+pub mod settings;
 pub mod text_generation;
 pub mod tools;
 
 pub use host::{
-    BoardRequest, DelegationError, HostDelegation, HostGoalTool, HostMcpConfig, PublishRequest,
-    TrackedTurn, WorkerStatus,
+    BoardRequest, DelegationError, HostDelegation, HostGoalTool, HostMcpConfig, HostSettings,
+    PublishRequest, TrackedTurn, WorkerStatus,
 };
 pub use media::MediaStore;
 pub use project_map::{ProjectMapError, build as project_map};

@@ -33,6 +33,8 @@ Activity
   /turn list    /turn show <id>
   /queue [add <text> | remove <id> | edit [id] | clear | pause | resume]
   /next <task>    /now <message>    /cancel
+  /next-model [use|keep|cancel]    Decide on a model offered for one message
+  /default-model [provider/id|reset|undo|save|keep]    Model of new conversations in this project
   /question [skip]    /turn permission <request-id>    /turn cancel <id>
 
 While working, Enter adds guidance. /new and /resume keep other tasks running.

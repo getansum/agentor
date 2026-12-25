@@ -12,15 +12,44 @@ use std::{
 };
 
 use agentor_agents::AgentInstanceId;
-use agentor_core::PermissionPolicy;
-use agentor_journal::ExternalActions;
+use agentor_core::{GoalId, GoalRevision, PermissionPolicy};
 use agentor_model::ToolDefinition;
-use agentor_protocol::SessionSnapshot;
+use agentor_protocol::{
+    ExternalActionKind, ExternalActionStatus, SessionOrigin, SettingChanged, SettingError,
+    SettingKey, SettingPreview, SettingRequest, SettingState,
+};
 use agentor_tools::Workspace;
 use futures_util::future::{BoxFuture, Shared};
 use serde_json::Value;
 
 use crate::tools::Supervisor;
+
+/// The goal revision an operation of the owner conversation runs under.
+pub type GoalReference = (GoalId, GoalRevision);
+
+/// One attempt the owner conversation saved: a worker turn, a publication or
+/// a reconciliation. The host owns the record; this crate only reads it.
+#[derive(Debug, Clone)]
+pub struct SavedAttempt {
+    /// The attempt's number within its conversation, as `agent_reply` takes it.
+    pub number: i64,
+    /// The attempt as the model sees it in `attempt` and `unresolved`.
+    pub record: Value,
+    pub kind: ExternalActionKind,
+    /// The worker a turn or reconciliation belongs to.
+    pub worker: Option<String>,
+    pub goal: Option<GoalReference>,
+    pub status: ExternalActionStatus,
+    /// Preview of the worker's reply.
+    pub reply: Option<String>,
+    /// Size of the full reply, when it is retained because the preview cuts it.
+    pub reply_bytes: Option<u64>,
+    /// What the coordinator should do about an attempt without a clean outcome.
+    pub reconciliation_hint: &'static str,
+    /// Whether the attempt still waits for an outcome, an answer or a
+    /// reconciliation.
+    pub unresolved: bool,
+}
 
 /// The one tool the host keeps because it owns goals: `session_goal`.
 pub trait HostGoalTool: Send + Sync {
@@ -41,19 +70,27 @@ pub trait HostDelegation: Send + Sync {
 
     /// Whether workers are opened automatically from the session bootstrap.
     fn is_automatic(&self) -> bool;
-    /// Whether implementation workers may use the project journal.
-    fn project_journal(&self) -> bool;
+    /// Whether implementation workers may be opened: the session uses the project-local
+    /// services, so it was not opened by name.
+    fn project_services(&self) -> bool;
     /// Worker profiles the session loaded, if any.
     fn profiles(&self) -> Vec<String>;
 
     /// Starts a worker as described by the parsed `agent_start` request.
+    /// `call` is the delegating tool call and `goal` the goal revision the
+    /// turn runs under; both are saved with the attempt.
     fn start(
         &self,
         workspace: &Workspace,
         policy: PermissionPolicy,
         request: agentor_tools::builtin::delegation::Start,
-        journal: Option<(&ExternalActions, &str)>,
+        call: &str,
+        goal: Option<GoalReference>,
     ) -> Result<(), DelegationError>;
+
+    /// Every attempt the owner conversation saved, oldest first. `None` when
+    /// the conversation is not saved: then only live workers are known.
+    fn saved_attempts(&self) -> Result<Option<Vec<SavedAttempt>>, DelegationError>;
 
     /// The work item of a live coding worker, for the `agent_start` result.
     fn worker_work(&self, id: &AgentInstanceId) -> Option<Value>;
@@ -92,7 +129,7 @@ pub trait HostDelegation: Send + Sync {
         id: &AgentInstanceId,
         workspace: &Workspace,
         policy: PermissionPolicy,
-        scope: &ExternalActions,
+        goal: Option<GoalReference>,
         path: &str,
         offset: usize,
     ) -> Result<Value, DelegationError>;
@@ -113,7 +150,7 @@ pub trait HostDelegation: Send + Sync {
         id: &AgentInstanceId,
         workspace: &Workspace,
         policy: PermissionPolicy,
-        scope: &ExternalActions,
+        goal: Option<GoalReference>,
         reviewed_revision: Option<&str>,
         additional_paths: Vec<String>,
     ) -> Result<Value, DelegationError>;
@@ -125,7 +162,7 @@ pub trait HostDelegation: Send + Sync {
         id: &AgentInstanceId,
         workspace: &Workspace,
         policy: PermissionPolicy,
-        scope: &ExternalActions,
+        goal: Option<GoalReference>,
     ) -> Result<Value, DelegationError>;
 
     /// The saved work item of a worker, for `agent_status` and `agent_cancel`.
@@ -134,7 +171,7 @@ pub trait HostDelegation: Send + Sync {
         id: &AgentInstanceId,
         workspace: &Workspace,
         policy: PermissionPolicy,
-        scope: &ExternalActions,
+        goal: Option<GoalReference>,
     ) -> Option<Value>;
 
     /// The checkout to remove for `agent_cleanup`.
@@ -143,7 +180,7 @@ pub trait HostDelegation: Send + Sync {
         id: &AgentInstanceId,
         workspace: &Workspace,
         policy: PermissionPolicy,
-        scope: &ExternalActions,
+        goal: Option<GoalReference>,
     ) -> Result<PathBuf, DelegationError>;
     /// Removes the checkout after the operator approved it.
     fn cleanup(
@@ -151,7 +188,7 @@ pub trait HostDelegation: Send + Sync {
         id: &AgentInstanceId,
         workspace: &Workspace,
         policy: PermissionPolicy,
-        scope: &ExternalActions,
+        goal: Option<GoalReference>,
         checkout: &Path,
     ) -> Result<Value, DelegationError>;
 
@@ -164,7 +201,7 @@ pub struct PublishRequest<'a> {
     pub id: &'a AgentInstanceId,
     pub workspace: &'a Workspace,
     pub policy: PermissionPolicy,
-    pub scope: &'a ExternalActions,
+    pub goal: Option<GoalReference>,
     pub additional_paths: Vec<String>,
     pub resolutions: Vec<agentor_tools::builtin::delegation::Resolution>,
     /// The queue that asks the operator to approve deletions, when the host has one.
@@ -189,9 +226,12 @@ pub enum BoardRequest<'a> {
 
 /// What the host knows about a worker when a status is requested.
 pub enum WorkerStatus {
-    /// The worker is open: its live snapshot.
-    Live(Box<SessionSnapshot>),
-    /// The host cannot reach the worker and the journal has no attempt.
+    /// The worker is open: what it is doing and its latest reply.
+    Live {
+        phase: SessionPhase,
+        reply: Option<String>,
+    },
+    /// The host cannot reach the worker: only a saved attempt can describe it.
     Unknown,
     /// The worker turn stopped with an error the host could not classify.
     Failed(String),
@@ -245,6 +285,43 @@ pub trait HostMcpConfig: Send + Sync {
         home: Option<&Path>,
         root: &Path,
     ) -> Result<Option<agentor_mcp::McpClient>, String>;
+}
+
+/// The permanent settings of the session's project. The host owns the registry
+/// handlers, the model catalog and the storage; `origin` states the profile,
+/// the model and the connection of the conversation that asks.
+pub trait HostSettings: Send + Sync {
+    fn state(&self, key: SettingKey, origin: &SessionOrigin) -> Result<SettingState, SettingError>;
+
+    /// Checks `request` and computes what it would do. Writes nothing.
+    fn preview(
+        &self,
+        key: SettingKey,
+        request: &SettingRequest,
+        origin: &SessionOrigin,
+    ) -> Result<SettingPreview, SettingError>;
+
+    /// The receipt of the change `id`, if it was saved.
+    fn receipt(&self, key: SettingKey, id: &str) -> Result<Option<SettingChanged>, SettingError>;
+
+    /// The saved changes, latest first: at most `limit` older than `before`.
+    fn changes(
+        &self,
+        key: SettingKey,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<SettingChanged>, SettingError>;
+
+    /// Saves a change the operator confirmed, as a whole or not at all.
+    /// Repeating `id` returns the first receipt; a setting changed since the
+    /// preview is [`SettingError::Changed`].
+    fn apply(
+        &self,
+        preview: &SettingPreview,
+        id: &str,
+        proposed_by_model: bool,
+        origin: &SessionOrigin,
+    ) -> Result<SettingChanged, SettingError>;
 }
 
 pub use agentor_protocol::SessionPhase;

@@ -121,7 +121,7 @@ fn editor_to_adapter_and_back(cx: &mut TestAppContext) {
 #[gpui::test]
 fn recovery_notice_close_reaches_the_adapter_for_its_session(cx: &mut TestAppContext) {
     use agentor_desktop_model::conversation::RecoveryNotice;
-    use agentor_protocol::{SessionInstanceId, SessionPhase, SessionSnapshot};
+    use agentor_protocol::{SessionInstanceId, SessionPhase};
 
     cx.update(gpui_component::init);
     let (tx, mut rx) = mpsc::channel(1);
@@ -132,18 +132,11 @@ fn recovery_notice_close_reaches_the_adapter_for_its_session(cx: &mut TestAppCon
             interrupted_turns: 1,
             unknown_actions: 0,
         },
-        snapshot: Some(SessionSnapshot {
-            instance_id: SessionInstanceId(3),
-            session_id: None,
-            agent_id: None,
-            tasks: vec![],
-            active_command: None,
-            queued_commands: vec![],
-            revision: 1,
-            phase: SessionPhase::Idle,
-            messages: Default::default(),
-            partial_answer: String::new(),
-            active_tool: None,
+        view: Some({
+            let mut view =
+                agentor_desktop_model::fixtures::Conversation::default().view(SessionPhase::Idle);
+            view.state.instance_id = SessionInstanceId(3);
+            view
         }),
         ..State::default()
     };
@@ -360,7 +353,7 @@ fn composer_fits_between_visible_panels(cx: &mut TestAppContext) {
 fn busy_worker_draft_survives_failure_and_parent_navigation(cx: &mut TestAppContext) {
     use crate::{agent_chat::Key, session::AgentChatState, workspace};
     use agentor_desktop_model::activity::{QueueId, QueuedMessage};
-    use agentor_protocol::{SessionInstanceId, SessionPhase, SessionSnapshot};
+    use agentor_protocol::{SessionInstanceId, SessionPhase};
     use gpui::{px, size};
 
     cx.update(gpui_component::init);
@@ -383,18 +376,15 @@ fn busy_worker_draft_survives_failure_and_parent_navigation(cx: &mut TestAppCont
     };
     let mut worker = AgentChatState {
         available: true,
-        snapshot: Some(SessionSnapshot {
-            instance_id: instance,
-            agent_id: Some(key.id.clone()),
-            session_id: None,
-            active_command: None,
-            queued_commands: vec![],
-            tasks: vec![],
-            revision: 1,
-            phase: SessionPhase::Running,
-            messages: Default::default(),
-            partial_answer: "Working…".into(),
-            active_tool: None,
+        view: Some({
+            let mut view = agentor_desktop_model::fixtures::Conversation::default()
+                .turn()
+                .step()
+                .writing("Working…")
+                .view(SessionPhase::Running);
+            view.state.instance_id = instance;
+            view.state.agent_id = Some(key.id.clone());
+            view
         }),
         ..Default::default()
     };
@@ -497,4 +487,138 @@ fn busy_worker_draft_survives_failure_and_parent_navigation(cx: &mut TestAppCont
     });
     assert!(matches!(rx.try_recv(), Ok(Action::WatchAgent(k, false)) if k == key));
     assert!(rx.try_recv().is_err());
+}
+
+/// The decision is a typed action of its own, addressed to the instance that
+/// made the offer; it is neither an answer nor a message.
+#[gpui::test]
+fn a_model_decision_reaches_the_adapter_and_a_refused_message_returns(cx: &mut TestAppContext) {
+    use agentor_desktop_model::{
+        contracts::Unsent,
+        next_model::{Choice, examples},
+    };
+    cx.update(gpui_component::init);
+    let (tx, mut rx) = mpsc::channel(1);
+    let mut host = None;
+    let entry = |number, title: &str| Entry {
+        number,
+        title: title.into(),
+        busy: false,
+        waiting: false,
+    };
+    let state = State {
+        current: Some(1),
+        entries: vec![entry(1, "Offer"), entry(2, "Other")],
+        offer: examples().into_iter().next(),
+        ..State::default()
+    };
+    let (_, cx) = cx.add_window_view(|w, cx| {
+        let coordinator =
+            cx.new(|cx| Coordinator::bind("test".into(), Layout::default(), tx, w, cx));
+        coordinator.update(cx, |host, cx| host.receive(state.clone(), w, cx));
+        host = Some(coordinator.clone());
+        Root::new(coordinator, w, cx)
+    });
+    let host = host.expect("window created");
+    cx.run_until_parked();
+    let button = cx
+        .debug_bounds("next-model-Use")
+        .expect("the offer is shown");
+    cx.simulate_click(button.center(), Default::default());
+    cx.run_until_parked();
+    let Ok(Action::NextModel(decision)) = rx.try_recv() else {
+        panic!("expected a model decision")
+    };
+    assert_eq!(decision.choice, Choice::Use);
+    assert_eq!(decision.target, examples()[0].target);
+
+    // Another session has no offer: the card leaves with its session.
+    cx.update(|w, cx| {
+        host.update(cx, |host, cx| {
+            host.receive(
+                State {
+                    ack: 1,
+                    current: Some(2),
+                    offer: None,
+                    ..state.clone()
+                },
+                w,
+                cx,
+            )
+        })
+    });
+    cx.run_until_parked();
+    // `debug_bounds` outlives the element, so the click shows it is gone.
+    cx.simulate_click(button.center(), Default::default());
+    cx.run_until_parked();
+    assert!(rx.try_recv().is_err());
+
+    // The accepted choice comes back with it, and a refused message returns
+    // to the draft of the session it was written in.
+    cx.update(|w, cx| {
+        host.update(cx, |host, cx| {
+            host.receive(
+                State {
+                    ack: 1,
+                    offer: examples().into_iter().nth(1),
+                    unsent: Some(Unsent {
+                        sequence: 1,
+                        session: 1,
+                        text: "refused".into(),
+                        attachments: vec![],
+                    }),
+                    ..state.clone()
+                },
+                w,
+                cx,
+            );
+            let editor = host.view.read(cx).composer.clone();
+            editor.update(cx, |input, cx| input.focus(w, cx));
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("next-model-Cancel").is_some());
+    cx.simulate_keystrokes("enter");
+    let Ok(Action::Send(text, _)) = rx.try_recv() else {
+        panic!("expected the returned draft")
+    };
+    assert_eq!(text, "refused");
+}
+
+/// The setting's card and the menu send typed actions of their own; neither
+/// is taken for a one-time model, an answer or a message.
+#[gpui::test]
+fn a_default_model_decision_reaches_the_adapter(cx: &mut TestAppContext) {
+    use agentor_desktop_model::{default_model, next_model::Choice};
+    cx.update(gpui_component::init);
+    let (tx, mut rx) = mpsc::channel(1);
+    let state = State {
+        current: Some(1),
+        entries: vec![Entry {
+            number: 1,
+            title: "Offer".into(),
+            busy: false,
+            waiting: false,
+        }],
+        default_model_offer: default_model::examples().into_iter().next(),
+        ..State::default()
+    };
+    let mut host = None;
+    let (_, cx) = cx.add_window_view(|w, cx| {
+        let coordinator =
+            cx.new(|cx| Coordinator::bind("test".into(), Layout::default(), tx, w, cx));
+        coordinator.update(cx, |host, cx| host.receive(state, w, cx));
+        host = Some(coordinator.clone());
+        Root::new(coordinator, w, cx)
+    });
+    cx.run_until_parked();
+    let button = cx.debug_bounds("default-model-Save").unwrap();
+    cx.simulate_click(button.center(), Default::default());
+    cx.run_until_parked();
+    let Ok(Action::DecideDefaultModel(decision)) = rx.try_recv() else {
+        panic!("expected a decision on the setting")
+    };
+    assert_eq!(decision.choice, Choice::Save);
+    assert_eq!(decision.target, default_model::examples()[0].target);
+    drop(host);
 }

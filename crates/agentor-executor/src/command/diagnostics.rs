@@ -5,25 +5,27 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::OUTPUT_LIMIT;
-use agentor_journal::{ExternalActionAttempt, ExternalActions};
+use agentor_session_store::{
+    AttemptNumber, ExternalActionAttempt, ExternalActions, effects::REPLY_STREAM,
+};
 
-pub const WORKER_PREVIEW_CHARS: usize = 8000;
-
-pub fn retain_worker_reply(attempt: &mut ExternalActionAttempt, text: &str) -> String {
-    let Some((boundary, _)) = text.char_indices().nth(WORKER_PREVIEW_CHARS) else {
+/// The preview recorded with the attempt's outcome. A longer reply is also retained
+/// in full for [`AGENT_REPLY`].
+pub fn retain_worker_reply(attempt: &ExternalActionAttempt, text: &str) -> String {
+    let preview = agentor_protocol::reply_preview(text);
+    if preview.len() == text.len() {
         return text.to_owned();
-    };
-    if let Err(error) = attempt.retain_diagnostic("reply", true, text.as_bytes()) {
-        agentor_diagnostics::warn!(event = "worker_diagnostic_not_retained", attempt_id = attempt.id(), %error);
     }
-    text[..boundary].to_owned()
+    if let Err(error) = attempt.retain_diagnostic(REPLY_STREAM, true, text.as_bytes()) {
+        agentor_diagnostics::warn!(event = "worker_diagnostic_not_retained", attempt_id = attempt.number(), %error);
+    }
+    preview.to_owned()
 }
 
 pub const PROCESS_LOG: &str = "process_log";
 pub const AGENT_REPLY: &str = "agent_reply";
-pub const LEGACY_OUTPUT: &str = "diagnostic_output";
 
-const DEFAULT_READ_BYTES: usize = 8 * 1024;
+const DEFAULT_READ_BYTES: usize = 16 * 1024;
 const TAIL_BYTES: usize = 16 * 1024;
 const DEFAULT_LINES: usize = 40;
 const MAX_LINES: usize = 200;
@@ -38,9 +40,9 @@ pub fn output_tool(reply: bool) -> serde_json::Result<ToolDefinition> {
     let mut definition = json!({
         "name": if reply { AGENT_REPLY } else { PROCESS_LOG },
         "description": if reply {
-            "Read, tail, or search a saved agent reply without rerunning the agent. Use attempt_id from reply_diagnostics. Continue with next_cursor."
+            "Read, tail, or search a saved agent reply without rerunning the agent. Use the attempt_id and cursor that agent_status or agent_wait names after a cut reply. Continue with next_cursor."
         } else {
-            "Read, tail, or search this session's live or saved command output without rerunning it. Use attempt_id from diagnostics and select stdout or stderr. Continue with next_cursor; at live EOF the cursor can stay the same. To follow a tail, use next_cursor in read mode."
+            "Read, tail, or search this session's live or saved command output without rerunning it. Use the attempt number from the command result as attempt_id and select stdout or stderr. Continue with next_cursor; at live EOF the cursor can stay the same. To follow a tail, use next_cursor in read mode."
         },
         "parameters": {
             "type": "object", "required": ["attempt_id", "stream"], "additionalProperties": false,
@@ -84,9 +86,7 @@ pub fn output_args(name: &str, mut args: Value) -> io::Result<Value> {
         }
         _ => {}
     }
-    if matches!(name, PROCESS_LOG | AGENT_REPLY)
-        && let Some(fields) = args.as_object_mut()
-    {
+    if let Some(fields) = args.as_object_mut() {
         fields.entry("bytes").or_insert(json!(DEFAULT_READ_BYTES));
     }
     Ok(args)
@@ -105,7 +105,7 @@ impl Stream {
         match self {
             Self::Stdout => "stdout",
             Self::Stderr => "stderr",
-            Self::Reply => "reply",
+            Self::Reply => REPLY_STREAM,
         }
     }
 }
@@ -122,7 +122,7 @@ enum Mode {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
-    attempt_id: i64,
+    attempt_id: AttemptNumber,
     stream: Stream,
     #[serde(default)]
     mode: Mode,
@@ -184,7 +184,7 @@ impl Page {
 pub fn read_diagnostic(
     scope: &ExternalActions,
     args: Value,
-    mut live: impl FnMut(i64, &str, u64, usize) -> io::Result<Option<BytePage>>,
+    mut live: impl FnMut(AttemptNumber, &str, u64, usize) -> io::Result<Option<BytePage>>,
 ) -> Result<Value, Box<dyn Error>> {
     let request: Request = serde_json::from_value(args)?;
     let attempt = request.attempt_id;
@@ -394,7 +394,7 @@ mod tests {
     }
 
     #[test]
-    fn names_select_streams_and_keep_the_legacy_page_size() {
+    fn names_select_streams_and_the_default_page_size() {
         let command = output_args(PROCESS_LOG, json!({"stream":"stdout"})).unwrap();
         assert_eq!(command["bytes"], DEFAULT_READ_BYTES);
         assert!(output_args(PROCESS_LOG, json!({"stream":"reply"})).is_err());
@@ -403,12 +403,6 @@ mod tests {
             "reply"
         );
         assert!(output_args(AGENT_REPLY, json!({"stream":"stderr"})).is_err());
-        assert!(
-            output_args(LEGACY_OUTPUT, json!({"stream":"reply"}))
-                .unwrap()
-                .get("bytes")
-                .is_none()
-        );
         let page = run(json!({"bytes":4}), "abc🦊".as_bytes(), false, true).unwrap();
         assert_eq!(page["text"], "abc");
         assert_eq!(page["next_cursor"], 3);

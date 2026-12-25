@@ -94,12 +94,7 @@ pub(super) fn annotate(messages: &[Message], view: &mut Cow<'_, [Message]>) {
         };
         let mut stale = BTreeSet::new();
         let mut note = |path: &str, page: &Value| {
-            if changed.contains(path_key(path))
-                && page.get("error").is_none()
-                && (page["lines"].is_array()
-                    || page["text"].is_string()
-                    || page["unchanged"] == true)
-            {
+            if changed.contains(path_key(path)) && has_content(page) {
                 stale.insert(path.to_owned());
             }
         };
@@ -124,6 +119,71 @@ pub(super) fn annotate(messages: &[Message], view: &mut Cow<'_, [Message]>) {
             shown.content.insert_str(0, &format!("{STALE}{paths}. Do not use as current content or for editing; re-read if needed.\n"));
         }
     }
+}
+
+/// Paths whose latest successful read precedes a later confirmed change, ordered by
+/// that change. Unlike [`annotate`], this leaves the earlier messages untouched.
+pub(in crate::session) fn outdated(messages: &[Message]) -> Vec<String> {
+    let mut calls = &[][..];
+    let mut read = HashSet::new();
+    let mut outdated: Vec<String> = Vec::new();
+    for message in messages {
+        let result = match message {
+            Message::Assistant(a) => {
+                calls = &a.tool_calls;
+                continue;
+            }
+            Message::Tool(result) => result,
+            _ => continue,
+        };
+        let Some(call) = calls.iter().find(|c| c.id == result.tool_call_id) else {
+            continue;
+        };
+        if matches!(call.name.as_str(), "read" | "read_batch") {
+            for path in read_paths(call, &result.content) {
+                outdated.retain(|p| *p != path);
+                read.insert(path);
+            }
+            continue;
+        }
+        for path in changed_paths(call, &result.content) {
+            if read.contains(&path) {
+                outdated.retain(|p| *p != path);
+                outdated.push(path);
+            }
+        }
+    }
+    outdated
+}
+
+fn read_paths(call: &ToolCall, content: &str) -> Vec<String> {
+    let Ok(value) = serde_json::from_str::<Value>(content) else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    let mut add = |path: Option<&str>, page: &Value| {
+        if let Some(path) = path
+            && has_content(page)
+        {
+            paths.push(path_key(path).to_owned());
+        }
+    };
+    if call.name == "read" {
+        let path = value["path"]
+            .as_str()
+            .or_else(|| call.arguments.get("path").and_then(Value::as_str));
+        add(path, &value);
+    } else if let Some(rows) = value["results"].as_array() {
+        for row in rows {
+            add(row["path"].as_str(), &row["result"]);
+        }
+    }
+    paths
+}
+
+fn has_content(page: &Value) -> bool {
+    page.get("error").is_none()
+        && (page["lines"].is_array() || page["text"].is_string() || page["unchanged"] == true)
 }
 
 #[cfg(test)]

@@ -81,23 +81,22 @@ pub(super) fn storage(root: &WorkspaceRoot, home: Option<&Path>) -> Result<PathB
 
 impl OwnedCheckout {
     pub(super) fn clean(&self, root: &WorkspaceRoot, remove: bool) -> Result<()> {
-        if let Some(storage) = &self.storage
-            && (storage.file_name() != Some(std::ffi::OsStr::new(&project_key(root)))
-                || storage.canonicalize()? != *storage
-                || storage.starts_with(root.as_path()))
+        let storage = &self.storage;
+        if storage.file_name() != Some(std::ffi::OsStr::new(&project_key(root)))
+            || storage.canonicalize()? != *storage
+            || storage.starts_with(root.as_path())
         {
             return Err("checkout storage identity changed".into());
         }
         match (&self.git, &self.plain) {
             (Some(git), None) => {
                 let parent = self.checkout.parent().ok_or("missing worktree wrapper")?;
-                if let Some(storage) = &self.storage
-                    && (parent.parent() != Some(storage)
-                        || self.checkout.file_name() != Some(std::ffi::OsStr::new("checkout"))
-                        || !parent
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .is_some_and(|name| name.starts_with(GIT_PREFIX)))
+                if parent.parent() != Some(storage)
+                    || self.checkout.file_name() != Some(std::ffi::OsStr::new("checkout"))
+                    || !parent
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with(GIT_PREFIX))
                 {
                     return Err("checkout is outside its recorded worktree storage".into());
                 }
@@ -112,12 +111,7 @@ impl OwnedCheckout {
                 }
             }
             (None, Some(plain)) => {
-                let parent = self
-                    .storage
-                    .as_deref()
-                    .or_else(|| root.as_path().parent())
-                    .ok_or("missing copy storage")?;
-                plain.inspect(parent, &self.checkout, remove)?;
+                plain.inspect(storage, &self.checkout, remove)?;
             }
             _ => return Err("checkout has no verified cleanup baseline".into()),
         }
@@ -133,15 +127,7 @@ impl OwnedCheckout {
     }
 }
 
-fn eligibility(
-    root: &WorkspaceRoot,
-    scope: &ExternalActions,
-    id: &AgentInstanceId,
-    owned: &OwnedCheckout,
-) -> Result<()> {
-    if owned.storage.is_none() {
-        return Err("legacy checkout; manual cleanup only".into());
-    }
+fn eligibility(root: &WorkspaceRoot, scope: &ExternalActions, id: &AgentInstanceId) -> Result<()> {
     let attempt = scope
         .latest_agent(&id.0)?
         .ok_or("no recorded worker completion")?;
@@ -165,7 +151,7 @@ fn collect(root: &WorkspaceRoot, scope: &ExternalActions, id: &AgentInstanceId) 
     if !owned.exists()? {
         return Ok(());
     }
-    eligibility(root, scope, id, &owned)?;
+    eligibility(root, scope, id)?;
     owned.clean(root, true)
 }
 
@@ -276,7 +262,7 @@ fn checkout_reason(
 ) -> String {
     let check = || -> Result<()> {
         let _lease = checkout_lease(root, scope, id)?;
-        eligibility(root, scope, id, owned)?;
+        eligibility(root, scope, id)?;
         owned.clean(root, false)
     };
     match check() {

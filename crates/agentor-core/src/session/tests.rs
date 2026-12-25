@@ -8,8 +8,11 @@ use crate::{GoalError, GoalId, GoalRevision, GoalSpec, GoalStatus};
 
 use super::*;
 
+mod automatic_compaction;
 mod compaction;
 mod continuations;
+mod environment;
+mod prefix;
 mod read_projection;
 
 #[tokio::test]
@@ -27,6 +30,7 @@ async fn mid_turn_displacement_preserves_questions_even_when_summary_fails() {
             Message::Assistant(AssistantMessage {
                 content: Some(" archived".repeat(1800)),
                 tool_calls: vec![],
+                continuation: None,
             }),
         ];
         let mut session = Session::new("fixture".into(), "instructions".into(), vec![])
@@ -91,7 +95,13 @@ async fn long_tool_turn_keeps_original_history_and_recent_results() {
     let mut session = Session::new("gpt-6.2-sol".into(), "instructions".into(), vec![])
         .with_model_limits(NonZeroU32::new(4096), NonZeroU32::new(512));
     session.start_turn("Проверить реализацию".into()).unwrap();
-    let large = "fn check() { test(); }\n".repeat(400);
+    let lines: Vec<_> = (1..=250)
+        .map(|number| serde_json::json!({"number": number, "text": "fn check() { test(); }"}))
+        .collect();
+    let large = serde_json::json!({
+        "results": [{"path": "src/check.rs", "result": {"lines": lines}}]
+    })
+    .to_string();
     let recent = "result of focused recent search\n".repeat(250);
     for (id, content) in [("a", &large), ("b", &recent)] {
         session
@@ -111,7 +121,9 @@ async fn long_tool_turn_keeps_original_history_and_recent_results() {
         .await
         .unwrap();
     let requests = provider.requests.lock().unwrap();
-    assert!(matches!(&requests[1].messages[2], Message::Tool(r) if r.content == large));
+    assert!(
+        matches!(&requests[1].messages[2], Message::Tool(r) if r.content.matches("fn check()").count() == 250)
+    );
     assert!(
         matches!(&requests[2].messages[..], [Message::User{..},Message::Assistant(_),Message::Tool(a),Message::Assistant(_),Message::Tool(b)] if a.content.contains("output_omitted") && a.tool_call_id == "a" && b.content == recent)
     );
@@ -159,6 +171,80 @@ async fn unknown_window_is_learned_and_large_output_cap_shrinks_without_losing_h
     );
 }
 
+/// The estimate uses one tokenizer for every model. Once a provider reports that it
+/// counted more, later requests leave room for its count instead of overflowing.
+#[tokio::test]
+async fn provider_token_count_scales_the_budget_of_later_requests() {
+    struct Counting(Mutex<Vec<ModelRequest>>);
+    impl ModelProvider for Counting {
+        fn stream(&self, request: ModelRequest, _: CancellationToken) -> ModelStream {
+            self.0.lock().unwrap().push(request);
+            let mut response = done_response();
+            // Far more than any estimate of these requests: the ratio is capped at two.
+            response.usage = Some(agentor_model::TokenUsage {
+                input_tokens: Some(1_000_000),
+                ..Default::default()
+            });
+            Box::pin(stream::iter([Ok(ModelEvent::Completed(response))]))
+        }
+    }
+    let provider = Counting(Mutex::default());
+    let mut session = Session::new("model".into(), String::new(), vec![])
+        .with_model_limits(NonZeroU32::new(32000), NonZeroU32::new(24000));
+    for _ in 0..2 {
+        session.start_turn(" detail".repeat(1000)).unwrap();
+        session
+            .step(&provider, CancellationToken::new(), |_| Ok(()))
+            .await
+            .unwrap();
+    }
+    let requests = provider.0.lock().unwrap();
+    let report = session.last_context_report().unwrap();
+    let budget = report.budget.unwrap();
+    assert_eq!(budget.window_tokens, 16000);
+    let cap = requests[1].generation.max_output_tokens.unwrap();
+    assert_eq!(
+        report.estimated_input_tokens.unwrap() + u64::from(cap) + budget.protocol_reserve_tokens,
+        16000
+    );
+    // The configured window itself is unchanged.
+    assert_eq!(session.context_window_tokens(), Some(32000));
+}
+
+/// A rejected request is retried with less input. When the active turn alone is
+/// larger than that, the retry gives up output room rather than fail locally with
+/// a budget error the provider never raised.
+#[tokio::test]
+async fn overflow_retry_keeps_a_required_turn_and_gives_up_output_room() {
+    struct RejectOnce(Mutex<Vec<ModelRequest>>);
+    impl ModelProvider for RejectOnce {
+        fn stream(&self, request: ModelRequest, _: CancellationToken) -> ModelStream {
+            let mut requests = self.0.lock().unwrap();
+            requests.push(request);
+            let event = if requests.len() == 1 {
+                Err(ModelError::ContextLengthExceeded)
+            } else {
+                Ok(ModelEvent::Completed(done_response()))
+            };
+            Box::pin(stream::iter([event]))
+        }
+    }
+    let provider = RejectOnce(Mutex::default());
+    let mut session = Session::new("model".into(), String::new(), vec![])
+        .with_model_limits(NonZeroU32::new(32000), NonZeroU32::new(24000));
+    let turn = " detail".repeat(12000);
+    session.start_turn(turn.clone()).unwrap();
+    session
+        .step(&provider, CancellationToken::new(), |_| Ok(()))
+        .await
+        .unwrap();
+    let requests = provider.0.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(matches!(&requests[1].messages[..], [Message::User { content }] if *content == turn));
+    assert!(requests[0].generation.max_output_tokens.unwrap() > 8192);
+    assert_eq!(requests[1].generation.max_output_tokens, Some(8000));
+}
+
 #[tokio::test]
 async fn pre_stream_overflow_retries_once_without_reexecuting_a_command() {
     struct RejectOnce(Mutex<Vec<ModelRequest>>);
@@ -187,8 +273,14 @@ async fn pre_stream_overflow_retries_once_without_reexecuting_a_command() {
         .submit_result(ToolResult {
             images: vec![],
             tool_call_id: "run".into(),
-            content: serde_json::json!({"exit_code":7,"success":false,"stdout":"x".repeat(4096)})
-                .to_string(),
+            content: serde_json::json!({
+                "exit_code": 7,
+                "success": false,
+                "stdout": {"text": "x".repeat(4096), "truncated": false, "reached_eof": true},
+                "stderr": {"text": "", "truncated": false, "reached_eof": true},
+                "diagnostics": {"attempt_id": 1, "stdout": {"bytes": 4096}},
+            })
+            .to_string(),
         })
         .unwrap();
     session
@@ -199,6 +291,49 @@ async fn pre_stream_overflow_retries_once_without_reexecuting_a_command() {
     assert_eq!(requests.len(), 3);
     assert!(
         matches!(&requests[2].messages[2],Message::Tool(r) if r.content.contains("\"exit_code\":7") && r.content.len()<512)
+    );
+}
+
+/// A provider that accepts less output than requested names its cap; the session
+/// adopts it and repeats the same input once.
+#[tokio::test]
+async fn rejected_output_cap_is_adopted_and_the_request_repeated() {
+    struct Capped(Mutex<Vec<ModelRequest>>);
+    impl ModelProvider for Capped {
+        fn stream(&self, request: ModelRequest, _: CancellationToken) -> ModelStream {
+            let mut requests = self.0.lock().unwrap();
+            let over = request
+                .generation
+                .max_output_tokens
+                .is_none_or(|cap| cap > 512);
+            requests.push(request);
+            let event = if over {
+                Err(ModelError::OutputLimit(NonZeroU32::new(512).unwrap()))
+            } else {
+                Ok(ModelEvent::Completed(done_response()))
+            };
+            Box::pin(stream::iter([event]))
+        }
+    }
+    let provider = Capped(Mutex::default());
+    // Only the window is known, so the cap starts at a quarter of it.
+    let mut session = Session::new("model".into(), String::new(), vec![])
+        .with_model_limits(NonZeroU32::new(8192), None);
+    for turn in ["first", "second"] {
+        session.start_turn(turn.into()).unwrap();
+        session
+            .step(&provider, CancellationToken::new(), |_| Ok(()))
+            .await
+            .unwrap();
+    }
+    let requests = provider.0.lock().unwrap();
+    // One rejection, then the cap holds for the rest of the session.
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0].messages == requests[1].messages);
+    assert!(
+        requests[1..]
+            .iter()
+            .all(|r| r.generation.max_output_tokens.is_some_and(|cap| cap <= 512))
     );
 }
 
@@ -270,7 +405,9 @@ async fn deferred_schemas_yield_to_the_required_context_budget() {
     let requests = provider.requests.lock().unwrap();
     assert_eq!(requests[0].tools.len(), 1);
     assert_eq!(requests[0].tools[0].name, "small");
-    assert!(requests[1].tools.is_empty());
+    // A selected schema stays advertised in later turns.
+    assert_eq!(requests[1].tools.len(), 1);
+    assert_eq!(requests[1].tools[0].name, "small");
 }
 
 #[tokio::test]
@@ -284,6 +421,7 @@ async fn rejects_duplicate_tool_ids_before_exposing_any_calls() {
         message: AssistantMessage {
             content: None,
             tool_calls: vec![call.clone(), call],
+            continuation: None,
         },
         finish_reason: FinishReason::ToolCalls,
         usage: None,
@@ -461,6 +599,7 @@ async fn tool_result_links_to_the_original_call_before_the_next_request() {
                     name: "question".into(),
                     arguments: Default::default(),
                 }],
+                continuation: None,
             },
             finish_reason: FinishReason::ToolCalls,
             usage: None,
@@ -612,19 +751,20 @@ async fn sends_the_latest_active_goal_even_when_history_is_shortened() {
         else {
             panic!("expected the goal and the current user message");
         };
-        assert_eq!(request_user, &user);
+        // Progress changes as work proceeds, so it follows the last message.
+        let progress = if revision == 2 {
+            "\n\n[Agentor status for this request, not part of the content above]\nCurrent goal progress: {\"plan_progress\":[[1,\"in_progress\"]]}"
+        } else {
+            ""
+        };
+        assert_eq!(request_user, &format!("{user}{progress}"));
         let details: serde_json::Value =
             serde_json::from_str(content.strip_prefix("Current user goal:\n").unwrap()).unwrap();
         assert_eq!(details["id"], 42);
         assert_eq!(details["revision"], revision);
         assert_eq!(details["outcome"], spec.outcome);
         assert_eq!(details["constraints"], serde_json::json!(spec.constraints));
-        if revision == 2 {
-            assert_eq!(
-                details["plan_progress"],
-                serde_json::json!([[1, "in_progress"]])
-            );
-        }
+        assert!(details.get("plan_progress").is_none());
     }
     assert!(
         matches!(&requests[2].messages[..], [Message::User { content }, ..] if content == "first request")
@@ -673,6 +813,7 @@ async fn context_report_accounts_for_the_request_received_by_the_provider() {
         Message::Assistant(AssistantMessage {
             content: Some("old".repeat(1000)),
             tool_calls: vec![],
+            continuation: None,
         }),
     ];
     let recent_turn = [
@@ -809,6 +950,7 @@ fn done_response() -> ModelResponse {
         message: AssistantMessage {
             content: Some("done".into()),
             tool_calls: Vec::new(),
+            continuation: None,
         },
         finish_reason: FinishReason::Stop,
         usage: None,
@@ -827,6 +969,7 @@ fn tool_response(calls: &[(&str, &str)]) -> ModelResponse {
                     arguments: Default::default(),
                 })
                 .collect(),
+            continuation: None,
         },
         finish_reason: FinishReason::ToolCalls,
         usage: None,

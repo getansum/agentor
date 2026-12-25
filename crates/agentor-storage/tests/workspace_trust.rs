@@ -87,8 +87,8 @@ fn rejects_foreign_and_unsupported_databases_without_modifying_them() -> Result<
 {
     let directory = tempfile::tempdir()?;
     let root = WorkspaceRoot::new(directory.path())?;
-    let path = directory.path().join("sessions.sqlite3");
-    drop(agentor_storage::SessionStore::open(&path)?);
+    let path = directory.path().join("history.sqlite3");
+    drop(agentor_storage::FileHistoryStore::open(&path)?);
     let before = fs::read(&path)?;
     assert!(matches!(
         Store::lookup(&path, &root),

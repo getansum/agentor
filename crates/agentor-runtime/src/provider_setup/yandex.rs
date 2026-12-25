@@ -15,9 +15,6 @@ pub(super) struct Prepared {
 impl Prepared {
     pub(super) fn apply(&self, provider: &mut Item) {
         provider["folder_id"] = value(&self.folder);
-        if let Some(table) = provider.as_table_like_mut() {
-            table.remove("yc_profile");
-        }
     }
 }
 
@@ -32,13 +29,7 @@ pub(super) async fn prepare(
     let (folder, credential) = match method {
         Method::Yandex { profile } => {
             yandex::validate_managed_url(url)?;
-            let profile = match profile
-                .as_deref()
-                .or_else(|| existing.and_then(|p| p.yc_profile.as_deref()))
-            {
-                Some(profile) => yandex::resolve_profile(Some(profile)).await?,
-                None => yandex::resolve_profile(None).await?,
-            };
+            let profile = yandex::resolve_profile(profile.as_deref()).await?;
             let token = yandex::token(Some(&profile), true).await?;
             let expires = crate::auth::now().saturating_add(yandex::TOKEN_TTL_SECONDS);
             let folder = match folder {
@@ -47,7 +38,7 @@ pub(super) async fn prepare(
             };
             (
                 folder,
-                Some(Credential::yandex_cli(token, Some(profile), expires)),
+                Some(Credential::yandex_cli(token, profile, expires)),
             )
         }
         Method::Key(_) | Method::Environment(_) => (

@@ -24,6 +24,9 @@ pub struct Setup {
     pub workspace: Workspace,
     pub root: WorkspaceRoot,
     pub editing: tools::Editing,
+    /// The profile and the model this setup resolved, with the reason for the
+    /// model. The client is filled in by the runtime that opens the session.
+    pub(crate) origin: agentor_protocol::SessionOrigin,
     /// Explicit home for the skill catalog, if one was supplied by the host.
     pub(crate) skill_home: Option<PathBuf>,
     pub(crate) skill_directory: Option<PathBuf>,
@@ -59,7 +62,8 @@ pub enum SetupError {
 /// A configured API key environment variable is read during provider construction.
 pub fn bootstrap(options: BootstrapOptions<'_>) -> Result<Setup, SetupError> {
     let (config, project) = startup(&options)?;
-    let catalog = crate::model_catalog::Catalog::open(config, options.home);
+    // Nothing polls this catalog afterwards, so an expired list is refreshed now.
+    let catalog = crate::model_catalog::Catalog::current(config, options.home);
     prepare_catalog(options, catalog, &project)
 }
 
@@ -190,7 +194,7 @@ pub(crate) fn bootstrap_configured(
     config: &Config,
     profile: Option<&str>,
     policy: PermissionPolicy,
-    selected: Option<&str>,
+    selected: Option<(&str, agentor_protocol::ModelSource)>,
     project: &Arc<instructions::WorkspaceInstructions>,
 ) -> Result<Setup, SetupError> {
     let mut setup = prepare(directory, config, profile, selected, project)?;
@@ -203,12 +207,19 @@ pub(crate) fn bootstrap_configured(
 fn prepare(
     directory: &Path,
     config: &Config,
-    profile: Option<&str>,
-    selected: Option<&str>,
+    profile_name: Option<&str>,
+    selected: Option<(&str, agentor_protocol::ModelSource)>,
     project: &instructions::WorkspaceInstructions,
 ) -> Result<Setup, SetupError> {
-    let profile = select_profile(config, profile)?;
-    let (model, format) = select_model(config, profile, selected)?;
+    let profile = select_profile(config, profile_name)?;
+    let (model, format) = select_model(config, profile, selected.map(|(key, _)| key))?;
+    let origin = agentor_protocol::SessionOrigin {
+        client: agentor_protocol::ClientKind::Unknown,
+        profile: profile_name.map(str::to_owned),
+        model: crate::situation::resolved_model(model, profile, selected.map(|(_, source)| source)),
+        control: config.environment_control(),
+        connection_models: config.connection_models(model),
+    };
     let editing = tools::Editing { format };
     let provider = provider_setup::connect(config, model).inspect_err(
         |error| agentor_diagnostics::warn!(event = "setup_failed", stage = "provider", error = %error),
@@ -231,8 +242,10 @@ fn prepare(
     );
     let mut session = Session::new(model.id.clone(), system, Vec::new())
         .with_project_instruction_start(project_start)
-        .with_model_limits(model.context_window, model.max_output_tokens);
+        .with_model_limits(model.context_window, model.max_output_tokens)
+        .with_context_policy(config.context_policy());
     session.set_reasoning_effort(model.reasoning_effort);
+    session.set_sampling(model.temperature, model.top_p);
     // The tool catalog is installed by the dispatcher that serves this session,
     // so host tools such as `session_goal` are part of it from the first turn.
     agentor_diagnostics::info!(event = "setup_finished", workspace = %root.as_path().display(), model = model.id, context_window = ?model.context_window, max_output_tokens = ?model.max_output_tokens, edit_format = ?editing.format);
@@ -242,6 +255,7 @@ fn prepare(
         workspace,
         root,
         editing,
+        origin,
         skill_home: project.home().map(Path::to_owned),
         skill_directory: None,
     })
@@ -302,10 +316,11 @@ instructions = "Private profile"
             config_path: Some(Path::new("../config.toml")),
             profile: Some("Reviewer"),
             policy: tools::read_only_policy(),
-            environment: None,
         })
         .unwrap();
-        let (context, configured) = inspection.system_text().split_once("\n\n").unwrap();
+        let text = inspection.system_text();
+        let (configured, context) = text.split_at(text.find("Session workspace:").unwrap());
+        let configured = configured.trim_end();
         let canonical = WorkspaceRoot::new(&nested).unwrap();
         assert_eq!(
             context.lines().next().unwrap(),
@@ -319,7 +334,6 @@ instructions = "Private profile"
         assert_eq!(
             metadata,
             serde_json::json!({"sections": [
-                {"source":"runtime", "name":"workspace", "bytes":context.len()},
                 {"source":"override", "name":"system", "bytes":13},
                 {"source":"configured_addition", "name":"1", "bytes":5},
                 {"source":"configured_addition", "name":"2", "bytes":6},
@@ -327,6 +341,7 @@ instructions = "Private profile"
                 {"source":"agent_profile", "name":"Reviewer", "bytes":15},
                 {"source":"project", "name":"AGENTS.md", "bytes":4},
                 {"source":"project", "name":Path::new("module").join("AGENTS.md"), "bytes":6},
+                {"source":"runtime", "name":"workspace", "bytes":context.len()},
             ]})
         );
         assert!(!root.join(".agentor/local").exists());
@@ -368,7 +383,6 @@ id = "test"
                 config_path: Some(&config),
                 profile: None,
                 policy: tools::read_only_policy(),
-                environment: None,
             })
             .unwrap()
         };
@@ -453,7 +467,6 @@ instructions = "Review the changes."
             config_path: Some(Path::new("config.toml")),
             profile: Some("Reviewer"),
             policy: tools::read_only_policy(),
-            environment: None,
         })
         .unwrap();
 

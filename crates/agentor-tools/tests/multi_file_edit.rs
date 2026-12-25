@@ -128,13 +128,16 @@ async fn patch_keeps_external_changes_and_writes_nothing_when_one_file_diverged(
     let failure = agentor_tools::builtin::file_error("apply_patch", None, error.as_ref()).unwrap();
     assert_eq!(failure["code"], "invalid_replacement");
     assert_eq!(failure["reason"], "match_not_found");
+    // Nothing in the file is close to the fragment.
+    assert!(failure.get("nearest").is_none());
     assert_eq!(failure["path"], "file-0.txt");
     assert_eq!(failure["file_index"], files.len() - 1);
     for i in 0..files.len() {
         let expected = if i == 0 {
             b"renamed\nhidden\n".as_slice()
         } else {
-            b"new\nhidden\n".as_slice()
+            // `patch` reinitialized every file; a rejected patch writes none.
+            b"old\nhidden\n".as_slice()
         };
         assert_eq!(
             fs::read(dir.path().join(format!("file-{i}.txt"))).unwrap(),
@@ -178,7 +181,7 @@ async fn edits_and_replacements_need_no_reread_within_or_across_turns() {
         panic!("expected a stale write");
     };
     assert!(matches!(
-        error.source().and_then(|cause| cause.downcast_ref()),
+        error.downcast_ref(),
         Some(MutationError::StaleRead)
     ));
     let Outcome::Data(_) = invoke(

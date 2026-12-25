@@ -15,7 +15,7 @@ members = [
     "crates/agentor-git",
     "crates/agentor-hooks",
     "crates/agentor-index",
-    "crates/agentor-journal",
+    "crates/agentor-session-store",
     "crates/agentor-mcp",
     "crates/agentor-memory",
     "crates/agentor-model",
@@ -47,7 +47,7 @@ agentor-context = { path = "crates/agentor-context" }
 agentor-core = { path = "crates/agentor-core" }
 agentor-index = { path = "crates/agentor-index" }
 agentor-executor = { path = "crates/agentor-executor" }
-agentor-journal = { path = "crates/agentor-journal" }
+agentor-session-store = { path = "crates/agentor-session-store" }
 agentor-workspace-change = { path = "crates/agentor-workspace-change" }
 agentor-model = { path = "crates/agentor-model" }
 agentor-protocol = { path = "crates/agentor-protocol" }

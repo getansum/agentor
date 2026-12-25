@@ -36,7 +36,7 @@ async fn serve(router: Router) -> String {
 
 fn request() -> ModelRequest {
     ModelRequest {
-        continuations: Vec::new(),
+        cache_key: None,
         images: Default::default(),
         model: "family/model:small".into(),
         instructions: Some("system".into()),

@@ -1,12 +1,11 @@
 //! Desktop adapter for managed worker chats. Watches own no execution handles.
 use super::*;
-use agentor_desktop_model::activity::ToolDetail;
 use agentor_protocol::PermissionRequest;
 use agentor_runtime::{coordination::Coordination, team::AgentInstanceId};
 
 #[derive(Clone, Default)]
 pub struct AgentChatState {
-    pub snapshot: Option<SessionSnapshot>,
+    pub view: Option<SessionView>,
     pub context: agentor_desktop_model::context::Props,
     pub tasks: agentor_desktop_model::tasks::Props,
     pub activity: Activity,
@@ -20,8 +19,46 @@ pub struct AgentChatState {
 
 pub(super) struct Watch {
     instance: SessionInstanceId,
+    /// The worker's conversation, folded by `task` from its subscription.
+    view: watch::Receiver<SessionView>,
     task: tokio::task::JoinHandle<()>,
-    tools: Option<Arc<Vec<agentor_runtime::WorkerTool>>>,
+}
+
+impl Watch {
+    #[cfg(test)]
+    pub(super) fn instance(&self) -> SessionInstanceId {
+        self.instance
+    }
+
+    fn open(coordination: &Coordination, id: &str, wake: mpsc::Sender<Notice>) -> Result<Self> {
+        let mut subscription = coordination.subscribe_agent(&AgentInstanceId(id.into()))?;
+        let Some(TimelineUpdate::Timeline(timeline)) = subscription.try_recv()? else {
+            return Err("The agent did not deliver its timeline".into());
+        };
+        let mut current = SessionView::from(*timeline);
+        let instance = current.state.instance_id;
+        let (changed, view) = watch::channel(current.clone());
+        let task = tokio::spawn(async move {
+            while let Ok(Some(update)) = subscription.recv().await {
+                current.apply(update);
+                // Publish a burst once.
+                while let Ok(Some(update)) = subscription.try_recv() {
+                    current.apply(update);
+                }
+                changed.send_replace(current.clone());
+                if wake.send(Notice::Worker).await.is_err() {
+                    return;
+                }
+            }
+            // The worker is closed: its state says so.
+            let _ = wake.send(Notice::Worker).await;
+        });
+        Ok(Self {
+            instance,
+            view,
+            task,
+        })
+    }
 }
 
 impl Drop for Watch {
@@ -47,91 +84,6 @@ impl Action {
     }
 }
 
-fn project_activity(view: &agentor_runtime::coordination::AgentView) -> Activity {
-    let restored = view
-        .activity
-        .restored()
-        .into_iter()
-        .flat_map(|history| history.entries())
-        .filter_map(|entry| match entry {
-            agentor_runtime::RestoredEntry::Tool(tool) => Some((
-                tool.after,
-                tool.label.clone(),
-                tool.outcome,
-                tool.details.as_ref().map(|detail| ToolDetail {
-                    key: 0,
-                    id: detail.id.clone(),
-                    name: tool
-                        .label
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or_default()
-                        .into(),
-                    arguments: detail.arguments.clone(),
-                    result: detail.result.clone(),
-                    diff: None,
-                    summary: None,
-                    images: detail.images.clone(),
-                }),
-            )),
-            _ => None,
-        });
-    let mut activity = Activity::from_restored(restored);
-    let mut cursor = Cursor::default();
-    use agentor_protocol::Progress;
-    for tool in view.activity.tools.iter() {
-        cursor.record_at(
-            &mut activity,
-            Progress::ToolStarted {
-                id: &tool.id,
-                name: &tool.name,
-                arguments_json: &tool.arguments,
-            },
-            tool.after,
-            crate::activity::label,
-        );
-        if let Some(result) = &tool.result {
-            cursor.record_at(
-                &mut activity,
-                Progress::ToolDetail {
-                    id: &tool.id,
-                    result,
-                    diff: tool.diff.as_deref(),
-                },
-                tool.after,
-                crate::activity::label,
-            );
-        }
-        if !tool.images.is_empty() {
-            cursor.record_at(
-                &mut activity,
-                Progress::ToolImages {
-                    id: &tool.id,
-                    images: &tool.images,
-                },
-                tool.after,
-                crate::activity::label,
-            );
-        }
-        if let Some(ok) = tool.outcome {
-            cursor.record_at(
-                &mut activity,
-                Progress::ToolFinished {
-                    id: &tool.id,
-                    name: &tool.name,
-                    ok,
-                },
-                tool.after,
-                crate::activity::label,
-            );
-        }
-        if tool.outcome.is_some() || tool.stopped {
-            activity.end_turn();
-        }
-    }
-    activity
-}
-
 impl Project {
     pub(super) fn refresh_agent_chats(&mut self) -> bool {
         let mut changed = false;
@@ -141,7 +93,7 @@ impl Project {
             let source = self.agent_owner(key.owner).and_then(|owner| {
                 let coordination = owner.coordination();
                 let view = coordination.agent_view(&id)?;
-                if view.snapshot.instance_id != instance {
+                if view.state.instance_id != instance {
                     return Err("Agent changed".into());
                 }
                 let queue = coordination.agent_queue(&id, instance)?;
@@ -163,17 +115,7 @@ impl Project {
                 changed = true;
                 continue;
             };
-            let Some(watch) = self.worker_watches.get_mut(&key) else {
-                continue;
-            };
-            let rebuilt = watch
-                .tools
-                .as_ref()
-                .is_none_or(|tools| !Arc::ptr_eq(tools, &view.activity.tools));
-            if rebuilt {
-                state.activity = project_activity(&view);
-                watch.tools = Some(view.activity.tools.clone());
-            }
+            let shown = self.worker_watches[&key].view.borrow().clone();
             let queued: Vec<_> = view
                 .pending
                 .into_iter()
@@ -192,11 +134,7 @@ impl Project {
             let requests: Vec<_> = requests
                 .into_iter()
                 .filter(|request| {
-                    request.owner
-                        == view
-                            .snapshot
-                            .active_command
-                            .map(|command| (instance, command))
+                    request.owner == view.state.active_command.map(|command| (instance, command))
                 })
                 .collect();
             let context = view.context.map_or(
@@ -205,27 +143,28 @@ impl Project {
                 },
                 crate::context_bridge::report,
             );
-            let tasks = agentor_desktop_model::tasks::Props::from_snapshot(&view.snapshot, |id| {
+            let tasks = agentor_desktop_model::tasks::Props::new(&view.state, |id| {
                 view.task_labels.get(&id).cloned()
             });
+            let activity = Activity {
+                queued,
+                working: view.state.active_command.is_some(),
+                waiting_permission: !requests.is_empty(),
+                agents: Default::default(),
+            };
             changed |= state.context != context
                 || state.tasks != tasks
-                || rebuilt
-                || state.snapshot.as_ref() != Some(&view.snapshot)
-                || state.activity.boundaries != view.activity.boundaries
-                || state.activity.queued != queued
+                || state.view.as_ref() != Some(&shown)
+                || state.activity != activity
                 || state.live_tools != live_tools
                 || state.requests != requests
                 || !state.available;
-            state.activity.queued = queued;
-            state.activity.boundaries = view.activity.boundaries;
-            state.activity.waiting_permission = !requests.is_empty();
-            state.activity.working = view.snapshot.active_command.is_some();
+            state.activity = activity;
             state.context = context;
             state.tasks = tasks;
             state.requests = requests;
             state.live_tools = live_tools;
-            state.snapshot = Some(view.snapshot);
+            state.view = Some(shown);
             state.available = true;
             state.loading = false;
             state.coding = view.coding;
@@ -245,31 +184,12 @@ impl Project {
                     self.state.agent_chats.remove(&key);
                     return Ok(());
                 }
-                let mut changes = self
-                    .agent_owner(key.owner)?
-                    .coordination()
-                    .watch_agent(&AgentInstanceId(key.id.clone()))?;
-                let instance = changes.borrow_and_update().instance_id;
-                let wake = wake.clone();
-                let task = tokio::spawn(async move {
-                    while changes.changed().await.is_ok() {
-                        if wake.send(Notice::Worker).await.is_err() {
-                            return;
-                        }
-                    }
-                    let _ = wake.send(Notice::Worker).await;
-                });
+                let coordination = self.agent_owner(key.owner)?.coordination();
+                let watch = Watch::open(&coordination, &key.id, wake.clone())?;
                 self.state
                     .agent_chats
                     .insert(key.clone(), AgentChatState::default());
-                self.worker_watches.insert(
-                    key,
-                    Watch {
-                        instance,
-                        task,
-                        tools: None,
-                    },
-                );
+                self.worker_watches.insert(key, watch);
             }
             Action::SendAgent(key, instance, text) => {
                 let (coordination, id) = self.worker_target(&key, instance)?;
@@ -290,9 +210,8 @@ impl Project {
             }
             Action::CancelAgentTask(key, instance, task) => {
                 let (coordination, id) = self.worker_target(&key, instance)?;
-                let snapshot = coordination.agent_snapshot(&id)?;
-                if snapshot.instance_id != instance || !snapshot.tasks.iter().any(|t| t.id == task)
-                {
+                let state = coordination.agent_view(&id)?.state;
+                if state.instance_id != instance || !state.tasks.iter().any(|t| t.id == task) {
                     return Err("Agent task is no longer available".into());
                 }
                 cancel_task(&self.agent_owner(key.owner)?, task)?;
@@ -311,7 +230,7 @@ impl Project {
             }
             Action::ResolveAgent(key, instance, request, response) => {
                 let (coordination, id) = self.worker_target(&key, instance)?;
-                let active = coordination.agent_snapshot(&id)?.active_command;
+                let active = coordination.agent_view(&id)?.state.active_command;
                 let owner = self.agent_owner(key.owner)?;
                 let permissions = owner.permissions();
                 if !permissions

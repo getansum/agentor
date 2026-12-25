@@ -13,13 +13,12 @@ use agentor_model::{
     AssistantMessage, FinishReason, Message, ModelError, ModelEvent, ModelProvider, ModelRequest,
     ModelResponse, ModelStream, ToolCall,
 };
-use agentor_runtime::CancellationToken;
-use agentor_workspace::WorkspaceRoot;
+use agentor_runtime::{CancellationToken, session_store::SessionTape};
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 
 use super::*;
-use crate::{journal::Journal, tools};
+use crate::tools::{self, fixture_tape};
 
 pub(super) struct NoModel;
 
@@ -75,7 +74,7 @@ async fn busy_input_steers_after_tools_then_runs_independent_work() {
                         });
                     }
                     1 => assert!(
-                        matches!(request.messages.as_slice(), [Message::User {content}, Message::Assistant(_), Message::Tool(_), Message::Steering {content: a}, Message::Steering {content: b}] if content == "start" && a == "first" && b == "second")
+                        matches!(request.messages.as_slice(), [Message::User {content}, Message::Assistant(_), Message::Tool(_), Message::Steering {content: a, ..}, Message::Steering {content: b, ..}] if content == "start" && a == "first" && b.starts_with("second\n\n[Agentor status"))
                     ),
                     2 => assert!(
                         matches!(request.messages.last(), Some(Message::User{content}) if content == "later")
@@ -86,6 +85,7 @@ async fn busy_input_steers_after_tools_then_runs_independent_work() {
                     message: AssistantMessage {
                         content: calls.is_empty().then(|| "done".into()),
                         tool_calls: calls,
+                        continuation: None,
                     },
                     finish_reason: if step == 0 {
                         FinishReason::ToolCalls
@@ -169,14 +169,15 @@ async fn interactive_restart_shows_recent_dialogue_and_edit_without_running_it()
     }
     let directory = tempfile::tempdir().unwrap();
     let workspace = Workspace::new(directory.path()).unwrap();
-    let mut session = Session::new("fixture".into(), String::new(), vec![]);
-    session.restore_history(serde_json::from_value(json!([
+    let session = Session::new("fixture".into(), String::new(), vec![]);
+    let history: Vec<Message> = serde_json::from_value(json!([
         {"role":"user","content":"Проверь очередь"},
         {"role":"assistant","content":"Нашёл ошибку"},
         {"role":"user","content":"продолжай"},
         {"role":"assistant","content":null,"tool_calls":[{"id":"t","name":"edit","arguments":{"path":"queue.rs","text":"private replacement"}}]},
         {"role":"tool","tool_call_id":"t","content":"{\"status\":\"edited\",\"text\":\"private result\"}"}
-    ])).unwrap()).unwrap();
+    ])).unwrap();
+    tools::save_dialogue(directory.path(), &history);
     let mut output = Vec::new();
     run(
         session,
@@ -184,7 +185,7 @@ async fn interactive_restart_shows_recent_dialogue_and_edit_without_running_it()
         &workspace,
         Terminal,
         &mut output,
-        None,
+        Some(fixture_tape(directory.path())),
     )
     .await
     .unwrap();
@@ -194,7 +195,7 @@ async fn interactive_restart_shows_recent_dialogue_and_edit_without_running_it()
         "Проверь очередь",
         "Нашёл ошибку",
         "продолжай",
-        "edit  queue.rs · Done",
+        "Edit queue.rs · Done",
     ]
     .map(|part| {
         text.find(part)
@@ -234,14 +235,14 @@ pub(super) async fn run(
     workspace: &Workspace,
     input: impl PromptInput,
     output: impl Write + Send,
-    journal: Option<Journal>,
+    tape: Option<SessionTape>,
 ) -> Result<(), Box<dyn Error>> {
     run_with_policy(
         session,
         provider,
         workspace,
         (input, output),
-        (journal, None),
+        (tape, None),
         tools::read_only_policy(),
     )
     .await
@@ -252,7 +253,7 @@ pub(super) async fn run_with_policy(
     provider: Arc<dyn ModelProvider>,
     workspace: &Workspace,
     (input, output): (impl PromptInput, impl Write + Send),
-    (journal, history): (Option<Journal>, Option<FileHistory>),
+    (tape, history): (Option<SessionTape>, Option<FileHistory>),
     policy: PermissionPolicy,
 ) -> Result<(), Box<dyn Error>> {
     let model = session.model().to_owned();
@@ -262,7 +263,7 @@ pub(super) async fn run_with_policy(
         workspace.clone(),
         policy,
         tools::Editing::default(),
-        journal,
+        tape,
         history,
     )?;
     run_session(session, workspace, &model, input, output, None).await
@@ -282,8 +283,9 @@ async fn mode_changes_both_the_catalog_and_dispatch_between_turns() {
                     Message::User { content } => Some(content.as_str()),
                     _ => None,
                 });
-            let writable = prompt == Some("Create allowed");
-            assert!(writable || prompt == Some("Create denied"));
+            // The request status may follow the prompt.
+            let writable = prompt.is_some_and(|text| text.starts_with("Create allowed"));
+            assert!(writable || prompt.is_some_and(|text| text.starts_with("Create denied")));
             assert_eq!(
                 request.tools.iter().any(|tool| tool.name == "write"),
                 writable
@@ -311,6 +313,7 @@ async fn mode_changes_both_the_catalog_and_dispatch_between_turns() {
                 message: AssistantMessage {
                     content: None,
                     tool_calls,
+                    continuation: None,
                 },
                 finish_reason,
                 usage: None,
@@ -352,10 +355,8 @@ async fn persists_console_goal_transitions_across_restarts_without_calling_the_m
         ("/goal-cancel", GoalStatus::Cancelled, "Goal cancelled."),
     ] {
         let directory = tempfile::tempdir().unwrap();
-        let root = WorkspaceRoot::new(directory.path()).unwrap();
-        let workspace = Workspace::new(&root).unwrap();
-        let database = directory.path().join("sessions.sqlite3");
-        let open_journal = || Journal::open(database.clone(), "fixture", root.clone()).unwrap();
+        let workspace = Workspace::new(directory.path()).unwrap();
+        let tape = || fixture_tape(directory.path());
         let new_session = || Session::new("fixture".into(), "instructions".into(), vec![]);
         let provider = Arc::new(Fixture::default());
 
@@ -366,16 +367,13 @@ async fn persists_console_goal_transitions_across_restarts_without_calling_the_m
             &workspace,
             Cursor::new(format!("/goal Inspect files\n{command}\n/exit\n")),
             &mut output,
-            Some(open_journal()),
+            Some(tape()),
         )
         .await
         .unwrap();
         assert!(String::from_utf8(output).unwrap().contains(confirmation));
 
-        let journal = open_journal();
-        let mut restored = new_session();
-        assert!(journal.restore(&mut restored).unwrap().is_none());
-        let closed = restored.goal().unwrap().snapshot();
+        let closed = tape().goal().unwrap().unwrap();
         assert_eq!(closed.status, status);
         assert_eq!(closed.revision, GoalRevision(2));
         assert_eq!(closed.spec.outcome, "Inspect files");
@@ -387,7 +385,7 @@ async fn persists_console_goal_transitions_across_restarts_without_calling_the_m
             &workspace,
             Cursor::new(format!("{command}\n/goal\n/exit\n")),
             &mut output,
-            Some(open_journal()),
+            Some(tape()),
         )
         .await
         .unwrap();
@@ -396,94 +394,94 @@ async fn persists_console_goal_transitions_across_restarts_without_calling_the_m
         assert!(output.contains(&format!("(revision 2, {status:?}): Inspect files")));
         assert!(!output.contains(confirmation));
 
-        let mut restored = new_session();
-        assert!(open_journal().restore(&mut restored).unwrap().is_none());
-        assert_eq!(restored.goal().unwrap().snapshot(), closed);
-        assert!(restored.history().unwrap().is_empty());
+        assert_eq!(tape().goal().unwrap().unwrap(), closed);
+        assert!(tape().restore().unwrap().history.messages.is_empty());
         assert_eq!(provider.requests.load(Ordering::Relaxed), 0);
     }
 }
 
 #[tokio::test]
-async fn saves_consecutive_console_turns_without_overwriting_a_concurrent_save() {
-    struct ConcurrentSave {
-        database: PathBuf,
-        root: WorkspaceRoot,
-    }
+async fn consecutive_console_turns_are_saved_until_another_client_changes_the_session() {
+    struct Answers(PathBuf);
 
-    impl ModelProvider for ConcurrentSave {
+    impl ModelProvider for Answers {
         fn stream(&self, request: ModelRequest, _: CancellationToken) -> ModelStream {
-            let database = self.database.clone();
-            let root = self.root.clone();
-            Box::pin(stream::once(async move {
-                let [history @ .., Message::User { content }] = request.messages.as_slice() else {
-                    panic!("expected a console prompt");
-                };
-                if content == "Third" {
-                    // Commit through a second connection before the console receives its answer.
-                    let mut journal = Journal::open(database, "fixture", root).unwrap();
-                    let mut session = Session::new("fixture".into(), "instructions".into(), vec![]);
-                    assert!(journal.restore(&mut session).unwrap().is_none());
-                    assert_eq!(history.len(), 4);
-                    assert_eq!(
-                        serde_json::to_value(session.history().unwrap()).unwrap(),
-                        serde_json::to_value(&request.messages).unwrap(),
-                    );
-                    session
-                        .restore_history(vec![
-                            Message::User {
-                                content: "Competing prompt".into(),
-                            },
-                            Message::Assistant(AssistantMessage {
-                                content: Some("Competing answer".into()),
-                                tool_calls: vec![],
-                            }),
-                        ])
-                        .unwrap();
-                    journal.save(&session).unwrap();
-                }
-                Ok(ModelEvent::Completed(ModelResponse {
-                    message: AssistantMessage {
-                        content: Some(format!("Answer to {content}")),
-                        tool_calls: vec![],
-                    },
-                    finish_reason: FinishReason::Stop,
-                    usage: None,
-                }))
-            }))
+            let Some(Message::User { content }) = request.messages.last() else {
+                panic!("expected a console prompt");
+            };
+            // The session belongs to the console for the whole turn.
+            assert!(fixture_tape(&self.0).acquire().is_err());
+            Box::pin(stream::iter([Ok(ModelEvent::Completed(ModelResponse {
+                message: AssistantMessage {
+                    content: Some(format!("Answer to {content}")),
+                    tool_calls: vec![],
+                    continuation: None,
+                },
+                finish_reason: FinishReason::Stop,
+                usage: None,
+            }))]))
         }
     }
 
+    /// Another client completes a turn while the console waits for input.
+    struct Prompts {
+        directory: PathBuf,
+        read: usize,
+    }
+
+    impl PromptInput for Prompts {
+        fn read_prompt(&mut self, _: &mut impl Write, _: &str, _: bool) -> io::Result<PromptLine> {
+            self.read += 1;
+            let prompt = match self.read {
+                1 => "First",
+                2 => "Second",
+                3 => {
+                    tools::save_dialogue(&self.directory, &turn("Competing"));
+                    "Third"
+                }
+                _ => "/exit",
+            };
+            Ok(PromptLine::Submitted(prompt.into()))
+        }
+    }
+
+    fn turn(prompt: &str) -> [Message; 2] {
+        [
+            Message::User {
+                content: prompt.into(),
+            },
+            Message::Assistant(AssistantMessage {
+                content: Some(format!("Answer to {prompt}")),
+                tool_calls: vec![],
+                continuation: None,
+            }),
+        ]
+    }
+
     let directory = tempfile::tempdir().unwrap();
-    let root = WorkspaceRoot::new(directory.path()).unwrap();
-    let workspace = Workspace::new(&root).unwrap();
-    let database = directory.path().join("sessions.sqlite3");
-    let journal = Journal::open(database.clone(), "fixture", root.clone()).unwrap();
-    let new_session = || Session::new("fixture".into(), "instructions".into(), vec![]);
+    let workspace = Workspace::new(directory.path()).unwrap();
     let error = run(
-        new_session(),
-        Arc::new(ConcurrentSave {
-            database: database.clone(),
-            root: root.clone(),
-        }),
+        Session::new("fixture".into(), "instructions".into(), vec![]),
+        Arc::new(Answers(directory.path().to_owned())),
         &workspace,
-        Cursor::new("First\nSecond\nThird\n/exit\n"),
+        Prompts {
+            directory: directory.path().to_owned(),
+            read: 0,
+        },
         Vec::new(),
-        Some(journal),
+        Some(fixture_tape(directory.path())),
     )
     .await
     .unwrap_err();
-    assert_eq!(error.to_string(), "saved session changed while running");
-
-    let mut restored = new_session();
-    let journal = Journal::open(database, "fixture", root).unwrap();
-    assert!(journal.restore(&mut restored).unwrap().is_none());
     assert_eq!(
-        serde_json::to_value(restored.history().unwrap()).unwrap(),
-        json!([
-            {"role": "user", "content": "Competing prompt"},
-            {"role": "assistant", "content": "Competing answer", "tool_calls": []}
-        ]),
+        error.to_string(),
+        "the session was changed by another client; reopen it"
+    );
+
+    let saved = fixture_tape(directory.path()).restore().unwrap();
+    assert!(
+        saved.history.messages == ["First", "Second", "Competing"].map(turn).concat(),
+        "the refused prompt leaves nothing"
     );
 }
 
@@ -641,6 +639,7 @@ async fn reads_a_background_answer_without_adding_it_to_the_conversation() {
                             message: AssistantMessage {
                                 content: Some(answer.into()),
                                 tool_calls: vec![],
+                                continuation: None,
                             },
                             finish_reason: FinishReason::Stop,
                             usage: None,
@@ -652,16 +651,7 @@ async fn reads_a_background_answer_without_adding_it_to_the_conversation() {
     }
 
     let directory = tempfile::tempdir().unwrap();
-    let root = WorkspaceRoot::new(directory.path()).unwrap();
-    let workspace = Workspace::new(&root).unwrap();
-    let open_journal = || {
-        Journal::open(
-            directory.path().join("sessions.sqlite3"),
-            "fixture",
-            root.clone(),
-        )
-        .unwrap()
-    };
+    let workspace = Workspace::new(directory.path()).unwrap();
     let new_session = || Session::new("fixture".into(), "instructions".into(), vec![]);
     let mut output = Vec::new();
     let console = run(
@@ -674,7 +664,7 @@ async fn reads_a_background_answer_without_adding_it_to_the_conversation() {
             "/ask-wait 0\n/ask-wait 0\n/exit\n",
         )),
         &mut output,
-        Some(open_journal()),
+        Some(fixture_tape(directory.path())),
     );
     tokio::time::timeout(std::time::Duration::from_secs(5), console)
         .await
@@ -685,9 +675,8 @@ async fn reads_a_background_answer_without_adding_it_to_the_conversation() {
     let (_, after_foreground) = output.split_once("Foreground answer").unwrap();
     assert_eq!(after_foreground.matches("Background answer").count(), 2);
 
-    let mut restored = new_session();
-    assert!(open_journal().restore(&mut restored).unwrap().is_none());
-    let [Message::User { content }, Message::Assistant(answer)] = restored.history().unwrap()
+    let saved = fixture_tape(directory.path()).restore().unwrap();
+    let [Message::User { content }, Message::Assistant(answer)] = saved.history.messages.as_slice()
     else {
         panic!("expected only the foreground turn");
     };
@@ -711,6 +700,7 @@ async fn accepts_a_new_message_after_an_unfinished_model_request() {
                 message: AssistantMessage {
                     content: Some("done".into()),
                     tool_calls: vec![],
+                    continuation: None,
                 },
                 finish_reason: FinishReason::Stop,
                 usage: None,
@@ -763,6 +753,7 @@ async fn interrupt_cancels_the_model_and_leaves_the_console_session_reusable() {
                 message: AssistantMessage {
                     content: Some("Recovered".into()),
                     tool_calls: vec![],
+                    continuation: None,
                 },
                 finish_reason: FinishReason::Stop,
                 usage: None,
@@ -805,7 +796,7 @@ async fn interrupt_cancels_the_model_and_leaves_the_console_session_reusable() {
     ));
     assert_eq!(session.phase(), SessionPhase::Idle);
     assert!(
-        matches!(&session.snapshot().messages[..], [agentor_protocol::DialogueMessage::User(text)] if text == "Interrupt")
+        matches!(&session.transcript().unwrap().messages()[..], [agentor_protocol::DialogueMessage::User(text)] if text == "Interrupt")
     );
 
     run_session(
@@ -907,6 +898,7 @@ impl ModelProvider for Fixture {
                 message: AssistantMessage {
                     content: Some(text.into()),
                     tool_calls: calls,
+                    continuation: None,
                 },
                 finish_reason,
                 usage: None,
@@ -927,9 +919,6 @@ async fn reads_a_batch_and_continues_the_same_turn_after_a_question() {
         tools::definitions().unwrap(),
     );
     let mut output = Vec::new();
-    let database = directory.path().join("sessions.sqlite3");
-    let root = WorkspaceRoot::new(directory.path()).unwrap();
-    let journal = Journal::open(database.clone(), "fixture", root.clone()).unwrap();
     let history_path = directory.path().join("history.sqlite");
     let history_id = agentor_storage::HistoryWorkspaceId::new("fixture").unwrap();
     let file_history = FileHistory::open(
@@ -943,14 +932,17 @@ async fn reads_a_batch_and_continues_the_same_turn_after_a_question() {
         provider.clone(),
         &workspace,
         (Cursor::new("Inspect\n9\n1\n/exit\n"), &mut output),
-        (Some(journal), Some(file_history)),
+        (Some(fixture_tape(directory.path())), Some(file_history)),
         tools::read_only_policy(),
     )
     .await
     .unwrap();
     assert_eq!(provider.requests.load(Ordering::Relaxed), 2);
     let output = String::from_utf8(output).unwrap();
-    assert!(output.contains("Checking\n  read_batch …\n  read_batch: done\n  question …"));
+    assert!(
+        output.contains("Checking\n  read_batch …\n  question …\n  read_batch: 2 files"),
+        "{output}"
+    );
     assert!(output.contains("No option with that number"));
     assert!(output.contains("Complete"));
     assert_eq!(
@@ -967,11 +959,10 @@ async fn reads_a_batch_and_continues_the_same_turn_after_a_question() {
             .unwrap()
             .is_empty()
     );
-    let journal = Journal::open(database.clone(), "fixture", root.clone()).unwrap();
-    let mut restored = Session::new("fixture".into(), "inspect files".into(), Vec::new());
-    assert!(journal.restore(&mut restored).unwrap().is_none());
+    let saved = fixture_tape(directory.path()).restore().unwrap();
+    assert!(saved.question.is_none());
     assert!(matches!(
-        restored.history().unwrap(),
+        saved.history.messages.as_slice(),
         [
             Message::User { .. },
             Message::Assistant(_),
@@ -980,10 +971,6 @@ async fn reads_a_batch_and_continues_the_same_turn_after_a_question() {
             Message::Assistant(_)
         ]
     ));
-    let other_directory = tempfile::tempdir().unwrap();
-    let other_root = WorkspaceRoot::new(other_directory.path()).unwrap();
-    let other = Journal::open(database, "fixture", other_root).unwrap();
-    assert!(other.restore(&mut restored).is_err());
 }
 
 #[tokio::test]
@@ -991,9 +978,7 @@ async fn resumes_an_open_question_and_persists_the_answer_without_replaying_tool
     let directory = tempfile::tempdir().unwrap();
     let notes = directory.path().join("notes.txt");
     std::fs::write(&notes, "notes").unwrap();
-    let root = WorkspaceRoot::new(directory.path()).unwrap();
-    let workspace = Workspace::new(&root).unwrap();
-    let database = directory.path().join("sessions.sqlite3");
+    let workspace = Workspace::new(directory.path()).unwrap();
     let policy = PermissionPolicy::new(
         PermissionMode::ReadWrite,
         DeletionPolicy::Deny,
@@ -1008,7 +993,6 @@ async fn resumes_an_open_question_and_persists_the_answer_without_replaying_tool
         .into_iter()
         .enumerate()
     {
-        let journal = Journal::open(database.clone(), "fixture", root.clone()).unwrap();
         let session = Session::new(
             "fixture".into(),
             "inspect files".into(),
@@ -1020,7 +1004,7 @@ async fn resumes_an_open_question_and_persists_the_answer_without_replaying_tool
             provider.clone(),
             &workspace,
             (Cursor::new(input), &mut output),
-            (Some(journal), None),
+            (Some(fixture_tape(directory.path())), None),
             policy,
         )
         .await;
@@ -1051,35 +1035,4 @@ async fn resumes_an_open_question_and_persists_the_answer_without_replaying_tool
             }
         }
     }
-}
-
-#[test]
-fn restores_a_version_one_snapshot() {
-    let directory = tempfile::tempdir().unwrap();
-    let database = directory.path().join("sessions.sqlite3");
-    let root = WorkspaceRoot::new(directory.path()).unwrap();
-    let mut store = agentor_storage::SessionStore::open(&database).unwrap();
-    let messages = json!([
-        {"role":"user", "content":"Inspect"},
-        {"role":"assistant", "content":"Complete", "tool_calls":[]}
-    ]);
-    store
-        .save(
-            &agentor_storage::SessionId::new("fixture").unwrap(),
-            &agentor_storage::SessionPayload {
-                version: 1,
-                bytes: serde_json::to_vec(&json!({"root":root.as_path(), "messages":messages}))
-                    .unwrap(),
-            },
-        )
-        .unwrap();
-    drop(store);
-
-    let journal = Journal::open(database, "fixture", root).unwrap();
-    let mut session = Session::new("fixture".into(), "inspect files".into(), Vec::new());
-    assert!(journal.restore(&mut session).unwrap().is_none());
-    assert_eq!(
-        serde_json::to_value(session.history().unwrap()).unwrap(),
-        messages
-    );
 }

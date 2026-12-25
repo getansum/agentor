@@ -24,12 +24,12 @@ pub fn validate_managed_url(base: &str) -> Result<()> {
 
 #[derive(Serialize, Deserialize, Clone)]
 pub(crate) struct Refresh {
-    profile: Option<String>,
+    profile: String,
     expires: u64,
 }
 
 impl Refresh {
-    pub(crate) fn new(profile: Option<String>, expires: u64) -> Self {
+    pub(crate) fn new(profile: String, expires: u64) -> Self {
         Self { profile, expires }
     }
 
@@ -39,17 +39,14 @@ impl Refresh {
         rejected: Option<&str>,
         now: u64,
     ) -> Result<Option<&str>> {
-        // Legacy accounts can keep using a valid cached token but cannot mint
-        // another without first pinning a profile at login.
-        let early_refresh = if self.profile.is_some() { 90 } else { 0 };
-        if self.expires > now.saturating_add(early_refresh) && rejected != Some(access) {
+        const EARLY_REFRESH_SECONDS: u64 = 90;
+        if self.expires > now.saturating_add(EARLY_REFRESH_SECONDS) && rejected != Some(access) {
             return Ok(None);
         }
-        self.profile
-            .as_deref()
-            .filter(|profile| valid_profile(profile))
-            .map(Some)
-            .ok_or(AuthError::YandexExpired)
+        if !valid_profile(&self.profile) {
+            return Err(AuthError::YandexExpired);
+        }
+        Ok(Some(&self.profile))
     }
 
     pub(crate) async fn rotate_if_needed(
@@ -271,31 +268,9 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn legacy_record_never_mints_a_token() -> Result<()> {
-        let mut expired = Refresh::new(None, 0);
-        assert!(matches!(
-            expired.rotate_if_needed("cached", None).await,
-            Err(AuthError::YandexExpired)
-        ));
-        let mut fresh = Refresh::new(None, u64::MAX);
-        assert!(matches!(
-            fresh.rotate_if_needed("cached", Some("cached")).await,
-            Err(AuthError::YandexExpired)
-        ));
-        assert_eq!(fresh.rotate_if_needed("cached", Some("stale")).await?, None);
-        assert_eq!(fresh.rotate_if_needed("cached", None).await?, None);
-        // Unlike pinned accounts, legacy tokens remain usable until actual expiry.
-        assert_eq!(
-            Refresh::new(None, 101).profile_to_refresh("cached", None, 100)?,
-            None
-        );
-        Ok(())
-    }
-
     #[test]
     fn cached_cli_token_does_not_extend_expiry_or_retry_rejected_token() -> Result<()> {
-        let mut refresh = Refresh::new(Some("work".into()), 200);
+        let mut refresh = Refresh::new("work".into(), 200);
         assert_eq!(
             refresh.accept_token("cached", None, "cached".into(), 150)?,
             None
@@ -320,7 +295,7 @@ mod tests {
 
     #[test]
     fn rotation_selects_only_the_pinned_profile() -> Result<()> {
-        let refresh = Refresh::new(Some("work".into()), 200);
+        let refresh = Refresh::new("work".into(), 200);
         assert_eq!(refresh.profile_to_refresh("cached", None, 100)?, None);
         assert_eq!(
             refresh.profile_to_refresh("cached", Some("cached"), 100)?,

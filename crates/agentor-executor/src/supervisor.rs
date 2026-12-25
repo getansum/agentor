@@ -1,5 +1,6 @@
-//! Live operation ownership is independent of the session writer. Journal
+//! Live operation ownership is independent of the session writer. Recorded
 //! attempts, not these process-local IDs, establish effects after a restart.
+use agentor_session_store::AttemptNumber;
 use std::{
     collections::BTreeMap,
     sync::{
@@ -34,7 +35,7 @@ pub struct OperationSnapshot {
     pub elapsed: Duration,
     pub since_activity: Duration,
     pub state: OperationState,
-    pub attempt: Option<i64>,
+    pub attempt: Option<AttemptNumber>,
 }
 
 #[derive(Default, Clone)]
@@ -51,7 +52,7 @@ struct Entry {
     started: Instant,
     activity: Instant,
     waiting: Option<Vec<String>>,
-    attempt: Option<i64>,
+    attempt: Option<AttemptNumber>,
     next_review: Instant,
     interval: Duration,
     output: Option<Output>,
@@ -131,7 +132,7 @@ impl Supervisor {
         &self,
         name: &str,
         waiting: Option<Vec<String>>,
-        attempt: Option<i64>,
+        attempt: Option<AttemptNumber>,
     ) -> Operation {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);

@@ -620,7 +620,7 @@ fn limited_sessions_keep_when_to_use_and_state_the_missing_access() {
         DeletionPolicy::Deny,
         WorkspaceTrust::Undecided,
     );
-    for (policy, automatic, project_journal, expected) in [
+    for (policy, automatic, project_services, expected) in [
         (trusted, true, true, None),
         (untrusted_read_only, true, true, Some("workspace trust")),
         (
@@ -633,7 +633,7 @@ fn limited_sessions_keep_when_to_use_and_state_the_missing_access() {
             true,
             Some("write access"),
         ),
-        (trusted, true, false, Some("project journal")),
+        (trusted, true, false, Some("project session")),
         (trusted, false, true, Some("delegation is disabled")),
     ] {
         let tool = session_definitions(
@@ -642,7 +642,7 @@ fn limited_sessions_keep_when_to_use_and_state_the_missing_access() {
             &Extensions {
                 delegation: true,
                 automatic_delegation: automatic,
-                project_journal,
+                project_services,
                 ..Extensions::default()
             },
             None,
@@ -1271,7 +1271,7 @@ async fn local_only_hides_and_rejects_all_external_web_tools() {
         .await
         .unwrap();
     assert_eq!(result["unavailable"], json!(web_tools));
-    assert_eq!(result["tools"], json!([]));
+    assert_eq!(result["loaded"], json!([]));
     assert_eq!(local.take_selected_tools(), Some(Vec::new()));
     let result = invoke(&mut ordinary, "tool_search", discovery)
         .await

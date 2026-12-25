@@ -26,6 +26,9 @@ pub enum ExternalActionKind {
     WorkItemPublication,
     WorkerReconciled,
     QueuedTurn,
+    /// Вызов MCP шагом графа: намерение записывается до отправки, поэтому
+    /// шаг не повторяет вызов, исход которого потерян.
+    WorkflowMcpCall,
 }
 
 /// Как запускалась попытка. Влияет на ожидание и отмену, не на права.
@@ -171,6 +174,7 @@ mod tests {
             ),
             (ExternalActionKind::WorkerReconciled, "worker_reconciled"),
             (ExternalActionKind::QueuedTurn, "queued_turn"),
+            (ExternalActionKind::WorkflowMcpCall, "workflow_mcp_call"),
         ] {
             assert_eq!(
                 serde_json::to_value(kind).expect("kind serializes"),

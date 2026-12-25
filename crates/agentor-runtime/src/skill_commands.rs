@@ -22,7 +22,7 @@ pub fn parse_skill_command(text: &str) -> Option<Result<SessionCommand, RuntimeE
 
 pub fn format_skill_list(catalog: &Value) -> String {
     let mut text = String::from("Available skills · /skill <id> [arguments]");
-    if let Some(entries) = catalog["metadata"].as_array() {
+    if let Some(entries) = catalog["skills"].as_array() {
         for entry in entries {
             if let Some(id) = entry["id"].as_str() {
                 text.push_str("\n• ");

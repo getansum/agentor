@@ -32,11 +32,21 @@ pub(super) enum Thinking {
     Glm,
 }
 
+/// How a host keeps the requests of one conversation on the same prompt cache.
+/// Other hosts may reject unknown fields, so they get none.
+#[derive(Clone, Copy)]
+pub(super) enum CacheRouting<'a> {
+    None,
+    OpenAi(Option<&'a str>),
+    OpenRouter(Option<&'a str>),
+}
+
 #[derive(Serialize)]
 pub(super) struct Request<'a> {
     model: &'a str,
     stream: bool,
-    stream_options: StreamOptions,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_options: Option<StreamOptions>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_stream: Option<bool>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -57,6 +67,10 @@ pub(super) struct Request<'a> {
     reasoning_effort: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning: Option<Reasoning>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_key: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_id: Option<&'a str>,
     // Serialize growing history last, after stable settings and schemas.
     messages: Vec<ChatMessage<'a>>,
 }
@@ -88,7 +102,7 @@ impl<'a> Request<'a> {
                     content: std::mem::take(&mut images),
                 });
             }
-            if let Message::UserMedia { content, .. } = message
+            if let Message::UserMedia { content, .. } | Message::Steering { content, .. } = message
                 && let Some(urls) = request.images.get(&index)
             {
                 let mut parts = vec![serde_json::json!({"type":"text","text":content})];
@@ -101,10 +115,19 @@ impl<'a> Request<'a> {
             }
             let mut wire = ChatMessage::from(message);
             if let ChatMessage::Assistant {
-                reasoning_content, ..
+                reasoning_content,
+                reasoning_details,
+                ..
             } = &mut wire
+                && let Message::Assistant(answer) = message
             {
                 *reasoning_content = replayable.and_then(|replay| replay.get(index));
+                // OpenRouter expects the reasoning blocks of an answer back unmodified.
+                *reasoning_details = answer
+                    .continuation
+                    .as_deref()
+                    .filter(|_| openrouter)
+                    .and_then(|entry| super::reasoning_details::stored(entry, &request.model));
             }
             messages.push(wire);
             if let Message::Tool(t) = message
@@ -123,9 +146,9 @@ impl<'a> Request<'a> {
         Self {
             model: &request.model,
             stream: true,
-            stream_options: StreamOptions {
+            stream_options: Some(StreamOptions {
                 include_usage: true,
-            },
+            }),
             // Z.ai documents streamed tool arguments for glm-5 models only.
             tool_stream: (thinking == Some(Thinking::Glm) && request.model.starts_with("glm-5"))
                 .then_some(true),
@@ -174,10 +197,90 @@ impl<'a> Request<'a> {
                 .reasoning_effort
                 .filter(|_| openrouter)
                 .map(Reasoning::new),
+            prompt_cache_key: None,
+            session_id: None,
             return_progress: llama_cpp.then_some(true),
             temperature: request.generation.temperature,
             top_p: request.generation.top_p,
         }
+    }
+}
+
+impl<'a> Request<'a> {
+    pub(super) fn with_cache_routing(mut self, routing: CacheRouting<'a>) -> Self {
+        match routing {
+            CacheRouting::None => {}
+            CacheRouting::OpenAi(key) => self.prompt_cache_key = key,
+            CacheRouting::OpenRouter(key) => {
+                self.session_id = key;
+                // Claude models cache only what the request marks.
+                if self.model.starts_with("anthropic/") {
+                    self.mark_cache_breakpoints();
+                }
+            }
+        }
+        self
+    }
+
+    /// Marks the instructions (with the schemas before them) and the latest two user
+    /// or tool messages before the last one. The last message may carry the status of
+    /// this request, so the next one would not match a prefix that ends with it.
+    fn mark_cache_breakpoints(&mut self) {
+        let stable = self.messages.len().saturating_sub(1);
+        let mut left = 2;
+        for (index, message) in self.messages[..stable].iter_mut().enumerate().rev() {
+            match message {
+                ChatMessage::User { content } if left > 0 => {
+                    *message = ChatMessage::MarkedUser {
+                        content: [CachedText::new(content)],
+                    };
+                    left -= 1;
+                }
+                ChatMessage::Tool {
+                    tool_call_id,
+                    content,
+                } if left > 0 => {
+                    *message = ChatMessage::MarkedTool {
+                        tool_call_id,
+                        content: [CachedText::new(content)],
+                    };
+                    left -= 1;
+                }
+                ChatMessage::System { content } if index == 0 => {
+                    *message = ChatMessage::MarkedSystem {
+                        content: [CachedText::new(content)],
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Request<'_> {
+    /// Carry the output cap in `field` instead of the one the endpoint implies.
+    pub(super) fn with_output_limit_field(
+        mut self,
+        field: Option<crate::OutputLimitField>,
+    ) -> Self {
+        let Some(field) = field else {
+            return self;
+        };
+        let limit = self.max_completion_tokens.take().or(self.max_tokens.take());
+        match field {
+            crate::OutputLimitField::MaxTokens => self.max_tokens = limit,
+            crate::OutputLimitField::MaxCompletionTokens => self.max_completion_tokens = limit,
+        }
+        self
+    }
+
+    /// Leave out `stream_options` for servers that reject unknown fields. They
+    /// may still report usage on their own.
+    pub(super) fn with_stream_usage(mut self, usage: bool) -> Self {
+        if !usage {
+            self.stream_options = None;
+        }
+        self
     }
 }
 
@@ -212,11 +315,51 @@ enum ChatMessage<'a> {
         tool_calls: Vec<ChatToolCall<'a>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         reasoning_content: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reasoning_details: Option<&'a Value>,
     },
     Tool {
         tool_call_id: &'a str,
         content: &'a str,
     },
+    #[serde(rename = "system")]
+    MarkedSystem {
+        content: [CachedText<'a>; 1],
+    },
+    #[serde(rename = "user")]
+    MarkedUser {
+        content: [CachedText<'a>; 1],
+    },
+    #[serde(rename = "tool")]
+    MarkedTool {
+        tool_call_id: &'a str,
+        content: [CachedText<'a>; 1],
+    },
+}
+
+/// A text block that ends a cacheable prefix.
+#[derive(Serialize)]
+struct CachedText<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    text: &'a str,
+    cache_control: CacheControl,
+}
+
+#[derive(Serialize)]
+struct CacheControl {
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+impl<'a> CachedText<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            kind: "text",
+            text,
+            cache_control: CacheControl { kind: "ephemeral" },
+        }
+    }
 }
 
 impl<'a> From<&'a Message> for ChatMessage<'a> {
@@ -225,10 +368,11 @@ impl<'a> From<&'a Message> for ChatMessage<'a> {
             Message::System { content } => Self::System { content },
             Message::User { content }
             | Message::UserMedia { content, .. }
-            | Message::Steering { content } => Self::User { content },
+            | Message::Steering { content, .. } => Self::User { content },
             Message::Assistant(message) => Self::Assistant {
                 content: message.content.as_deref(),
                 reasoning_content: None,
+                reasoning_details: None,
                 tool_calls: message.tool_calls.iter().map(ChatToolCall::from).collect(),
             },
             Message::Tool(result) => Self::Tool {
@@ -295,13 +439,24 @@ pub(super) struct Choice {
 pub(super) struct Delta {
     pub(super) reasoning_content: Option<String>,
     pub(super) reasoning: Option<serde_json::Value>,
+    pub(super) reasoning_details: Option<Vec<Value>>,
     pub(super) content: Option<String>,
     pub(super) tool_calls: Option<Vec<ToolDelta>>,
 }
 
+impl Delta {
+    /// Whether the delta adds nothing to the answer: no text and no tool call
+    /// fragment. Role markers and empty strings do not count.
+    pub(super) fn is_empty(&self) -> bool {
+        self.content.as_deref().is_none_or(str::is_empty)
+            && self.tool_calls.as_ref().is_none_or(Vec::is_empty)
+    }
+}
+
 #[derive(Deserialize)]
 pub(super) struct ToolDelta {
-    index: u32,
+    /// Some compatible servers omit the index; the caller then orders calls by arrival.
+    index: Option<u32>,
     id: Option<String>,
     #[serde(rename = "type")]
     kind: Option<String>,
@@ -314,17 +469,34 @@ struct FunctionDelta {
     arguments: Option<String>,
 }
 
-impl TryFrom<ToolDelta> for crate::ToolCallDelta {
-    type Error = ModelError;
+impl ToolDelta {
+    pub(super) fn index(&self) -> Option<u32> {
+        self.index
+    }
 
-    fn try_from(delta: ToolDelta) -> Result<Self, Self::Error> {
-        if delta.kind.as_deref().is_some_and(|kind| kind != "function") {
+    pub(super) fn id(&self) -> Option<&str> {
+        self.id.as_deref().filter(|id| !id.is_empty())
+    }
+
+    /// Whether the fragment names a call, as the first fragment of a call does.
+    pub(super) fn names_call(&self) -> bool {
+        self.id.as_deref().is_some_and(|id| !id.is_empty())
+            || self
+                .function
+                .as_ref()
+                .and_then(|function| function.name.as_deref())
+                .is_some_and(|name| !name.is_empty())
+    }
+
+    /// The portable fragment of the call at `index`.
+    pub(super) fn into_delta(self, index: u32) -> Result<crate::ToolCallDelta, ModelError> {
+        if self.kind.as_deref().is_some_and(|kind| kind != "function") {
             return Err(ModelError::InvalidStream);
         }
-        let function = delta.function.unwrap_or_default();
-        Ok(Self {
-            index: delta.index,
-            id: delta.id,
+        let function = self.function.unwrap_or_default();
+        Ok(crate::ToolCallDelta {
+            index,
+            id: self.id,
             name: function.name,
             arguments: function.arguments,
         })
@@ -368,6 +540,7 @@ pub(super) struct ProviderError {
     n_ctx: Option<Value>,
     context_window: Option<Value>,
     code: Option<Value>,
+    metadata: Option<Value>,
     #[serde(rename = "type")]
     kind: Option<String>,
 }
@@ -402,6 +575,82 @@ impl ProviderError {
                 .flatten()
         })
     }
+    /// The output cap the provider names when it rejects a larger one. Only a
+    /// message about the output cap is read, never an arbitrary number.
+    fn output_limit(&self) -> Option<std::num::NonZeroU32> {
+        let text = self.message.as_ref()?.as_str()?.to_ascii_lowercase();
+        if !["max_tokens", "max_completion_tokens", "max_output_tokens"]
+            .iter()
+            .any(|field| text.contains(field))
+        {
+            return None;
+        }
+        let mut prefixes = vec![
+            "supports at most ",
+            "less than or equal to ",
+            "is [1, ",
+            "must be <= ",
+        ];
+        // "max_tokens: 100000 > 64000, which is the maximum allowed number of ..."
+        if text.contains("maximum allowed") {
+            prefixes.push(" > ");
+        }
+        prefixes.iter().find_map(|prefix| {
+            let tail = text.split_once(prefix)?.1.trim_start_matches('`');
+            let digits = tail.split(|c: char| !c.is_ascii_digit()).next()?;
+            digits.parse().ok()
+        })
+    }
+
+    /// A limit the provider reported with the rejection, or `fallback`.
+    fn limit_or(&self, fallback: ModelError) -> ModelError {
+        self.window()
+            .map(ModelError::ContextWindow)
+            .or_else(|| self.output_limit().map(ModelError::OutputLimit))
+            .unwrap_or(fallback)
+    }
+
+    /// What an HTTP 403 means when the body says more than "forbidden": gateways
+    /// answer it for moderated input and for a spending limit of a valid key.
+    pub(super) fn forbidden(&self) -> Option<ModelError> {
+        let metadata = self.metadata.as_ref()?.as_object()?;
+        let has = |keys: &[&str]| keys.iter().any(|key| metadata.contains_key(*key));
+        if has(&["reasons", "flagged_input", "patterns"]) {
+            Some(ModelError::Blocked)
+        } else if has(&["limit_usd", "limit_source", "spend_usd"]) {
+            Some(ModelError::QuotaExceeded)
+        } else {
+            None
+        }
+    }
+
+    /// The provider code as text. Gateways such as OpenRouter report the HTTP
+    /// status as a number here, in error bodies and in mid-stream error frames.
+    fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+        match self.code.as_ref()? {
+            Value::String(code) => Some(code.as_str().into()),
+            Value::Number(code) => Some(code.to_string().into()),
+            _ => None,
+        }
+    }
+
+    /// The failure a numeric HTTP status in `error.code` stands for. 401 stays a
+    /// status so that the retry policy can tell a transient rejection of a
+    /// working credential from an invalid key.
+    fn status(&self) -> Option<ModelError> {
+        let Some(Value::Number(code)) = &self.code else {
+            return None;
+        };
+        let status = u16::try_from(code.as_u64()?).ok()?;
+        Some(match status {
+            400 | 413 | 422 => self.limit_or(ModelError::InvalidRequest),
+            402 => ModelError::QuotaExceeded,
+            429 => ModelError::RateLimited,
+            401 | 403..=599 => ModelError::HttpStatus(status),
+            _ => return None,
+        })
+    }
+
     pub(super) fn kind(&self, llama_cpp: bool, zai: bool) -> ModelError {
         if llama_cpp {
             let message = self
@@ -439,12 +688,10 @@ impl ProviderError {
         {
             return error;
         }
-        for code in [
-            self.code.as_ref().and_then(Value::as_str),
-            self.kind.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
+        let code = self.code();
+        for code in [code.as_deref(), self.kind.as_deref()]
+            .into_iter()
+            .flatten()
         {
             match code {
                 "context_length_exceeded" => {
@@ -460,16 +707,14 @@ impl ProviderError {
                     return ModelError::QuotaExceeded;
                 }
                 "invalid_api_key" | "authentication_error" => return ModelError::Authentication,
-                "invalid_request_error" => {
-                    return self
-                        .window()
-                        .map_or(ModelError::InvalidRequest, ModelError::ContextWindow);
-                }
+                "invalid_request_error" => return self.limit_or(ModelError::InvalidRequest),
                 _ => {}
             }
         }
-        self.window()
-            .map_or(ModelError::Provider, ModelError::ContextWindow)
+        if let Some(error) = self.status() {
+            return error;
+        }
+        self.limit_or(ModelError::Provider)
     }
 }
 

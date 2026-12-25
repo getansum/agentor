@@ -1,3 +1,4 @@
+use crate::test_support::{fixture_environment, fixture_tape};
 use std::collections::VecDeque;
 use std::time::Duration;
 
@@ -5,12 +6,70 @@ use agentor_model::{
     AssistantMessage, FinishReason, Message, ModelEvent, ModelRequest, ModelResponse, ModelStream,
     ToolCall,
 };
-use agentor_protocol::{DialogueMessage, QuestionAnswer, QuestionId, TaskProjection, TaskState};
+use agentor_protocol::{
+    DialogueMessage, DialoguePayload, Payload, QuestionAnswer, QuestionId, Record, TaskProjection,
+    TaskState, TasksPayload, TimelineUpdate, TurnOutcome,
+};
 use agentor_workspace::WorkspaceRoot;
 
 use super::*;
 
+const OUTDATED: &str = "Files changed after you last read them: [\"fixture.txt\"]";
+
+/// A tool result without the request status the session adds to the last message.
+fn without_status(content: &str) -> &str {
+    content
+        .split_once("\n\n[Agentor status")
+        .map_or(content, |(content, _)| content)
+}
+
 struct Script(Mutex<VecDeque<ModelResponse>>);
+
+/// The accepted dialogue a client shows now.
+fn messages(session: &SessionHandle) -> Vec<DialogueMessage> {
+    session.transcript().expect("transcript").messages()
+}
+
+/// Every state the records report for a task, in order.
+fn task_states(session: &SessionHandle, key: crate::tasks::TaskKey) -> Vec<TaskState> {
+    let mut states = vec![];
+    for record in records(session) {
+        if let Payload::Tasks(TasksPayload::Saved(saved)) = record.payload
+            && let Some(task) = saved.tasks.iter().find(|task| task.id == key.identity())
+            && states.last() != Some(&task.status)
+        {
+            states.push(task.status);
+        }
+    }
+    states
+}
+
+fn records(session: &SessionHandle) -> Vec<Record> {
+    session
+        .timeline(RecordSeq(0))
+        .expect("records of the session")
+        .records
+}
+
+/// Follows the session until its state matches.
+async fn until(session: &SessionHandle, mut matches: impl FnMut(&SessionState) -> bool) {
+    let mut updates = session.subscribe().expect("subscription");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let state = match updates.recv().await.expect("updates") {
+                Some(TimelineUpdate::Timeline(timeline)) => timeline.state,
+                Some(TimelineUpdate::State(state)) => *state,
+                Some(_) => continue,
+                None => panic!("the session closed"),
+            };
+            if matches(&state) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the state in time");
+}
 
 #[tokio::test]
 async fn wakeup_after_background_process_is_once_and_preserves_assignment()
@@ -37,7 +96,7 @@ async fn wakeup_after_background_process_is_once_and_preserves_assignment()
         ),
         reply(),
     ]))));
-    let session = open_with_provider(&root, provider.clone(), None);
+    let session = open_with_provider(&root, provider.clone(), false);
     session.set_permission_mode(agentor_core::PermissionMode::Bypass)?;
     session.enable_wakeup()?;
     session.send_message("Build".into())?.wait().await?;
@@ -62,9 +121,7 @@ async fn wakeup_after_background_process_is_once_and_preserves_assignment()
     assert_eq!(goal.status, goal::GoalStatus::Active);
     assert!(goal.assignment.is_some());
     assert_eq!(
-        session
-            .snapshot()
-            .messages
+        messages(&session)
             .iter()
             .filter(|m| matches!(m, DialogueMessage::User(_)))
             .count(),
@@ -91,7 +148,7 @@ async fn wakeup_monitor_before_exit() -> Result<(), Box<dyn std::error::Error>> 
             ),
             reply(),
         ])))),
-        None,
+        false,
     );
     session.set_permission_mode(agentor_core::PermissionMode::Bypass)?;
     session.enable_wakeup()?;
@@ -143,7 +200,7 @@ async fn wakeup_timer_is_one_shot_and_cancellable() -> Result<(), Box<dyn std::e
             reply(),
             timer("second"),
         ])))),
-        None,
+        false,
     );
     session.enable_wakeup()?;
     session.send_message("Watch CI".into())?.wait().await?;
@@ -191,43 +248,6 @@ async fn wakeup_timer_is_one_shot_and_cancellable() -> Result<(), Box<dyn std::e
     Ok(())
 }
 
-#[test]
-fn text_delta_snapshots_share_committed_dialogue() {
-    let messages = Arc::new(vec![DialogueMessage::User("long history".into()); 10_000]);
-    let view = View::new(
-        SessionSnapshot {
-            instance_id: SessionInstanceId(1),
-            session_id: None,
-            agent_id: None,
-            tasks: vec![],
-            active_command: None,
-            queued_commands: vec![],
-            revision: 0,
-            phase: SessionPhase::Running,
-            messages: messages.clone(),
-            partial_answer: String::new(),
-            active_tool: None,
-        },
-        None,
-    );
-    let before = view.snapshot.borrow().clone();
-    for text in ["До", "После"] {
-        view.progress(&Progress::TextDelta(text));
-        let next = view.snapshot.borrow().clone();
-        assert!(Arc::ptr_eq(&before.messages, &next.messages));
-    }
-    let streaming = view.snapshot.borrow().clone();
-    assert_eq!(streaming.partial_answer, "ДоПосле");
-    assert_eq!(streaming.revision, before.revision + 2);
-    view.publish(SessionEventKind::Completed, |snapshot| {
-        Arc::make_mut(&mut snapshot.messages).push(DialogueMessage::Agent(std::mem::take(
-            &mut snapshot.partial_answer,
-        )));
-    });
-    assert_eq!(streaming.messages.len(), 10_000);
-    assert_eq!(view.snapshot.borrow().messages.len(), 10_001);
-}
-
 #[cfg(any(windows, unix))]
 #[tokio::test(start_paused = true)]
 async fn supervisor_gives_the_model_a_live_decision_before_the_command_deadline()
@@ -243,7 +263,7 @@ async fn supervisor_gives_the_model_a_live_decision_before_the_command_deadline(
                     .iter()
                     .find_map(|m| match m {
                         Message::Tool(t) if t.tool_call_id == id => {
-                            serde_json::from_str(&t.content).ok()
+                            serde_json::from_str(without_status(&t.content)).ok()
                         }
                         _ => None,
                     })
@@ -292,7 +312,7 @@ async fn supervisor_gives_the_model_a_live_decision_before_the_command_deadline(
     let dir = tempfile::tempdir()?;
     let root = WorkspaceRoot::new(dir.path())?;
     let provider = Arc::new(Reviewer(Mutex::new(0)));
-    let session = open_with_provider(&root, provider.clone(), None);
+    let session = open_with_provider(&root, provider.clone(), false);
     session.set_permission_mode(agentor_core::PermissionMode::Bypass)?;
     session.send_message("diagnose".into())?.wait().await?;
     tokio::time::resume();
@@ -313,7 +333,6 @@ async fn supervisor_yields_on_team_mail_and_steering_without_consuming_or_stoppi
     let root = WorkspaceRoot::new(dir.path())?;
     let session = open(
         &root,
-        &dir.path().join("sessions.db"),
         [
             model_tool("wait1", "process_wait", json!({"id":0})),
             model_tool("wait2", "process_wait", json!({"id":0})),
@@ -348,16 +367,15 @@ async fn supervisor_yields_on_team_mail_and_steering_without_consuming_or_stoppi
             TaskOutcome::Completed(json!({"exit_code":0}))
         },
     );
-    let mut events = session.subscribe();
     let turn = session.send_message("start".into())?;
     for expected in ["wait1", "wait2"] {
-        loop {
-            let event = tokio::time::timeout(Duration::from_secs(5), events.recv()).await??;
-            if let SessionEventKind::ToolStarted(tool) = event.kind {
-                assert_eq!(tool.id, expected);
-                break;
-            }
-        }
+        until(&session, |state| {
+            state
+                .active_tool
+                .as_ref()
+                .is_some_and(|tool| tool.id == expected)
+        })
+        .await;
         assert!(
             session
                 .operations()
@@ -382,10 +400,8 @@ async fn supervisor_yields_on_team_mail_and_steering_without_consuming_or_stoppi
         }
     }
     tokio::time::timeout(Duration::from_secs(5), turn.wait()).await??;
-    let snapshot = session.snapshot();
     assert_eq!(
-        snapshot
-            .messages
+        messages(&session)
             .iter()
             .filter(|m| matches!(m, DialogueMessage::User(v) if v=="inspect"))
             .count(),
@@ -432,8 +448,7 @@ async fn rejected_follow_up_keeps_identity_and_admitted_follow_up_confirms_it()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let root = WorkspaceRoot::new(dir.path())?;
-    let database = dir.path().join("session.db");
-    let session = open(&root, &database, [question(), reply(), reply()].into());
+    let session = open(&root, [question(), reply(), reply()].into());
     let waiting = session.send_message("ask".into())?.wait().await?;
     let CommandResult::WaitingForAnswer(question) = waiting else {
         panic!("expected pending question");
@@ -460,11 +475,9 @@ async fn rejected_follow_up_keeps_identity_and_admitted_follow_up_confirms_it()
     assert_eq!(queue.take_next()?.unwrap().id, id);
     session.try_submit_pending(id)?.wait().await?;
     assert!(queue.unconfirmed().is_empty());
-    let reopened = open(&root, &database, VecDeque::new());
+    let reopened = open(&root, VecDeque::new());
     assert!(
-        reopened
-            .snapshot()
-            .messages
+        messages(&reopened)
             .iter()
             .any(|message| matches!(message, DialogueMessage::User(text) if text == "follow-up"))
     );
@@ -500,30 +513,27 @@ async fn background_shell_is_observable_by_owner_and_model()
     let dir = tempfile::tempdir()?;
     let root = WorkspaceRoot::new(dir.path())?;
     let provider = Arc::new(Processes(Mutex::default()));
-    let session = open_with_provider(&root, provider.clone(), None);
+    let session = open_with_provider(&root, provider.clone(), false);
     session.set_permission_mode(agentor_core::PermissionMode::Bypass)?;
-    let mut events = session.subscribe();
     session.send_message("start".into())?.wait().await?;
     let key = session.task_key(TaskType::Process, 0)?.unwrap();
     let outcome = session.wait_process(key).await?.unwrap();
     assert!(matches!(&*outcome, crate::tasks::TaskOutcome::Failed(data) if data["exit_code"]==7));
-    let mut states = vec![];
-    while states.last() != Some(&TaskState::Failed) {
-        let event = tokio::time::timeout(Duration::from_secs(5), events.recv()).await??;
-        if let SessionEventKind::TaskUpdated(task) = event.kind
-            && task.id == key.identity()
-        {
-            states.push(task.status);
-        }
-    }
+    until(&session, |state| {
+        state
+            .tasks
+            .iter()
+            .any(|task| task.id == key.identity() && task.status == TaskState::Failed)
+    })
+    .await;
     assert_eq!(
-        states,
+        task_states(&session, key),
         [TaskState::Queued, TaskState::Running, TaskState::Failed]
     );
     session.send_message("check".into())?.wait().await?;
     let requests = provider.0.lock().unwrap();
-    assert!(requests[2].messages.iter().any(|m| matches!(m,
-        Message::Assistant(AssistantMessage { content: Some(content), .. }) if content.starts_with("Background processes:") && content.contains("\"exit_code\":7") && content.contains("\"success\":false"))));
+    assert!(requests[2].messages.last().is_some_and(|m| matches!(m,
+        Message::User { content } if content.contains("Background processes:") && content.contains("\"exit_code\":7") && content.contains("\"success\":false"))));
     Ok(())
 }
 
@@ -551,6 +561,7 @@ fn question() -> ModelResponse {
                     .into_iter()
                     .collect(),
             }],
+            continuation: None,
         },
         finish_reason: FinishReason::ToolCalls,
         usage: None,
@@ -560,21 +571,13 @@ fn question() -> ModelResponse {
 #[tokio::test]
 async fn task_outcome_is_recorded_before_the_terminal_update()
 -> Result<(), Box<dyn std::error::Error>> {
-    use crate::saved_sessions::{ExternalActionKind, ExternalActionStatus, SavedSessions};
+    use crate::saved_sessions::{ExternalActionKind, ExternalActionStatus};
     let dir = tempfile::tempdir()?;
     let root = WorkspaceRoot::new(dir.path())?;
-    let database = dir.path().join("sessions.db");
-    let session = open(&root, &database, VecDeque::new());
-    let mut events = session.subscribe();
+    let session = open(&root, VecDeque::new());
     session.start_workflow_check("missing.toml".into())?;
-    loop {
-        let (_, projection) = task_event(&mut events).await;
-        if projection.status.is_terminal() {
-            break;
-        }
-    }
-    let actions =
-        SavedSessions::new(dir.path(), database)?.external_actions(&SessionId::new("fixture")?)?;
+    until(&session, |state| state.tasks[0].status.is_terminal()).await;
+    let actions = saved_sessions(dir.path())?.external_actions(&SessionId::new("fixture")?)?;
     let [action] = actions.as_slice() else {
         panic!("expected one action: {actions:?}");
     };
@@ -588,6 +591,7 @@ fn reply() -> ModelResponse {
         message: AssistantMessage {
             content: Some("Done".into()),
             tool_calls: Vec::new(),
+            continuation: None,
         },
         finish_reason: FinishReason::Stop,
         usage: None,
@@ -603,6 +607,7 @@ fn model_tool(id: &str, name: &str, args: serde_json::Value) -> ModelResponse {
                 name: name.into(),
                 arguments: args.as_object().unwrap().clone(),
             }],
+            continuation: None,
         },
         finish_reason: FinishReason::ToolCalls,
         usage: None,
@@ -642,6 +647,7 @@ async fn p1_acceptance_retains_constraints_current_file_and_unresolved_check()
                     message: AssistantMessage {
                         content: Some(format!("Original constraint: {RULE}")),
                         tool_calls: vec![],
+                        continuation: None,
                     },
                     finish_reason: FinishReason::Stop,
                     usage: None,
@@ -691,17 +697,23 @@ async fn p1_acceptance_retains_constraints_current_file_and_unresolved_check()
                         assert!(find("old").contains("version-alpha"));
                         edit("first-edit", "version-alpha", "version-beta")
                     }
-                    2 => read("middle"),
+                    2 => {
+                        // The earlier read is named, not rewritten.
+                        assert!(find("first-edit").contains(OUTDATED));
+                        assert!(find("old").contains("version-alpha"));
+                        read("middle")
+                    }
                     3 => {
-                        assert!(find("old").starts_with("Historical read"));
                         assert!(find("middle").contains("version-beta"));
+                        assert!(!find("middle").contains(OUTDATED));
                         edit("second-edit", "version-beta", "version-gamma")
                     }
-                    4 => read("current"),
+                    4 => {
+                        assert!(find("second-edit").contains(OUTDATED));
+                        read("current")
+                    }
                     5 => {
-                        assert!(find("old").starts_with("Historical read"));
-                        assert!(find("middle").starts_with("Historical read"));
-                        assert!(!find("current").starts_with("Historical read"));
+                        assert!(!find("current").contains(OUTDATED));
                         assert!(find("current").contains("version-gamma"));
                         offered("shell");
                         model_tool(
@@ -712,7 +724,8 @@ async fn p1_acceptance_retains_constraints_current_file_and_unresolved_check()
                     }
                     6 => {
                         offered("process_wait");
-                        let check: Value = serde_json::from_str(find("check")).unwrap();
+                        let check: Value =
+                            serde_json::from_str(without_status(find("check"))).unwrap();
                         model_tool("wait", "process_wait", json!({"id":check["id"]}))
                     }
                     7 | 8 => {
@@ -721,10 +734,9 @@ async fn p1_acceptance_retains_constraints_current_file_and_unresolved_check()
                         if let Ok(data) = serde_json::from_str::<Value>(check) {
                             assert_eq!(data["exit_code"], 7);
                         } else {
-                            assert!(check.lines().any(|line| line == "exit_code: 7"));
+                            assert!(check.lines().any(|line| line.starts_with("exit 7 (")));
                         }
                         assert!(find("current").contains("version-gamma"));
-                        assert!(!find("current").starts_with("Historical read"));
                         let mut result = reply();
                         result.message.content =
                             Some(format!("Two edits applied; check still failing: {FAILURE}"));
@@ -748,7 +760,7 @@ async fn p1_acceptance_retains_constraints_current_file_and_unresolved_check()
     let provider = Arc::new(Acceptance::default());
     let policy = tools::read_only_policy();
     let editing = Editing::default();
-    let mut session = Session::new(
+    let session = Session::new(
         "p1-fixture".into(),
         "Verify every change.".into(),
         crate::test_support::definitions_for(policy, editing.format)?,
@@ -757,22 +769,26 @@ async fn p1_acceptance_retains_constraints_current_file_and_unresolved_check()
         std::num::NonZeroU32::new(16_384),
         std::num::NonZeroU32::new(512),
     );
-    session.restore_history(vec![
-        Message::User {
-            content: RULE.into(),
-        },
-        Message::Assistant(AssistantMessage {
-            content: Some("OBSOLETE_P1_PADDING ".repeat(3_500)),
-            tool_calls: vec![],
-        }),
-    ])?;
+    crate::test_support::save_dialogue(
+        dir.path(),
+        &[
+            Message::User {
+                content: RULE.into(),
+            },
+            Message::Assistant(AssistantMessage {
+                content: Some("OBSOLETE_P1_PADDING ".repeat(3_500)),
+                tool_calls: vec![],
+                continuation: None,
+            }),
+        ],
+    );
     let handle = SessionHandle::from_parts(
         session,
         provider.clone(),
         Workspace::new(&root)?,
         policy,
         editing,
-        None,
+        Some(fixture_tape(dir.path())),
         None,
     )?;
     handle.set_permission_mode(agentor_core::PermissionMode::Bypass)?;
@@ -792,9 +808,7 @@ async fn p1_acceptance_retains_constraints_current_file_and_unresolved_check()
     assert_eq!(report.summarized_history_turns, 1);
     assert_eq!(report.unsummarized_history_turns(), 0);
     assert!(
-        handle
-            .snapshot()
-            .messages
+        messages(&handle)
             .iter()
             .any(|m| matches!(m, DialogueMessage::Agent(text) if text.contains(FAILURE)))
     );
@@ -843,7 +857,7 @@ async fn completion_gate_continues_partial_stop_in_the_same_command() {
         goal_call("finish", json!({"action":"complete", "id":1, "revision":2})),
         reply(),
     ]))));
-    let session = open_with_provider(&root, provider.clone(), None);
+    let session = open_with_provider(&root, provider.clone(), false);
     session
         .set_permission_mode(agentor_core::PermissionMode::Bypass)
         .unwrap();
@@ -866,9 +880,7 @@ async fn completion_gate_continues_partial_stop_in_the_same_command() {
     assert_eq!(std::fs::read(dir.path().join("b.txt")).unwrap(), b"ready");
     assert_eq!(goal.verification.unwrap().coverage.len(), 2);
     assert_eq!(
-        session
-            .snapshot()
-            .messages
+        messages(&session)
             .iter()
             .filter(|message| matches!(message, DialogueMessage::User(_)))
             .count(),
@@ -878,7 +890,7 @@ async fn completion_gate_continues_partial_stop_in_the_same_command() {
 
 #[tokio::test]
 async fn completion_gate_rejects_stale_checks_after_workspace_and_artifact_changes() {
-    use crate::journal::{ExternalActionKind, ExternalActionStatus};
+    use crate::session_store::{ExternalActionKind, ExternalActionStatus};
     use serde_json::{Value, json};
 
     for operation in [
@@ -890,7 +902,6 @@ async fn completion_gate_rejects_stale_checks_after_workspace_and_artifact_chang
     ] {
         let dir = tempfile::tempdir().unwrap();
         let root = WorkspaceRoot::new(dir.path()).unwrap();
-        let db = dir.path().join("sessions.db");
         let history = FileHistory::open(
             dir.path().join("history.db"),
             dir.path().join("versions.db"),
@@ -899,10 +910,9 @@ async fn completion_gate_rejects_stale_checks_after_workspace_and_artifact_chang
         .unwrap();
         let policy = tools::read_only_policy();
         let editing = Editing::default();
-        let journal = Journal::open(db.clone(), "fixture", root.clone()).unwrap();
         struct MutationScript {
             operation: &'static str,
-            journal: Mutex<Journal>,
+            directory: PathBuf,
             step: Mutex<usize>,
         }
         impl ModelProvider for MutationScript {
@@ -915,7 +925,7 @@ async fn completion_gate_rejects_stale_checks_after_workspace_and_artifact_chang
                         .rev()
                         .find_map(|msg| match msg {
                             Message::Tool(result) if result.tool_call_id == id => {
-                                Some(result.content.as_str())
+                                Some(without_status(&result.content))
                             }
                             _ => None,
                         })
@@ -945,7 +955,9 @@ async fn completion_gate_rejects_stale_checks_after_workspace_and_artifact_chang
                     4 => model_tool("snapshot", "read", json!({"path":"result.txt"})),
                     5 => model_tool("history", "file_history", json!({"path":"result.txt"})),
                     6 => {
-                        let mut scope = self.journal.lock().unwrap().operation_scope();
+                        let mut scope = crate::session_store::ExternalActions::new(fixture_tape(
+                            &self.directory,
+                        ));
                         scope.set_goal(agentor_core::GoalId(1), agentor_core::GoalRevision(1));
                         let check = scope
                             .begin(
@@ -954,7 +966,7 @@ async fn completion_gate_rejects_stale_checks_after_workspace_and_artifact_chang
                                 None,
                             )
                             .unwrap();
-                        let id = check.id();
+                        let id = check.number();
                         check
                             .finish(ExternalActionStatus::Exited {
                                 success: true,
@@ -999,9 +1011,8 @@ async fn completion_gate_rejects_stale_checks_after_workspace_and_artifact_chang
                     }
                     10 => {
                         assert!(
-                            req.instructions
-                                .as_deref()
-                                .is_some_and(|text| text.contains("interim report"))
+                            matches!(req.messages.last(), Some(Message::Steering { content, .. })
+                                if content.contains("Harness control:") && content.contains("interim report"))
                         );
                         verify(
                             "stale",
@@ -1037,7 +1048,7 @@ async fn completion_gate_rejects_stale_checks_after_workspace_and_artifact_chang
         }
         let provider = Arc::new(MutationScript {
             operation,
-            journal: Mutex::new(Journal::open(db.clone(), "fixture", root.clone()).unwrap()),
+            directory: dir.path().to_path_buf(),
             step: Mutex::new(0),
         });
         let session = SessionHandle::from_parts(
@@ -1050,7 +1061,7 @@ async fn completion_gate_rejects_stale_checks_after_workspace_and_artifact_chang
             Workspace::new(&root).unwrap(),
             policy,
             editing,
-            Some(journal),
+            Some(fixture_tape(dir.path())),
             Some(history),
         )
         .unwrap();
@@ -1069,10 +1080,7 @@ async fn completion_gate_rejects_stale_checks_after_workspace_and_artifact_chang
         let goal = session.goal().unwrap().unwrap();
         assert_eq!(goal.status, crate::goal::GoalStatus::Active);
         assert!(goal.verification.is_none());
-        assert_eq!(
-            Journal::saved_goal(&db, &SessionId::new("fixture").unwrap(), &root).unwrap(),
-            Some(goal)
-        );
+        assert_eq!(fixture_tape(dir.path()).goal().unwrap(), Some(goal));
         match operation {
             "move" => assert!(
                 !dir.path().join("result.txt").exists() && dir.path().join("renamed.txt").is_file()
@@ -1100,7 +1108,7 @@ async fn completion_gate_pauses_stalled_assignment_without_restart_on_discussion
         reply(),
         reply(), // A fresh discussion turn does not attach the goal.
     ]))));
-    let session = open_with_provider(&root, provider.clone(), None);
+    let session = open_with_provider(&root, provider.clone(), false);
     let error = session
         .send_message("Implement A".into())
         .unwrap()
@@ -1132,7 +1140,6 @@ async fn completion_gate_preserves_question_attachment_and_saves_a_pause_after_a
     for restored in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let root = WorkspaceRoot::new(dir.path()).unwrap();
-        let db = dir.path().join("sessions.db");
         let provider = Arc::new(Script(Mutex::new(VecDeque::from([
             goal_call("start", json!({"action":"start","outcome":"Implement A"})),
             question(),
@@ -1143,7 +1150,7 @@ async fn completion_gate_preserves_question_attachment_and_saves_a_pause_after_a
             question(),
             reply(),
         ]))));
-        let session = open_with_provider(&root, provider.clone(), Some(&db));
+        let session = open_with_provider(&root, provider.clone(), true);
         let CommandResult::WaitingForAnswer(q) = session
             .send_message("Implement A".into())
             .unwrap()
@@ -1155,7 +1162,7 @@ async fn completion_gate_preserves_question_attachment_and_saves_a_pause_after_a
         };
         let session = if restored {
             drop(session);
-            open_with_provider(&root, provider.clone(), Some(&db))
+            open_with_provider(&root, provider.clone(), true)
         } else {
             session
         };
@@ -1184,7 +1191,7 @@ async fn completion_gate_preserves_question_attachment_and_saves_a_pause_after_a
         };
         let session = if restored {
             drop(session);
-            open_with_provider(&root, provider.clone(), Some(&db))
+            open_with_provider(&root, provider.clone(), true)
         } else {
             session
         };
@@ -1230,7 +1237,7 @@ async fn completion_gate_does_not_commit_candidate_on_non_stop_finish() {
                 ..reply()
             },
         ]))));
-        let session = open_with_provider(&root, provider.clone(), None);
+        let session = open_with_provider(&root, provider.clone(), false);
         assert!(
             session
                 .send_message("Implement A".into())
@@ -1247,21 +1254,19 @@ async fn completion_gate_does_not_commit_candidate_on_non_stop_finish() {
 }
 
 #[tokio::test]
-async fn model_maintains_a_journalled_goal_across_compaction_and_reopen()
+async fn model_maintains_a_saved_goal_across_compaction_and_reopen()
 -> Result<(), Box<dyn std::error::Error>> {
     use serde_json::{Value, json};
 
     struct GoalScript {
         script: Script,
         root: WorkspaceRoot,
-        database: PathBuf,
         observed: Mutex<Vec<(ModelRequest, Option<GoalSnapshot>)>>,
     }
 
     impl ModelProvider for GoalScript {
         fn stream(&self, request: ModelRequest, cancellation: CancellationToken) -> ModelStream {
-            let id = SessionId::new("fixture").unwrap();
-            let saved = Journal::saved_goal(&self.database, &id, &self.root).unwrap();
+            let saved = fixture_tape(self.root.as_path()).goal().unwrap();
             self.observed.lock().unwrap().push((request.clone(), saved));
             self.script.stream(request, cancellation)
         }
@@ -1278,17 +1283,17 @@ async fn model_maintains_a_journalled_goal_across_compaction_and_reopen()
                     arguments: serde_json::from_value(args).unwrap(),
                 })
                 .collect(),
+            continuation: None,
         },
         finish_reason: FinishReason::ToolCalls,
         usage: None,
     };
     let dir = tempfile::tempdir()?;
     let root = WorkspaceRoot::new(dir.path())?;
-    let database = dir.path().join("sessions.db");
-    use crate::journal::{ExternalActionKind, ExternalActionStatus};
-    let journal = Journal::open(database.clone(), "fixture", root.clone())?;
+    use crate::session_store::{ExternalActionKind, ExternalActionStatus};
+    let tape = fixture_tape(dir.path());
     let record = |revision, exit: Option<i64>| -> Result<i64, Box<dyn std::error::Error>> {
-        let mut scope = journal.operation_scope();
+        let mut scope = crate::session_store::ExternalActions::new(tape.clone());
         scope.set_goal(
             agentor_core::GoalId(1),
             agentor_core::GoalRevision(revision),
@@ -1298,7 +1303,7 @@ async fn model_maintains_a_journalled_goal_across_compaction_and_reopen()
             agentor_protocol::CommandExecution::Foreground,
             None,
         )?;
-        let id = attempt.id();
+        let id = attempt.number();
         if let Some(code) = exit {
             attempt.finish(ExternalActionStatus::Exited {
                 exit_code: Some(code),
@@ -1314,10 +1319,8 @@ async fn model_maintains_a_journalled_goal_across_compaction_and_reopen()
     let interrupted_check = record(2, None)?;
     let earlier_success = record(2, Some(0))?;
     let passed_check = record(2, Some(0))?;
-    drop(journal);
     let provider = Arc::new(GoalScript {
         root: root.clone(),
-        database: database.clone(),
         observed: Mutex::default(),
         script: Script(Mutex::new(VecDeque::from([
             calls(vec![(
@@ -1377,7 +1380,7 @@ async fn model_maintains_a_journalled_goal_across_compaction_and_reopen()
             reply(),
         ]))),
     });
-    let session = open_with_provider(&root, provider.clone(), Some(&database));
+    let session = open_with_provider(&root, provider.clone(), true);
     let mut updates = session.subscribe_goal();
     assert!(updates.borrow_and_update().is_none());
     assert!(
@@ -1391,15 +1394,15 @@ async fn model_maintains_a_journalled_goal_across_compaction_and_reopen()
     assert_eq!(revised.revision.0, 2);
     assert_eq!(revised.spec.outcome, "Recover dialogue");
     assert_eq!(revised.spec.constraints, ["Do not replay commands"]);
-    let mut events = session.subscribe();
     session.generate_compaction(NonZeroUsize::MIN).await?;
-    let changed = events.try_recv()?;
-    assert_eq!(changed.kind, SessionEventKind::CompactionChanged);
-    assert_eq!(changed.command_id, None);
+    assert_eq!(
+        records(&session).last().map(|record| record.kind),
+        Some(agentor_protocol::RecordKind::CompactionInstalled)
+    );
     assert!(!updates.has_changed()?);
     drop(session);
 
-    let session = open_with_provider(&root, provider.clone(), Some(&database));
+    let session = open_with_provider(&root, provider.clone(), true);
     assert_eq!(session.subscribe_goal().borrow().as_ref(), Some(&revised));
     session
         .send_message("Verify recovery".into())?
@@ -1459,14 +1462,13 @@ async fn model_maintains_a_journalled_goal_across_compaction_and_reopen()
 #[tokio::test]
 async fn reopened_goal_accepts_successful_retry_after_a_failed_ordinary_check()
 -> Result<(), Box<dyn std::error::Error>> {
-    use crate::journal::{ExternalActionKind, ExternalActionStatus};
+    use crate::session_store::{ExternalActionKind, ExternalActionStatus};
     use serde_json::json;
 
     let dir = tempfile::tempdir()?;
     let root = WorkspaceRoot::new(dir.path())?;
-    let db = dir.path().join("sessions.db");
     let provider = Arc::new(Script(Mutex::default()));
-    let session = open_with_provider(&root, provider.clone(), Some(&db));
+    let session = open_with_provider(&root, provider.clone(), true);
     session.set_permission_mode(agentor_core::PermissionMode::Bypass)?;
     let goal = session.set_goal("Keep result.txt equal to ready")?;
     let check = || {
@@ -1507,8 +1509,11 @@ async fn reopened_goal_accepts_successful_retry_after_a_failed_ordinary_check()
             .code(),
         Some(0)
     );
-    let actions = Journal::external_actions(&db, &SessionId::new("fixture")?, &root)?;
-    let passed = actions.last().unwrap();
+    let actions = crate::session_store::ExternalActions::new(fixture_tape(dir.path())).actions()?;
+    let passed = actions
+        .iter()
+        .rfind(|action| action.kind == ExternalActionKind::Shell)
+        .unwrap();
     assert_eq!(passed.kind, ExternalActionKind::Shell);
     assert_eq!(passed.goal, Some((goal.id, goal.revision)));
     assert_eq!(
@@ -1528,12 +1533,12 @@ async fn reopened_goal_accepts_successful_retry_after_a_failed_ordinary_check()
         message: AssistantMessage {
             content: None, tool_calls: vec![
             call("checks", serde_json::from_value(json!({"action":"checks"}))?),
-            call("verify", serde_json::from_value(json!({"action":"verify", "id":goal.id, "revision":goal.revision, "passed":true, "evidence":"result.txt contains ready", "check_ids":[passed.id]}))?),
+            call("verify", serde_json::from_value(json!({"action":"verify", "id":goal.id, "revision":goal.revision, "passed":true, "evidence":"result.txt contains ready", "check_ids":[passed.number()]}))?),
             call("finish", serde_json::from_value(json!({"action":"complete", "id":goal.id, "revision":goal.revision}))?),
-        ] },
+        ], continuation: None, },
         finish_reason: FinishReason::ToolCalls, usage: None,
     }, reply()]);
-    let session = open_with_provider(&root, provider, Some(&db));
+    let session = open_with_provider(&root, provider, true);
     session
         .send_message("Assess the saved check".into())?
         .wait()
@@ -1546,15 +1551,14 @@ async fn reopened_goal_accepts_successful_retry_after_a_failed_ordinary_check()
 }
 
 #[tokio::test]
-async fn journal_records_a_queued_turn_and_its_continuation_without_replaying_them()
+async fn the_tape_records_a_queued_turn_and_its_continuation_without_replaying_them()
 -> Result<(), Box<dyn std::error::Error>> {
-    use crate::saved_sessions::{ExternalActionKind, ExternalActionStatus, SavedSessions};
+    use crate::saved_sessions::{ExternalActionKind, ExternalActionStatus};
     use agentor_protocol::AnswerQuestion;
 
     let dir = tempfile::tempdir()?;
     let root = WorkspaceRoot::new(dir.path())?;
-    let database = dir.path().join("sessions.db");
-    let session = open(&root, &database, VecDeque::from([question(), reply()]));
+    let session = open(&root, VecDeque::from([question(), reply()]));
     let CommandResult::WaitingForAnswer(question) =
         session.send_message("private turn".into())?.wait().await?
     else {
@@ -1567,7 +1571,7 @@ async fn journal_records_a_queued_turn_and_its_continuation_without_replaying_th
         })?
         .wait()
         .await?;
-    let saved = SavedSessions::new(dir.path(), database)?;
+    let saved = saved_sessions(dir.path())?;
     let records = saved.external_actions(&SessionId::new("fixture")?)?;
     assert_eq!(
         records
@@ -1587,22 +1591,22 @@ async fn journal_records_a_queued_turn_and_its_continuation_without_replaying_th
     Ok(())
 }
 
-fn open(
-    root: &WorkspaceRoot,
-    database: &std::path::Path,
-    responses: VecDeque<ModelResponse>,
-) -> SessionHandle {
-    open_with_provider(
-        root,
-        Arc::new(Script(Mutex::new(responses))),
-        Some(database),
-    )
+fn open(root: &WorkspaceRoot, responses: VecDeque<ModelResponse>) -> SessionHandle {
+    open_with_provider(root, Arc::new(Script(Mutex::new(responses))), true)
 }
 
+/// Read access to the fixture sessions of `directory`.
+fn saved_sessions(
+    directory: &std::path::Path,
+) -> Result<crate::saved_sessions::SavedSessions, agentor_workspace::WorkspaceRootError> {
+    crate::saved_sessions::SavedSessions::new(directory, fixture_environment(directory))
+}
+
+/// A fixture session: saved on the tape of its project, or in memory.
 fn open_with_provider(
     root: &WorkspaceRoot,
     provider: Arc<dyn ModelProvider>,
-    database: Option<&std::path::Path>,
+    saved: bool,
 ) -> SessionHandle {
     let policy = tools::read_only_policy();
     let editing = Editing::default();
@@ -1616,9 +1620,7 @@ fn open_with_provider(
         Workspace::new(root).unwrap(),
         policy,
         editing,
-        database.map(|database| {
-            Journal::open(database.to_path_buf(), "fixture", root.clone()).unwrap()
-        }),
+        saved.then(|| fixture_tape(root.as_path())),
         None,
     )
     .unwrap()
@@ -1628,7 +1630,7 @@ fn open_with_provider(
 fn rejects_empty_goals_without_changing_the_session() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let root = WorkspaceRoot::new(dir.path())?;
-    let session = open_with_provider(&root, Arc::new(Script(Mutex::new(VecDeque::new()))), None);
+    let session = open_with_provider(&root, Arc::new(Script(Mutex::new(VecDeque::new()))), false);
     assert!(session.set_goal("  ").is_err());
     assert!(session.goal()?.is_none());
     Ok(())
@@ -1641,16 +1643,25 @@ async fn changes_model_at_the_next_request_of_an_active_turn()
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    struct First(Arc<tokio::sync::Notify>);
+    /// Answers only once the replacement is queued: otherwise the turn can
+    /// finish on the first model before the switch is asked for.
+    struct First {
+        started: Arc<tokio::sync::Notify>,
+        queued: Arc<tokio::sync::Notify>,
+    }
     impl ModelProvider for First {
         fn stream(&self, request: ModelRequest, _: CancellationToken) -> ModelStream {
-            self.0.notify_one();
+            self.started.notify_one();
             assert_eq!(request.model, "script");
-            futures_util::stream::iter([Ok(ModelEvent::Completed(model_tool(
-                "read-1",
-                "read",
-                json!({"path": "fixture.txt"}),
-            )))])
+            let queued = Arc::clone(&self.queued);
+            futures_util::stream::once(async move {
+                queued.notified().await;
+                Ok(ModelEvent::Completed(model_tool(
+                    "read-1",
+                    "read",
+                    json!({"path": "fixture.txt"}),
+                )))
+            })
             .boxed()
         }
     }
@@ -1667,9 +1678,16 @@ async fn changes_model_at_the_next_request_of_an_active_turn()
     let dir = tempfile::tempdir()?;
     std::fs::write(dir.path().join("fixture.txt"), "contents")?;
     let root = WorkspaceRoot::new(dir.path())?;
-    let database = dir.path().join("sessions.sqlite");
     let started = Arc::new(tokio::sync::Notify::new());
-    let session = open_with_provider(&root, Arc::new(First(started.clone())), Some(&database));
+    let queued = Arc::new(tokio::sync::Notify::new());
+    let session = open_with_provider(
+        &root,
+        Arc::new(First {
+            started: Arc::clone(&started),
+            queued: Arc::clone(&queued),
+        }),
+        true,
+    );
     session.set_goal("Switch without stopping")?;
     let turn = tokio::spawn({
         let session = session.clone();
@@ -1688,16 +1706,16 @@ async fn changes_model_at_the_next_request_of_an_active_turn()
         Workspace::new(&root)?,
         policy,
         editing,
-        Some(Journal::open(database.clone(), "fixture", root.clone())?),
+        Some(fixture_tape(dir.path())),
         None,
     )?;
     session.queue_model(replacement.prepared_model()?)?;
+    queued.notify_one();
     let outcome = turn.await?;
     assert!(outcome.is_ok(), "active turn failed: {outcome:?}");
     outcome?;
-    let journal = Journal::open(database, "fixture", root)?;
     let mut restored = Session::new("large".into(), String::new(), Vec::new());
-    journal.restore(&mut restored)?;
+    SessionLog::restore(fixture_tape(dir.path()), &mut restored)?;
     assert_eq!(restored.model(), "large");
     assert_eq!(
         restored.goal().map(|goal| goal.snapshot().spec.outcome),
@@ -1708,20 +1726,6 @@ async fn changes_model_at_the_next_request_of_an_active_turn()
 }
 
 struct Stalled(Mutex<Option<tokio::sync::oneshot::Sender<()>>>);
-
-async fn task_event(
-    events: &mut broadcast::Receiver<SessionEvent>,
-) -> (SessionEvent, TaskProjection) {
-    let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    let SessionEventKind::TaskUpdated(task) = event.kind else {
-        panic!("expected task update: {event:?}")
-    };
-    assert_eq!(event.command_id, None);
-    (event, task)
-}
 
 #[tokio::test]
 async fn task_updates_follow_the_bound_mailbox_not_the_session_name() {
@@ -1748,32 +1752,30 @@ async fn task_updates_follow_the_bound_mailbox_not_the_session_name() {
             config_path: Some(&config),
             profile: None,
             policy: tools::read_only_policy(),
-            environment: None,
         },
         id: SessionId::new("unrelated-session").unwrap(),
-        journal_path: None,
         history: None,
         environment: None,
     };
     let session = runtime
         .open_session_with_mailbox(options, mailbox, || Ok(()))
         .unwrap();
-    assert_eq!(session.snapshot().agent_id.as_deref(), Some("actual-agent"));
-    let mut events = session.subscribe();
+    assert_eq!(session.state().agent_id.as_deref(), Some("actual-agent"));
+    assert_eq!(
+        session.state().session_id.as_deref(),
+        Some("unrelated-session")
+    );
     let (key, _) = session.start_workflow_check("missing.toml".into()).unwrap();
-    for status in [TaskState::Queued, TaskState::Running, TaskState::Failed] {
-        let (event, task) = task_event(&mut events).await;
-        assert_eq!(event.agent_id.as_deref(), Some("actual-agent"));
-        assert_eq!(event.session_id.as_deref(), Some("unrelated-session"));
-        assert_eq!(
-            task,
-            TaskProjection {
-                id: key.identity(),
-                status
-            }
-        );
-    }
-    assert_eq!(session.snapshot().tasks[0].status, TaskState::Failed);
+    until(&session, |state| {
+        assert_eq!(state.agent_id.as_deref(), Some("actual-agent"));
+        state.tasks[0].status.is_terminal()
+    })
+    .await;
+    assert_eq!(
+        task_states(&session, key),
+        [TaskState::Queued, TaskState::Running, TaskState::Failed]
+    );
+    assert_eq!(session.state().tasks[0].status, TaskState::Failed);
 }
 
 #[tokio::test]
@@ -1781,79 +1783,71 @@ async fn cancellation_and_late_observations_do_not_regress_task_projections() {
     let directory = tempfile::tempdir().unwrap();
     let root = WorkspaceRoot::new(directory.path()).unwrap();
     let (ready, start) = tokio::sync::oneshot::channel();
-    let session = open_with_provider(&root, Arc::new(Stalled(Mutex::new(Some(ready)))), None);
-    let mut events = session.subscribe();
+    let session = open_with_provider(&root, Arc::new(Stalled(Mutex::new(Some(ready)))), false);
     let (key, handle) = session.start_background_prompt("stall").unwrap();
-    assert_eq!(session.snapshot().tasks[0].status, TaskState::Queued);
+    assert_eq!(session.state().tasks[0].status, TaskState::Queued);
     start.await.unwrap();
     assert_eq!(session.cancel_task(key).unwrap(), CancelOutcome::Requested);
-    for (revision, status) in [
-        TaskState::Queued,
-        TaskState::Running,
-        TaskState::Cancelling,
-        TaskState::Cancelled,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let (event, task) = task_event(&mut events).await;
-        assert_eq!(event.revision, revision as u64 + 1);
-        assert_eq!(event.agent_id, None);
-        assert_eq!(
-            task,
-            TaskProjection {
-                id: key.identity(),
-                status
-            }
-        );
-    }
     assert_eq!(
         handle.wait().await.status(),
         agentor_tasks::TaskStatus::Cancelled
     );
-    let terminal = session.snapshot();
+    until(&session, |state| state.tasks[0].status.is_terminal()).await;
+    assert_eq!(
+        task_states(&session, key),
+        [
+            TaskState::Queued,
+            TaskState::Running,
+            TaskState::Cancelling,
+            TaskState::Cancelled,
+        ]
+    );
+    let terminal = session.state();
     session
         .inner
         .view
         .observe_task(key, agentor_tasks::TaskStatus::Running, true);
-    assert_eq!(session.snapshot(), terminal);
+    assert_eq!(session.state(), terminal);
     let (queued, _) = session.start_background_prompt("never started").unwrap();
     session.cancel_task(queued).unwrap();
-    for status in [TaskState::Queued, TaskState::Cancelled] {
-        assert_eq!(
-            task_event(&mut events).await.1,
-            TaskProjection {
-                id: queued.identity(),
-                status
-            }
-        );
-    }
-    assert_eq!(session.snapshot().tasks.len(), 2);
+    until(&session, |state| state.tasks[1].status.is_terminal()).await;
+    assert_eq!(
+        task_states(&session, queued),
+        [TaskState::Queued, TaskState::Cancelled]
+    );
+    assert_eq!(session.state().tasks.len(), 2);
 }
 
 #[tokio::test]
 async fn task_queries_filter_by_family_and_preserve_submission_order() {
     let directory = tempfile::tempdir().unwrap();
     let root = WorkspaceRoot::new(directory.path()).unwrap();
-    let session = open_with_provider(&root, Arc::new(Script(Mutex::default())), None);
+    let session = open_with_provider(&root, Arc::new(Script(Mutex::default())), false);
     let (first, _) = session.start_workflow_check("first.toml".into()).unwrap();
     let (prompt, _) = session.start_background_prompt("text").unwrap();
     let (last, _) = session.start_workflow_check("last.toml".into()).unwrap();
     for key in [first, prompt, last] {
         session.cancel_task(key).unwrap();
     }
-    let tasks = session.snapshot().tasks;
     assert_eq!(
-        session.query(SessionQuery::Tasks(None)),
-        QueryResult::Tasks(tasks.clone())
+        session
+            .state()
+            .tasks
+            .iter()
+            .map(|task| task.id)
+            .collect::<Vec<_>>(),
+        [first.identity(), prompt.identity(), last.identity()]
     );
+    let checks = session.tasks_by_type(TaskType::WorkflowCheck).unwrap();
     assert_eq!(
-        session.query(SessionQuery::Tasks(Some(TaskType::WorkflowCheck))),
-        QueryResult::Tasks(vec![tasks[0], tasks[2]])
+        checks.iter().map(|task| task.key).collect::<Vec<_>>(),
+        [first, last]
     );
-    assert_eq!(
-        session.query(SessionQuery::Tasks(Some(TaskType::Compaction))),
-        QueryResult::Tasks(vec![])
+    assert!(
+        session
+            .tasks_by_type(TaskType::Compaction)
+            .unwrap()
+            .is_empty()
     );
     let summaries = session.tasks_by_type(TaskType::Prompt).unwrap();
     assert_eq!(summaries.len(), 1);
@@ -1867,7 +1861,7 @@ async fn lagged_subscription_recovers_distinct_task_families_and_terminal_states
     let session = open_with_provider(
         &root,
         Arc::new(Script(Mutex::new([reply(), reply(), reply()].into()))),
-        None,
+        false,
     );
     session
         .send_message("one".into())
@@ -1875,24 +1869,43 @@ async fn lagged_subscription_recovers_distinct_task_families_and_terminal_states
         .wait()
         .await
         .unwrap();
-    let mut lagged = session.updates();
-    lagged.recv().await.unwrap();
-    let mut events = session.subscribe();
+    let mut lagged = session.subscribe().unwrap();
+    assert!(matches!(
+        lagged.recv().await,
+        Ok(Some(TimelineUpdate::Timeline(_)))
+    ));
     let (prompt, _) = session.start_background_prompt("text").unwrap();
     let (compaction, _) = session.start_compaction(NonZeroUsize::MIN).unwrap();
     assert_eq!(prompt.local_number(), compaction.local_number());
     assert_ne!(prompt.identity(), compaction.identity());
-    for _ in 0..6 {
-        task_event(&mut events).await;
-    }
+    until(&session, |state| {
+        state.tasks.iter().all(|task| task.status.is_terminal())
+    })
+    .await;
     for _ in 0..65 {
         let (key, _) = session.start_workflow_check("unused.toml".into()).unwrap();
         session.cancel_task(key).unwrap();
     }
-    let Some(SessionUpdate::Snapshot(snapshot)) = lagged.recv().await else {
-        panic!("expected recovery snapshot")
+    until(&session, |state| {
+        state.tasks.iter().all(|task| task.status.is_terminal())
+    })
+    .await;
+    // The slow subscriber gets every record, then only the latest state.
+    let head = records(&session).last().unwrap().session.seq;
+    let mut seen = RecordSeq(0);
+    let state = loop {
+        match lagged.recv().await.unwrap().unwrap() {
+            TimelineUpdate::Record(record) => {
+                assert!(record.session.seq > seen);
+                seen = record.session.seq;
+            }
+            TimelineUpdate::State(state) => break *state,
+            other => panic!("expected records, then the state: {other:?}"),
+        }
     };
-    let tasks: Vec<_> = snapshot
+    assert_eq!(seen, head);
+    assert!(lagged.try_recv().unwrap().is_none());
+    let tasks: Vec<_> = state
         .tasks
         .iter()
         .filter(|task| task.id.task_type != TaskType::Turn)
@@ -1913,7 +1926,7 @@ async fn lagged_subscription_recovers_distinct_task_families_and_terminal_states
             .iter()
             .all(|task| task.status == TaskState::Cancelled)
     );
-    assert_eq!(snapshot, session.snapshot());
+    assert_eq!(state, session.state());
 }
 
 #[tokio::test]
@@ -1927,7 +1940,7 @@ async fn queued_and_scoped_turns_report_the_same_truncated_completion() {
     let session = open_with_provider(
         &root,
         Arc::new(Script(Mutex::new([truncated(), truncated()].into()))),
-        None,
+        false,
     );
     let command = SessionCommand::Send("long answer".into());
     let queued = session
@@ -1943,17 +1956,10 @@ async fn queued_and_scoped_turns_report_the_same_truncated_completion() {
             finish_reason: agentor_protocol::FinishReason::Length
         }
     );
-    let mut streamed = String::new();
     let scoped = session
-        .execute_turn(command, &CancellationToken::new(), |event| {
-            if let Progress::TextDelta(text) = event {
-                streamed.push_str(text);
-            }
-            Ok(())
-        })
+        .execute_turn(command, &CancellationToken::new())
         .await
         .unwrap();
-    assert_eq!(streamed, "Done");
     assert_eq!(queued, scoped);
 }
 
@@ -1966,7 +1972,7 @@ async fn queued_commands_survive_disconnect_and_keep_fifo_order() {
         open_with_provider(
             &root,
             Arc::new(Script(Mutex::new([reply(), reply()].into()))),
-            None,
+            false,
         )
     };
     let prepared = open();
@@ -1978,13 +1984,10 @@ async fn queued_commands_survive_disconnect_and_keep_fifo_order() {
         runtime.register_configured(root.as_path().to_owned(), id.clone(), open(), None),
         Err(RuntimeError::AlreadyOpen)
     ));
-    let listener = session.updates();
+    let listener = session.subscribe().unwrap();
     let first = session.submit(SessionCommand::Send("one".into())).unwrap();
     let second = session.submit(SessionCommand::Send("two".into())).unwrap();
-    assert_eq!(
-        session.snapshot().queued_commands,
-        [first.id(), second.id()]
-    );
+    assert_eq!(session.state().queued_commands, [first.id(), second.id()]);
     assert!(matches!(
         runtime.close_session(&session),
         Err(RuntimeError::Busy)
@@ -1993,29 +1996,34 @@ async fn queued_commands_survive_disconnect_and_keep_fifo_order() {
     let session = runtime.session(root.as_path(), &id).unwrap();
     let shared = session.runtime();
     drop(runtime);
-    let mut updates = session.updates();
-    assert_eq!(
-        updates.recv().await,
-        Some(SessionUpdate::Snapshot(session.snapshot()))
-    );
+    assert_eq!(session.state().session_id.as_deref(), Some("fixture"));
     let mut completed = 0;
+    let mut updates = session.subscribe().unwrap();
     while completed < 2 {
-        let Some(SessionUpdate::Event(event)) =
-            tokio::time::timeout(Duration::from_secs(5), updates.recv())
-                .await
-                .unwrap()
-        else {
-            panic!("expected a live event")
+        let update = tokio::time::timeout(Duration::from_secs(5), updates.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("a live update");
+        let records = match update {
+            TimelineUpdate::Timeline(timeline) => timeline.records,
+            TimelineUpdate::Record(record) => vec![*record],
+            _ => vec![],
         };
-        assert_eq!(event.session_id.as_deref(), Some("fixture"));
-        assert_eq!(event.instance_id, session.snapshot().instance_id);
-        assert!(event.command_id.is_some());
-        if event.kind == SessionEventKind::Completed {
-            completed += 1;
-        }
+        completed += records
+            .iter()
+            .filter(|record| {
+                matches!(
+                    &record.payload,
+                    Payload::Turn(agentor_protocol::TurnPayload::Ended(ended))
+                        if ended.outcome == TurnOutcome::Completed
+                )
+            })
+            .count();
     }
+    until(&session, |state| state.active_command.is_none()).await;
     assert_eq!(
-        session.snapshot().messages.as_slice(),
+        messages(&session),
         [
             DialogueMessage::User("one".into()),
             DialogueMessage::Agent("Done".into()),
@@ -2023,25 +2031,20 @@ async fn queued_commands_survive_disconnect_and_keep_fifo_order() {
             DialogueMessage::Agent("Done".into())
         ]
     );
-    assert!(session.snapshot().queued_commands.is_empty());
-    assert_eq!(session.snapshot().active_command, None);
+    assert!(session.state().queued_commands.is_empty());
+    assert_eq!(session.state().active_command, None);
     shared.close_session(&session).unwrap();
     assert!(session.runtime().session(root.as_path(), &id).is_none());
 }
 
 #[tokio::test]
-async fn cancelled_waiter_finishes_before_a_stalled_head_and_lag_recovers() {
+async fn cancelled_waiters_finish_before_a_stalled_head() {
     let directory = tempfile::tempdir().unwrap();
     let root = WorkspaceRoot::new(directory.path()).unwrap();
     let (ready, start) = tokio::sync::oneshot::channel();
-    let session = open_with_provider(&root, Arc::new(Stalled(Mutex::new(Some(ready)))), None);
+    let session = open_with_provider(&root, Arc::new(Stalled(Mutex::new(Some(ready)))), false);
     let head = session.submit(SessionCommand::Send("wait".into())).unwrap();
     start.await.unwrap();
-    let mut updates = session.updates();
-    assert_eq!(
-        updates.recv().await,
-        Some(SessionUpdate::Snapshot(session.snapshot()))
-    );
     for _ in 0..70 {
         let pending = session
             .submit(SessionCommand::Send("never".into()))
@@ -2066,41 +2069,24 @@ async fn cancelled_waiter_finishes_before_a_stalled_head_and_lag_recovers() {
             Err(RuntimeError::Cancelled)
         ));
     }
-    assert_eq!(session.snapshot().active_command, Some(head.id()));
-    assert!(session.snapshot().queued_commands.is_empty());
-    assert_eq!(
-        updates.recv().await,
-        Some(SessionUpdate::Snapshot(session.snapshot()))
-    );
+    assert_eq!(session.state().active_command, Some(head.id()));
+    assert!(session.state().queued_commands.is_empty());
     assert!(session.cancel_command(head.id()));
     assert!(matches!(head.wait().await, Err(RuntimeError::Cancelled)));
-    let event = loop {
-        match updates.recv().await {
-            Some(SessionUpdate::Event(event)) if event.kind == SessionEventKind::Cancelled => {
-                break event;
-            }
-            Some(_) => continue,
-            None => panic!("expected cancellation after recovery"),
-        }
-    };
-    assert!(event.revision <= session.snapshot().revision);
-    assert_eq!(
-        session.query(SessionQuery::Phase),
-        QueryResult::Phase(SessionPhase::Idle)
-    );
+    until(&session, |state| state.active_command.is_none()).await;
+    assert_eq!(session.state().phase, SessionPhase::Idle);
 }
 
 #[tokio::test]
 async fn queued_commands_validate_against_the_latest_question() {
-    use crate::saved_sessions::{ExternalActionKind, ExternalActionStatus, SavedSessions};
+    use crate::saved_sessions::{ExternalActionKind, ExternalActionStatus};
 
     let directory = tempfile::tempdir().unwrap();
     let root = WorkspaceRoot::new(directory.path()).unwrap();
-    let database = root.as_path().join("sessions.db");
     let session = open_with_provider(
         &root,
         Arc::new(Script(Mutex::new([question(), reply()].into()))),
-        Some(&database),
+        true,
     );
     let first = session.send_message("one".into()).unwrap();
     let rejected = session.submit(SessionCommand::Send("two".into())).unwrap();
@@ -2110,7 +2096,7 @@ async fn queued_commands_validate_against_the_latest_question() {
             answer: QuestionAnswer::Text("yes".into()),
         }))
         .unwrap();
-    let saved = SavedSessions::new(root.as_path(), database).unwrap();
+    let saved = saved_sessions(root.as_path()).unwrap();
     let id = SessionId::new("fixture").unwrap();
     let queued = || {
         saved
@@ -2137,7 +2123,7 @@ async fn queued_commands_validate_against_the_latest_question() {
             finish_reason: agentor_protocol::FinishReason::Stop
         }
     );
-    assert!(session.snapshot().queued_commands.is_empty());
+    assert!(session.state().queued_commands.is_empty());
     assert_eq!(
         queued(),
         [
@@ -2152,7 +2138,7 @@ async fn queued_commands_validate_against_the_latest_question() {
         .unwrap();
     let admission = records
         .iter()
-        .find(|action| Some(action.id) == continued.parent_id)
+        .find(|action| Some(&action.id) == continued.parent_id.as_ref())
         .unwrap();
     assert_eq!(admission.kind, ExternalActionKind::QueuedTurn);
     assert_eq!(admission.command_id, continued.command_id);
@@ -2162,7 +2148,7 @@ async fn queued_commands_validate_against_the_latest_question() {
 fn pending_permission_holds_the_policy_until_the_command_is_dropped() {
     let directory = tempfile::tempdir().unwrap();
     let root = WorkspaceRoot::new(directory.path()).unwrap();
-    let session = open_with_provider(&root, Arc::new(Script(Mutex::new(VecDeque::new()))), None);
+    let session = open_with_provider(&root, Arc::new(Script(Mutex::new(VecDeque::new()))), false);
     session
         .set_permission_mode(PermissionMode::ReadWrite)
         .unwrap();
@@ -2196,20 +2182,10 @@ async fn desktop_recovery_resumes_suspended_model_but_not_explicit_stop() {
     for suspend in [true, false] {
         let directory = tempfile::tempdir().unwrap();
         let root = WorkspaceRoot::new(directory.path()).unwrap();
-        let database = directory.path().join("sessions.db");
         let (ready, start) = tokio::sync::oneshot::channel();
-        let first = open_with_provider(
-            &root,
-            Arc::new(Stalled(Mutex::new(Some(ready)))),
-            Some(&database),
-        );
+        let first = open_with_provider(&root, Arc::new(Stalled(Mutex::new(Some(ready)))), true);
         let turn = first
-            .submit_mode(
-                SessionCommand::Send("Continue this".into()),
-                None,
-                true,
-                |_| Ok(()),
-            )
+            .submit_mode(SessionCommand::Send("Continue this".into()), None, true)
             .unwrap();
         tokio::time::timeout(Duration::from_secs(5), start)
             .await
@@ -2223,24 +2199,15 @@ async fn desktop_recovery_resumes_suspended_model_but_not_explicit_stop() {
         assert!(matches!(turn.wait().await, Err(RuntimeError::Cancelled)));
         drop(first);
 
-        let reopened = open_with_provider(
-            &root,
-            Arc::new(Script(Mutex::new([reply()].into()))),
-            Some(&database),
-        );
-        let resumed = reopened
-            .try_resume_interrupted_with_progress(|_| Ok(()))
-            .unwrap();
+        let reopened =
+            open_with_provider(&root, Arc::new(Script(Mutex::new([reply()].into()))), true);
+        let resumed = reopened.try_resume_interrupted().unwrap();
         if suspend {
             assert!(matches!(
                 resumed.unwrap().wait().await.unwrap(),
                 CommandResult::Completed { .. }
             ));
-            assert_eq!(
-                reopened.snapshot().messages.len(),
-                2,
-                "do not duplicate the prompt"
-            );
+            assert_eq!(messages(&reopened).len(), 2, "do not duplicate the prompt");
         } else {
             assert!(resumed.is_none());
         }
@@ -2252,14 +2219,14 @@ async fn a_running_session_can_be_cancelled_without_blocking_another_session() {
     let directory = tempfile::tempdir().unwrap();
     let root = WorkspaceRoot::new(directory.path()).unwrap();
     let (ready, start) = tokio::sync::oneshot::channel();
-    let first = open_with_provider(&root, Arc::new(Stalled(Mutex::new(Some(ready)))), None);
-    let second = open_with_provider(&root, Arc::new(Script(Mutex::new([reply()].into()))), None);
+    let first = open_with_provider(&root, Arc::new(Stalled(Mutex::new(Some(ready)))), false);
+    let second = open_with_provider(&root, Arc::new(Script(Mutex::new([reply()].into()))), false);
     let first_turn = first.send_message("Wait".into()).unwrap();
     tokio::time::timeout(Duration::from_secs(5), start)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(first.snapshot().phase, SessionPhase::Running);
+    assert_eq!(first.state().phase, SessionPhase::Running);
     assert!(matches!(
         first.send_message("Again".into()),
         Err(RuntimeError::Busy)
@@ -2282,7 +2249,7 @@ async fn a_running_session_can_be_cancelled_without_blocking_another_session() {
             .unwrap(),
         Err(RuntimeError::Cancelled)
     ));
-    assert_eq!(first.snapshot().phase, SessionPhase::Idle);
+    assert_eq!(first.state().phase, SessionPhase::Idle);
 }
 
 #[tokio::test]
@@ -2290,12 +2257,9 @@ async fn manual_skill_survives_a_question_checkpoint_and_rejected_replacement() 
     struct CheckSkill;
     impl ModelProvider for CheckSkill {
         fn stream(&self, request: ModelRequest, _: CancellationToken) -> ModelStream {
-            assert!(
-                request
-                    .instructions
-                    .unwrap()
-                    .contains("Use frozen instructions for crates.")
-            );
+            // The activated text accompanies the user message, not the instructions.
+            assert!(request.messages.iter().any(|message| matches!(message,
+                Message::User { content } if content.contains("Use frozen instructions for crates."))));
             Box::pin(futures_util::stream::iter([Ok(ModelEvent::Completed(
                 reply(),
             ))]))
@@ -2304,7 +2268,6 @@ async fn manual_skill_survives_a_question_checkpoint_and_rejected_replacement() 
 
     let directory = tempfile::tempdir().unwrap();
     let root = WorkspaceRoot::new(directory.path()).unwrap();
-    let database = directory.path().join("sessions.sqlite");
     let skill = directory.path().join(".claude/skills/verify");
     std::fs::create_dir_all(&skill).unwrap();
     std::fs::write(
@@ -2312,7 +2275,7 @@ async fn manual_skill_survives_a_question_checkpoint_and_rejected_replacement() 
         "---\ndisable-model-invocation: true\n---\nUse frozen instructions for $ARGUMENTS.\n",
     )
     .unwrap();
-    let handle = open(&root, &database, [question()].into());
+    let handle = open(&root, [question()].into());
     let command = crate::parse_skill_command("/skill verify crates")
         .unwrap()
         .unwrap();
@@ -2329,13 +2292,13 @@ async fn manual_skill_survives_a_question_checkpoint_and_rejected_replacement() 
         Err(RuntimeError::WaitingForAnswer)
     ));
     assert!(matches!(
-        handle.snapshot().phase,
+        handle.state().phase,
         SessionPhase::WaitingForAnswer(_)
     ));
     drop(handle);
 
     std::fs::remove_file(skill.join("SKILL.md")).unwrap();
-    let handle = open_with_provider(&root, Arc::new(CheckSkill), Some(&database));
+    let handle = open_with_provider(&root, Arc::new(CheckSkill), true);
     let answer = AnswerQuestion {
         question_id: question.id,
         answer: QuestionAnswer::Text("Yes".into()),
@@ -2353,9 +2316,8 @@ async fn manual_skill_survives_a_question_checkpoint_and_rejected_replacement() 
 async fn restore_question_without_ui_and_reject_a_stale_answer_to_the_next_question() {
     let directory = tempfile::tempdir().unwrap();
     let root = WorkspaceRoot::new(directory.path()).unwrap();
-    let database = directory.path().join("sessions.sqlite");
-    let handle = open(&root, &database, [question()].into());
-    let listener = handle.subscribe();
+    let handle = open(&root, [question()].into());
+    let listener = handle.subscribe().unwrap();
     let turn = handle.send_message("First".into()).unwrap();
     drop(listener);
     let CommandResult::WaitingForAnswer(first) = turn.wait().await.unwrap() else {
@@ -2363,16 +2325,14 @@ async fn restore_question_without_ui_and_reject_a_stale_answer_to_the_next_quest
     };
     assert_eq!(first.id, QuestionId(1));
     assert_eq!(
-        handle.snapshot().phase,
+        handle.state().phase,
         SessionPhase::WaitingForAnswer(first.clone())
     );
     drop(handle);
 
-    let handle = open(&root, &database, [reply()].into());
-    let mut events = handle.subscribe();
-    let snapshot = handle.snapshot();
+    let handle = open(&root, [reply()].into());
     assert_eq!(
-        snapshot.phase,
+        handle.state().phase,
         SessionPhase::WaitingForAnswer(first.clone())
     );
     let answer = AnswerQuestion {
@@ -2391,15 +2351,12 @@ async fn restore_question_without_ui_and_reject_a_stale_answer_to_the_next_quest
             finish_reason: agentor_protocol::FinishReason::Stop
         }
     );
-    let event = loop {
-        let event = events.recv().await.unwrap();
-        if event.kind == SessionEventKind::QuestionAnswered {
-            break event;
-        }
-    };
-    assert!(event.revision > snapshot.revision);
+    assert!(records(&handle).iter().any(|record| matches!(
+        record.payload,
+        Payload::Dialogue(DialoguePayload::QuestionAnswered(_))
+    )));
     assert_eq!(
-        handle.snapshot().messages.as_slice(),
+        messages(&handle),
         [
             DialogueMessage::User("First".into()),
             DialogueMessage::Agent("Done".into())
@@ -2407,7 +2364,7 @@ async fn restore_question_without_ui_and_reject_a_stale_answer_to_the_next_quest
     );
     drop(handle);
 
-    let handle = open(&root, &database, [question()].into());
+    let handle = open(&root, [question()].into());
     let CommandResult::WaitingForAnswer(next) = handle
         .send_message("Second".into())
         .unwrap()
@@ -2468,7 +2425,7 @@ fn sse_answer(stream: &mut std::net::TcpStream, reasoning: &str, text: &str) {
     .unwrap();
 }
 
-/// The reasoning a provider requires back is journaled with the conversation, so a
+/// The reasoning a provider requires back is saved with the conversation, so a
 /// session reopened with a fresh adapter sends it again without any process memory.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn provider_reasoning_survives_reopening_the_session()
@@ -2507,7 +2464,7 @@ async fn provider_reasoning_survives_reopening_the_session()
         let (mut stream, _) = listener.accept()?;
         assert_eq!(assistants(&mut stream), ["first thoughts"]);
         sse_answer(&mut stream, "second thoughts", "Second answer");
-        // Reopened from the journal: no adapter memory exists at this point.
+        // Reopened from the tape: no adapter memory exists at this point.
         let (mut stream, _) = listener.accept()?;
         assert_eq!(
             assistants(&mut stream),
@@ -2519,7 +2476,6 @@ async fn provider_reasoning_survives_reopening_the_session()
 
     let dir = tempfile::tempdir()?;
     let root = WorkspaceRoot::new(dir.path())?;
-    let database = dir.path().join("sessions.sqlite");
     let connect = || {
         Arc::new(
             OpenAiCompatible::new(&format!("http://{address}/v1"), None)
@@ -2527,16 +2483,14 @@ async fn provider_reasoning_survives_reopening_the_session()
                 .reasoning_replay(),
         )
     };
-    let first = open_with_provider(&root, connect(), Some(&database));
+    let first = open_with_provider(&root, connect(), true);
     say(&first, "First").await?;
     say(&first, "Second").await?;
     drop(first);
-    let reopened = open_with_provider(&root, connect(), Some(&database));
+    let reopened = open_with_provider(&root, connect(), true);
     say(&reopened, "Third").await?;
     assert_eq!(
-        reopened
-            .snapshot()
-            .messages
+        messages(&reopened)
             .iter()
             .filter(|message| matches!(message, DialogueMessage::Agent(_)))
             .count(),

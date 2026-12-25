@@ -206,8 +206,11 @@ fn builds_only_the_selected_prompt_and_caps_profile_output() -> Result<(), Box<d
     let ready = run.ready_step(&StepId::new("Start")?)?;
 
     for (field, cap) in [
-        ("", 1024),
+        // Without a known window the cap leaves room for hidden reasoning.
+        ("", 4096),
+        // An eighth of the window, within the model's own limit.
         ("context_window = 8192\nmax_output_tokens = 2048", 1024),
+        ("context_window = 65536\nmax_output_tokens = 32768", 8192),
         ("context_window = 8192\nmax_output_tokens = 17", 17),
     ] {
         fs::write(&config_path, format!("{CONFIG}{field}\n"))?;

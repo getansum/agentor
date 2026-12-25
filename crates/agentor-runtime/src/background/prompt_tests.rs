@@ -30,6 +30,7 @@ fn completed(text: &str) -> ModelResponse {
         message: AssistantMessage {
             content: Some(text.into()),
             tool_calls: vec![],
+            continuation: None,
         },
         finish_reason: FinishReason::Stop,
         usage: None,

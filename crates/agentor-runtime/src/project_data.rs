@@ -1,10 +1,12 @@
-//! Project-local persistence shared by CLI and embedded clients.
+//! The project behind a directory: its working root, Git area, local databases
+//! and saved sessions, shared by CLI and embedded clients.
+use crate::session_store::{SessionCatalog, SessionReadError, SharedEnvironment};
 use crate::{
     WorkspaceRoot,
     application::{HistoryOptions, MemoryOptions, SessionServices},
     memory::{MemoryScope, ScopeId},
 };
-use agentor_storage::{HistoryWorkspaceId, SessionStore};
+use agentor_storage::{EnvironmentRoot, HistoryWorkspaceId};
 use std::{
     error::Error,
     fs,
@@ -12,81 +14,62 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub use crate::journal::SESSION_PATH;
 pub use agentor_config::project_root;
 pub(crate) use agentor_storage::project_local::{
     check_directory, check_file, database_path, ensure_directory,
 };
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-/// List the project's saved conversations without bootstrapping a model or creating a database.
-pub fn sessions(directory: &Path) -> Result<(WorkspaceRoot, Vec<agentor_storage::SessionEntry>)> {
+/// Lists the project's saved conversations without bootstrapping a model or
+/// registering the project in `environment`.
+pub fn sessions(
+    environment: &EnvironmentRoot,
+    directory: &Path,
+) -> Result<(WorkspaceRoot, Vec<agentor_storage::SessionEntry>)> {
     let root = workspace(directory, false)?;
-    let project = root.as_path().join(".agentor");
-    let local = project.join("local");
-    for directory in [&project, &local] {
-        match check_directory(directory) {
-            Ok(()) => (),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((root, Vec::new())),
-            Err(error) => return Err(error.into()),
-        }
-    }
-    let database = database_path(&local, "sessions")?;
-    let entries = match database.symlink_metadata() {
-        Ok(_) => {
-            SessionStore::catalog_existing(&database, &catalog_key(&memory_scope(root.as_path())?))?
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => return Err(error.into()),
+    let entries = match saved_catalog(environment, &root)? {
+        Some(catalog) => catalog.list()?,
+        None => Vec::new(),
     };
     Ok((root, entries))
 }
 
-/// Page through a saved dialogue without opening a live session or configuring a model.
-pub fn saved_dialogue_page(
+/// What a client shows of a saved session, without opening it or configuring
+/// a model.
+pub fn saved_transcript(
+    environment: &EnvironmentRoot,
     directory: &Path,
     number: i64,
-    before: Option<&agentor_storage::DialogueCursor>,
-    limit: usize,
-) -> Result<crate::interactive::SavedDialoguePage> {
+) -> Result<agentor_protocol::Transcript> {
     let root = workspace(directory, false)?;
-    let project = root.as_path().join(".agentor");
-    check_directory(&project)?;
-    let local = project.join("local");
-    check_directory(&local)?;
-    let database = database_path(&local, "sessions")?;
-    database.symlink_metadata()?;
-    let store = SessionStore::open(&database)?;
-    let key = session_catalog_key(&root)?;
-    Ok(crate::journal::Journal::dialogue_page(
-        &store,
-        &database,
-        &root,
-        &key,
-        number,
-        before.map_or(
-            agentor_storage::DialoguePageStart::Latest,
-            agentor_storage::DialoguePageStart::Older,
-        ),
-        limit,
+    let catalog = saved_catalog(environment, &root)?.ok_or(SessionReadError::UnknownSession)?;
+    let entry = catalog
+        .entry(number)?
+        .ok_or(SessionReadError::UnknownSession)?;
+    let records = catalog.tape(&entry).records(agentor_storage::Seq(0))?;
+    Ok(agentor_protocol::Transcript::saved(&records))
+}
+
+/// The catalog of a root the environment already knows.
+pub(crate) fn saved_catalog(
+    environment: &EnvironmentRoot,
+    root: &WorkspaceRoot,
+) -> Result<Option<SessionCatalog>> {
+    Ok(SessionCatalog::find(
+        SharedEnvironment::new(environment.open()?),
+        root,
+        git_context(root)?,
     )?)
 }
 
-/// Uses the same nearest marker as layered config. Explicit journal callers
-/// retain their original workspace boundary.
+/// Uses the same nearest marker as layered config. Callers that name a session
+/// explicitly keep their directory as the workspace boundary.
 pub fn workspace(directory: &Path, explicit: bool) -> Result<WorkspaceRoot> {
     let root = WorkspaceRoot::new(directory)?;
     if explicit {
         return Ok(root);
     }
     Ok(WorkspaceRoot::new(project_root(root.as_path())?)?)
-}
-
-pub(crate) struct ProjectData {
-    pub database: PathBuf,
-    pub store: SessionStore,
-    pub mode_key: ModeKey,
-    pub catalog_key: String,
 }
 
 fn memory_options(root: &Path, local: &Path) -> Result<MemoryOptions> {
@@ -96,14 +79,15 @@ fn memory_options(root: &Path, local: &Path) -> Result<MemoryOptions> {
     })
 }
 
-fn memory_scope(root: &Path) -> Result<MemoryScope> {
-    let project = ScopeId::new("project")?;
+/// The HEAD of the Git worktree rooted at `root`; `None` when the root is not
+/// a Git worktree.
+fn worktree_head(root: &Path) -> Result<Option<agentor_git::WorktreeHead>> {
     if !root.join(".git").try_exists()? {
-        return Ok(MemoryScope::Project(project));
+        return Ok(None);
     }
     let Some(repository) = agentor_git::Repository::discover(root)? else {
         // A .git marker can also be used only to identify the configuration root.
-        return Ok(MemoryScope::Project(project));
+        return Ok(None);
     };
     let canonical = WorkspaceRoot::new(root)?;
     let worktree = repository
@@ -111,7 +95,15 @@ fn memory_scope(root: &Path) -> Result<MemoryScope> {
         .into_iter()
         .find(|tree| WorkspaceRoot::new(&tree.path).is_ok_and(|candidate| candidate == canonical))
         .ok_or("Git workspace not listed")?;
-    let (kind, key) = match &worktree.head {
+    Ok(Some(worktree.head))
+}
+
+fn memory_scope(root: &Path) -> Result<MemoryScope> {
+    let project = ScopeId::new("project")?;
+    let Some(head) = worktree_head(root)? else {
+        return Ok(MemoryScope::Project(project));
+    };
+    let (kind, key) = match &head {
         agentor_git::WorktreeHead::Branch { reference, .. } => ("branch", reference.as_slice()),
         agentor_git::WorktreeHead::Detached {
             commit: Some(commit),
@@ -124,16 +116,21 @@ fn memory_scope(root: &Path) -> Result<MemoryScope> {
     })
 }
 
-/// Resolves the catalog namespace for a canonical workspace on its current Git branch.
-pub fn session_catalog_key(root: &WorkspaceRoot) -> Result<String> {
-    Ok(catalog_key(&memory_scope(root.as_path())?))
-}
-
-fn catalog_key(scope: &MemoryScope) -> String {
-    match scope {
-        MemoryScope::Worktree { worktree, .. } => format!("./{}", worktree.as_str()),
-        _ => ".".into(),
-    }
+/// The explicit Git area of a workspace root for the environment catalog: no
+/// Git, the full branch reference or the commit of a detached HEAD. The
+/// project memory of a worktree follows the same HEAD.
+pub(crate) fn git_context(root: &WorkspaceRoot) -> Result<agentor_storage::GitContext> {
+    use agentor_storage::{CommitId, GitContext, GitRef};
+    Ok(match worktree_head(root.as_path())? {
+        None => GitContext::None,
+        Some(agentor_git::WorktreeHead::Branch { reference, .. }) => {
+            GitContext::Branch(GitRef::new(String::from_utf8(reference)?)?)
+        }
+        Some(agentor_git::WorktreeHead::Detached {
+            commit: Some(commit),
+        }) => GitContext::Detached(CommitId::new(commit)?),
+        Some(_) => return Err("Git workspace has no identifiable HEAD".into()),
+    })
 }
 
 /// Resolves the default memory for this canonical workspace without creating directories.
@@ -165,49 +162,39 @@ fn prepare_local_directory(root: &WorkspaceRoot) -> io::Result<PathBuf> {
     Ok(local)
 }
 
-impl ProjectData {
-    pub fn open(
-        root: &WorkspaceRoot,
-        home: Option<&Path>,
-        services: &mut SessionServices,
-    ) -> Result<Self> {
-        let key = root
-            .as_path()
-            .to_str()
-            .ok_or("Project path must be UTF-8")?;
-        let local = prepare_local_directory(root)?;
-        if services.history.is_none() {
-            services.history = Some(HistoryOptions {
-                journal_database: database_path(&local, "history")?,
-                version_database: database_path(&local, "versions")?,
-                workspace: HistoryWorkspaceId::new("project")?,
-            });
-        }
-        let scope = memory_scope(root.as_path())?;
-        let catalog_key = catalog_key(&scope);
-        if services.memory.is_none() {
-            services.memory = database_path(&local, "memory")
-                .map(|database| MemoryOptions { database, scope })
-                .inspect_err(|_| agentor_diagnostics::warn!(event = "project_memory_unavailable"))
-                .ok();
-        }
-        let database = database_path(&local, "sessions")?;
-        let store = SessionStore::open(&database)?;
-        let mode_key = ModeKey {
-            path: home.map(|h| h.join(".config/agentor/mode.key")),
-            root: key.into(),
-        };
-        Ok(Self {
-            store,
-            database,
-            mode_key,
-            catalog_key,
-        })
+/// Fills the project-local services the caller did not name — file history and
+/// memory — and returns the key that authenticates saved modes.
+pub(crate) fn attach_project(
+    root: &WorkspaceRoot,
+    home: Option<&Path>,
+    services: &mut SessionServices,
+) -> Result<ModeKey> {
+    let key = root
+        .as_path()
+        .to_str()
+        .ok_or("Project path must be UTF-8")?;
+    let local = prepare_local_directory(root)?;
+    if services.history.is_none() {
+        services.history = Some(HistoryOptions {
+            journal_database: database_path(&local, "history")?,
+            version_database: database_path(&local, "versions")?,
+            workspace: HistoryWorkspaceId::new("project")?,
+        });
     }
+    if services.memory.is_none() {
+        services.memory = memory_options(root.as_path(), &local)
+            .inspect_err(|_| agentor_diagnostics::warn!(event = "project_memory_unavailable"))
+            .ok();
+    }
+    Ok(ModeKey {
+        path: home.map(|h| h.join(".config/agentor/mode.key")),
+        root: key.into(),
+    })
 }
 
-/// One user-owned key, no project registry. A checkout cannot grant itself write
-/// access by shipping SQLite settings. Moving it invalidates elevated modes.
+/// One user-owned key. Saved settings cannot grant themselves write access:
+/// an elevated mode is accepted only with a tag of this key for the session and
+/// its root. Moving the project invalidates elevated modes.
 pub(crate) struct ModeKey {
     path: Option<PathBuf>,
     root: String,

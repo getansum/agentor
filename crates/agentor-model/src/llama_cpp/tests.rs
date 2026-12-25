@@ -5,7 +5,6 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
 };
 
 use axum::{
@@ -19,10 +18,21 @@ use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 
 use super::{LlamaCpp, catalog};
+use crate::tests::RETRY_SECOND;
 use crate::{
     CancellationToken, FinishReason, GenerationOptions, Message, ModelError, ModelEvent,
     ModelProvider, ModelRequest, ToolResult,
 };
+
+/// A provider whose retry policy runs on the short test second, so its waits
+/// pass in real time against the loopback server.
+fn short_second(root: &str) -> LlamaCpp {
+    LlamaCpp(
+        crate::OpenAiCompatible::llama_cpp(root, None)
+            .unwrap()
+            .with_retry_second(RETRY_SECOND),
+    )
+}
 
 async fn serve(app: Router) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -33,7 +43,7 @@ async fn serve(app: Router) -> String {
 
 fn request() -> ModelRequest {
     ModelRequest {
-        continuations: Vec::new(),
+        cache_key: None,
         model: "local".into(),
         instructions: Some("Use lookup if necessary.".into()),
         messages: vec![Message::User {
@@ -188,17 +198,17 @@ async fn length_finish_discards_even_complete_looking_calls() {
     );
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn startup_retry_is_bounded_and_cancellable() {
     let root = serve(Router::new().route("/proxy/v1/chat/completions", post(|| async {
         (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "600")], Json(json!({"error":{"type":"unavailable_error","code":503,"message":"Loading model"}})))
     }))).await;
-    let provider = LlamaCpp::new(&root, None).unwrap();
+    let provider = short_second(&root);
     let events: Vec<_> = provider
         .stream(request(), CancellationToken::new())
         .collect()
         .await;
-    let retries = events.iter().filter(|event| matches!(event, Ok(ModelEvent::Retrying { error: ModelError::HttpStatus(503), delay }) if *delay == Duration::from_secs(30))).count();
+    let retries = events.iter().filter(|event| matches!(event, Ok(ModelEvent::Retrying { error: ModelError::HttpStatus(503), delay }) if *delay == RETRY_SECOND * 30)).count();
     assert_eq!(retries, 3);
     assert!(matches!(
         events.last(),
@@ -206,14 +216,10 @@ async fn startup_retry_is_bounded_and_cancellable() {
     ));
     let token = CancellationToken::new();
     let mut events = provider.stream(request(), token.clone());
-    // With paused time the idle notice can arrive before the loopback response.
-    loop {
-        match events.next().await {
-            Some(Ok(ModelEvent::Waiting { .. })) => continue,
-            Some(Ok(ModelEvent::Retrying { .. })) => break,
-            _ => panic!("expected a startup retry"),
-        }
-    }
+    assert!(matches!(
+        events.next().await,
+        Some(Ok(ModelEvent::Retrying { .. }))
+    ));
     token.cancel();
     assert!(matches!(
         events.next().await,
@@ -222,7 +228,7 @@ async fn startup_retry_is_bounded_and_cancellable() {
     assert!(events.next().await.is_none());
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn idle_retries_only_before_publication_and_drops_http_stream() {
     let count = Arc::new(AtomicUsize::new(0));
     let root = serve(Router::new().route(
@@ -241,7 +247,7 @@ async fn idle_retries_only_before_publication_and_drops_http_stream() {
         }),
     ))
     .await;
-    let provider = LlamaCpp::new(&root, None).unwrap();
+    let provider = short_second(&root);
     let events: Vec<_> = provider
         .stream(request(), CancellationToken::new())
         .collect()

@@ -2,7 +2,7 @@ use std::{borrow::Cow, env, sync::Arc};
 
 use agentor_config::{ApiKeySource, Config, ModelConfig, Protocol, ProviderConfig, ProviderKind};
 use agentor_model::{
-    LlamaCpp, ModelList, ModelProvider, Ollama, OpenAiCompatible, OpenAiConfigError,
+    LlamaCpp, ModelList, ModelProvider, Ollama, OpenAiCompatible, OpenAiConfigError, RetryPolicy,
     yandex::YandexAiStudio,
 };
 use thiserror::Error;
@@ -138,6 +138,25 @@ impl Connection {
     }
 }
 
+/// The adapter limits with the overrides of the connection applied.
+fn retry_policy(transport: &agentor_config::TransportConfig) -> RetryPolicy {
+    let default = RetryPolicy::default();
+    let seconds = |value: Option<std::num::NonZeroU32>, default| {
+        value.map_or(default, |n| std::time::Duration::from_secs(n.get().into()))
+    };
+    RetryPolicy {
+        max_retries: transport
+            .max_retries
+            .map_or(default.max_retries, |n| n as usize),
+        idle_timeout: seconds(transport.idle_timeout, default.idle_timeout),
+        recovery_window: seconds(transport.recovery_window, default.recovery_window),
+        max_delay: seconds(transport.max_retry_delay, default.max_delay),
+        count_keep_alive: transport
+            .count_keep_alive
+            .unwrap_or(default.count_keep_alive),
+    }
+}
+
 /// An override verifies a newly obtained credential before it is persisted.
 pub(super) fn connection(
     p: &ProviderConfig,
@@ -156,6 +175,7 @@ pub(super) fn connection(
         (None, source) => (key(source)?, None),
     };
     let responses = p.protocol == Protocol::Responses;
+    let policy = retry_policy(&p.transport);
     Ok(match p.kind {
         ProviderKind::YandexAiStudio => {
             let folder = &p
@@ -163,7 +183,8 @@ pub(super) fn connection(
                 .as_ref()
                 .ok_or(ProviderSetupError::UnknownConnection)?
                 .folder_id;
-            let mut client = YandexAiStudio::new(url, token.as_deref(), folder)?;
+            let mut client =
+                YandexAiStudio::new(url, token.as_deref(), folder)?.with_retry_policy(policy);
             if let Some(account) = account {
                 client = client.with_account(account)?;
             }
@@ -174,21 +195,32 @@ pub(super) fn connection(
             })
         }
         ProviderKind::Ollama => {
-            let mut client = Ollama::new(url, token.as_deref())?;
+            let mut client = Ollama::new(url, token.as_deref())?.with_retry_policy(policy);
             if let Some(account) = account {
                 client = client.with_account(account)?;
             }
             Connection::Ollama(client)
         }
         ProviderKind::LlamaCpp => {
-            let mut client = LlamaCpp::new(url, token.as_deref())?;
+            let mut client = LlamaCpp::new(url, token.as_deref())?.with_retry_policy(policy);
             if let Some(account) = account {
                 client = client.with_account(account)?;
             }
             Connection::LlamaCpp(client)
         }
         ProviderKind::OpenAi | ProviderKind::OpenAiCompatible => {
-            let mut client = OpenAiCompatible::new(url, token.as_deref())?;
+            let field = p.transport.output_limit_field.map(|field| match field {
+                agentor_config::OutputLimitField::MaxTokens => {
+                    agentor_model::OutputLimitField::MaxTokens
+                }
+                agentor_config::OutputLimitField::MaxCompletionTokens => {
+                    agentor_model::OutputLimitField::MaxCompletionTokens
+                }
+            });
+            let mut client = OpenAiCompatible::new(url, token.as_deref())?
+                .with_retry_policy(policy)
+                .with_output_limit_field(field)
+                .with_stream_usage(p.transport.stream_usage.unwrap_or(true));
             if let Some(account) = account {
                 client = client.with_account(account)?;
             }
@@ -198,10 +230,10 @@ pub(super) fn connection(
             if !responses && (OpenAiCompatible::is_zai(url) || OpenAiCompatible::is_deepseek(url)) {
                 client = client.reasoning_replay();
             }
-            Connection::OpenAi(if responses {
-                client.responses()
-            } else {
-                client
+            Connection::OpenAi(match (responses, p.transport.reasoning_summaries) {
+                (false, _) => client,
+                (true, Some(true)) => client.responses().reasoning_summaries(),
+                (true, _) => client.responses(),
             })
         }
     })

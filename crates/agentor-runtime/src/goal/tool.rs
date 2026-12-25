@@ -10,7 +10,9 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::{GoalSnapshot, GoalStatus, new_goal};
-use crate::journal::{ExternalAction, ExternalActionKind, ExternalActionStatus, ExternalActions};
+use crate::session_store::{
+    ExternalAction, ExternalActionKind, ExternalActionStatus, ExternalActions,
+};
 
 #[cfg(test)]
 mod check_tests;
@@ -28,12 +30,12 @@ mod diagnostics;
 pub(crate) fn dependency_blocked(
     data: &mut Value,
     goal: &GoalSnapshot,
-    journal: Option<&ExternalActions>,
+    attempts: Option<&ExternalActions>,
     workspace: Option<&Workspace>,
     error: &str,
 ) {
     if data.get("verification_readiness").is_none() {
-        diagnostics::describe(data, Some(goal), journal, workspace);
+        diagnostics::describe(data, Some(goal), attempts, workspace);
     }
     if let Some(actions) = data["allowed_actions"].as_array_mut() {
         actions.retain(|action| action != "complete");
@@ -46,14 +48,14 @@ pub(crate) fn dependency_blocked(
 
 pub(crate) fn definition(source_reports: bool) -> ToolDefinition {
     let evidence = if source_reports {
-        "Passing reports require sources instead of check_ids."
+        "A passing report cites sources, not check_ids."
     } else {
-        "After the last change, call checks before verify with check_ids. Use only relevant eligible_check_ids for a passing result; look up specific IDs with checks if needed. If a repeatable check has an unknown outcome, first confirm it is no longer running and safe to repeat, rerun it, then include the new passing ID in check_ids and link the old ID with check_replacements. Never use this for unconfirmed side effects."
+        "To cite commands, call checks after the last change and pass only relevant eligible_check_ids."
     };
     let mut tool = ToolDefinition {
         name: NAME.into(),
         description: Some(format!(
-            "get: read the current goal, allowed_actions, verification_readiness and next_step. checks: list its journal checks, optionally with check_ids or before_check_id. Omit id and revision for get and checks; neither targets another goal or revision. Check the current goal before start. No active goal: start with outcome + title. Active goal: revise outcome for the next phase, not start. complete requests a final check at turn end; send the final answer next. revise/progress/verify/complete/continue/blocked require id + revision. revise: outcome and/or constraints (plan only); omitted fields are preserved. progress: criterion_id + status, scope acceptance or plan, evidence for verified/failed/blocked, optional title; blocked: evidence; verify before complete: passed + evidence + coverage on success. Plan progress never changes original acceptance. {evidence} Only the operator cancels."
+            "Keep the one current goal. get: goal, allowed_actions and next_step. checks: its recorded commands, by check_ids or before_check_id. These two and start take no id or revision; every other action requires both. start: outcome + title, only without an active goal. revise: next outcome and/or constraints of the plan; omitted fields stay. progress: criterion_id + status, evidence for verified/failed/blocked. verify: passed + evidence, with coverage on success. complete: after a passing verify; send the final answer next. blocked: evidence. {evidence} Errors name missing fields and the recovery step. Only the operator cancels."
         )),
         parameters: Map::from_iter([
             ("type".into(), json!("object")),
@@ -64,14 +66,14 @@ pub(crate) fn definition(source_reports: bool) -> ToolDefinition {
                 json!({
                     "action": {"enum": ["get", "checks", "start", "revise", "progress", "verify", "complete", "continue", "blocked"]},
                     "title": {"type":"string","maxLength":72,"description":"Topic in user's language; no secrets. Manual titles win."},
-                    "criterion_id": {"type":"integer", "minimum":1,"description":"One-based constraint index in the selected scope."},
-                    "scope": {"enum":["acceptance","plan"],"description":"Original acceptance (default), or current working specification. If acceptance is empty, a valid plan criterion is selected automatically."},
+                    "criterion_id": {"type":"integer", "minimum":1,"description":"One-based, within scope."},
+                    "scope": {"enum":["acceptance","plan"],"description":"Original criteria (default) or the revised plan."},
                     "status": {"enum":["pending","in_progress","verified","failed","blocked"]},
-                    "id": {"type": "integer", "minimum": 1, "description":"Goal ID; omit for start, get and checks."},
-                    "revision": {"type": "integer", "minimum": 1, "description":"Goal revision; omit for start, get and checks."},
+                    "id": {"type": "integer", "minimum": 1},
+                    "revision": {"type": "integer", "minimum": 1},
                     "outcome": {"type": "string", "minLength":1, "maxLength":OUTCOME_CHARS, "description": "Requested result in user's language."},
-                    "check_ids": {"type":"array","maxItems":16,"uniqueItems":true,"items":{"type":"integer","minimum":1},"description":"Journal IDs: progress, verify or exact checks lookup."},
-                    "check_replacements": {"type":"array","maxItems":16,"items":{"type":"object","additionalProperties":false,"required":["unknown_id","passed_id","evidence"],"properties":{"unknown_id":{"type":"integer","minimum":1},"passed_id":{"type":"integer","minimum":1},"evidence":{"type":"string","maxLength":512,"description":"Explain how you know the old attempt stopped and this rerun safely verifies the same result."}}}},
+                    "check_ids": {"type":"array","maxItems":16,"uniqueItems":true,"items":{"type":"integer","minimum":1}},
+                    "check_replacements": {"type":"array","maxItems":16,"description":"Only when a blocker asks for it.","items":{"type":"object","additionalProperties":false,"required":["unknown_id","passed_id","evidence"],"properties":{"unknown_id":{"type":"integer"},"passed_id":{"type":"integer"},"evidence":{"type":"string"}}}},
                     "before_check_id": {"type":"integer","minimum":1},
                     "sources": {"type":"array", "description":"Exact nonblank full lines including indentation; relative path and quote up to 512 bytes each.", "minItems":1, "maxItems":8, "uniqueItems":true, "items":{
                         "type":"object", "additionalProperties":false, "required":["path","line","quote"],
@@ -188,7 +190,7 @@ fn progress_scope(
 pub(crate) fn invoke(
     session: &mut Session,
     call: &ToolCall,
-    journal: Option<&ExternalActions>,
+    attempts: Option<&ExternalActions>,
     report_workspace: Option<&Workspace>,
     persist: impl FnOnce(&GoalSnapshot) -> Result<(), String>,
 ) -> (Value, Option<GoalSnapshot>) {
@@ -196,13 +198,13 @@ pub(crate) fn invoke(
     let failure = |code: &str, error: String, hint: &str| {
         let mut data = json!({"goal":before,"error":error,"code":code,"recovery":{"hint":hint}});
         if code != "goal_persist" {
-            diagnostics::describe(&mut data, before.as_ref(), journal, report_workspace);
+            diagnostics::describe(&mut data, before.as_ref(), attempts, report_workspace);
             match call.arguments.get("action").and_then(Value::as_str) {
                 Some("verify") => diagnostics::verify(
                     &mut data,
                     &call.arguments,
                     before.as_ref(),
-                    journal,
+                    attempts,
                     report_workspace.is_some(),
                 ),
                 Some("progress") => diagnostics::progress(&mut data, before.as_ref()),
@@ -237,7 +239,7 @@ pub(crate) fn invoke(
         return failure(
             "sources_unavailable",
             "only read-only workers can verify with sources".into(),
-            "Remove sources; use checks for journal evidence.",
+            "Remove sources; use checks for recorded evidence.",
         );
     }
     if let Request::Checks {
@@ -259,11 +261,11 @@ pub(crate) fn invoke(
                 "Use next_before_check_id from checks.",
             );
         }
-        let result = check_history(journal, before.as_ref()).and_then(|actions| {
+        let result = check_history(attempts, before.as_ref()).and_then(|actions| {
             let (page, next) = check_page(&actions, *before_check_id, check_ids);
             let mut data = json!({"goal":before, "checks":page, "next_before_check_id":next});
             diagnostics::eligibility(&mut data, before.as_ref(), &page)?;
-            diagnostics::describe(&mut data, before.as_ref(), journal, report_workspace);
+            diagnostics::describe(&mut data, before.as_ref(), attempts, report_workspace);
             Ok(data)
         });
         return match result {
@@ -271,7 +273,7 @@ pub(crate) fn invoke(
             Err(error) => failure(
                 "checks_unavailable",
                 error,
-                "Check for an active goal and operation journal.",
+                "Check for an active goal and recorded operations.",
             ),
         };
     }
@@ -299,18 +301,18 @@ pub(crate) fn invoke(
         }),
         _ => None,
     };
-    let mut goal = match apply(before.as_ref(), request, journal, report_workspace) {
+    let mut goal = match apply(before.as_ref(), request, attempts, report_workspace) {
         Ok(Some(goal)) => goal,
         Ok(None) => {
             let mut result = json!({"goal":before});
-            diagnostics::describe(&mut result, before.as_ref(), journal, report_workspace);
+            diagnostics::describe(&mut result, before.as_ref(), attempts, report_workspace);
             if get
-                && journal.is_some()
+                && attempts.is_some()
                 && before
                     .as_ref()
                     .is_some_and(|g| g.status == GoalStatus::Active)
             {
-                diagnostics::recent_checks(&mut result, before.as_ref(), journal);
+                diagnostics::recent_checks(&mut result, before.as_ref(), attempts);
             }
             if completing {
                 result["next_step"] = json!("Send the final answer now for the turn-end check.");
@@ -360,7 +362,7 @@ pub(crate) fn invoke(
     }
     session.set_goal(goal);
     let mut result = json!({"goal":snapshot});
-    diagnostics::describe(&mut result, Some(&snapshot), journal, report_workspace);
+    diagnostics::describe(&mut result, Some(&snapshot), attempts, report_workspace);
     if partial_revision {
         result["argument_adjustments"] =
             json!(["Preserved the omitted field of the current working goal."]);
@@ -382,7 +384,7 @@ pub(crate) fn invoke(
 fn apply(
     previous: Option<&GoalSnapshot>,
     request: Request,
-    journal: Option<&ExternalActions>,
+    attempts: Option<&ExternalActions>,
     report_workspace: Option<&Workspace>,
 ) -> Result<Option<Goal>, String> {
     match request {
@@ -467,7 +469,7 @@ fn apply(
             if verified || status == CriterionStatus::Failed {
                 distinct_ids(&check_ids)?;
                 validate_verification(
-                    journal,
+                    attempts,
                     report_workspace,
                     snapshot,
                     &GoalVerification {
@@ -541,7 +543,7 @@ fn apply(
                 check_replacements,
                 sources,
             };
-            validate_verification(journal, report_workspace, snapshot, &verification)?;
+            validate_verification(attempts, report_workspace, snapshot, &verification)?;
             let mut goal = current(previous, id)?;
             goal.verify(revision, verification)
                 .map_err(|error| error.to_string())?;
@@ -554,7 +556,7 @@ fn apply(
                     "completion requires passing verification for the current goal revision".into(),
                 );
             };
-            validate_verification(journal, report_workspace, goal, verification)?;
+            validate_verification(attempts, report_workspace, goal, verification)?;
             Ok(None) // Only the stop boundary may commit a model completion request.
         }
         Request::Cancel { id, revision } => {
@@ -572,34 +574,34 @@ fn check_page<'a>(
     ids: &[i64],
 ) -> (Vec<&'a ExternalAction>, Option<i64>) {
     let mut filtered = checks.iter().rev().filter(|action| {
-        before.is_none_or(|before| action.id < before)
-            && (ids.is_empty() || ids.contains(&action.id))
+        before.is_none_or(|before| action.number() < before)
+            && (ids.is_empty() || ids.contains(&action.number()))
     });
     let page: Vec<_> = filtered.by_ref().take(CHECK_PAGE_SIZE).collect();
     let next = filtered
         .next()
-        .and_then(|_| page.last().map(|action| action.id));
+        .and_then(|_| page.last().map(|action| action.number()));
     (page, next)
 }
 
 fn checks(
-    journal: Option<&ExternalActions>,
+    attempts: Option<&ExternalActions>,
     goal: Option<&GoalSnapshot>,
 ) -> Result<Vec<ExternalAction>, String> {
-    let mut actions = check_history(journal, goal)?;
+    let mut actions = check_history(attempts, goal)?;
     actions.retain(|action| action.goal == goal.map(|goal| (goal.id, goal.revision)));
     Ok(actions)
 }
 
 fn check_history(
-    journal: Option<&ExternalActions>,
+    attempts: Option<&ExternalActions>,
     goal: Option<&GoalSnapshot>,
 ) -> Result<Vec<ExternalAction>, String> {
     let goal = goal
         .filter(|goal| goal.status == GoalStatus::Active)
         .ok_or("no active goal")?;
-    let journal = journal.ok_or("this session has no operation journal")?;
-    let mut actions = journal.actions().map_err(|error| error.to_string())?;
+    let attempts = attempts.ok_or("this session records no operations")?;
+    let mut actions = attempts.actions().map_err(|error| error.to_string())?;
     actions.retain(|action| {
         action.goal.is_some_and(|(id, revision)| {
             id == goal.id
@@ -615,19 +617,19 @@ fn check_history(
 }
 
 pub(super) fn validate_verification(
-    journal: Option<&ExternalActions>,
+    attempts: Option<&ExternalActions>,
     report_workspace: Option<&Workspace>,
     goal: &GoalSnapshot,
     verification: &GoalVerification,
 ) -> Result<(), String> {
-    validate_replacements(journal, goal, verification)?;
+    validate_replacements(attempts, goal, verification)?;
     let sources = &verification.sources;
     if sources.is_empty() {
         if report_workspace.is_some() && verification.passed {
             return Err("read-only workers must provide sources with the report".into());
         }
         return validate_checks(
-            journal,
+            attempts,
             Some(goal),
             &verification.check_ids,
             verification.passed,
@@ -644,7 +646,7 @@ pub(super) fn validate_verification(
     {
         return Err("provide a report and 1–8 distinct sources without check_ids".into());
     }
-    if journal.is_some() && !checks(journal, Some(goal))?.is_empty() {
+    if attempts.is_some() && !checks(attempts, Some(goal))?.is_empty() {
         return Err("source reports cannot replace recorded command checks".into());
     }
     for source in sources {
@@ -666,6 +668,7 @@ pub(super) fn validate_verification(
                 max_items: 1,
                 max_bytes: 512,
             },
+            ..ReadOptions::default()
         };
         if !workspace.read(&source.path, options).is_ok_and(|result| {
             result
@@ -684,7 +687,7 @@ pub(super) fn validate_verification(
 
 /// Replacements affect this verification only; they never attest to the old exit.
 fn validate_replacements(
-    journal: Option<&ExternalActions>,
+    attempts: Option<&ExternalActions>,
     goal: &GoalSnapshot,
     verification: &GoalVerification,
 ) -> Result<(), String> {
@@ -702,8 +705,8 @@ fn validate_replacements(
             .map(|r| r.unknown_id)
             .collect::<Vec<_>>(),
     )?;
-    let journal = journal.ok_or("this session has no operation journal")?;
-    let actions = journal.actions().map_err(|error| error.to_string())?;
+    let attempts = attempts.ok_or("this session records no operations")?;
+    let actions = attempts.actions().map_err(|error| error.to_string())?;
     for replacement in replacements {
         let old_id = replacement.unknown_id;
         let new_id = replacement.passed_id;
@@ -716,7 +719,7 @@ fn validate_replacements(
         let old = actions
             .iter()
             .find(|action| {
-                action.id == old_id
+                action.number() == old_id
                     && action.goal.is_some_and(|(id, revision)| {
                         id == goal.id && revision.0 <= goal.revision.0
                     })
@@ -737,7 +740,7 @@ fn validate_replacements(
         // Full exit and freshness checks are applied by validate_checks below.
         if !actions
             .iter()
-            .any(|new| new.id == new_id && new.executor == old.executor)
+            .any(|new| new.number() == new_id && new.executor == old.executor)
         {
             return Err(format!(
                 "check #{new_id} must have the same executor as #{old_id}"
@@ -756,7 +759,7 @@ fn distinct_ids(ids: &[i64]) -> Result<(), String> {
 }
 
 fn validate_checks(
-    journal: Option<&ExternalActions>,
+    attempts: Option<&ExternalActions>,
     goal: Option<&GoalSnapshot>,
     ids: &[i64],
     passed: bool,
@@ -764,12 +767,12 @@ fn validate_checks(
     if ids.is_empty() {
         return Ok(());
     }
-    let actions = checks(journal, goal)?;
+    let actions = checks(attempts, goal)?;
     let mut all_passed = true;
     for id in ids {
         let action = actions
             .iter()
-            .find(|action| action.id == *id)
+            .find(|action| action.number() == *id)
             .ok_or_else(|| format!("check #{id} is not a process in the current goal revision"))?;
         if passed
             && goal
@@ -1138,6 +1141,12 @@ mod tests {
                 .unwrap()
                 .contains(&json!("cancel"))
         );
+        // Loaded with every request. Protocol details belong in results and errors.
+        for (tool, limit) in [(definition(false), 2_500), (definition(true), 2_900)] {
+            let size = tool.description.unwrap_or_default().len()
+                + json!(tool.parameters).to_string().len();
+            assert!(size < limit, "{size}");
+        }
         assert!(definition(true).parameters["properties"]["sources"].is_object());
         let outcome = "Я".repeat(props["outcome"]["maxLength"].as_u64().unwrap() as usize);
         let constraints = vec!["Ж".repeat(128); 16];
@@ -1167,11 +1176,16 @@ mod tests {
     }
 
     #[test]
-    fn journalled_report_requires_worker_and_live_sources_through_stop() {
+    fn recorded_report_requires_worker_and_live_sources_through_stop() {
         let dir = tempfile::tempdir().unwrap();
-        let root = agentor_workspace::WorkspaceRoot::new(dir.path()).unwrap();
-        let journal = crate::journal::Journal::open(dir.path().join("db"), "worker", root).unwrap();
-        let scope = journal.operation_scope();
+        let scope = ExternalActions::new(
+            crate::application::session_tape(
+                agentor_storage::EnvironmentRoot::at(dir.path().join("environment")),
+                &agentor_storage::SessionId::new("worker").unwrap(),
+                dir.path(),
+            )
+            .unwrap(),
+        );
         let workspace = Workspace::new(dir.path()).unwrap();
         let file = dir.path().join("guide.md");
         std::fs::write(&file, "# Guide\r\nRun cargo test\r\n").unwrap();
@@ -1269,9 +1283,9 @@ mod tests {
             ]),
         };
         let (data, changed) = invoke(&mut session, &call, None, None, |_| {
-            Err("journal conflict".into())
+            Err("save conflict".into())
         });
-        assert_eq!(data["error"], "journal conflict");
+        assert_eq!(data["error"], "save conflict");
         assert_eq!(data["code"], "goal_persist");
         assert!(data["goal"].is_null());
         assert!(changed.is_none());

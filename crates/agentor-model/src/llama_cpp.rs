@@ -20,6 +20,11 @@ impl LlamaCpp {
         Self(self.0.with_vision(vision))
     }
 
+    /// Replace the waiting and recovery limits of this connection.
+    pub fn with_retry_policy(self, policy: crate::RetryPolicy) -> Self {
+        Self(self.0.with_retry_policy(policy))
+    }
+
     /// Use a stored static key scoped to this server root, not to `/v1`.
     pub fn with_account(self, account: agentor_auth::Account) -> Result<Self, OpenAiConfigError> {
         if account.subscription() || account.yandex() {

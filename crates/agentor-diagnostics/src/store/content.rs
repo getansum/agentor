@@ -1,4 +1,4 @@
-//! Only the local Full reader/writer touches the private key.
+//! Only the local reader and writer of content touch the private key.
 use ring::{aead, hmac};
 use std::{
     fs,

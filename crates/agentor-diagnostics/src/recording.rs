@@ -1,14 +1,14 @@
 //! Process-local recorder: queue, writer thread and run markers.
 #[cfg(test)]
 mod tests;
-use crate::{AppendError, layer::DiagnosticsLayer, store::Store};
+use crate::{layer::DiagnosticsLayer, store::Store};
 use serde_json::{Value, json};
 use std::{
     io,
     path::{Path, PathBuf},
     sync::{
         Arc, OnceLock, Weak,
-        atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicU64, Ordering::Relaxed},
         mpsc::{Receiver, SyncSender, sync_channel},
     },
     thread::{self, JoinHandle},
@@ -16,15 +16,19 @@ use std::{
 };
 use tracing_subscriber::prelude::*;
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum Mode {
-    Off,
-    #[default]
-    Standard,
-    Full,
-}
+const DIRECTORY: &str = "AGENTOR_DIAGNOSTICS";
 
+/// Where this user's diagnostics are kept, outside every project. An absolute
+/// `AGENTOR_DIAGNOSTICS` names another directory.
 pub fn directory() -> io::Result<PathBuf> {
+    if let Some(path) = std::env::var_os(DIRECTORY).filter(|path| !path.is_empty()) {
+        let path = PathBuf::from(path);
+        return if path.is_absolute() {
+            Ok(path)
+        } else {
+            Err(io::Error::other(format!("{DIRECTORY} is not absolute")))
+        };
+    }
     std::env::home_dir()
         .filter(|p| p.is_absolute())
         // Never create a .agentor marker: it changes workspace discovery below HOME.
@@ -41,16 +45,11 @@ pub(crate) struct Record {
     pub content: Option<Vec<u8>>,
 }
 
-const CONTENT_LIMIT: usize = 64 * 1024 * 1024;
-struct Health {
-    dropped: AtomicU64,
-    bytes: AtomicUsize,
-}
 pub(crate) struct Recorder {
     start: Instant,
-    pub full: bool,
     tx: SyncSender<Record>,
-    health: Arc<Health>,
+    /// Records the queue or the database did not take.
+    dropped: Arc<AtomicU64>,
 }
 static ACTIVE: OnceLock<Weak<Recorder>> = OnceLock::new();
 pub(crate) fn active() -> Option<Arc<Recorder>> {
@@ -58,7 +57,7 @@ pub(crate) fn active() -> Option<Arc<Recorder>> {
 }
 impl Recorder {
     pub fn lost(&self) {
-        self.health.dropped.fetch_add(1, Relaxed);
+        self.dropped.fetch_add(1, Relaxed);
     }
     pub fn emit(
         &self,
@@ -68,19 +67,6 @@ impl Recorder {
         fields: Value,
         content: Option<Vec<u8>>,
     ) {
-        let bytes = content.as_ref().map_or(0, Vec::len);
-        if bytes > 0
-            && self
-                .health
-                .bytes
-                .fetch_update(Relaxed, Relaxed, |n| {
-                    n.checked_add(bytes).filter(|sum| *sum <= CONTENT_LIMIT)
-                })
-                .is_err()
-        {
-            self.lost();
-            return;
-        }
         let elapsed_us = self.start.elapsed().as_micros() as u64;
         if self
             .tx
@@ -94,25 +80,14 @@ impl Recorder {
             })
             .is_err()
         {
-            self.health.bytes.fetch_sub(bytes, Relaxed);
             self.lost();
         }
     }
 }
 
-/// How the writer ended.
-#[derive(Debug, Eq, PartialEq)]
-pub(super) enum Outcome {
-    /// The sender was dropped and recording_closed was stored (or attempted).
-    Closed,
-    /// The run row disappeared; nothing more can be written.
-    RunRemoved,
-}
-
-/// Store queued records until the recorder is dropped. Failures are counted and
-/// reported inside the run on the next successful append; a vanished run ends
-/// the loop early so the process stops paying for inserts that cannot succeed.
-fn drain(mut store: Store, rx: Receiver<Record>, health: &Health, start: Instant) -> Outcome {
+/// Stores queued records until the recorder is dropped. Failures are counted and
+/// reported inside the run on the next successful append.
+fn drain(mut store: Store, rx: Receiver<Record>, dropped: &AtomicU64, start: Instant) {
     let mut failures = 0u64;
     // Failed records not yet visible in the stored report.
     let mut unreported = 0u64;
@@ -134,46 +109,23 @@ fn drain(mut store: Store, rx: Receiver<Record>, health: &Health, start: Instant
                     unreported = 0;
                 }
             }
-            Err(AppendError::RunRemoved) => {
-                // Retention or `clear` dropped this run while the process was
-                // recording. Every later insert fails the same way, so stop instead
-                // of losing each batch; there is no row left for recording_closed.
-                eprintln!(
-                    "agentor-diagnostics: this run was removed from the database, recording stopped"
-                );
-                // Everything still queued is lost too; release its content budget.
-                let queued = release(rx.try_iter(), health);
-                let lost = release(batch.drain(..), health) + queued;
-                health.dropped.fetch_add(lost as u64, Relaxed);
-                return Outcome::RunRemoved;
-            }
-            Err(AppendError::Io(error)) => {
+            Err(error) => {
                 failures += 1;
                 unreported += batch.len() as u64;
-                health.dropped.fetch_add(batch.len() as u64, Relaxed);
-                eprintln!("agentor-diagnostics: cannot write events: {error}");
+                dropped.fetch_add(batch.len() as u64, Relaxed);
+                // Said once: the report counts the rest.
+                if failures == 1 {
+                    eprintln!("agentor-diagnostics: cannot write events: {error}");
+                }
             }
         }
-        release(batch.drain(..), health);
+        batch.clear();
     }
     let _ = store.append(&[marker(
         start,
         "recording_closed",
-        json!({"dropped":health.dropped.load(Relaxed),"write_failures":failures}),
+        json!({"dropped":dropped.load(Relaxed),"write_failures":failures}),
     )]);
-    Outcome::Closed
-}
-
-/// Return the content budget of records that will not be stored; yields how many.
-fn release(records: impl IntoIterator<Item = Record>, health: &Health) -> usize {
-    let mut lost = 0;
-    for record in records {
-        if let Some(data) = record.content {
-            health.bytes.fetch_sub(data.len(), Relaxed);
-        }
-        lost += 1;
-    }
-    lost
 }
 
 /// Run-level marker written by the worker itself, outside the tracing layer.
@@ -193,6 +145,7 @@ fn marker(start: Instant, name: &'static str, fields: Value) -> Record {
 pub struct Guard(Option<(Arc<Recorder>, JoinHandle<()>)>);
 impl Drop for Guard {
     fn drop(&mut self) {
+        // Everything recorded so far is stored before the process ends.
         if let Some((recorder, worker)) = self.0.take() {
             drop(recorder);
             let _ = worker.join();
@@ -201,34 +154,24 @@ impl Drop for Guard {
 }
 
 /// One client per process. No settings from the project or model are consulted.
-pub fn start(dir: &Path, mode: Mode) -> io::Result<Guard> {
-    if mode == Mode::Off {
-        return Ok(Guard(None));
-    }
-    let full = mode == Mode::Full;
+pub fn start(dir: &Path) -> io::Result<Guard> {
     let run = i64::from_ne_bytes(
         getrandom::u64()
             .map_err(|_| io::Error::other("cannot create run ID"))?
             .to_ne_bytes(),
     ) & i64::MAX;
-    let store = Store::open(dir, run, full)?;
+    let store = Store::open(dir, run)?;
     let (tx, rx) = sync_channel::<Record>(4096);
-    let health = Arc::new(Health {
-        dropped: AtomicU64::new(0),
-        bytes: AtomicUsize::new(0),
-    });
+    let dropped = Arc::new(AtomicU64::new(0));
     let start = Instant::now();
     let recorder = Arc::new(Recorder {
         start,
-        full,
         tx,
-        health: health.clone(),
+        dropped: Arc::clone(&dropped),
     });
     let worker = thread::Builder::new()
         .name("diagnostics".into())
-        .spawn(move || {
-            let _ = drain(store, rx, &health, start);
-        })?;
+        .spawn(move || drain(store, rx, &dropped, start))?;
     tracing::subscriber::set_global_default(
         tracing_subscriber::registry().with(DiagnosticsLayer::default()),
     )

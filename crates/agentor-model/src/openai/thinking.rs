@@ -56,14 +56,15 @@ impl Mode {
                     // A harness note. Servers of the strict contract still expect the field.
                     self.strict.then_some("")
                 }
-                Message::Assistant(_) => {
-                    match request
-                        .continuations
-                        .get(index)
-                        .and_then(Option::as_deref)
+                Message::Assistant(assistant) => {
+                    match assistant
+                        .continuation
+                        .as_deref()
                         .and_then(|entry| stored(entry, &request.model))
                     {
                         Some(reasoning) => reasoning,
+                        // Text the harness wrote, such as a summary, continues no tool chain.
+                        None if self.strict && assistant.tool_calls.is_empty() => Some(""),
                         None if self.strict => return Err(ModelError::ContinuationUnavailable),
                         None => {
                             complete = false;
@@ -94,6 +95,13 @@ fn stored<'a>(entry: &'a Continuation, model: &str) -> Option<Option<&'a str>> {
     })
 }
 
+/// Size of the reasoning the adapter sends back with the message.
+pub(super) fn replayed_bytes(entry: &Continuation, model: &str) -> u64 {
+    stored(entry, model)
+        .flatten()
+        .map_or(0, |reasoning| reasoning.len() as u64)
+}
+
 /// The stored reasoning of one request's history.
 pub(super) struct Replay<'a> {
     /// By request message index: `None` where the provider returned no reasoning or the
@@ -116,5 +124,54 @@ impl Replay<'_> {
         self.reasoning
             .get(index)
             .and_then(|reasoning| reasoning.as_deref())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AssistantMessage, ToolCall, ToolDefinition};
+
+    #[test]
+    fn strict_mode_accepts_a_summary_after_the_user_but_no_call_without_reasoning() {
+        let assistant = |content: Option<&str>, tool_calls| {
+            Message::Assistant(AssistantMessage {
+                content: content.map(str::to_owned),
+                tool_calls,
+                continuation: None,
+            })
+        };
+        let mut request = ModelRequest {
+            model: "m".into(),
+            instructions: None,
+            messages: vec![
+                Message::User {
+                    content: "task".into(),
+                },
+                assistant(Some("Summary"), vec![]),
+            ],
+            tools: vec![ToolDefinition {
+                name: "read".into(),
+                description: None,
+                parameters: Default::default(),
+            }],
+            generation: Default::default(),
+            images: Default::default(),
+            cache_key: None,
+        };
+        let replay = Mode::strict().resolve(&request).unwrap();
+        assert_eq!(replay.get(1), Some(""));
+        request.messages.push(assistant(
+            None,
+            vec![ToolCall {
+                id: "1".into(),
+                name: "read".into(),
+                arguments: Default::default(),
+            }],
+        ));
+        assert!(matches!(
+            Mode::strict().resolve(&request),
+            Err(ModelError::ContinuationUnavailable)
+        ));
     }
 }

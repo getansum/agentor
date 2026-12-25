@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 fn glm_request(model: &str) -> ModelRequest {
     ModelRequest {
-        continuations: Vec::new(),
+        cache_key: None,
         model: model.into(),
         instructions: None,
         images: Default::default(),
@@ -87,19 +87,18 @@ fn glm_dialect_enables_thinking_and_streams_tools_for_glm5_only() {
 /// Z.ai to drop earlier thinking instead of sending an incomplete set.
 #[test]
 fn glm_keeps_earlier_thinking_in_context_only_as_a_complete_set() {
-    let answer = AssistantMessage {
-        content: Some("earlier".into()),
-        tool_calls: Vec::new(),
+    let answer = |model: &str, reasoning: &str| {
+        Message::Assistant(AssistantMessage {
+            content: Some("earlier".into()),
+            tool_calls: Vec::new(),
+            continuation: Some(Arc::new(Continuation {
+                kind: thinking::KIND.to_owned(),
+                state: serde_json::json!({"model": model, "reasoning": reasoning}),
+            })),
+        })
     };
-    let stored = |model: &str, reasoning: &str| {
-        Some(Arc::new(Continuation {
-            kind: thinking::KIND.to_owned(),
-            state: serde_json::json!({"model": model, "reasoning": reasoning}),
-        }))
-    };
-    let history = |messages: Vec<Message>, stored: Vec<Option<Arc<Continuation>>>| ModelRequest {
+    let history = |messages: Vec<Message>| ModelRequest {
         messages,
-        continuations: stored,
         ..glm_request("glm-5.4")
     };
     let user = || Message::User {
@@ -119,20 +118,14 @@ fn glm_keeps_earlier_thinking_in_context_only_as_a_complete_set() {
     };
 
     // A live conversation: every assistant message carries its reasoning.
-    let live = history(
-        vec![user(), Message::Assistant(answer.clone())],
-        vec![None, stored("glm-5.4", "planned")],
-    );
+    let live = history(vec![user(), answer("glm-5.4", "planned")]);
     let kept = glm(&live);
     assert_eq!(kept["thinking"], serde_json::json!({"type": "enabled"}));
     assert_eq!(kept["messages"][1]["reasoning_content"], "planned");
 
     // Reasoning of another model is not this conversation's: it is neither
     // replayed nor counted toward a complete set.
-    let other = history(
-        vec![user(), Message::Assistant(answer.clone())],
-        vec![None, stored("glm-5.3", "elsewhere")],
-    );
+    let other = history(vec![user(), answer("glm-5.3", "elsewhere")]);
     let replay = thinking::Mode::lenient().resolve(&other).unwrap();
     assert!(!replay.is_complete());
     assert!(replay.get(1).is_none());
@@ -141,15 +134,13 @@ fn glm_keeps_earlier_thinking_in_context_only_as_a_complete_set() {
     let restored = AssistantMessage {
         content: Some("restored".into()),
         tool_calls: Vec::new(),
+        continuation: None,
     };
-    let mixed = history(
-        vec![
-            user(),
-            Message::Assistant(answer),
-            Message::Assistant(restored),
-        ],
-        vec![None, stored("glm-5.4", "planned"), None],
-    );
+    let mixed = history(vec![
+        user(),
+        answer("glm-5.4", "planned"),
+        Message::Assistant(restored),
+    ]);
     let dropped = glm(&mixed);
     assert_eq!(
         dropped["thinking"],
@@ -234,4 +225,69 @@ async fn zai_business_codes_win_over_the_http_status() {
             "{code}"
         );
     }
+}
+
+/// A connection may name the field of the output cap and drop `stream_options`
+/// for servers that know only one field or reject unknown ones.
+#[test]
+fn connection_overrides_the_output_limit_field_and_stream_usage() {
+    let mut request = glm_request("fixture");
+    request.generation.max_output_tokens = Some(64);
+    let encode = |field, usage| {
+        serde_json::to_value(
+            wire::Request::chat(&request, false, false, None, false, None)
+                .with_output_limit_field(field)
+                .with_stream_usage(usage),
+        )
+        .unwrap()
+    };
+    let default = encode(None, true);
+    assert_eq!(default["max_completion_tokens"], 64);
+    assert!(default.get("max_tokens").is_none());
+    assert_eq!(default["stream_options"]["include_usage"], true);
+
+    let legacy = encode(Some(crate::OutputLimitField::MaxTokens), false);
+    assert_eq!(legacy["max_tokens"], 64);
+    assert!(legacy.get("max_completion_tokens").is_none());
+    assert!(legacy.get("stream_options").is_none());
+}
+
+/// OpenRouter receives the reasoning blocks of an earlier answer back with the
+/// assistant message they came with; other endpoints never see them.
+#[test]
+fn openrouter_replays_stored_reasoning_details() {
+    let mut details = super::reasoning_details::Details::default();
+    details
+        .extend(vec![
+            serde_json::json!({"type":"reasoning.encrypted","index":0,"data":"opaque"}),
+        ])
+        .unwrap();
+    let mut request = glm_request("vendor/model");
+    request.messages.push(Message::Assistant(AssistantMessage {
+        content: Some("answer".into()),
+        tool_calls: Vec::new(),
+        continuation: details.into_continuation("vendor/model").map(Arc::new),
+    }));
+    let encode = |request: &ModelRequest, openrouter| {
+        serde_json::to_value(wire::Request::chat(
+            request, false, openrouter, None, false, None,
+        ))
+        .unwrap()
+    };
+    assert_eq!(
+        encode(&request, true)["messages"][1]["reasoning_details"],
+        serde_json::json!([{"type":"reasoning.encrypted","index":0,"data":"opaque"}])
+    );
+    assert!(
+        encode(&request, false)["messages"][1]
+            .get("reasoning_details")
+            .is_none()
+    );
+    // Blocks of another model stay behind.
+    request.model = "vendor/other".into();
+    assert!(
+        encode(&request, true)["messages"][1]
+            .get("reasoning_details")
+            .is_none()
+    );
 }

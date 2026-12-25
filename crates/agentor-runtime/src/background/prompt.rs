@@ -14,7 +14,6 @@ mod tests;
 
 const MAX_PROMPT_BYTES: usize = 16 * 1024;
 const MAX_RESPONSE_BYTES: usize = 8 * 1024;
-const MAX_OUTPUT_TOKENS: u32 = 1024;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum PromptError {
@@ -79,7 +78,7 @@ impl BackgroundPrompts {
             instructions: None,
             prompt: prompt.to_owned(),
             generation: GenerationOptions {
-                max_output_tokens: Some(MAX_OUTPUT_TOKENS),
+                max_output_tokens: Some(text_generation::short_answer_output_cap(None)),
                 ..GenerationOptions::default()
             },
             max_response_bytes: MAX_RESPONSE_BYTES,

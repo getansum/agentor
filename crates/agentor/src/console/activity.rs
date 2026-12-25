@@ -7,14 +7,12 @@ use std::{
 };
 
 use agentor_protocol::{
-    SessionEventKind, SessionPhase, TaskIdentity, TaskProjection, TaskState, TaskType,
+    ProposalId, ProposalStatus, SessionInstanceId, SessionPhase, StaleReason, TaskIdentity,
+    TaskProjection, TaskState, TaskType, TimelineUpdate,
 };
 use agentor_runtime::{SessionHandle, goal::GoalSnapshot};
 use agentor_tui::TerminalStatus;
-use tokio::{
-    sync::{Notify, broadcast},
-    task::JoinHandle,
-};
+use tokio::{sync::Notify, task::JoinHandle};
 
 /// Notices belong to the console and survive a change of the watched session.
 #[derive(Clone, Default)]
@@ -23,6 +21,9 @@ pub(super) struct Notices(Arc<PendingNotices>);
 #[derive(Default)]
 struct PendingNotices {
     turns: Mutex<BTreeMap<usize, String>>,
+    /// The last announced state of each session's proposals, by the kind of
+    /// proposal: a one-time model and a project setting.
+    proposals: Mutex<HashMap<(SessionInstanceId, bool), (ProposalId, ProposalStatus)>>,
     messages: Mutex<Vec<String>>,
     ready: Notify,
 }
@@ -45,6 +46,51 @@ impl Notices {
         if let Ok(mut pending) = self.0.messages.lock() {
             pending.push(message);
             self.0.ready.notify_one();
+        }
+    }
+
+    /// Announces a change of the session's proposals once, whoever notices it
+    /// first: the activity task or the chat loop.
+    pub(super) fn proposal(&self, session: &SessionHandle) {
+        let instance = session.instance_id();
+        if let Some(proposal) = session.model_proposal() {
+            self.announce(
+                (instance, false),
+                (proposal.proposal_id.clone(), proposal.status),
+                proposal.reason,
+                || super::next_model::notice(&proposal),
+            );
+        }
+        if let Some(proposal) = session.setting_proposal() {
+            self.announce(
+                (instance, true),
+                (proposal.proposal_id.clone(), proposal.status),
+                proposal.reason,
+                || super::default_model::notice(&proposal),
+            );
+        }
+    }
+
+    fn announce(
+        &self,
+        source: (SessionInstanceId, bool),
+        now: (ProposalId, ProposalStatus),
+        reason: Option<StaleReason>,
+        message: impl FnOnce() -> Option<String>,
+    ) {
+        let Ok(mut seen) = self.0.proposals.lock() else {
+            return;
+        };
+        let last = seen.insert(source, now.clone());
+        drop(seen);
+        // An instance that replaced another one repeats how its proposal ended.
+        let repeated =
+            last.is_none() && !now.1.is_open() && reason != Some(StaleReason::ModelChanged);
+        if last.as_ref() != Some(&now)
+            && !repeated
+            && let Some(message) = message()
+        {
+            self.push(message);
         }
     }
 
@@ -81,16 +127,17 @@ impl Activity {
                 (number, handle, tasks)
             })
             .collect();
-        let mut events = session.subscribe();
+        let timeline = session.follow();
         let mut context_updates = session.subscribe_context();
         let mut input_updates = session.pending_input().subscribe();
         let mut goal_updates = session.subscribe_goal();
-        let snapshot = session.snapshot();
+        let mut proposals = session.subscribe_model_proposal();
+        let mut settings = session.subscribe_setting_proposal();
         let session = session.clone();
         Self(tokio::spawn(async move {
-            let mut covered = context_updates
-                .borrow()
-                .map_or(0, |r| r.summarized_history_turns);
+            let mut covered = context_updates.borrow().map_or((0, 0), |r| {
+                (r.summarized_history_turns, r.summarized_messages)
+            });
             let mut last_loss = context_updates
                 .borrow()
                 .map(|r| (r.unsummarized_history_turns(), r.automatic_summary_failed));
@@ -102,11 +149,10 @@ impl Activity {
             {
                 return;
             }
+            let Ok(mut timeline) = timeline else {
+                return;
+            };
             let mut tasks = Tasks::default();
-            for task in snapshot.tasks {
-                tasks.observe(task);
-            }
-            let mut revision = snapshot.revision;
             let mut clock = tokio::time::interval(Duration::from_secs(1));
             let mut animation = tokio::time::interval(Duration::from_millis(120));
             animation.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -125,10 +171,12 @@ impl Activity {
                     Ok(()) = context_updates.changed() => {
                         if let Some(report) = *context_updates.borrow_and_update() {
                             if update_context(&status, report).is_err() { break; }
-                            if report.summarized_history_turns > covered {
-                                messages.push(format!("Summarized {} earlier turn(s) · user requests retained", report.summarized_history_turns - covered));
+                            if report.summarized_history_turns > covered.0 {
+                                messages.push(format!("Summarized {} earlier turn(s) · user requests retained", report.summarized_history_turns - covered.0));
+                            } else if report.summarized_messages > covered.1 {
+                                messages.push("Summarized earlier steps of this turn · user requests retained".into());
                             }
-                            covered = report.summarized_history_turns;
+                            covered = (report.summarized_history_turns, report.summarized_messages);
                             let loss = (report.unsummarized_history_turns(), report.automatic_summary_failed);
                             if loss.0 > 0 && Some(loss) != last_loss {
                                 let reason = if loss.1 { "Automatic summarization failed. " } else { "" };
@@ -142,23 +190,20 @@ impl Activity {
                         if status.refresh().is_err() { break; }
                         continue;
                     }
+                    Ok(()) = proposals.changed() => { proposals.borrow_and_update(); }
+                    Ok(()) = settings.changed() => { settings.borrow_and_update(); }
                     _ = notices.0.ready.notified() => {},
                     _ = clock.tick() => {},
-                    event = events.recv() => match event {
-                        Ok(event) if event.revision > revision => {
-                            revision = event.revision;
-                            let SessionEventKind::TaskUpdated(task) = event.kind else { continue };
+                    update = timeline.recv() => {
+                        let state = match update {
+                            Ok(Some(TimelineUpdate::State(state))) => *state,
+                            Ok(Some(TimelineUpdate::Timeline(timeline))) => timeline.state,
+                            Ok(Some(TimelineUpdate::Record(_))) => continue,
+                            Ok(None) | Err(_) => break,
+                        };
+                        for task in state.tasks {
                             messages.extend(tasks.observe(task).map(|line| with_task_label(&session, task.id, line)));
                         }
-                        Ok(_) => continue,
-                        Err(broadcast::error::RecvError::Lagged(_)) => {
-                            let snapshot = session.snapshot();
-                            revision = snapshot.revision;
-                            for task in snapshot.tasks {
-                                messages.extend(tasks.observe(task).map(|line| with_task_label(&session, task.id, line)));
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
                 let mut rows = agent_rows(&coordination, "");
@@ -193,6 +238,7 @@ impl Activity {
                     rows.truncate(2);
                     rows.push(format!("  … {} more in background", count - 2));
                 }
+                notices.proposal(&session);
                 messages.extend(notices.drain());
                 if status.background(rows, count, &messages).is_err() {
                     break;

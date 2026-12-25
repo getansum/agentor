@@ -15,6 +15,7 @@ fn completed(text: &str) -> ModelEvent {
         message: AssistantMessage {
             content: Some(text.into()),
             tool_calls: vec![],
+            continuation: None,
         },
         finish_reason: FinishReason::Stop,
         usage: None,
@@ -31,6 +32,7 @@ fn session() -> Session {
             Message::Assistant(AssistantMessage {
                 content: Some("original response".into()),
                 tool_calls: vec![],
+                continuation: None,
             }),
         ])
         .unwrap();
@@ -113,7 +115,7 @@ async fn installs_only_on_request_and_preserves_turn_appended_while_running() {
     assert_eq!(
         session.compaction_snapshot().unwrap(),
         CompactionSnapshot {
-            covered_turns: 1,
+            covered_messages: 2,
             summary: "background summary".into(),
         }
     );
@@ -132,10 +134,10 @@ async fn stale_result_does_not_replace_the_newer_summary() {
     started.await.unwrap();
 
     let newer = CompactionSnapshot {
-        covered_turns: 1,
+        covered_messages: 2,
         summary: "newer summary".into(),
     };
-    let candidate = session.prepare_compaction(newer.covered_turns).unwrap();
+    let candidate = session.prepare_compaction(1).unwrap();
     session
         .install_compaction(candidate, newer.summary.clone())
         .unwrap();

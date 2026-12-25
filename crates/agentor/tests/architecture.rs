@@ -153,7 +153,7 @@ fn allowed(from: &str, dependency: &Dependency, packages: &[Package]) -> bool {
 /// crates and the generic rule below must not decide it.
 fn decomposition_internal(from: &str, to: &str) -> Option<bool> {
     const DECOMPOSED: &[&str] = &[
-        "agentor-journal",
+        "agentor-session-store",
         "agentor-executor",
         "agentor-workspace-change",
         "agentor-tools-host",
@@ -170,15 +170,16 @@ fn decomposition_internal(from: &str, to: &str) -> Option<bool> {
     match (from, to) {
         ("agentor-runtime", "agentor-tools-host" | "agentor-team") => Some(true),
         ("agentor-team", "agentor-tools-host") => Some(true),
-        ("agentor-team", "agentor-executor" | "agentor-journal" | "agentor-workspace-change") => {
-            Some(true)
-        }
+        (
+            "agentor-team",
+            "agentor-executor" | "agentor-session-store" | "agentor-workspace-change",
+        ) => Some(true),
         (
             "agentor-tools-host",
-            "agentor-executor" | "agentor-journal" | "agentor-workspace-change",
+            "agentor-executor" | "agentor-session-store" | "agentor-workspace-change",
         ) => Some(true),
-        ("agentor-executor", "agentor-journal") => Some(true),
-        ("agentor-workspace-change", "agentor-journal") => Some(true),
+        ("agentor-executor", "agentor-session-store") => Some(true),
+        ("agentor-workspace-change", "agentor-session-store") => Some(true),
         // Leaf crates carry contracts and storage only; depending on them is
         // not a layering violation. The forbidden targets are the runtime
         // above and the decomposed crates beside.

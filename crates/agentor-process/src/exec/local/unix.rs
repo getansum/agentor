@@ -71,7 +71,7 @@ impl Child {
             #[cfg(target_os = "macos")]
             Err(error)
                 if error.raw_os_error() == Some(Errno::PERM.raw_os_error())
-                    && matches!(observe(leader), Ok(Some(_)))
+                    && leader_is_exiting(leader)
                     && only_group_member_is_leader(leader) =>
             {
                 Ok(())
@@ -91,6 +91,22 @@ impl Drop for Child {
     fn drop(&mut self) {
         let _ = self.stop();
     }
+}
+
+/// Darwin's killpg refuses a leader that has begun to exit slightly before the
+/// leader becomes waitable. Give it that moment; a leader that keeps running
+/// was refused for another reason, and the refusal stands.
+#[cfg(target_os = "macos")]
+fn leader_is_exiting(leader: Pid) -> bool {
+    const ATTEMPTS: u32 = 50;
+    for _ in 0..ATTEMPTS {
+        match observe(leader) {
+            Ok(Some(_)) => return true,
+            Ok(None) => std::thread::sleep(Duration::from_millis(1)),
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 #[cfg(target_os = "macos")]

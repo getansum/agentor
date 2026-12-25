@@ -22,8 +22,7 @@ pub struct CaptureBatch {
 
 pub(super) fn initialize(connection: &Connection) -> rusqlite::Result<()> {
     connection.execute_batch(
-        "ALTER TABLE entries ADD COLUMN source_digest BLOB;
-         CREATE TABLE capture_turns (
+        "CREATE TABLE capture_turns (
             seq INTEGER PRIMARY KEY, scope_kind TEXT NOT NULL, scope_namespace TEXT NOT NULL,
             scope_subject TEXT NOT NULL, turn TEXT NOT NULL, observed INTEGER NOT NULL,
             cursor INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL,
@@ -36,13 +35,8 @@ pub(super) fn initialize(connection: &Connection) -> rusqlite::Result<()> {
             seq INTEGER NOT NULL REFERENCES capture_turns(seq), position INTEGER NOT NULL,
             id TEXT NOT NULL, text TEXT NOT NULL, source TEXT NOT NULL, reference TEXT NOT NULL,
             PRIMARY KEY(seq, position)
-         ) STRICT;",
-    )
-}
-
-pub(super) fn initialize_permits(connection: &Connection) -> rusqlite::Result<()> {
-    connection.execute_batch(
-        "CREATE TABLE capture_permits (
+         ) STRICT;
+         CREATE TABLE capture_permits (
             scope_kind TEXT NOT NULL, scope_namespace TEXT NOT NULL, scope_subject TEXT NOT NULL,
             permit BLOB NOT NULL, observed INTEGER NOT NULL,
             PRIMARY KEY(scope_kind, scope_namespace, scope_subject)

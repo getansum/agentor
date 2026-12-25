@@ -10,7 +10,7 @@ pub struct WorkItemSpec {
     pub dependencies: BTreeSet<WorkItemId>,
 }
 
-/// Manual is reserved for operator-created items and pre-requirement snapshots.
+/// Manual is reserved for operator-created items.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkRequirement {
@@ -46,7 +46,6 @@ pub struct WorkGoal {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkItem {
     pub spec: WorkItemSpec,
-    #[serde(default)]
     pub requirement: WorkRequirement,
     pub status: WorkStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -196,15 +195,12 @@ impl Board {
     ) -> Result<(), TeamError> {
         let work = self.item_mut(item)?;
         Self::require_current(work, goal)?;
-        if work.requirement == WorkRequirement::Research {
+        if work.requirement != WorkRequirement::Implementation {
             return Err(TeamError::WrongRequirement(item.clone()));
         }
         if work.status != WorkStatus::Assigned(member.clone()) {
             return Err(TeamError::WorkItemUnavailable(item.clone()));
         }
-        // A pre-requirement snapshot can still have a journaled coding result.
-        // Only this host callback may upgrade that legacy assignment.
-        work.requirement = WorkRequirement::Implementation;
         work.status = WorkStatus::Submitted(member.clone());
         Ok(())
     }

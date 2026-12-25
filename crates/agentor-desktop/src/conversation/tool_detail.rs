@@ -1,15 +1,15 @@
 use super::*;
 use agentor_desktop_model::{
-    activity::ToolDetail,
+    conversation::Tool,
     tool_detail::{Block, Detail, Style, project},
 };
 
 impl Conversation {
-    pub(super) fn tool_detail(&self, tool: &ToolDetail, running: bool) -> impl IntoElement {
-        let key = tool.key;
+    pub(super) fn tool_detail(&self, tool: &Tool, running: bool) -> impl IntoElement {
+        let key = tool.key().0 as usize;
         let live = self
             .live_tools
-            .get(&tool.id)
+            .get(&tool.call_id)
             .filter(|_| running)
             .map(|[out, err]| [out.as_str(), err.as_str()]);
         let content = match project(tool, live, running) {

@@ -23,8 +23,18 @@ pub struct CompactedHistory<'a> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CompactionError {
     EmptyPrefix,
-    TooFewGroups { required: usize, available: usize },
-    PrefixChanged { index: usize },
+    TooFewGroups {
+        required: usize,
+        available: usize,
+    },
+    PrefixChanged {
+        index: usize,
+    },
+    /// Сводка закрывает больше сообщений, чем есть в завершённой истории.
+    BeyondHistory {
+        messages: usize,
+        available: usize,
+    },
 }
 
 impl fmt::Display for CompactionError {
@@ -37,6 +47,13 @@ impl fmt::Display for CompactionError {
             } => write!(
                 formatter,
                 "compaction requires {required} history groups, but only {available} are available"
+            ),
+            Self::BeyondHistory {
+                messages,
+                available,
+            } => write!(
+                formatter,
+                "compaction covers {messages} messages, but only {available} are available"
             ),
             Self::PrefixChanged { index } => {
                 write!(

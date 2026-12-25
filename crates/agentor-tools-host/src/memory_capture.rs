@@ -27,8 +27,8 @@ pub(crate) fn opted_out(content: &str) -> bool {
 pub(crate) fn user_text(
     messages: &[agentor_model::Message],
 ) -> impl Iterator<Item = (usize, Cow<'_, str>)> {
-    use agentor_journal::{AnswerValue, SavedAnswer};
     use agentor_model::Message;
+    use agentor_session_store::{AnswerValue, SavedAnswer};
 
     let mut questions = std::collections::HashMap::new();
     messages
@@ -38,7 +38,7 @@ pub(crate) fn user_text(
             let text = match message {
                 Message::User { content }
                 | Message::UserMedia { content, .. }
-                | Message::Steering { content } => {
+                | Message::Steering { content, .. } => {
                     questions.clear();
                     Cow::Borrowed(content.as_str())
                 }
@@ -243,6 +243,7 @@ mod tests {
                         name: name.into(),
                         arguments: Default::default(),
                     }],
+                    continuation: None,
                 }),
                 Message::Tool(ToolResult {
                     images: vec![],

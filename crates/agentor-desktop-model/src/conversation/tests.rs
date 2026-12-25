@@ -1,21 +1,46 @@
 use super::*;
-use crate::activity::Cursor;
-use agentor_protocol::{ActiveTool, Progress, TaskIdentity, ToolSummary};
+use crate::fixtures::{Conversation, result};
+use agentor_protocol::{
+    Question, QuestionId, QuestionOption, TaskIdentity, TaskProjection, TextState,
+    ToolResultRecord, TurnOutcome,
+};
+use serde_json::json;
 
-fn snapshot(messages: Vec<DialogueMessage>) -> SessionSnapshot {
-    SessionSnapshot {
-        instance_id: SessionInstanceId(1),
-        session_id: None,
-        agent_id: None,
-        tasks: vec![],
-        active_command: None,
-        queued_commands: vec![],
-        revision: 0,
-        phase: SessionPhase::Running,
-        messages: messages.into(),
-        partial_answer: String::new(),
-        active_tool: None,
-    }
+/// The rows in words, so that a test reads as the conversation does.
+fn shape(rows: &[Row]) -> Vec<String> {
+    rows.iter()
+        .map(|row| match row {
+            Row::Message(entry) => match &entry.item {
+                TranscriptItem::User { text, .. } => format!("user {text}"),
+                TranscriptItem::Agent {
+                    text,
+                    state: TextState::Partial,
+                } => format!("agent {text} (partial)"),
+                TranscriptItem::Agent { text, .. } => format!("agent {text}"),
+                other => panic!("not a message: {other:?}"),
+            },
+            Row::Thinking(entry) => match &entry.item {
+                TranscriptItem::Reasoning { text, .. } => format!("thinking {text}"),
+                other => panic!("not reasoning: {other:?}"),
+            },
+            Row::Tool(status, tool) => format!("{} {status:?}", tool.call_id),
+            Row::Reads(group) => {
+                let ids: Vec<_> = group.iter().map(|tool| tool.call_id.as_str()).collect();
+                format!("reads {}", ids.join(" "))
+            }
+            Row::Progress(status, text) => format!("{status:?}: {text}"),
+            Row::Subagent(status, id, label) => format!("{status:?} {id}: {label}"),
+            Row::Question(text) => format!("question {text}"),
+            Row::OptionLabel(text) => format!("option {text}"),
+            Row::Queued(position, message) => format!("queued {position} {}", message.text),
+        })
+        .collect()
+}
+
+fn rows(conversation: &Conversation, phase: SessionPhase) -> Vec<String> {
+    let mut vm = ViewModel::default();
+    vm.sync(Some(1), Some(&conversation.view(phase)), false, 0.);
+    shape(&vm.rows)
 }
 
 #[test]
@@ -40,44 +65,42 @@ fn recovery_summary_separates_interrupted_turns_and_unknown_outcomes() {
 }
 
 #[test]
-fn reads_group_only_adjacent_successes_and_keep_individual_keys() {
+fn reads_group_only_adjacent_successes() {
+    let conversation = Conversation::default()
+        .turn()
+        .read("a", "a.rs")
+        .read("b", "b.rs")
+        .call("c", "read", json!({}))
+        .result("c", false, "{}")
+        .read("d", "d.rs")
+        .call("e", "read", json!({}));
+    assert_eq!(
+        rows(&conversation, SessionPhase::Running),
+        [
+            "reads a b",
+            "c Failed",
+            "d Done",
+            "e Running",
+            "Running: Agentor is working…",
+        ]
+    );
+}
+
+#[test]
+fn a_group_of_reads_is_bounded() {
+    let ids: Vec<_> = (0..13).map(|n| n.to_string()).collect();
+    let conversation = ids
+        .iter()
+        .fold(Conversation::default(), |all, id| all.read(id, "a.rs"));
     let mut vm = ViewModel::default();
-    let mut cursor = Cursor::default();
-    for (id, ok) in [
-        ("a", Some(true)),
-        ("b", Some(true)),
-        ("c", Some(false)),
-        ("d", Some(true)),
-        ("e", None),
-    ] {
-        cursor.record_at(
-            &mut vm.activity,
-            Progress::ToolStarted {
-                id,
-                name: "read",
-                arguments_json: "{}",
-            },
-            0,
-            |_, _| id.into(),
-        );
-        if let Some(ok) = ok {
-            cursor.record_at(
-                &mut vm.activity,
-                Progress::ToolFinished {
-                    id,
-                    name: "read",
-                    ok,
-                },
-                0,
-                |_, _| unreachable!(),
-            );
-        }
-    }
-    vm.sync(Some(1), Some(snapshot(vec![])), false, 0.);
+    vm.sync(
+        Some(1),
+        Some(&conversation.view(SessionPhase::Idle)),
+        false,
+        0.,
+    );
     assert!(
-        matches!(&vm.rows[..], [Row::Reads(group), Row::Tool(Status::Failed, ..), Row::Tool(Status::Done, ..), Row::Tool(Status::Running, ..), Row::Progress(Status::Running, _)] if group.iter().map(|tool| tool.key).collect::<Vec<_>>() == [0, 1]),
-        "{:?}",
-        vm.rows
+        matches!(&vm.rows[..], [Row::Reads(group), Row::Tool(Status::Done, _)] if group.len() == 12)
     );
 }
 
@@ -90,539 +113,219 @@ fn live_subagent_row_keeps_the_id_separate_from_its_label() {
         phase: SessionPhase::Running,
         inspection: None,
     });
-    vm.sync(Some(1), Some(snapshot(vec![])), false, 0.);
+    let view = Conversation::default().view(SessionPhase::Running);
+    vm.sync(Some(1), Some(&view), false, 0.);
     assert!(vm.rows.iter().any(|row| matches!(row,
         Row::Subagent(Status::Running, id, label) if id == "review" && label.contains("reviewer")
     )));
 }
 
+/// A running turn and the same turn after its end differ only in what is
+/// still going on: nothing moves when the turn ends or the session reopens.
 #[test]
-fn reasoning_blocks_precede_their_assistant_message_and_never_enter_the_dialogue() {
-    use crate::activity::Reasoning;
-    let mut data = snapshot(vec![DialogueMessage::User("question".into())]);
-    let mut activity = Activity::default();
-    let mut cursor = Cursor::default();
-    let mut record = |activity: &mut Activity, event| {
-        cursor.record(activity, event, || 1, |_, _| unreachable!());
-    };
-    // Step 1: reasoning, then text. Step 2: more reasoning, then text.
-    for event in [
-        Progress::ReasoningDelta("Weighing "),
-        Progress::ReasoningDelta("options"),
-        Progress::TextDelta("Answer"),
-        Progress::ModelStepEnded,
-        Progress::ReasoningDelta("Refining"),
-        Progress::TextDelta(" more"),
-        Progress::ModelStepEnded,
-    ] {
-        record(&mut activity, event);
-    }
-    data.partial_answer = "Answer more".into();
-    let mut vm = ViewModel {
-        activity: activity.clone(),
-        ..ViewModel::default()
-    };
-    vm.sync(Some(1), Some(data.clone()), false, 0.);
-    let block = |key: usize, order: usize, after: usize, text: &str| {
-        Row::Thinking(Arc::new(Reasoning {
-            key,
-            after,
-            text: text.into(),
-            running: false,
-            order,
-        }))
-    };
-    // Text of separate model steps stays separate assistant messages (the dialogue
-    // contract); each block precedes the message of its own model step, so the
-    // turn reads in the order the events arrived.
-    assert_eq!(
-        vm.rows,
-        [
-            Row::Message(0, Role::User, "question".into()),
-            block(0, 0, 1, "Weighing options"),
-            Row::Message(1, Role::Agent, "Answer".into()),
-            block(1, 1, 2, "Refining"),
-            Row::Message(2, Role::Agent, " more".into()),
-            Row::Progress(Status::Running, "Agentor is working…".into()),
-        ]
-    );
-    // Once the turn commits, the blocks stay above their own assistant messages.
-    Arc::make_mut(&mut data.messages).push(DialogueMessage::Agent("Answer".into()));
-    Arc::make_mut(&mut data.messages).push(DialogueMessage::Agent(" more".into()));
-    data.partial_answer.clear();
-    data.phase = SessionPhase::Idle;
-    activity.end_turn();
-    vm.activity = activity;
-    vm.sync(Some(1), Some(data), false, 0.);
-    assert_eq!(
-        vm.rows,
-        [
-            Row::Message(0, Role::User, "question".into()),
-            block(0, 0, 1, "Weighing options"),
-            Row::Message(1, Role::Agent, "Answer".into()),
-            block(1, 1, 2, "Refining"),
-            Row::Message(2, Role::Agent, " more".into()),
-        ]
-    );
-    // Reasoning never enters the dialogue: the committed messages carry text only
-    // and both blocks were projected (consumed) above the assistant messages.
-    let committed = vm.committed.as_ref().unwrap();
-    assert_eq!(committed.messages.len(), 3);
-    assert_eq!(committed.reasoning_count, 2);
-    assert_eq!(
-        vm.rows
-            .iter()
-            .filter(|row| matches!(row, Row::Thinking(_)))
-            .count(),
-        2
-    );
-}
-
-/// Regression: reasoning blocks follow the tool calls of earlier model steps
-/// instead of piling up at the top of the turn. Steps that wrote no text share
-/// one anchor, so the recording order decides.
-#[test]
-fn reasoning_interleaves_with_tool_calls_in_arrival_order() {
-    let mut data = snapshot(vec![DialogueMessage::User("run it".into())]);
-    let mut activity = Activity::default();
-    let mut cursor = Cursor::default();
-    let mut record = |activity: &mut Activity, event| {
-        cursor.record(activity, event, || 1, |name, _| name.to_owned());
-    };
-    // Two steps of reasoning + tool calls, then the reply.
-    for event in [
-        Progress::ReasoningDelta("Checking "),
-        Progress::ReasoningDelta("the tree"),
-        Progress::ToolStarted {
-            id: "grep",
-            name: "grep",
-            arguments_json: "{}",
-        },
-        Progress::ToolFinished {
-            id: "grep",
-            name: "grep",
-            ok: true,
-        },
-        Progress::ModelStepEnded,
-        Progress::ReasoningDelta("Now reading"),
-        Progress::ToolStarted {
-            id: "read",
-            name: "read",
-            arguments_json: "{}",
-        },
-        Progress::ToolFinished {
-            id: "read",
-            name: "read",
-            ok: true,
-        },
-        Progress::ModelStepEnded,
-    ] {
-        record(&mut activity, event);
-    }
-    let mut vm = ViewModel {
-        activity: activity.clone(),
-        ..ViewModel::default()
-    };
-    // Live, before any text arrives, the feed already interleaves.
-    vm.sync(Some(1), Some(data.clone()), false, 0.);
-    assert_eq!(
-        vm.rows,
-        [
-            Row::Message(0, Role::User, "run it".into()),
-            Row::Thinking(Arc::new(crate::activity::Reasoning {
-                key: 0,
-                after: 1,
-                text: "Checking the tree".into(),
-                running: false,
-                order: 0,
-            })),
-            Row::Tool(
-                Status::Done,
-                "grep".into(),
-                activity.steps[0].tool.clone().unwrap()
-            ),
-            Row::Thinking(Arc::new(crate::activity::Reasoning {
-                key: 1,
-                after: 1,
-                text: "Now reading".into(),
-                running: false,
-                order: 2,
-            })),
-            Row::Tool(
-                Status::Done,
-                "read".into(),
-                activity.steps[1].tool.clone().unwrap()
-            ),
-            Row::Progress(Status::Running, "Agentor is working…".into()),
-        ]
-    );
-    // The reply is the message the whole activity preceded.
-    record(&mut activity, Progress::TextDelta("Done."));
-    record(&mut activity, Progress::ModelStepEnded);
-    data.partial_answer = "Done.".into();
-    vm.activity = activity.clone();
-    vm.sync(Some(1), Some(data), false, 0.);
-    assert_eq!(
-        vm.rows,
-        [
-            Row::Message(0, Role::User, "run it".into()),
-            Row::Thinking(Arc::new(crate::activity::Reasoning {
-                key: 0,
-                after: 1,
-                text: "Checking the tree".into(),
-                running: false,
-                order: 0,
-            })),
-            Row::Tool(
-                Status::Done,
-                "grep".into(),
-                activity.steps[0].tool.clone().unwrap()
-            ),
-            Row::Thinking(Arc::new(crate::activity::Reasoning {
-                key: 1,
-                after: 1,
-                text: "Now reading".into(),
-                running: false,
-                order: 2,
-            })),
-            Row::Tool(
-                Status::Done,
-                "read".into(),
-                activity.steps[1].tool.clone().unwrap()
-            ),
-            Row::Message(1, Role::Agent, "Done.".into()),
-            Row::Progress(Status::Running, "Agentor is working…".into()),
-        ]
-    );
-}
-
-/// Prose the model writes for the operator is shown as an ordinary message,
-/// whether or not the same step called tools; text that follows tool results
-/// is a separate message.
-#[test]
-fn prose_written_alongside_tool_calls_shows_as_a_message_like_the_reply() {
-    let mut snapshot = snapshot(vec![DialogueMessage::User("next stage".into())]);
-    let mut activity = Activity::default();
-    let mut cursor = Cursor::default();
-    let mut record = |activity: &mut Activity, event| {
-        cursor.record(activity, event, || 1, |name, _| name.to_owned());
-    };
-    // Step 1: prose + tool calls (one model response). Step 2: tools only.
-    // Step 3: the reply after the tool results, without calls.
-    for event in [
-        Progress::TextDelta("План ясен: смотрю дерево."),
-        Progress::ToolStarted {
-            id: "read",
-            name: "read",
-            arguments_json: r#"{"path":"lib.rs"}"#,
-        },
-        Progress::ModelStepEnded,
-        Progress::ToolFinished {
-            id: "read",
-            name: "read",
-            ok: true,
-        },
-        Progress::ModelStepEnded,
-        Progress::TextDelta("Готово: исправлено."),
-        Progress::ModelStepEnded,
-    ] {
-        record(&mut activity, event);
-    }
-    snapshot.partial_answer = "План ясен: смотрю дерево.Готово: исправлено.".into();
-    let mut vm = ViewModel {
-        activity: activity.clone(),
-        ..ViewModel::default()
-    };
-    vm.sync(Some(1), Some(snapshot.clone()), false, 0.);
-    assert_eq!(vm.rows[0], Row::Message(0, Role::User, "next stage".into()));
-    // The tools precede the message of their step; the prose is a message.
-    assert!(matches!(&vm.rows[1], Row::Tool(Status::Done, _, _)));
-    assert_eq!(
-        vm.rows[2],
-        Row::Message(1, Role::Agent, "План ясен: смотрю дерево.".into())
-    );
-    assert_eq!(
-        vm.rows[3],
-        Row::Message(2, Role::Agent, "Готово: исправлено.".into())
-    );
-    // Once the turn commits, the dialogue keeps both texts as messages.
-    Arc::make_mut(&mut snapshot.messages).extend([
-        DialogueMessage::Agent("План ясен: смотрю дерево.".into()),
-        DialogueMessage::Agent("".into()),
-        DialogueMessage::Agent("Готово: исправлено.".into()),
-    ]);
-    snapshot.partial_answer.clear();
-    snapshot.phase = SessionPhase::Idle;
-    activity.end_turn();
-    vm.activity = activity;
-    vm.sync(Some(1), Some(snapshot), false, 0.);
-    assert_eq!(
-        vm.rows
-            .iter()
-            .filter(|row| matches!(row, Row::Message(_, Role::Agent, _)))
-            .map(|row| match row {
-                Row::Message(_, _, text) => text.as_str(),
-                _ => unreachable!(),
-            })
-            .collect::<Vec<_>>(),
-        ["План ясен: смотрю дерево.", "Готово: исправлено."]
-    );
-}
-
-/// Regression: a blank streaming segment (providers sometimes emit an empty
-/// agent message next to tool calls) must not create a bubble.
-#[test]
-fn blank_streamed_text_and_blank_committed_messages_are_not_shown() {
-    let mut snapshot = snapshot(vec![DialogueMessage::User("go".into())]);
-    let mut activity = Activity::default();
-    let mut cursor = Cursor::default();
-    let mut record = |activity: &mut Activity, event| {
-        cursor.record(activity, event, || 1, |name, _| name.to_owned());
-    };
-    record(&mut activity, Progress::TextDelta("   "));
-    snapshot.partial_answer = "   ".into();
-    let mut vm = ViewModel {
-        activity: activity.clone(),
-        ..ViewModel::default()
-    };
-    vm.sync(Some(1), Some(snapshot.clone()), false, 0.);
-    assert_eq!(
-        vm.rows,
-        [
-            Row::Message(0, Role::User, "go".into()),
-            Row::Progress(Status::Running, "Agentor is working…".into()),
-        ]
-    );
-    // The whitespace is committed into the dialogue; still no agent bubble.
-    Arc::make_mut(&mut snapshot.messages).push(DialogueMessage::Agent("   ".into()));
-    snapshot.partial_answer.clear();
-    snapshot.phase = SessionPhase::Idle;
-    activity.end_turn();
-    vm.activity = activity;
-    vm.sync(Some(1), Some(snapshot), false, 0.);
-    assert_eq!(vm.rows, [Row::Message(0, Role::User, "go".into())]);
+fn a_turn_keeps_its_rows_and_their_order_when_it_ends() {
+    let turn = Conversation::default()
+        .turn()
+        .user("run it")
+        .step()
+        .thinking("Checking ")
+        .thinking("the tree")
+        .writing("План ясен.")
+        .reply("План ясен.")
+        .call("grep", "grep", json!({"pattern": "x"}))
+        .result("grep", true, "{}")
+        .step()
+        .thinking("Now reading")
+        .reply("")
+        .read("read", "lib.rs")
+        .user("guidance")
+        .step()
+        .writing("Готово.");
+    let expected = [
+        "user run it",
+        "thinking Checking the tree",
+        "agent План ясен.",
+        "grep Done",
+        "thinking Now reading",
+        "read Done",
+        "user guidance",
+        "agent Готово.",
+    ];
+    let live = rows(&turn, SessionPhase::Running);
+    assert_eq!(live[..8], expected);
+    assert_eq!(live[8..], ["Running: Agentor is working…"]);
+    let ended = turn.reply("Готово.").end(TurnOutcome::Completed);
+    assert_eq!(rows(&ended, SessionPhase::Idle), expected);
 }
 
 #[test]
-fn text_deltas_retain_long_committed_prefix_and_reproject_live_rows() {
-    let mut snapshot = snapshot(vec![DialogueMessage::User("committed".into()); 10_000]);
-    let mut activity = Activity::default();
-    let mut cursor = Cursor::default();
+fn a_stopped_turn_keeps_what_was_written() {
+    let conversation = Conversation::default()
+        .turn()
+        .user("go")
+        .step()
+        .writing("half")
+        .call("run", "shell", json!({"script": "sleep 9"}))
+        .end(TurnOutcome::Cancelled);
+    assert_eq!(
+        rows(&conversation, SessionPhase::Idle),
+        ["user go", "agent half (partial)", "run Stopped"]
+    );
+}
+
+#[test]
+fn blank_text_is_not_shown() {
+    let writing = Conversation::default().user("go").step().writing("   ");
+    assert_eq!(
+        rows(&writing, SessionPhase::Running),
+        ["user go", "Running: Agentor is working…"]
+    );
+    assert_eq!(rows(&writing.reply("   "), SessionPhase::Idle), ["user go"]);
+}
+
+#[test]
+fn projecting_again_shares_the_entries() {
+    let conversation = (0..1000).fold(Conversation::default(), |all, _| all.user("message"));
+    let mut view = conversation.view(SessionPhase::Idle);
     let mut vm = ViewModel::default();
-    let base = snapshot.messages.len();
-    cursor.record_at(
-        &mut activity,
-        Progress::McpProgress("old"),
-        100,
-        |_, _| unreachable!(),
-    );
-    cursor.record(
-        &mut activity,
-        Progress::TextDelta("До"),
-        || base,
-        |_, _| unreachable!(),
-    );
-    cursor.record_at(
-        &mut activity,
-        Progress::ModelStepEnded,
-        base,
-        |_, _| unreachable!(),
-    );
-    cursor.record_at(
-        &mut activity,
-        Progress::McpProgress("between"),
-        base + 1,
-        |_, _| unreachable!(),
-    );
-    vm.activity = activity.clone();
-    vm.sync(Some(1), Some(snapshot.clone()), false, 100.);
-    let committed = vm.committed.as_ref().unwrap();
-    assert_eq!(committed.row_count, 10_001);
-    assert!(Arc::ptr_eq(&committed.messages, &snapshot.messages));
-    assert!(Arc::ptr_eq(&committed.steps, &activity.steps));
-    let Row::Message(_, _, first) = &vm.rows[0] else {
+    vm.sync(Some(1), Some(&view), false, 100.);
+    let Row::Message(before) = vm.rows[0].clone() else {
         panic!()
     };
-    let first_ptr = first.as_ptr();
-
-    snapshot.partial_answer = "До".into();
-    for _ in 0..32 {
-        snapshot.revision += 1;
-        snapshot.partial_answer.push_str("После");
-        vm.activity = activity.clone();
-        vm.sync(Some(1), Some(snapshot.clone()), false, 100.);
-        let Row::Message(_, _, text) = &vm.rows[0] else {
-            panic!()
-        };
-        assert_eq!(text.as_ptr(), first_ptr);
-        assert_eq!(vm.rows[100], Row::Progress(Status::Info, "old".into()));
-        assert_eq!(
-            vm.rows[base + 1],
-            Row::Message(base, Role::Agent, "До".into())
-        );
-        assert_eq!(
-            vm.rows[base + 2],
-            Row::Progress(Status::Info, "between".into())
-        );
-        assert_eq!(
-            vm.rows[base + 3],
-            Row::Message(
-                base + 1,
-                Role::Agent,
-                snapshot.partial_answer["До".len()..].into()
-            )
-        );
-    }
+    view.state.revision += 1;
+    vm.sync(Some(1), Some(&view), false, 100.);
+    assert!(matches!(&vm.rows[0], Row::Message(entry) if Arc::ptr_eq(entry, &before)));
 }
 
 #[test]
-fn streaming_resumes_after_guidance_without_moving_prior_steps() {
-    let mut snapshot = snapshot(vec![DialogueMessage::User("start".into())]);
-    let mut activity = Activity::default();
-    let mut cursor = Cursor::default();
-    let mut record = |activity: &mut Activity, base, event| {
-        cursor.record(activity, event, || base, |_, _| unreachable!());
-    };
-    for event in [
-        Progress::TextDelta("До"),
-        Progress::ModelStepEnded,
-        Progress::McpProgress("first tool"),
-    ] {
-        record(&mut activity, 1, event);
-    }
-    Arc::make_mut(&mut snapshot.messages).extend([
-        DialogueMessage::Agent("До".into()),
-        DialogueMessage::User("guidance".into()),
-    ]);
-    for event in [
-        Progress::Steering("guidance"),
-        Progress::TextDelta("После"),
-        Progress::ModelStepEnded,
-        Progress::McpProgress("second tool"),
-        Progress::TextDelta("Final"),
-    ] {
-        record(&mut activity, 3, event);
-    }
-    snapshot.partial_answer = "ПослеFinal".into();
-    let mut vm = ViewModel {
-        activity,
-        ..ViewModel::default()
-    };
-    vm.sync(Some(1), Some(snapshot), false, 0.);
-    assert_eq!(
-        vm.rows,
-        [
-            Row::Message(0, Role::User, "start".into()),
-            Row::Message(1, Role::Agent, "До".into()),
-            Row::Progress(Status::Info, "first tool".into()),
-            Row::Message(2, Role::User, "guidance".into()),
-            Row::Message(3, Role::Agent, "После".into()),
-            Row::Progress(Status::Info, "second tool".into()),
-            Row::Message(4, Role::Agent, "Final".into()),
-            Row::Progress(Status::Running, "Agentor is working…".into()),
-        ]
-    );
+fn a_window_hides_earlier_entries_and_keeps_identities() {
+    let view = Conversation::default()
+        .user("one")
+        .read("first", "a.rs")
+        .user("two")
+        .read("second", "b.rs")
+        .view(SessionPhase::Idle);
+    let mut vm = ViewModel::default();
+    vm.sync_window(Some(1), Some(&view), false, 100., 2);
+    assert_eq!(shape(&vm.rows), ["user two", "second Done"]);
+    let last = vm.rows[1].clone();
+    assert!(!vm.sync_window(Some(1), Some(&view), false, 100., 1));
+    assert_eq!(shape(&vm.rows), ["first Done", "user two", "second Done"]);
+    assert_eq!(vm.rows[2], last);
+    vm.sync_window(Some(1), Some(&view), false, 100., 99);
+    assert!(vm.rows.is_empty());
 }
 
 #[test]
-fn changing_window_reprojects_steps_without_renumbering_messages() {
-    let snapshot = snapshot(vec![DialogueMessage::User("message".into()); 4]);
-    let mut activity = Activity::default();
-    let mut cursor = Cursor::default();
-    for (anchor, text) in [
-        (1, "hidden"),
-        (2, "edge"),
-        (3, "last"),
-        (1, "earlier replay"),
-    ] {
-        cursor.record_at(
-            &mut activity,
-            Progress::McpProgress(text),
-            anchor,
-            |_, _| unreachable!(),
-        );
-    }
-    let mut vm = ViewModel {
-        activity: activity.clone(),
-        ..Default::default()
-    };
-    vm.sync_window(Some(1), Some(snapshot.clone()), false, 100., 2);
-    assert_eq!(
-        &vm.rows[..4],
-        &[
-            Row::Progress(Status::Info, "edge".into()),
-            Row::Message(2, Role::User, "message".into()),
-            Row::Progress(Status::Info, "last".into()),
-            Row::Message(3, Role::User, "message".into()),
-        ]
-    );
-    assert_eq!(vm.rows.len(), 5);
-    vm.activity = activity;
-    assert!(!vm.sync_window(Some(1), Some(snapshot), false, 100., 1));
-    assert_eq!(
-        &vm.rows[..7],
-        &[
-            Row::Progress(Status::Info, "hidden".into()),
-            Row::Message(1, Role::User, "message".into()),
-            Row::Progress(Status::Info, "edge".into()),
-            Row::Message(2, Role::User, "message".into()),
-            Row::Progress(Status::Info, "last".into()),
-            Row::Progress(Status::Info, "earlier replay".into()),
-            Row::Message(3, Role::User, "message".into()),
-        ]
-    );
-}
-
-#[test]
-fn committed_process_row_tracks_task_updates_and_suppresses_duplicate_tool() {
-    let mut snapshot = snapshot(vec![DialogueMessage::User("message".into())]);
-    snapshot.active_tool = Some(ActiveTool {
-        id: "run".into(),
-        name: "shell".into(),
-    });
-    let mut activity = Activity::default();
-    let mut cursor = Cursor::default();
-    cursor.record_at(
-        &mut activity,
-        Progress::ToolStarted {
-            id: "run",
-            name: "shell",
-            arguments_json: "{}",
-        },
-        0,
-        |name, _| name.into(),
-    );
-    cursor.record_at(
-        &mut activity,
-        Progress::ToolSummary {
-            id: "run",
-            name: "shell",
-            summary: ToolSummary::Process {
-                id: Some(7),
-                elapsed_ms: 0,
-            },
-        },
-        0,
-        |_, _| unreachable!(),
-    );
-    snapshot.tasks.push(TaskProjection {
+fn a_launched_process_shows_its_task_where_it_was_launched() {
+    let conversation = Conversation::default()
+        .user("run")
+        .call(
+            "run",
+            "shell",
+            json!({"script": "cargo test", "background": true}),
+        )
+        .outcome(ToolResultRecord {
+            summary: Some(ToolSummary::Process {
+                id: Some(17),
+                elapsed_ms: 1,
+            }),
+            ..result("run", true, "{}")
+        })
+        .reply("Started");
+    let mut view = conversation.view(SessionPhase::Idle);
+    let task = |local_number, status| TaskProjection {
         id: TaskIdentity {
             service: 1,
             task_type: TaskType::Process,
-            local_number: 7,
+            local_number,
         },
-        status: TaskState::Running,
-    });
-    let mut vm = ViewModel {
-        activity: activity.clone(),
-        ..Default::default()
+        status,
     };
-    vm.sync(Some(1), Some(snapshot.clone()), false, 0.);
-    assert_eq!(vm.rows.len(), 3);
-    assert!(matches!(&vm.rows[0], Row::Tool(Status::Running, label, _) if label == "shell"));
-    snapshot.tasks[0].status = TaskState::Completed;
-    vm.activity = activity;
-    vm.sync(Some(1), Some(snapshot), false, 0.);
-    assert_eq!(vm.rows.len(), 3);
-    assert!(matches!(&vm.rows[0], Row::Tool(Status::Done, label, _) if label == "shell"));
+    let mut vm = ViewModel::default();
+    for (state, expected) in [
+        (TaskState::Running, "run Running"),
+        (TaskState::Failed, "run Failed"),
+        (TaskState::Completed, "run Done"),
+    ] {
+        // Finished tasks without a launch here are not chat events.
+        view.state.tasks = vec![task(3, TaskState::Completed), task(17, state)];
+        vm.sync(Some(1), Some(&view), false, 0.);
+        assert_eq!(shape(&vm.rows), ["user run", expected, "agent Started"]);
+    }
+    // After reopening, a new process may get the same number.
+    view.state.opened_at = conversation.head();
+    view.state.tasks = vec![task(17, TaskState::Running)];
+    vm.sync(Some(1), Some(&view), false, 0.);
+    let reopened = shape(&vm.rows);
+    assert_eq!(reopened[1], "run Info");
+    assert!(
+        reopened[3].starts_with("Running: Background command"),
+        "{reopened:?}"
+    );
+}
+
+#[test]
+fn a_question_replaces_the_working_row_and_the_queue_comes_last() {
+    let phase = SessionPhase::WaitingForAnswer(Question {
+        id: QuestionId(1),
+        text: "Continue?".into(),
+        multiple: false,
+        options: vec![QuestionOption {
+            id: "y".into(),
+            label: "Yes".into(),
+        }],
+    });
+    let mut vm = ViewModel::default();
+    vm.activity.working = true;
+    vm.activity.queued.push(QueuedMessage {
+        id: crate::activity::QueueId::Input(42),
+        text: "next".into(),
+        images: 0,
+    });
+    let conversation = Conversation::default().user("Example?");
+    vm.sync(Some(1), Some(&conversation.view(phase)), false, 0.);
+    assert_eq!(
+        shape(&vm.rows),
+        [
+            "user Example?",
+            "question Continue?",
+            "option Yes",
+            "queued 1 next"
+        ]
+    );
+    vm.sync(None, None, false, 0.);
+    assert!(vm.rows.is_empty());
+}
+
+#[test]
+fn work_without_a_record_is_shown_while_it_lasts() {
+    let mut view = Conversation::default().view(SessionPhase::Running);
+    let mut vm = ViewModel::default();
+    vm.activity.waiting_permission = true;
+    view.state.activity = Some(TurnActivity::Compacting);
+    vm.sync(Some(1), Some(&view), false, 0.);
+    assert_eq!(
+        shape(&vm.rows),
+        [
+            "Running: Compacting context…",
+            "Info: Waiting for permission"
+        ]
+    );
+    view.state.activity = Some(TurnActivity::McpProgress {
+        message: "indexing".into(),
+    });
+    vm.sync(Some(1), Some(&view), false, 0.);
+    assert_eq!(shape(&vm.rows)[0], "Info: indexing");
+}
+
+#[test]
+fn follow_only_near_bottom_or_on_switch_or_submission() {
+    let view = Conversation::default().user("hi").view(SessionPhase::Idle);
+    let mut vm = ViewModel::default();
+    assert!(vm.sync(Some(1), None, false, 95.));
+    assert!(!vm.sync(Some(1), Some(&view), false, 5.));
+    assert!(vm.sync(Some(1), None, false, 4.));
+    assert!(vm.sync(Some(1), None, true, 95.));
+    assert!(vm.sync(Some(2), None, false, 95.));
 }

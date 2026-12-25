@@ -9,6 +9,8 @@ pub(super) enum Source {
     Efforts,
     Profiles,
     Sessions,
+    /// Messages of this conversation, by the position of their last record.
+    Messages,
     Queue,
     Tasks,
     Agents,
@@ -46,8 +48,8 @@ impl Spec {
                 Idle
             }
             "/new" | "/resume" | "/session" | "/sessions" | "/question" | "/queue" | "/next"
-            | "/cancel" | "/now" | "/help" | "/context" | "/tasks" | "/agents" | "/turn"
-            | "/stop" | "/exit" => Now,
+            | "/cancel" | "/now" | "/next-model" | "/default-model" | "/help" | "/context"
+            | "/tasks" | "/agents" | "/turn" | "/stop" | "/exit" => Now,
             "/model" | "/effort" | "/profile" | "/goal" => Choose,
             _ => Idle,
         }
@@ -217,6 +219,12 @@ pub(super) static COMMANDS: &[Spec] = &[
         Models,
     ),
     spec(
+        "/default-model",
+        "[provider/id|reset|undo|save|keep]",
+        "Show or change the model of new conversations in this project",
+        Models,
+    ),
+    spec(
         "/effort",
         "[level|default]",
         "Show or change reasoning effort for this model",
@@ -270,6 +278,16 @@ pub(super) static COMMANDS: &[Spec] = &[
     action("/agents", "Show team members"),
     action("/tasks", "Show background tasks"),
     spec("/next", "<message>", "Queue a separate task", Text),
+    spec(
+        "/next-model",
+        "[use|keep|cancel]",
+        "Decide on a model offered for one message",
+        Choices(&[
+            action("use", "Use the offered model for the next message"),
+            action("keep", "Keep the current model"),
+            action("cancel", "Cancel an accepted model"),
+        ]),
+    ),
     action("/cancel", "Stop the current task"),
     spec(
         "/now",
@@ -286,7 +304,12 @@ pub(super) static COMMANDS: &[Spec] = &[
     action("/sessions", "List conversations"),
     spec("/resume", "<number>", "Reopen a conversation", Sessions),
     spec("/new", "[name]", "Start a conversation", Text),
-    spec("/fork", "[name]", "Copy this conversation", Text),
+    spec(
+        "/fork",
+        "[name|message]",
+        "Copy this conversation, whole or up to a message",
+        Messages,
+    ),
     spec(
         "/profile",
         "[name|default]",
@@ -300,7 +323,12 @@ pub(super) static COMMANDS: &[Spec] = &[
         Choices(&[
             action("list", "List conversations"),
             spec("new", "[name]", "Start a conversation", Text),
-            spec("fork", "[name]", "Copy this conversation", Text),
+            spec(
+                "fork",
+                "[name|message]",
+                "Copy this conversation, whole or up to a message",
+                Messages,
+            ),
             spec("switch", "<number>", "Reopen a conversation", Sessions),
             spec("rename", "<name>", "Rename this conversation", Text),
             spec(

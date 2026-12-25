@@ -100,6 +100,7 @@ async fn only_standalone_yield_stops_and_wakeup_does_not_invent_a_user() {
                     arguments: Default::default(),
                 })
                 .collect(),
+            continuation: None,
         },
         finish_reason: if calls.is_empty() {
             FinishReason::Stop
@@ -174,6 +175,7 @@ async fn embeds_a_turn_and_resumes_the_tool_batch_after_an_answer() {
                         arguments: Default::default(),
                     })
                     .into(),
+                continuation: None,
             },
             finish_reason: FinishReason::ToolCalls,
             usage: None,
@@ -182,6 +184,7 @@ async fn embeds_a_turn_and_resumes_the_tool_batch_after_an_answer() {
             message: AssistantMessage {
                 content: Some("done".into()),
                 tool_calls: Vec::new(),
+                continuation: None,
             },
             finish_reason: FinishReason::Stop,
             usage: None,
@@ -231,6 +234,7 @@ async fn reasoning_reaches_the_host_but_never_the_history() {
         message: AssistantMessage {
             content: Some("done".into()),
             tool_calls: Vec::new(),
+            continuation: None,
         },
         finish_reason: FinishReason::Stop,
         usage: None,

@@ -236,17 +236,22 @@ pub(super) fn show(
             let actor = op.owner.as_deref().unwrap_or("session").escape_debug();
             let attempt = op
                 .attempt
-                .map_or_else(String::new, |id| format!(" · journal #{id}"));
+                .map_or_else(String::new, |id| format!(" · attempt #{id}"));
             renderer.render(TerminalEvent::Result(&format!(
                 "{prefix}{actor} · operation #{} · {} · {:?} · {}s (last activity {}s ago){attempt}",
                 op.id, op.name.escape_debug(), op.state, op.elapsed.as_secs(), op.since_activity.as_secs()
             )))?;
         }
-        for attempt in owner.unresolved_attempts_at_open() {
+        let unsettled = match owner.recovery() {
+            Ok(recovery) => recovery.unsettled,
+            Err(error) => return renderer.render(TerminalEvent::Error(&error.to_string())),
+        };
+        for action in unsettled {
             empty = false;
             renderer.render(TerminalEvent::Result(&format!(
-                "{prefix}Journal #{} · {:?} · outcome unknown at open (not replayed)",
-                attempt.id, attempt.kind
+                "{prefix}Attempt #{} · {:?} · no recorded outcome (not replayed)",
+                action.number(),
+                action.kind
             )))?;
         }
         let tasks = match owner.list_tasks() {

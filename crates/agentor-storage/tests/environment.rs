@@ -1,10 +1,11 @@
 //! Раскладка среды и правила явной инициализации из `docs/environment-storage.md`:
 //! чистый старт без подмены отсутствующей базы и без перезаписи существующей.
 
-use std::fs;
+use std::{fs, path::Path};
 
 use agentor_storage::{
-    ConversationFilter, ConversationId, EnvironmentError, EnvironmentRoot, ProjectId, SessionStore,
+    ConversationFilter, ConversationId, EnvironmentError, EnvironmentRoot, FileHistoryStore,
+    ProjectId,
 };
 use rusqlite::Connection;
 
@@ -28,8 +29,24 @@ fn initialize_creates_layout_and_opens_empty_environment() -> Result<(), Box<dyn
     drop(store);
 
     let reopened = root.open()?;
-    assert_eq!(reopened.root().as_path(), root.as_path());
+    assert_eq!(
+        reopened.root().map(EnvironmentRoot::as_path),
+        Some(root.as_path())
+    );
     assert_eq!(reopened.projects()?.len(), 0);
+    Ok(())
+}
+
+/// The user's data directory has no `agentor` directory before the first
+/// launch: initialization creates the path down to the environment.
+#[test]
+fn initialize_creates_missing_parent_directories() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let root = EnvironmentRoot::at(directory.path().join("data/agentor/environment"));
+    drop(root.initialize()?);
+
+    assert!(database(&root).is_file());
+    root.open()?;
     Ok(())
 }
 
@@ -73,7 +90,7 @@ fn foreign_database_is_rejected_unchanged() -> Result<(), Box<dyn std::error::Er
     let root = EnvironmentRoot::at(directory.path().join("environment"));
     drop(root.initialize()?);
     fs::remove_file(database(&root))?;
-    drop(SessionStore::open(database(&root))?);
+    drop(FileHistoryStore::open(database(&root))?);
 
     assert!(matches!(
         root.open(),
@@ -93,6 +110,26 @@ fn unknown_schema_version_is_rejected() -> Result<(), Box<dyn std::error::Error>
         root.open(),
         Err(EnvironmentError::UnsupportedSchemaVersion { found: 42 })
     ));
+    Ok(())
+}
+
+/// The first layout had no session catalog. There are no migrations: it is
+/// refused on open and left as it was.
+#[test]
+fn the_layout_before_the_session_catalog_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let root = EnvironmentRoot::at(directory.path().join("environment"));
+    drop(root.initialize()?);
+    Connection::open(database(&root))?.pragma_update(None, "user_version", 1)?;
+
+    assert!(matches!(
+        root.open(),
+        Err(EnvironmentError::UnsupportedSchemaVersion { found: 1 })
+    ));
+    let version: i32 =
+        Connection::open(database(&root))?
+            .pragma_query_value(None, "user_version", |row| row.get(0))?;
+    assert_eq!(version, 1);
     Ok(())
 }
 
@@ -131,10 +168,17 @@ fn user_default_points_to_the_private_user_directory() {
     match EnvironmentRoot::user_default() {
         Ok(root) => {
             assert!(root.as_path().is_absolute());
-            assert_eq!(
-                root.as_path().file_name(),
-                Some(std::ffi::OsStr::new("environment"))
-            );
+            // The process running the tests may itself be pointed at another
+            // environment; the override then wins over the user directory.
+            match std::env::var_os(agentor_storage::ENVIRONMENT_OVERRIDE) {
+                Some(path) if Path::new(&path).is_absolute() => {
+                    assert_eq!(root.as_path(), Path::new(&path));
+                }
+                _ => assert_eq!(
+                    root.as_path().file_name(),
+                    Some(std::ffi::OsStr::new("environment"))
+                ),
+            }
         }
         Err(EnvironmentError::NoUserDirectory) => {}
         Err(error) => panic!("unexpected environment error: {error}"),

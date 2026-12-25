@@ -13,6 +13,7 @@ use super::error::EnvironmentError;
 use super::ids::{
     CommitId, ConversationId, ConversationScope, GitContext, GitRef, ProjectId, WorkspaceId,
 };
+use crate::SessionId;
 
 /// Проект: именованная пользователем группа связанных рабочих корней.
 /// Имя меняется, ID — нет.
@@ -38,6 +39,9 @@ pub struct WorkspaceBinding {
 pub struct ConversationRecord {
     pub id: ConversationId,
     pub scope: ConversationScope,
+    /// Имя сессии, под которым диалог известен в своём рабочем корне.
+    /// У диалога без имени (системного, диалога исполнителя) его нет.
+    pub session: Option<String>,
     pub title: Option<String>,
     pub activity_at_ms: i64,
     /// Порядок создания внутри среды; порядок сообщений определяется
@@ -253,6 +257,16 @@ impl EnvironmentStore {
         title: Option<&str>,
         at_ms: i64,
     ) -> Result<ConversationRecord, EnvironmentError> {
+        self.insert_conversation(id, scope, title, at_ms)
+    }
+
+    fn insert_conversation(
+        &mut self,
+        id: ConversationId,
+        scope: ConversationScope,
+        title: Option<&str>,
+        at_ms: i64,
+    ) -> Result<ConversationRecord, EnvironmentError> {
         let title = validated_title(title)?;
         let (kind, workspace, git_kind, git_target) = scope_columns(&scope);
         if let Some(workspace) = workspace {
@@ -273,19 +287,50 @@ impl EnvironmentStore {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute(
-            "INSERT INTO conversations (id, kind, workspace_id, git_kind, git_target, title, activity_at_ms)
+            "INSERT INTO conversations
+                (id, kind, workspace_id, git_kind, git_target, title, activity_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![id.as_str(), kind, workspace, git_kind, git_target, title, at_ms],
+            params![
+                id.as_str(),
+                kind,
+                workspace,
+                git_kind,
+                git_target,
+                title,
+                at_ms,
+            ],
         )?;
         let created_seq = transaction.last_insert_rowid();
         transaction.commit()?;
         Ok(ConversationRecord {
             id,
             scope,
+            session: None,
             title,
             activity_at_ms: at_ms,
             created_seq,
         })
+    }
+
+    /// Диалог сессии `session` рабочего корня `workspace`.
+    pub fn session(
+        &self,
+        workspace: &WorkspaceId,
+        session: &SessionId,
+    ) -> Result<Option<ConversationRecord>, EnvironmentError> {
+        let mut statement = self.connection.prepare(
+            "SELECT kind, workspace_id, git_kind, git_target, title, activity_at_ms, created_seq,
+                    id, session
+             FROM conversations WHERE workspace_id = ?1 AND session = ?2 AND hidden = 0",
+        )?;
+        let mut rows = statement.query(params![workspace.as_str(), session.as_str()])?;
+        match rows.next()? {
+            None => Ok(None),
+            Some(row) => {
+                let id = ConversationId::new(row.get::<_, String>(7)?)?;
+                Ok(Some(conversation_row(id, row)?))
+            }
+        }
     }
 
     /// Диалог по ID. Открытие истории не требует наличия папки.
@@ -294,7 +339,8 @@ impl EnvironmentStore {
         id: &ConversationId,
     ) -> Result<Option<ConversationRecord>, EnvironmentError> {
         let mut statement = self.connection.prepare(
-            "SELECT kind, workspace_id, git_kind, git_target, title, activity_at_ms, created_seq
+            "SELECT kind, workspace_id, git_kind, git_target, title, activity_at_ms, created_seq,
+                    id, session
              FROM conversations WHERE id = ?1",
         )?;
         let mut rows = statement.query(params![id.as_str()])?;
@@ -345,17 +391,20 @@ impl EnvironmentStore {
     ) -> Result<Vec<ConversationRecord>, EnvironmentError> {
         let sql = match filter {
             ConversationFilter::All => {
-                "SELECT kind, workspace_id, git_kind, git_target, title, activity_at_ms, created_seq, id
+                "SELECT kind, workspace_id, git_kind, git_target, title, activity_at_ms, created_seq,
+                        id, session
                  FROM conversations ORDER BY activity_at_ms DESC, created_seq DESC"
             }
             ConversationFilter::System => {
-                "SELECT kind, workspace_id, git_kind, git_target, title, activity_at_ms, created_seq, id
+                "SELECT kind, workspace_id, git_kind, git_target, title, activity_at_ms, created_seq,
+                        id, session
                  FROM conversations WHERE kind = 'system'
                  ORDER BY activity_at_ms DESC, created_seq DESC"
             }
             ConversationFilter::Workspace(_) => {
-                "SELECT kind, workspace_id, git_kind, git_target, title, activity_at_ms, created_seq, id
-                 FROM conversations WHERE workspace_id = ?1
+                "SELECT kind, workspace_id, git_kind, git_target, title, activity_at_ms, created_seq,
+                        id, session
+                 FROM conversations WHERE workspace_id = ?1 AND hidden = 0
                  ORDER BY activity_at_ms DESC, created_seq DESC"
             }
         };
@@ -399,6 +448,7 @@ fn conversation_row(
     Ok(ConversationRecord {
         id,
         scope,
+        session: row.get(8)?,
         title: row.get(4)?,
         activity_at_ms: row.get(5)?,
         created_seq: row.get(6)?,
@@ -431,7 +481,7 @@ fn workspace_binding(
     })
 }
 
-fn scope_columns(
+pub(super) fn scope_columns(
     scope: &ConversationScope,
 ) -> (
     &'static str,
@@ -497,7 +547,7 @@ fn revision_at(revision: i64) -> Result<u64, EnvironmentError> {
 }
 
 /// Строка противоречит схеме: ограничения блокируют запись таких значений.
-fn corrupt_record() -> EnvironmentError {
+pub(super) fn corrupt_record() -> EnvironmentError {
     EnvironmentError::Sqlite(rusqlite::Error::FromSqlConversionFailure(
         0,
         rusqlite::types::Type::Text,

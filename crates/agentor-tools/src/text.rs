@@ -26,7 +26,12 @@ pub struct ReadOptions {
     /// Последняя строка включительно. `None` означает конец файла.
     pub end_line: Option<usize>,
     pub limits: OutputLimits,
+    /// Заполнить [`ReadResult::total_lines`], дочитав файл после страницы.
+    pub count_lines: bool,
 }
+
+/// Файлы длиннее не дочитываются только ради числа строк.
+const COUNTED_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TextLine {
@@ -42,6 +47,8 @@ pub struct ReadResult {
     pub lines: Vec<TextLine>,
     /// Номер следующей строки файла, если она существует.
     pub next_line: Option<usize>,
+    /// Число строк файла, если его запросили и файл не слишком велик.
+    pub total_lines: Option<usize>,
 }
 
 impl Workspace {
@@ -73,7 +80,7 @@ impl Workspace {
         };
         let mut reader = self.open_file(path)?;
         let mut lines = Vec::new();
-        for _ in 1..start {
+        for skipped in 1..start {
             if reader.skip_until(b'\n')? == 0 {
                 if offset != 0 {
                     return Err(invalid());
@@ -81,9 +88,12 @@ impl Workspace {
                 return Ok(ReadResult {
                     lines,
                     next_line: None,
+                    total_lines: options.count_lines.then_some(skipped - 1),
                 });
             }
         }
+        let count_lines =
+            options.count_lines && reader.get_ref().metadata()?.len() <= COUNTED_BYTES;
 
         if offset != 0 {
             let mut left = offset;
@@ -113,6 +123,7 @@ impl Workspace {
                 return Ok(ReadResult {
                     lines,
                     next_line: Some(number),
+                    total_lines: total_lines(&mut reader, number, count_lines)?,
                 });
             }
             if number == start {
@@ -127,7 +138,43 @@ impl Workspace {
             }
         }
         let next_line = (!reader.fill_buf()?.is_empty()).then_some(number);
-        Ok(ReadResult { lines, next_line })
+        let total_lines = total_lines(&mut reader, number - 1, count_lines)?;
+        Ok(ReadResult {
+            lines,
+            next_line,
+            total_lines,
+        })
+    }
+}
+
+/// Прибавляет к прочитанным строкам оставшиеся.
+fn total_lines(
+    reader: &mut impl BufRead,
+    consumed: usize,
+    count: bool,
+) -> io::Result<Option<usize>> {
+    count
+        .then(|| Ok(consumed + remaining_lines(reader)?))
+        .transpose()
+}
+
+/// Считает строки до конца потока, включая последнюю без перевода строки.
+pub(crate) fn remaining_lines(reader: &mut impl BufRead) -> io::Result<usize> {
+    let mut lines = 0;
+    let mut open = false;
+    loop {
+        let chunk = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let Some(&last) = chunk.last() else {
+            return Ok(lines + usize::from(open));
+        };
+        lines += memchr::memchr_iter(b'\n', chunk).count();
+        open = last != b'\n';
+        let len = chunk.len();
+        reader.consume(len);
     }
 }
 
@@ -344,6 +391,16 @@ mod tests {
                 );
             }
             assert!(read_bounded_line(&mut reader, 4, 1).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn remaining_lines_include_an_unterminated_last_line() {
+        for (text, expected) in [("", 0), ("a", 1), ("a\n", 1), ("a\n\n", 2), ("a\nb", 2)] {
+            for capacity in 1..=3 {
+                let mut reader = BufReader::with_capacity(capacity, text.as_bytes());
+                assert_eq!(remaining_lines(&mut reader).unwrap(), expected, "{text:?}");
+            }
         }
     }
 

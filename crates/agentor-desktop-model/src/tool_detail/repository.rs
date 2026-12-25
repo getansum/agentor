@@ -10,18 +10,10 @@ pub(super) fn project(name: &str, args: &Value, data: &Value) -> Vec<Block> {
                 let mut parts = line.splitn(3, ' ');
                 if let (Some(id), Some(date), Some(subject)) =
                     (parts.next(), parts.next(), parts.next())
-                    && id.len() >= 40
+                    && id.len() >= 4
                     && id.bytes().all(|b| b.is_ascii_hexdigit())
                 {
-                    out.push(Block::new(
-                        Item,
-                        subject,
-                        format!(
-                            "{}  ·  {}",
-                            &id[..8],
-                            date.split('T').next().unwrap_or(date)
-                        ),
-                    ));
+                    out.push(Block::new(Item, subject, format!("{id}  ·  {date}")));
                 }
             }
         }
@@ -118,31 +110,25 @@ pub(super) fn project(name: &str, args: &Value, data: &Value) -> Vec<Block> {
     out
 }
 
-// Porcelain v2 uses different fixed field counts for ordinary, moved and unmerged paths.
+// `XY path`, where X is the index and Y the working tree; a move is `old -> new`.
 fn status(text: &str, out: &mut Vec<Block>) {
     for line in text.lines() {
-        let Some((tag, fields)) = line.split_once(' ') else {
+        let (Some(codes), Some(path)) = (line.get(..2), line.get(3..)) else {
             continue;
         };
-        let path = match tag {
-            "?" => {
-                out.push(Block::new(Item, "Untracked", fields));
+        match codes {
+            "##" | "!!" => continue,
+            "??" => {
+                out.push(Block::new(Item, "Untracked", path));
                 continue;
             }
-            "1" => fields.splitn(8, ' ').nth(7),
-            "2" => fields.splitn(9, ' ').nth(8),
-            "u" => fields.splitn(10, ' ').nth(9),
-            _ => None,
-        };
-        let Some(path) = path else { continue };
-        let path = path
-            .split_once('\t')
-            .map_or_else(|| path.to_owned(), |(new, old)| format!("{old} → {new}"));
-        if tag == "u" {
-            out.push(Block::new(Warning, "Conflict", path));
-            continue;
+            "DD" | "AU" | "UD" | "UA" | "DU" | "AA" | "UU" => {
+                out.push(Block::new(Warning, "Conflict", path));
+                continue;
+            }
+            _ => {}
         }
-        for (state, code) in ["Staged", "Unstaged"].into_iter().zip(fields.chars()) {
+        for (state, code) in ["Staged", "Unstaged"].into_iter().zip(codes.chars()) {
             let kind = match code {
                 'A' => "added",
                 'D' => "deleted",
@@ -152,7 +138,12 @@ fn status(text: &str, out: &mut Vec<Block>) {
                 'M' => "modified",
                 _ => continue,
             };
-            out.push(Block::new(Item, format!("{state} · {kind}"), path.clone()));
+            let path = if matches!(code, 'R' | 'C') {
+                path.replacen(" -> ", " → ", 1)
+            } else {
+                path.to_owned()
+            };
+            out.push(Block::new(Item, format!("{state} · {kind}"), path));
         }
     }
 }
@@ -160,9 +151,21 @@ fn status(text: &str, out: &mut Vec<Block>) {
 fn status_keeps_spaces_and_both_states() {
     let mut rows = vec![];
     status(
-        "1 MM N... 100644 100644 100644 abc abc my file.rs\n? new file",
+        "## main...origin/main [ahead 1]\nMM my file.rs\nR  a.rs -> b.rs\nUU both.rs\n?? new dir/",
         &mut rows,
     );
-    assert_eq!(rows.len(), 3);
-    assert_eq!(rows[0].body, "my file.rs");
+    let shown: Vec<_> = rows
+        .iter()
+        .map(|row| (row.label.as_str(), row.body.as_str()))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("Staged · modified", "my file.rs"),
+            ("Unstaged · modified", "my file.rs"),
+            ("Staged · renamed", "a.rs → b.rs"),
+            ("Conflict", "both.rs"),
+            ("Untracked", "new dir/"),
+        ]
+    );
 }

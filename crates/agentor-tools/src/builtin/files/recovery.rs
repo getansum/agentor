@@ -69,8 +69,16 @@ pub(super) fn missing(workspace: &Workspace, path: &str, error: Box<dyn Error>) 
     })
 }
 
+/// Largest file searched for a fragment close to the rejected one.
+const NEAREST_BYTES: usize = 1024 * 1024;
+
 /// Explains a rejected replacement against the captured base the model matched.
-pub(super) fn replacement(base: &mut EditFile, error: MutationError) -> Box<dyn Error> {
+/// `changes` are the exact replacements the error counts; a labeled edit has none.
+pub(super) fn replacement(
+    base: &mut EditFile,
+    error: MutationError,
+    changes: &[Change],
+) -> Box<dyn Error> {
     use MutationError::*;
     let (index, reason, hint) = match &error {
         EmptyMatch { index } => (*index, "empty_match", "Use a non-empty old fragment."),
@@ -107,6 +115,20 @@ pub(super) fn replacement(base: &mut EditFile, error: MutationError) -> Box<dyn 
         }
         extra["lines"] = json!(lines);
         extra["context"] = json!(context);
+    }
+    if let MatchNotFound { index } = &error
+        && let Some(change) = changes.get(*index)
+        && let Ok(text) = base.load_for_merge(NEAREST_BYTES)
+        && let Some(nearest) = nearest::candidate(
+            text.text(),
+            &change.old,
+            change.at_line.map(std::num::NonZeroUsize::get),
+        )
+    {
+        extra["nearest"] = nearest;
+        extra["hint"] = json!(
+            "nearest shows the closest text in the current file and the line it starts at. Copy old from it exactly and correct at_line if used, or read the file if this is not the intended place."
+        );
     }
     Box::new(Details {
         source: error.into(),

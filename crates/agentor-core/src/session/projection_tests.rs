@@ -22,7 +22,7 @@ fn attempt(id: &str) -> AttemptId {
     AttemptId::new(id).expect("valid attempt id")
 }
 
-fn record(at_ms: i64, payload: Payload) -> Record {
+pub(super) fn record(at_ms: i64, payload: Payload) -> Record {
     let kind = match &payload {
         Payload::Turn(TurnPayload::Started(_)) => RecordKind::TurnStarted,
         Payload::Turn(TurnPayload::Ended(_)) => RecordKind::TurnEnded,
@@ -30,9 +30,14 @@ fn record(at_ms: i64, payload: Payload) -> Record {
         Payload::Dialogue(DialoguePayload::SteeringAdmitted(_)) => RecordKind::SteeringAdmitted,
         Payload::Dialogue(DialoguePayload::QuestionAsked(_)) => RecordKind::QuestionAsked,
         Payload::Dialogue(DialoguePayload::QuestionAnswered(_)) => RecordKind::QuestionAnswered,
+        Payload::Dialogue(DialoguePayload::QuestionDismissed) => RecordKind::QuestionDismissed,
+        Payload::Model(ModelPayload::StepStarted(_)) => RecordKind::ModelStepStarted,
         Payload::Model(ModelPayload::TextDelta(_)) => RecordKind::AssistantText,
         Payload::Model(ModelPayload::ReasoningDelta(_)) => RecordKind::AssistantReasoning,
         Payload::Model(ModelPayload::StepCompleted(_)) => RecordKind::AssistantMessage,
+        Payload::Context(agentor_protocol::ContextPayload::ContinuationUsed(_)) => {
+            RecordKind::ContinuationUsed
+        }
         Payload::Tools(ToolsPayload::Call(_)) => RecordKind::ToolCall,
         Payload::Tools(ToolsPayload::Result(_)) => RecordKind::ToolResult,
         _ => unreachable!("test records cover dialogue payloads only"),
@@ -51,10 +56,7 @@ fn record(at_ms: i64, payload: Payload) -> Record {
 }
 
 fn turn_started() -> Payload {
-    Payload::Turn(TurnPayload::Started(TurnStarted {
-        attempt: attempt("turn-1"),
-        parent_attempt: None,
-    }))
+    Payload::Turn(TurnPayload::Started(TurnStarted::new(attempt("turn-1"))))
 }
 
 fn turn_ended(outcome: TurnOutcome) -> Payload {
@@ -102,13 +104,17 @@ fn tool_result(call_id: &str, text: &str) -> Payload {
             text: text.to_owned(),
         },
         summary: None,
+        diff: None,
         duration_ms: Some(12),
+        images: Vec::new(),
     }))
 }
 
 fn question(text: &str) -> Payload {
     Payload::Dialogue(DialoguePayload::QuestionAsked(QuestionAsked {
         call_id: "question-call".to_owned(),
+        assignment_attached: None,
+        skill: None,
         question: Question {
             id: agentor_protocol::QuestionId(7),
             text: text.to_owned(),
@@ -139,7 +145,7 @@ fn complete_dialogue_folds_into_model_history() {
         record(9, turn_ended(TurnOutcome::Completed)),
     ];
     let projection = project(&records).expect("projection");
-    let history = projection.history_for_model().expect("history");
+    let history = projection.history_for_model().messages;
     assert_eq!(history.len(), 4);
     assert!(matches!(&history[0], Message::User { content } if content == "check the file"));
     assert!(
@@ -173,12 +179,11 @@ fn an_unanswered_tool_call_never_reaches_the_model_history() {
         // Нет результата для call-2.
     ];
     let projection = project(&records).expect("projection");
-    let history = projection.history_for_model().expect("history");
+    let history = projection.history_for_model().messages;
 
-    // Вызовы записаны подряд без явного завершения шага: незакрытый шаг
-    // cut-ает всё после последнего пользовательского ввода.
+    // Шаг с результатом входит в историю, незакрытый шаг после него — нет.
     let committed: Vec<_> = history.iter().map(message_shape).collect();
-    assert_eq!(committed, ["user"]);
+    assert_eq!(committed, ["user", "assistant", "tool"]);
 
     // Вызов остаётся незакрытым в состоянии хода.
     let pending: Vec<_> = projection
@@ -198,7 +203,7 @@ fn partially_answered_batch_keeps_only_the_prefix() {
         // Результат для b не записан.
     ];
     let projection = project(&records).expect("projection");
-    let history = projection.history_for_model().expect("history");
+    let history = projection.history_for_model().messages;
 
     // Провайдер требует результаты для всех вызовов пакета; ассистент
     // с незакрытым пакетом не входит в историю, пользовательский ввод
@@ -227,8 +232,8 @@ fn live_and_restored_folds_produce_the_same_history() {
 
     assert_eq!(live, restored);
     assert_eq!(
-        live.history_for_model().expect("history").len(),
-        restored.history_for_model().expect("history").len()
+        live.history_for_model().messages.len(),
+        restored.history_for_model().messages.len()
     );
 }
 
@@ -318,13 +323,9 @@ fn unknown_payload_groups_are_skipped() {
     let mut extra = record(1, user_message("known"));
     // Чужая группа из будущего: сериализуется и читается, но проекция её
     // пропускает.
-    extra.payload = Payload::Context(agentor_protocol::ContextPayload::SettingsChanged(
-        agentor_protocol::SettingsChanged {
-            settings: vec![agentor_protocol::SettingChange {
-                name: "model".to_owned(),
-                previous: None,
-                current: Some(json!("fixture")),
-            }],
+    extra.payload = Payload::Context(agentor_protocol::ContextPayload::SettingsSaved(
+        agentor_protocol::SettingsSaved {
+            settings: json!({"model": "fixture"}),
         },
     ));
     projection.apply(&extra).expect("unknown group is skipped");
@@ -332,7 +333,7 @@ fn unknown_payload_groups_are_skipped() {
     projection
         .apply(&record(2, user_message("known")))
         .expect("known group applies");
-    let history = projection.history_for_model().expect("history");
+    let history = projection.history_for_model().messages;
     assert_eq!(history.len(), 1);
 }
 
@@ -361,13 +362,15 @@ fn object_results_are_referenced_not_inlined() {
                     text: "stdout tail".to_owned(),
                     id: "ab".to_owned() + &"0".repeat(62),
                 },
-                summary: Some("exec".to_owned()),
+                summary: None,
+                diff: None,
                 duration_ms: None,
+                images: Vec::new(),
             })),
         ),
     ];
     let projection = project(&records).expect("projection");
-    let history = projection.history_for_model().expect("history");
+    let history = projection.history_for_model().messages;
     let Message::Tool(result) = history.last().expect("tool message") else {
         panic!("tool result expected")
     };
@@ -383,7 +386,7 @@ fn step_completed_with_explicit_text_overrides_streamed_deltas() {
         record(3, step_completed(Some("final"), WireFinishReason::Stop)),
     ];
     let projection = project(&records).expect("projection");
-    let history = projection.history_for_model().expect("history");
+    let history = projection.history_for_model().messages;
     assert!(matches!(&history[1], Message::Assistant(a) if a.content.as_deref() == Some("final")));
 }
 
@@ -396,7 +399,7 @@ fn finished_answer_without_tool_calls_stays_in_history() {
         record(4, turn_ended(TurnOutcome::Completed)),
     ];
     let projection = project(&records).expect("projection");
-    let history = projection.history_for_model().expect("history");
+    let history = projection.history_for_model().messages;
     let shapes: Vec<_> = history.iter().map(message_shape).collect();
     assert_eq!(shapes, ["user", "assistant"]);
     assert!(
@@ -416,13 +419,140 @@ fn question_tool_call_record_and_result_keep_wire_shape() {
         record(6, turn_ended(TurnOutcome::WaitingForInput)),
     ];
     let projection = project(&records).expect("projection");
-    let history = projection.history_for_model().expect("history");
+    let history = projection.history_for_model().messages;
     let shapes: Vec<_> = history.iter().map(message_shape).collect();
     assert_eq!(shapes, ["user", "assistant", "tool", "assistant"]);
     assert_eq!(
         projection.last_outcome(),
         Some(TurnOutcome::WaitingForInput)
     );
+}
+
+#[test]
+fn an_abandoned_step_leaves_nothing_in_the_next_turn() {
+    let records = [
+        record(1, user_message("first")),
+        record(2, turn_started()),
+        record(
+            3,
+            step_completed(Some("reading"), WireFinishReason::ToolCalls),
+        ),
+        record(4, tool_call("read", "a")),
+        record(5, tool_call("grep", "b")),
+        record(6, tool_result("a", "contents")),
+        record(7, turn_ended(TurnOutcome::Cancelled)),
+        record(8, user_message("second")),
+        record(9, turn_started()),
+        record(10, text_delta("partial answer")),
+        record(11, turn_ended(TurnOutcome::Cancelled)),
+        record(12, user_message("third")),
+        // Провайдер вправе повторить идентификатор вызова в новом шаге.
+        record(13, step_completed(None, WireFinishReason::ToolCalls)),
+        record(14, tool_call("read", "a")),
+        record(15, tool_result("a", "again")),
+    ];
+    let projection = project(&records).expect("projection");
+    let shapes: Vec<_> = projection
+        .history_for_model()
+        .messages
+        .iter()
+        .map(message_shape)
+        .collect();
+    assert_eq!(shapes, ["user", "user", "user", "assistant", "tool"]);
+}
+
+#[test]
+fn attached_images_survive_the_fold() {
+    let image = agentor_protocol::ImageRef {
+        render_edge: None,
+        digest: "ab".repeat(32),
+        mime: "image/png".into(),
+        width: 2,
+        height: 1,
+    };
+    let records = [
+        record(
+            1,
+            Payload::Dialogue(DialoguePayload::UserMessage(UserMessage {
+                text: "look".into(),
+                images: vec![image.clone()],
+            })),
+        ),
+        record(2, tool_call("view_image", "v")),
+        record(
+            3,
+            Payload::Tools(ToolsPayload::Result(ToolResultRecord {
+                call_id: "v".into(),
+                ok: true,
+                content: ToolResultContent::Text { text: "{}".into() },
+                summary: None,
+                diff: None,
+                duration_ms: None,
+                images: vec![image.clone()],
+            })),
+        ),
+        record(
+            4,
+            Payload::Dialogue(DialoguePayload::SteeringAdmitted(
+                agentor_protocol::SteeringAdmitted {
+                    text: "and this".into(),
+                    images: vec![image.clone()],
+                },
+            )),
+        ),
+    ];
+    let projection = project(&records).expect("projection");
+    let images: Vec<_> = projection
+        .history_for_model()
+        .messages
+        .iter()
+        .map(|message| message.image_refs().len())
+        .collect();
+    assert_eq!(images, [1, 0, 1, 1]);
+}
+
+#[test]
+fn an_answered_question_can_be_continued_until_the_model_replies() {
+    let answer = |text: &str| {
+        Payload::Dialogue(DialoguePayload::QuestionAnswered(
+            agentor_protocol::QuestionAnswered {
+                answer: agentor_protocol::QuestionAnswer::Text(text.into()),
+            },
+        ))
+    };
+    let mut records = vec![
+        record(1, user_message("go")),
+        record(2, step_completed(None, WireFinishReason::ToolCalls)),
+        record(3, tool_call("read", "before")),
+        record(4, tool_call("question", "question-call")),
+        record(5, tool_call("read", "after")),
+        record(6, tool_result("before", "contents")),
+        record(7, question("continue?")),
+        record(8, answer("yes")),
+    ];
+    let shapes = |records: &[Record]| {
+        let restored = project(records).expect("projection").restore();
+        let at_question: Option<Vec<_>> = restored
+            .question_history
+            .map(|history| history.messages.iter().map(message_shape).collect());
+        let answered = restored.question.map(|question| question.answer.is_some());
+        (answered, at_question, restored.history.messages.len())
+    };
+    let boundary = Some(vec!["user", "assistant", "tool"]);
+    assert_eq!(shapes(&records), (Some(true), boundary.clone(), 1));
+
+    // Продолжение ответило на пакет, но модель не ответила: вопрос остаётся,
+    // а повторное продолжение отвечает на тот же пакет.
+    for _ in 0..2 {
+        records.push(record(9, tool_result("question-call", "yes")));
+        records.push(record(10, tool_result("after", "interrupted")));
+        assert_eq!(shapes(&records), (Some(true), boundary.clone(), 5));
+    }
+    records.push(record(
+        11,
+        step_completed(Some("done"), WireFinishReason::Stop),
+    ));
+    assert_eq!(shapes(&records), (None, None, 6));
 }
 
 fn message_shape(message: &Message) -> &'static str {
@@ -432,4 +562,111 @@ fn message_shape(message: &Message) -> &'static str {
         Message::Assistant(_) => "assistant",
         Message::Tool(_) => "tool",
     }
+}
+
+fn step_started() -> Payload {
+    Payload::Model(ModelPayload::StepStarted(agentor_protocol::StepStarted {
+        resume: Some(agentor_protocol::ResumePoint {
+            model: "model".into(),
+            policy: "policy".into(),
+            assignment: false,
+            skill: None,
+        }),
+    }))
+}
+
+/// Точка продолжения живёт от начала запроса к модели до первого изменения
+/// диалога; недописанный поток запроса её не снимает.
+#[test]
+fn an_interrupted_request_can_be_resumed_until_the_dialogue_moves_on() {
+    let mut records = vec![
+        record(1, turn_started()),
+        record(2, user_message("read it")),
+        record(3, step_started()),
+        record(4, text_delta("partial")),
+    ];
+    let resumable = |records: &[Record]| {
+        let restored = project(records).expect("projection").restore();
+        (restored.resume.is_some(), restored.history.messages.len())
+    };
+    assert!(resumable(&records).0);
+    // Повторный запрос начинается с чистого потока.
+    records.push(record(5, step_started()));
+    records.push(record(
+        6,
+        step_completed(Some("done"), WireFinishReason::Stop),
+    ));
+    let restored = project(&records).expect("projection").restore();
+    assert!(restored.resume.is_none());
+    assert!(matches!(
+        restored.history.messages.last(),
+        Some(Message::Assistant(message)) if message.content.as_deref() == Some("done")
+    ));
+
+    records.truncate(3);
+    records.push(record(4, turn_ended(TurnOutcome::Cancelled)));
+    assert!(!resumable(&records).0);
+}
+
+/// Снятый вопрос не предлагается снова.
+#[test]
+fn a_dismissed_question_is_not_offered_again() {
+    let mut records = vec![
+        record(1, turn_started()),
+        record(2, user_message("ask me")),
+        record(3, tool_call("question", "question-call")),
+        record(4, question("continue?")),
+        record(5, turn_ended(TurnOutcome::WaitingForInput)),
+    ];
+    let open = |records: &[Record]| {
+        project(records)
+            .expect("projection")
+            .restore()
+            .question
+            .is_some()
+    };
+    assert!(open(&records));
+    records.push(record(
+        6,
+        Payload::Dialogue(DialoguePayload::QuestionDismissed),
+    ));
+    assert!(!open(&records));
+}
+
+/// Записи истории сворачиваются в неё же; усечённая история не несёт
+/// вызовов без результатов.
+#[test]
+fn a_history_round_trips_through_its_records() {
+    let source = [
+        turn_started(),
+        user_message("read it"),
+        Payload::Context(agentor_protocol::ContextPayload::ContinuationUsed(
+            agentor_protocol::ContinuationUsed {
+                kind: "provider/v1".into(),
+                state: json!({"opaque": true}),
+            },
+        )),
+        step_completed(Some("reading"), WireFinishReason::ToolCalls),
+        tool_call("read", "one"),
+        tool_call("read", "two"),
+        tool_result("two", "second"),
+        tool_result("one", "first"),
+        Payload::Dialogue(DialoguePayload::SteeringAdmitted(
+            agentor_protocol::SteeringAdmitted {
+                text: "shorter".into(),
+                images: Vec::new(),
+            },
+        )),
+        step_completed(Some("done"), WireFinishReason::Stop),
+    ];
+    let fold = |payloads: Vec<Payload>| {
+        let records: Vec<_> = (1..)
+            .zip(payloads)
+            .map(|(at, payload)| record(at, payload))
+            .collect();
+        project(&records).expect("projection").restore().history
+    };
+    let history = fold(source.to_vec());
+    assert_eq!(history.messages.len(), 6);
+    assert!(fold(history.records()) == history);
 }

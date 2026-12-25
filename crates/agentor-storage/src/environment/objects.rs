@@ -63,6 +63,37 @@ impl EnvironmentRoot {
         Ok(bytes)
     }
 
+    /// Читает страницу опубликованного объекта: не больше `limit` байтов с
+    /// позиции `offset`. Страница за концом объекта пуста. Хеш на странице
+    /// не проверяется: целостность проверяет [`Self::read_object`].
+    pub fn read_object_page(
+        &self,
+        id: &ObjectId,
+        offset: u64,
+        limit: usize,
+    ) -> Result<Vec<u8>, EnvironmentError> {
+        use std::io::{Read as _, Seek as _};
+        let unavailable = |error: io::Error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                EnvironmentError::ObjectMissing { id: id.clone() }
+            } else {
+                EnvironmentError::ObjectUnavailable {
+                    id: id.clone(),
+                    source: error,
+                }
+            }
+        };
+        let mut file =
+            fs::File::open(EnvironmentRoot::object_path(self, id)).map_err(unavailable)?;
+        file.seek(io::SeekFrom::Start(offset))
+            .map_err(unavailable)?;
+        let mut page = Vec::new();
+        file.take(limit as u64)
+            .read_to_end(&mut page)
+            .map_err(unavailable)?;
+        Ok(page)
+    }
+
     /// Показывает, опубликован ли объект; ссылку на отсутствующий объект
     /// фиксировать нельзя.
     pub fn has_object(&self, id: &ObjectId) -> Result<bool, EnvironmentError> {

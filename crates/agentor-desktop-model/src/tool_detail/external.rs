@@ -20,7 +20,7 @@ fn catalog(out: &mut Vec<Block>, items: &Value) {
     }
 }
 pub(super) fn project(
-    tool: &crate::activity::ToolDetail,
+    tool: &agentor_protocol::ToolEntry,
     args: &Value,
     data: &Value,
 ) -> Vec<Block> {
@@ -104,14 +104,7 @@ pub(super) fn project(
                 out.push(Block::new(Link, "Source", url));
             }
         }
-        "skills_list" => catalog(
-            &mut out,
-            if list(&data["metadata"]).is_empty() {
-                &data["skills"]
-            } else {
-                &data["metadata"]
-            },
-        ),
+        "skills_list" => catalog(&mut out, &data["skills"]),
         "skill_read" | "artifact_read" => {
             if let Some(text) = data["text"].as_str() {
                 out.push(Block::new(
@@ -129,7 +122,8 @@ pub(super) fn project(
         "artifact_write" if data["status"] == "saved" => {
             out.push(Block::new(Success, "Saved", first(args, &["name"])))
         }
-        "tool_search" | "tool_list" => catalog(&mut out, &data["tools"]),
+        "tool_search" => catalog(&mut out, &data["loaded"]),
+        "tool_list" => catalog(&mut out, &data["tools"]),
         name if name.starts_with("mcp_") => mcp(&mut out, data),
         _ => {}
     }

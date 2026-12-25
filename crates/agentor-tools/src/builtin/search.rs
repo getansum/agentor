@@ -7,6 +7,11 @@ use crate::{GrepMode, GrepOptions, GrepRow, OutputLimits, SearchOptions, Workspa
 
 use super::{Tool, decode};
 
+const GREP_ROWS: usize = 100;
+const MAX_GREP_ROWS: usize = 200;
+const GREP_BYTES: usize = 16 * 1024;
+const GREP_LINE_BYTES: usize = 500;
+
 pub(super) fn definitions() -> [Value; 2] {
     let strings = json!({"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"},"minItems":1}]});
     let context = json!({"type":"integer","minimum":0});
@@ -15,7 +20,7 @@ pub(super) fn definitions() -> [Value; 2] {
             "type":"object", "required":["pattern"], "additionalProperties":false,
             "properties":{"pattern":{"type":"string"}, "path":{"type":"string"}, "directory":{"type":"string"}}
         }}),
-        json!({"name":Tool::Grep.name(), "description":"Ripgrep: OR patterns; path (alias directory) may name a file or directory. Include/exclude *.rs at any depth, ./*.rs only in directory or file's parent. Default content. Count matching lines per file; resume at next_offset.", "parameters":{
+        json!({"name":Tool::Grep.name(), "description":format!("Ripgrep: OR patterns; path (alias directory) may name a file or directory. Include/exclude *.rs at any depth, ./*.rs only in directory or file's parent. Default content. Count matching lines per file; resume at next_offset. A line over {GREP_LINE_BYTES} bytes is cut around its match; read the rest with start_line and start_byte."), "parameters":{
             "type":"object", "required":["pattern"], "additionalProperties":false,
             "properties":{"pattern":strings, "literal":{"type":"boolean"}, "include":strings,"exclude":strings,
                 "mode":{"type":"string","enum":["content","files","count","files_without_match"]},
@@ -23,7 +28,7 @@ pub(super) fn definitions() -> [Value; 2] {
                 "smart_case":{"type":"boolean"},"word":{"type":"boolean"},"multiline":{"type":"boolean"},"pcre2":{"type":"boolean"},
                 "path":{"type":"string"}, "directory":{"type":"string"}, "case_insensitive":{"type":"boolean"},
                 "context":context,"before_context":context,"after_context":context,"offset":context,
-                "limit":{"type":"integer","minimum":1,"maximum":OutputLimits::default().max_items}}
+                "limit":{"type":"integer","minimum":1,"maximum":MAX_GREP_ROWS,"description":format!("Default {GREP_ROWS}.")}}
         }}),
     ]
 }
@@ -126,12 +131,9 @@ pub(super) fn grep(workspace: &Workspace, args: Value) -> Result<Value, Box<dyn 
         args.file_type = None;
     }
     let file_scope = workspace.resolve(&args.directory)?.is_file();
-    let mut limits = OutputLimits::default();
-    if let Some(limit) = args.limit {
-        if !(1..=limits.max_items).contains(&limit) {
-            return Err(format!("limit must be 1..={}", limits.max_items).into());
-        }
-        limits.max_items = limit;
+    let max_items = args.limit.unwrap_or(GREP_ROWS);
+    if !(1..=MAX_GREP_ROWS).contains(&max_items) {
+        return Err(format!("limit must be 1..={MAX_GREP_ROWS}").into());
     }
     let patterns = args.pattern.values();
     let result = workspace.grep_page(
@@ -149,9 +151,13 @@ pub(super) fn grep(workspace: &Workspace, args: Value) -> Result<Value, Box<dyn 
             literal: args.literal,
             case_insensitive: args.case_insensitive,
             context: args.context,
+            max_line_bytes: Some(GREP_LINE_BYTES),
             search: SearchOptions {
                 directory: args.directory,
-                limits,
+                limits: OutputLimits {
+                    max_items,
+                    max_bytes: GREP_BYTES,
+                },
             },
         },
         args.mode,
@@ -301,6 +307,57 @@ mod tests {
         query["file_type"] = json!("rust");
         query["include"] = json!("./*.md");
         assert_eq!(grep(&workspace, query).unwrap()["lines"], json!([]));
+    }
+
+    #[test]
+    fn long_lines_are_cut_around_the_match_and_continue_with_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let line = format!("{}needle{}", "é".repeat(3_000), "z".repeat(5_000));
+        std::fs::write(
+            dir.path().join("min.js"),
+            format!("{}\n{line}\nneedle\n", "c".repeat(900)),
+        )
+        .unwrap();
+        let workspace = Workspace::new(dir.path()).unwrap();
+        let page = grep(&workspace, json!({"pattern":"needle","before_context":1})).unwrap();
+        let rows = page["lines"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["text"], "c".repeat(GREP_LINE_BYTES));
+        assert_eq!(rows[0]["truncated"], true);
+        let text = rows[1]["text"].as_str().unwrap();
+        assert!(text.len() <= GREP_LINE_BYTES);
+        assert!(text.starts_with('é') && text.contains("needlez"));
+        let offset = rows[1]["byte_offset"].as_u64().unwrap() as usize;
+        assert!(line[offset..].starts_with(text));
+        assert_eq!(rows[2]["text"], "needle");
+        assert!(rows[2].get("truncated").is_none());
+        assert!(page.get("next_offset").is_none());
+    }
+
+    #[test]
+    fn default_page_is_bounded_by_rows_and_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("short"), "hit\n".repeat(150)).unwrap();
+        std::fs::write(
+            dir.path().join("wide"),
+            format!("hit{}\n", "w".repeat(400)).repeat(150),
+        )
+        .unwrap();
+        let workspace = Workspace::new(dir.path()).unwrap();
+        let count = |query: Value| {
+            let page = grep(&workspace, query).unwrap();
+            let rows = page["lines"].as_array().unwrap().len();
+            assert_eq!(page["next_offset"], rows);
+            rows
+        };
+        assert_eq!(count(json!({"pattern":"hit","path":"short"})), GREP_ROWS);
+        assert_eq!(
+            count(json!({"pattern":"hit","path":"short","limit":120})),
+            120
+        );
+        let wide = count(json!({"pattern":"hit","path":"wide"}));
+        assert_eq!(wide, GREP_BYTES / ("wide".len() + 403));
+        assert!(grep(&workspace, json!({"pattern":"hit","limit":201})).is_err());
     }
 
     #[test]

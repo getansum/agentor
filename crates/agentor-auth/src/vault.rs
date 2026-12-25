@@ -1,4 +1,4 @@
-//! Shared credential store. Only pre-migration records require the OS keyring.
+//! Shared credential store: records are encrypted with a key file next to them.
 mod local;
 use std::{fs, io::Write, path::PathBuf};
 
@@ -63,12 +63,6 @@ impl Vault {
         .map_err(unavailable)?
     }
 
-    fn legacy_key(&self) -> Result<Vec<u8>> {
-        keyring::Entry::new(self.service, &self.id)
-            .and_then(|entry| entry.get_secret())
-            .map_err(unavailable)
-    }
-
     fn write_key(&self) -> Result<LessSafeKey> {
         if let Some(key) = self.local_key()? {
             return Self::aes(&key);
@@ -87,35 +81,23 @@ impl Vault {
 
     pub async fn read<T: DeserializeOwned + Send + 'static>(&self) -> Result<T> {
         let vault = self.clone();
-        tokio::task::spawn_blocking(move || vault.read_with(|| vault.legacy_key()))
+        tokio::task::spawn_blocking(move || vault.read_sync())
             .await
             .map_err(unavailable)?
     }
 
-    fn read_with<T: DeserializeOwned>(
-        &self,
-        legacy: impl FnOnce() -> Result<Vec<u8>>,
-    ) -> Result<T> {
+    fn read_sync<T: DeserializeOwned>(&self) -> Result<T> {
         let mut data = fs::read(&self.path).map_err(unavailable)?;
         let (nonce, body) = data.split_at_mut_checked(12).ok_or(OAuthError::Storage)?;
-        let local = self.local_key()?;
-        let migrate = local.is_none();
-        let bytes = match local {
-            Some(key) => key,
-            None => legacy()?,
-        };
-        let plaintext = Self::aes(&bytes)?
+        let key = self.local_key()?.ok_or(OAuthError::Storage)?;
+        let plaintext = Self::aes(&key)?
             .open_in_place(
                 Nonce::try_assume_unique_for_key(nonce).map_err(unavailable)?,
                 Aad::from(self.id.as_bytes()),
                 body,
             )
             .map_err(unavailable)?;
-        let record = serde_json::from_slice(plaintext).map_err(unavailable)?;
-        if migrate {
-            self.persist_key(&bytes)?;
-        }
-        Ok(record)
+        serde_json::from_slice(plaintext).map_err(unavailable)
     }
 
     pub async fn write(&self, record: impl Serialize + Send + 'static) -> Result<()> {

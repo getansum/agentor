@@ -472,33 +472,6 @@ fn recovers_large_acknowledged_prefix_without_assuming_started_write_completed()
 }
 
 #[test]
-fn legacy_recovery_rejects_a_gap_without_recording_a_partial_history()
--> Result<(), Box<dyn std::error::Error>> {
-    let trees = Trees::new()?;
-    let root = WorkspaceRoot::new(&trees.current)?;
-    let directory = root.as_path().join("receipts");
-    fs::create_dir(&directory)?;
-    for (index, path) in [(0, "first"), (2, "third")] {
-        let receipt = serde_json::json!({"path": path, "before": null, "after": [65]});
-        fs::write(directory.join(format!("{index}.json")), receipt.to_string())?;
-    }
-    let mut journal = Journal::open(&trees)?;
-    let id = ChangeSetId::new("legacy gap")?;
-    let error = recover_receipts(&root, &directory, journal.recording(&id), false)
-        .err()
-        .ok_or("accepted a gap in the legacy receipts")?;
-    assert!(error.to_string().contains("complete prefix"), "{error}");
-    assert!(
-        journal
-            .history
-            .change_set(&journal.workspace, &id)?
-            .is_empty()
-    );
-    assert!(!trees.current.join("first").exists());
-    Ok(())
-}
-
-#[test]
 fn recovery_preparation_failure_leaves_workspace_untouched()
 -> Result<(), Box<dyn std::error::Error>> {
     let trees = Trees::new()?;
@@ -544,15 +517,6 @@ fn recovery_preparation_failure_leaves_workspace_untouched()
     let mut journal = Journal::open(&trees)?;
     let recovered = recover_receipts(&root, &directory, journal.recording(&id), false)?;
     assert!(recovered.confirmed.is_empty() && recovered.unknown_paths.is_empty());
-    // A legacy acknowledgement in the same directory no longer proves failed setup.
-    fs::write(
-        directory.join("0.json"),
-        r#"{"path":"file","before":null,"after":[65]}"#,
-    )?;
-    let error = recover_receipts(&root, &directory, journal.recording(&id), false)
-        .err()
-        .ok_or("accepted mixed publication receipts without a manifest")?;
-    assert!(error.to_string().contains("mixed legacy"), "{error}");
     assert_eq!(fs::read_to_string(trees.current.join("file"))?, "before");
     assert!(!trees.current.join("second").exists());
     assert!(

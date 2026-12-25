@@ -13,7 +13,7 @@ use clap::{
     error::ErrorKind,
 };
 
-use super::{Command, HistoryOptions, JournalOptions, MemoryOptions, parse_mode};
+use super::{Command, HistoryOptions, MemoryOptions, SessionId, parse_mode};
 
 #[derive(Parser)]
 #[command(
@@ -26,8 +26,9 @@ struct Launch {
     action: Option<Action>,
     #[command(flatten)]
     options: Options,
-    #[command(flatten)]
-    journal: JournalArgs,
+    /// Work in the saved session with this name, creating it on first use.
+    #[arg(long, help_heading = "Advanced options", value_name = "ID", value_parser = session_id)]
+    session: Option<SessionId>,
 }
 
 #[derive(Subcommand)]
@@ -45,6 +46,12 @@ enum Action {
         /// Print machine-readable JSON.
         #[arg(long)]
         json: bool,
+    },
+    /// Show the model new conversations of this project use, without starting it.
+    DefaultModel {
+        /// Remove it: new conversations follow the profile and the configuration.
+        #[arg(long)]
+        reset: bool,
     },
     /// Reopen a session. With no ID, choose from the saved sessions.
     Resume {
@@ -135,21 +142,6 @@ struct Options {
     write_hooks: Option<PathBuf>,
 }
 
-#[derive(Args)]
-struct JournalArgs {
-    /// Use an explicit session database. Requires --session.
-    #[arg(long, help_heading = "Advanced options", value_name = "PATH", requires = "session", value_parser = path())]
-    session_db: Option<PathBuf>,
-    /// Open this journal ID in --session-db.
-    #[arg(
-        long,
-        help_heading = "Advanced options",
-        value_name = "ID",
-        requires = "session_db"
-    )]
-    session: Option<String>,
-}
-
 pub(super) fn parse(args: &[OsString]) -> io::Result<Command> {
     let launch = match Launch::try_parse_from(
         std::iter::once(OsString::from("agentor")).chain(args.iter().cloned()),
@@ -166,17 +158,11 @@ pub(super) fn parse(args: &[OsString]) -> io::Result<Command> {
         }
     };
     match launch.action {
-        None => {
-            let journal = launch
-                .journal
-                .session_db
-                .zip(launch.journal.session)
-                .map(|(database, id)| JournalOptions { database, id });
-            launch
-                .options
-                .command(LaunchSession::Default, false, journal)
-        }
+        None => launch
+            .options
+            .command(LaunchSession::Default, false, launch.session),
         Some(Action::Sessions { json }) => Ok(Command::ProjectSessions { json }),
+        Some(Action::DefaultModel { reset }) => Ok(Command::DefaultModel { reset }),
         Some(Action::New { name, options }) => {
             options.command(LaunchSession::New(name.unwrap_or_default()), false, None)
         }
@@ -201,7 +187,7 @@ impl Options {
         self,
         selection: LaunchSession,
         pick_session: bool,
-        journal: Option<JournalOptions>,
+        session: Option<SessionId>,
     ) -> io::Result<Command> {
         let history = self
             .history_db
@@ -221,13 +207,10 @@ impl Options {
             .zip(self.memory_scope)
             .map(|(database, scope)| Box::new(MemoryOptions { database, scope }));
         if let Some(memory) = &memory
-            && (journal
-                .as_ref()
-                .is_some_and(|journal| journal.database == memory.database)
-                || history.as_ref().is_some_and(|history| {
-                    history.journal_database == memory.database
-                        || history.version_database == memory.database
-                }))
+            && history.as_ref().is_some_and(|history| {
+                history.journal_database == memory.database
+                    || history.version_database == memory.database
+            })
         {
             return Err(invalid("memory requires a separate database file"));
         }
@@ -252,7 +235,7 @@ impl Options {
                 .and_then(|values| <[String; 2]>::try_from(values).ok())
                 .map(|[url, model]| (url, model)),
             embeddings_database: self.embeddings_db,
-            journal,
+            session,
             history,
             memory,
             write_hooks: self.write_hooks,
@@ -282,6 +265,10 @@ fn profile(value: &str) -> Result<String, &'static str> {
 
 fn mode(value: &str) -> Result<PermissionMode, &'static str> {
     parse_mode(value).ok_or("Use read-only, read-write, or bypass.")
+}
+
+fn session_id(value: &str) -> Result<SessionId, agentor_runtime::InvalidSessionId> {
+    SessionId::new(value)
 }
 
 fn session_name(value: &str) -> Result<String, &'static str> {

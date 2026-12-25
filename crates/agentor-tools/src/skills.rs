@@ -349,24 +349,26 @@ impl Skill {
         })
     }
 
+    /// What a list needs to choose a skill; `read` reports where it comes from.
     fn metadata(&self) -> Value {
-        json!({
+        let mut data = json!({
             "id": self.id,
-            "qualified_id": self.qualified,
-            "name": summary(self.metadata.name.clone(), 80).as_deref().unwrap_or(&self.name),
             "description": summary(self.metadata.description.clone(), 512),
-            "argument_hint": summary(self.metadata.argument_hint.clone(), 256),
-            "disable_model_invocation": self.metadata.disable_model_invocation,
-            "user_invocable": self.user_invocable(),
-            "provenance": self.provenance(),
-        })
+        });
+        let name = summary(self.metadata.name.clone(), 80).filter(|name| *name != self.id);
+        if let Some(name) = name {
+            data["name"] = json!(name);
+        }
+        if let Some(hint) = summary(self.metadata.argument_hint.clone(), 256) {
+            data["argument_hint"] = json!(hint);
+        }
+        data
     }
 }
 
 fn summaries(skills: &[&Skill], next: Option<&str>, total: usize) -> Value {
     json!({
-        "skills":skills.iter().map(|skill| &skill.id).collect::<Vec<_>>(),
-        "metadata":skills.iter().map(|skill| skill.metadata()).collect::<Vec<_>>(),
+        "skills":skills.iter().map(|skill| skill.metadata()).collect::<Vec<_>>(),
         "next_after": next,
         "total": total,
     })

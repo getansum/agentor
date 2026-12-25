@@ -99,7 +99,7 @@ impl Review {
             Err(error) => return Err(error.into()),
         }
 
-        // Live workers, interrupted observers and older sessions without a
+        // Live workers, and interrupted observers without a
         // checkpoint all use the original startup bytes, never the source HEAD.
         saved
             .initial

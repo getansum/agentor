@@ -13,18 +13,17 @@ Usage: agentor [OPTIONS] | agentor <COMMAND> [ARGS]
   agentor sessions           List sessions in this project
   agentor resume [ID]        Choose or reopen a session (--last skips the picker)
   agentor fork <ID>          Copy a session into a new conversation
+  agentor default-model      Show the model of new sessions in this project (--reset removes it)
   agentor run <PROMPT>       Run without the interactive client
   agentor auth login         Connect OpenAI, opencodex, Yandex AI Studio, Ollama, llama.cpp or a custom endpoint
   agentor models list        Show models from all connections
   agentor models use         Choose the default model
 
-  agentor diagnostics show   Show the latest anonymized report (--include-content for private data)
+  agentor diagnostics show   Show the latest report without content (--include-content for private data)
   agentor diagnostics clear  Delete local diagnostics
 
 Launch options: --config PATH, --agent NAME, --mode MODE
-Diagnostics: agentor diagnostics status | agentor diagnostics set off|standard|full
-Put --diagnostics=off, --diagnostics=standard or --diagnostics=full first for this run.
-Full stores potentially sensitive prompts and files locally.
+Diagnostics are always recorded and stay on this device. Content is encrypted.
 
 Run 'agentor <command> --help' for command details. See 'agentor new --help' for launch options.";
 
@@ -35,7 +34,10 @@ pub(crate) fn parse(args: &[OsString]) -> io::Result<Option<Command>> {
     let Some((first, rest)) = args.split_first() else {
         return Ok(None);
     };
-    if matches!(first.to_str(), Some("new" | "sessions" | "resume" | "fork")) {
+    if matches!(
+        first.to_str(),
+        Some("new" | "sessions" | "default-model" | "resume" | "fork")
+    ) {
         return launch::parse(args).map(Some);
     }
     const GROUPS: &[&str] = &[
@@ -82,7 +84,7 @@ pub(crate) fn number(text: &str) -> io::Result<i64> {
         })
 }
 
-pub(crate) fn legacy_help(args: &[OsString]) -> String {
+pub(crate) fn help_for(args: &[OsString]) -> String {
     command_key(args)
         .and_then(|key| command_help(&key))
         .unwrap_or_else(|| SHORT_HELP.to_owned())
