@@ -1,20 +1,12 @@
-use std::{collections::HashSet, sync::LazyLock, time::Duration};
+use std::{collections::HashSet, sync::LazyLock};
 
-use super::{Provider, SearchError, SearchResult};
-use reqwest::{Client, Url, redirect::Policy};
+use super::{Provider, SearchError, SearchResult, client, public_link, read_text, status};
+use reqwest::{Client, Url};
 use scraper::{ElementRef, Html, Selector};
 
 const ENDPOINT: &str = "https://lite.duckduckgo.com/lite/";
-const MAX_RESPONSE_BYTES: usize = 512 * 1024;
 
-static CLIENT: LazyLock<Result<Client, reqwest::Error>> = LazyLock::new(|| {
-    Client::builder()
-        .redirect(Policy::none())
-        .retry(reqwest::retry::never())
-        .user_agent(concat!("Agentor/", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(15))
-        .build()
-});
+static CLIENT: LazyLock<Result<Client, reqwest::Error>> = LazyLock::new(client);
 
 pub(super) struct DuckDuckGo;
 
@@ -36,30 +28,18 @@ impl Provider for DuckDuckGo {
 
 async fn page(url: &Url) -> Result<String, SearchError> {
     let client = CLIENT.as_ref().map_err(|_| SearchError::Client)?;
-    let mut response = client
+    let response = client
         .get(url.clone())
         .header(reqwest::header::ACCEPT, "text/html")
         .send()
         .await
         .map_err(|error| SearchError::Request(error.without_url()))?;
-    match response.status().as_u16() {
-        200 => (),
-        202 | 403 => return Err(SearchError::Blocked),
-        429 => return Err(SearchError::RateLimited),
-        _ => return Err(SearchError::Http(response.status())),
+    // It answers a challenge with 202, which is a success for everyone else.
+    if response.status().as_u16() == 202 {
+        return Err(SearchError::Blocked);
     }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| SearchError::Request(error.without_url()))?
-    {
-        if chunk.len() > MAX_RESPONSE_BYTES - bytes.len() {
-            return Err(SearchError::TooLarge);
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    String::from_utf8(bytes).map_err(|_| SearchError::UnexpectedPage)
+    status(response.status())?;
+    read_text(response).await
 }
 
 fn parse_results(page: &str, base: &Url, limit: usize) -> Result<Vec<SearchResult>, SearchError> {
@@ -118,14 +98,7 @@ fn result_url(base: &Url, href: &str) -> Option<String> {
         let (_, destination) = url.query_pairs().find(|(key, _)| key == "uddg")?;
         url = Url::parse(&destination).ok()?;
     }
-    if !matches!(url.scheme(), "http" | "https")
-        || url.host_str().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
-        return None;
-    }
-    (url.as_str().len() <= 2048).then(|| url.into())
+    public_link(url)
 }
 
 fn text(element: ElementRef<'_>, limit: usize) -> String {

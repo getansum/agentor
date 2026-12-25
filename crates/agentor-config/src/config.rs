@@ -16,6 +16,22 @@ pub struct Config {
     environment_control: agentor_protocol::ControlMode,
     context_policy: agentor_protocol::ContextPolicy,
     agent_profiles: BTreeMap<String, AgentProfile>,
+    web_search: WebSearchConfig,
+}
+
+/// `[web_search]`: the services that receive the model's search queries.
+#[derive(Clone, Debug)]
+pub enum WebSearchConfig {
+    /// Exa, without a key if none is given, then DuckDuckGo.
+    Exa { api_key: Option<ApiKeySource> },
+    /// DuckDuckGo alone.
+    DuckDuckGo,
+}
+
+impl Default for WebSearchConfig {
+    fn default() -> Self {
+        Self::Exa { api_key: None }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -273,6 +289,7 @@ impl Config {
             edit_conflict_strategy,
             environment_control,
             context_policy: Default::default(),
+            web_search: Default::default(),
             providers,
             agent_profiles,
         }
@@ -422,6 +439,17 @@ impl Config {
     pub(crate) fn with_context_policy(mut self, policy: agentor_protocol::ContextPolicy) -> Self {
         self.context_policy = policy;
         self
+    }
+
+    pub(crate) fn with_web_search(mut self, web_search: WebSearchConfig) -> Self {
+        self.web_search = web_search;
+        self
+    }
+
+    /// Возвращает `[web_search]`. Значение приходит только из пользовательского файла
+    /// или явного `--config`.
+    pub fn web_search(&self) -> &WebSearchConfig {
+        &self.web_search
     }
 
     /// Возвращает проверенную секцию `[context]`; незаданные поля имеют значения по умолчанию.

@@ -1039,6 +1039,56 @@ fn environment_control_comes_only_from_the_trusted_configuration() {
 }
 
 #[test]
+fn web_search_uses_exa_unless_the_user_chooses_otherwise() {
+    let load = |section: &str| {
+        let (_dir, path) = write_config(&format!("{CONFIG}\n[web_search]\n{section}\n"));
+        Config::load(path)
+    };
+    for section in ["", "provider = 'exa'"] {
+        assert!(matches!(
+            load(section).unwrap().web_search(),
+            crate::WebSearchConfig::Exa { api_key: None }
+        ));
+    }
+    assert!(matches!(
+        load("api_key_env = 'EXA_API_KEY'").unwrap().web_search(),
+        crate::WebSearchConfig::Exa { api_key: Some(ApiKeySource::Env(name)) } if name == "EXA_API_KEY"
+    ));
+    let inline = load("api_key = 'secret-value'").unwrap();
+    assert!(!format!("{inline:?}").contains("secret-value"));
+    assert!(matches!(
+        load("provider = 'duckduckgo'").unwrap().web_search(),
+        crate::WebSearchConfig::DuckDuckGo
+    ));
+    for (section, name) in [
+        ("provider = 'other'", "web_search.provider"),
+        (
+            "provider = 'duckduckgo'\napi_key = 'x'",
+            "web_search.provider",
+        ),
+        ("api_key = ''", "web_search.api_key"),
+        ("api_key = 'x'\napi_key_env = 'X'", "web_search.api_key"),
+        ("api_key_env = 'not a name'", "web_search.api_key_env"),
+    ] {
+        let error = load(section).unwrap_err();
+        assert!(
+            matches!(&error, ConfigError::InvalidField { field, .. } if field == name),
+            "{section}: {error:?}"
+        );
+    }
+
+    // A project must not choose who receives the queries.
+    let f = LayerFixture::new();
+    fs::write(&f.user, CONFIG).unwrap();
+    fs::write(&f.project, "[web_search]\napi_key = 'x'").unwrap();
+    let error = f.load().unwrap_err();
+    assert!(
+        matches!(&error, ConfigError::InvalidField { path, field, .. } if path == &f.project && field == "web_search"),
+        "{error:?}"
+    );
+}
+
+#[test]
 fn discovery_reports_layer_paths_for_io_syntax_schema_and_resolution_errors() {
     let f = LayerFixture::new();
     assert!(

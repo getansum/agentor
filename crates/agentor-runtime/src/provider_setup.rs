@@ -1,6 +1,8 @@
 use std::{borrow::Cow, env, sync::Arc};
 
-use agentor_config::{ApiKeySource, Config, ModelConfig, Protocol, ProviderConfig, ProviderKind};
+use agentor_config::{
+    ApiKeySource, Config, ModelConfig, Protocol, ProviderConfig, ProviderKind, WebSearchConfig,
+};
 use agentor_model::{
     LlamaCpp, ModelList, ModelProvider, Ollama, OpenAiCompatible, OpenAiConfigError, RetryPolicy,
     yandex::YandexAiStudio,
@@ -275,6 +277,19 @@ pub(super) fn key(source: &ApiKeySource) -> Result<Option<Cow<'_, str>>, Provide
         }
         ApiKeySource::Env(name) => optional_api_key(env::var(name))?.map(Cow::Owned),
         ApiKeySource::Inline(key) => Some(Cow::Borrowed(key.as_ref())),
+    })
+}
+
+/// The search settings with the key read from its source.
+pub(super) fn web_search(config: &Config) -> Result<crate::tools::WebSearch, ProviderSetupError> {
+    Ok(match config.web_search() {
+        WebSearchConfig::Exa { api_key } => crate::tools::WebSearch::Exa {
+            api_key: match api_key {
+                Some(source) => key(source)?.map(Arc::from),
+                None => None,
+            },
+        },
+        WebSearchConfig::DuckDuckGo => crate::tools::WebSearch::DuckDuckGo,
     })
 }
 

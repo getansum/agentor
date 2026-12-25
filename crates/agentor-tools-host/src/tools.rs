@@ -90,7 +90,7 @@ pub struct Delegation {
     pub host: Arc<dyn HostDelegation>,
 }
 
-pub use agentor_tools::builtin::{Editing, ParseAnswerError, parse_answer};
+pub use agentor_tools::builtin::{Editing, ParseAnswerError, WebSearch, parse_answer};
 pub use catalog::SetPermissionModeError;
 pub use catalog::configure_catalog;
 use catalog::{Extensions, install_catalog, session_definitions};
@@ -452,6 +452,11 @@ impl Dispatcher {
 
     pub fn with_editing(mut self, editing: Editing) -> Self {
         self.editing = editing;
+        self
+    }
+
+    pub fn with_web_search(mut self, settings: WebSearch) -> Self {
+        self.builtins.set_web_search(settings);
         self
     }
 

@@ -5,6 +5,22 @@ use toml::{Table, Value};
 
 use crate::{Config, ConfigError, input, prompt::ProjectPrompts};
 
+/// Sections that a project may not set, with the explanation shown when it does.
+const USER_SECTIONS: [(&str, &str); 3] = [
+    (
+        "providers",
+        "provider definitions are only allowed in the user config or with --config PATH",
+    ),
+    (
+        "environment_control",
+        "environment control is only allowed in the user config or with --config PATH",
+    ),
+    (
+        "web_search",
+        "web search settings are only allowed in the user config or with --config PATH",
+    ),
+];
+
 pub(crate) fn load(home: Option<&Path>, directory: &Path) -> Result<Config, ConfigError> {
     let root = project_root(directory)?;
     let user = home.map(|home| home.join(".config/agentor/config.toml"));
@@ -26,18 +42,15 @@ pub(crate) fn load(home: Option<&Path>, directory: &Path) -> Result<Config, Conf
         agentor_diagnostics::info!(event = "config_layer_loaded", path = %path.display());
         let table = Table::deserialize(input::toml_deserializer(path, &contents)?)
             .map_err(|error| input::invalid_toml(path, &error))?;
-        if Some(path) != user.as_deref() && table.contains_key("providers") {
+        if Some(path) != user.as_deref()
+            && let Some((field, message)) = USER_SECTIONS
+                .into_iter()
+                .find(|(field, _)| table.contains_key(*field))
+        {
             return Err(ConfigError::InvalidField {
                 path: path.to_owned(),
-                field: "providers".to_owned(),
-                message: "provider definitions are only allowed in the user config or with --config PATH",
-            });
-        }
-        if Some(path) != user.as_deref() && table.contains_key("environment_control") {
-            return Err(ConfigError::InvalidField {
-                path: path.to_owned(),
-                field: "environment_control".to_owned(),
-                message: "environment control is only allowed in the user config or with --config PATH",
+                field: field.to_owned(),
+                message,
             });
         }
         merge(&mut merged, table, &mut Vec::new(), &mut sources, path);

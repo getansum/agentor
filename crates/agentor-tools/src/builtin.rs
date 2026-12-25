@@ -33,6 +33,7 @@ use crate::Workspace;
 pub use catalog::{Access, Catalog, Tool};
 pub use files::{FileMutation, Versions, file_error};
 pub use question::{ParseAnswerError, QuestionRequest, parse_answer};
+pub use web::WebSearch;
 
 /// Edit syntax advertised to the model.
 #[derive(Clone, Copy, Default)]
@@ -56,10 +57,16 @@ pub struct State {
     files: files::Files,
     artifacts: knowledge::Artifacts,
     downloads: web::Downloads,
+    web_search: WebSearch,
     fetched_page: Option<web::FetchedPage>,
 }
 
 impl State {
+    /// Choose the services that receive the queries of `web_search`.
+    pub fn set_web_search(&mut self, settings: WebSearch) {
+        self.web_search = settings;
+    }
+
     pub fn artifacts(&self) -> impl Iterator<Item = (&str, &str)> {
         self.artifacts.entries()
     }
@@ -115,7 +122,7 @@ impl State {
             Tool::ArtifactList | Tool::ArtifactRead | Tool::ArtifactWrite => {
                 self.artifacts.invoke(tool.name(), args)?
             }
-            Tool::WebSearch => web::search(args).await?,
+            Tool::WebSearch => web::search(&self.web_search, args).await?,
             Tool::WebFetch => web::fetch(&mut self.fetched_page, args).await?,
             Tool::WebDownload => self.downloads.download(workspace, can_edit, args).await?,
             Tool::GithubSearchRepos => web::search_repos(args).await?,

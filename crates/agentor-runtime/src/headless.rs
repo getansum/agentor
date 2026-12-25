@@ -218,7 +218,7 @@ pub async fn run(
         headless_origin(setup.origin),
         setup.session,
         setup.provider.as_ref(),
-        (&setup.workspace, setup.skill_home),
+        (&setup.workspace, setup.skill_home, setup.web_search),
         (input, tape),
         cancellation,
         progress,
@@ -240,7 +240,7 @@ fn headless_origin(origin: agentor_protocol::SessionOrigin) -> agentor_protocol:
 async fn execute(
     session: Session,
     provider: &dyn ModelProvider,
-    place: (&Workspace, Option<PathBuf>),
+    (workspace, skill_home): (&Workspace, Option<PathBuf>),
     input: (OneShot, Option<SessionTape>),
     cancellation: &CancellationToken,
     progress: impl FnMut(Event<'_>) -> io::Result<()> + Send,
@@ -249,7 +249,7 @@ async fn execute(
         headless_origin(Default::default()),
         session,
         provider,
-        place,
+        (workspace, skill_home, Default::default()),
         input,
         cancellation,
         progress,
@@ -261,7 +261,7 @@ async fn execute_as(
     origin: agentor_protocol::SessionOrigin,
     mut session: Session,
     provider: &dyn ModelProvider,
-    (workspace, skill_home): (&Workspace, Option<PathBuf>),
+    (workspace, skill_home, web_search): (&Workspace, Option<PathBuf>, tools::WebSearch),
     (input, tape): (OneShot, Option<SessionTape>),
     cancellation: &CancellationToken,
     mut progress: impl FnMut(Event<'_>) -> io::Result<()> + Send,
@@ -285,6 +285,7 @@ async fn execute_as(
         workspace,
         tools::read_only_policy(),
         tools::Editing::default(),
+        web_search,
         origin,
     );
     dispatcher.set_skill_home(skill_home);

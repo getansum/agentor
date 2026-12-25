@@ -190,6 +190,7 @@ impl Runtime {
             &workspace,
             policy,
             setup.editing,
+            setup.web_search.clone(),
             self.origin(setup.origin.clone()),
         );
         if let Some(settings) = settings {

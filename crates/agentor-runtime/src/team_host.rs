@@ -171,6 +171,7 @@ impl TeamHost for RuntimeTeamHost {
             &setup.workspace,
             policy,
             setup.editing,
+            setup.web_search.clone(),
             registry.origin(setup.origin.clone()),
         );
         if let Some(project) = coding_project {
@@ -443,6 +444,7 @@ fn open_named(
         &setup.workspace,
         policy,
         setup.editing,
+        setup.web_search.clone(),
         registry.origin(setup.origin.clone()),
     );
     let scope = named_memory_scope(&setup.root, &identity)?;

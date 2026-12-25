@@ -24,6 +24,8 @@ pub struct Setup {
     pub workspace: Workspace,
     pub root: WorkspaceRoot,
     pub editing: tools::Editing,
+    /// Where the session sends its web searches.
+    pub web_search: tools::WebSearch,
     /// The profile and the model this setup resolved, with the reason for the
     /// model. The client is filled in by the runtime that opens the session.
     pub(crate) origin: agentor_protocol::SessionOrigin,
@@ -221,6 +223,7 @@ fn prepare(
         connection_models: config.connection_models(model),
     };
     let editing = tools::Editing { format };
+    let web_search = provider_setup::web_search(config)?;
     let provider = provider_setup::connect(config, model).inspect_err(
         |error| agentor_diagnostics::warn!(event = "setup_failed", stage = "provider", error = %error),
     )?;
@@ -255,6 +258,7 @@ fn prepare(
         workspace,
         root,
         editing,
+        web_search,
         origin,
         skill_home: project.home().map(Path::to_owned),
         skill_directory: None,

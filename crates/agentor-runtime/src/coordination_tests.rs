@@ -89,6 +89,7 @@ fn open_worker(
                     workspace: crate::Workspace::new(directory).unwrap(),
                     root: agentor_workspace::WorkspaceRoot::new(directory).unwrap(),
                     editing: Default::default(),
+                    web_search: Default::default(),
                     origin: Default::default(),
                     skill_home: None,
                     skill_directory: None,

@@ -238,6 +238,7 @@ async fn tool_discovery_guidance_tracks_the_installed_catalog() {
         policy,
         tools::Editing::default(),
         Default::default(),
+        Default::default(),
     );
     dispatcher.install_catalog(&mut session).unwrap();
     for mode in [

@@ -43,7 +43,7 @@ mod yandex;
 
 pub use config::{
     AgentProfile, ApiKeySource, Config, EditConflictStrategy, EditFormat, ModelConfig,
-    OutputLimitField, Protocol, ProviderConfig, ProviderKind, TransportConfig,
+    OutputLimitField, Protocol, ProviderConfig, ProviderKind, TransportConfig, WebSearchConfig,
 };
 pub use error::{ConfigError, PromptFileError};
 pub use layers::project_root;

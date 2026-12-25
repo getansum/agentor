@@ -353,11 +353,13 @@ pub(crate) fn session_dispatcher(
     workspace: &Workspace,
     policy: PermissionPolicy,
     editing: Editing,
+    web_search: crate::tools::WebSearch,
     origin: agentor_protocol::SessionOrigin,
 ) -> Dispatcher {
     use crate::tools_host::{GoalToolHost, McpConfigHost};
     Dispatcher::new(workspace, policy)
         .with_editing(editing)
+        .with_web_search(web_search)
         .with_origin(origin)
         .with_goal_tool(Arc::new(GoalToolHost))
         .with_mcp_config(Arc::new(McpConfigHost))
@@ -557,6 +559,7 @@ impl Runtime {
             &setup.workspace,
             policy,
             setup.editing,
+            setup.web_search.clone(),
             self.origin(setup.origin.clone()),
         );
         // The tape comes from the runtime's shared environment unless the
@@ -863,7 +866,13 @@ impl SessionHandle {
         tape: Option<agentor_session_store::SessionTape>,
         history: Option<FileHistory>,
     ) -> Result<Self, RuntimeError> {
-        let dispatcher = session_dispatcher(&workspace, policy, editing, Default::default());
+        let dispatcher = session_dispatcher(
+            &workspace,
+            policy,
+            editing,
+            Default::default(),
+            Default::default(),
+        );
         dispatcher.install_catalog(&mut session)?;
         Self::restore(
             Arc::new(Runtime::default()),

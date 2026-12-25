@@ -48,7 +48,9 @@ pub(super) fn enrich(data: &mut Value) {
             ("dependency", "after_dependency")
         }
         Some("unsupported") => ("unsupported", "do_not_retry"),
-        Some("blocked" | "timeout") => ("external", "inspect_before_retry"),
+        Some("blocked" | "timeout" | "network_error" | "rate_limited" | "paused") => {
+            ("external", "inspect_before_retry")
+        }
         _ => ("unknown", "inspect_before_retry"),
     };
     let retry = if data["retry_safe"] == false {

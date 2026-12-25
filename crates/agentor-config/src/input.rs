@@ -100,6 +100,73 @@ struct ConfigInput {
     environment_control: EnvironmentControlInput,
     #[serde(default)]
     context: ContextInput,
+    #[serde(default)]
+    web_search: WebSearchInput,
+}
+
+/// `[web_search]`: accepted only from the user config or an explicit `--config` file,
+/// so a project cannot choose who receives the queries.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WebSearchInput {
+    #[serde(default)]
+    provider: SearchProviderInput,
+    api_key_env: Option<String>,
+    api_key: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum SearchProviderInput {
+    #[default]
+    Exa,
+    DuckDuckGo,
+}
+
+impl WebSearchInput {
+    fn resolve(self, sources: &Sources<'_>) -> Result<crate::WebSearchConfig, ConfigError> {
+        let error = |field: &str, message| {
+            field_error(
+                sources.path(&["web_search", field]),
+                format!("web_search.{field}"),
+                message,
+            )
+        };
+        let api_key = key_source(self.api_key_env, self.api_key)
+            .map_err(|(field, message)| error(field, message))?;
+        match self.provider {
+            SearchProviderInput::Exa => Ok(crate::WebSearchConfig::Exa { api_key }),
+            SearchProviderInput::DuckDuckGo if api_key.is_none() => {
+                Ok(crate::WebSearchConfig::DuckDuckGo)
+            }
+            SearchProviderInput::DuckDuckGo => {
+                Err(error("provider", "duckduckgo does not take an API key"))
+            }
+        }
+    }
+}
+
+/// The key given by at most one of `api_key_env` and `api_key`; an error names the field.
+fn key_source(
+    env: Option<String>,
+    inline: Option<String>,
+) -> Result<Option<ApiKeySource>, (&'static str, &'static str)> {
+    match (env, inline) {
+        (None, None) => Ok(None),
+        (Some(_), Some(_)) => Err(("api_key", "configure exactly one of api_key or api_key_env")),
+        (Some(name), None) if valid_env_name(&name) => Ok(Some(ApiKeySource::Env(name))),
+        (Some(_), None) => Err((
+            "api_key_env",
+            "expected an environment variable name using letters, digits and underscores, starting with a letter or underscore",
+        )),
+        (None, Some(key)) if !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_graphic()) => {
+            Ok(Some(ApiKeySource::Inline(key.into())))
+        }
+        (None, Some(_)) => Err((
+            "api_key",
+            "expected a non-empty API key with visible ASCII characters",
+        )),
+    }
 }
 
 /// `[context]`: absent fields keep the defaults of [`agentor_protocol::ContextPolicy`].
@@ -395,6 +462,7 @@ impl ConfigInput {
         project: Option<ProjectPrompts<'_>>,
     ) -> Result<Config, ConfigError> {
         let context_policy = self.context.resolve(sources)?;
+        let web_search = self.web_search.resolve(sources)?;
         let path = sources.path(&["defaults", "model"]);
         let default_error = |message| field_error(path, "defaults.model".to_owned(), message);
         let mut providers = BTreeMap::new();
@@ -489,7 +557,8 @@ impl ConfigInput {
                 .collect(),
             agent_profiles,
         )
-        .with_context_policy(context_policy))
+        .with_context_policy(context_policy)
+        .with_web_search(web_search))
     }
 }
 
@@ -634,33 +703,20 @@ impl ProviderInput {
                 _ => return Err(provider_error(".auth", "expected stored or none")),
             }
         } else {
-            match (self.api_key_env, self.api_key) {
-                (Some(name), None) if valid_env_name(&name) => ApiKeySource::Env(name),
-                (Some(_), None) => {
-                    return Err(provider_error(
-                        ".api_key_env",
-                        "expected an environment variable name using letters, digits and underscores, starting with a letter or underscore",
-                    ));
-                }
-                (None, Some(key))
-                    if !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_graphic()) =>
-                {
-                    ApiKeySource::Inline(key.into())
-                }
-                (None, Some(_)) => {
-                    return Err(provider_error(
-                        ".api_key",
-                        "expected a non-empty API key with visible ASCII characters",
-                    ));
-                }
-                (None, None) if local_protocol.is_some() => ApiKeySource::Anonymous,
-                _ => {
-                    return Err(provider_error(
-                        "",
-                        "configure exactly one of api_key or api_key_env",
-                    ));
-                }
-            }
+            // Neither and both are the same mistake here: a connection needs one source.
+            let key = if self.api_key_env.is_some() && self.api_key.is_some() {
+                None
+            } else {
+                key_source(self.api_key_env, self.api_key)
+                    .map_err(|(field, message)| match field {
+                        "api_key_env" => provider_error(".api_key_env", message),
+                        _ => provider_error(".api_key", message),
+                    })?
+                    .or(local_protocol.map(|_| ApiKeySource::Anonymous))
+            };
+            key.ok_or_else(|| {
+                provider_error("", "configure exactly one of api_key or api_key_env")
+            })?
         };
         let yandex = yandex::validate(yandex, self.folder_id, provider_error)?;
         // A field of another wire format would be silently ignored; reject it instead.
