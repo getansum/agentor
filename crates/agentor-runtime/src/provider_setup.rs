@@ -208,6 +208,9 @@ pub(super) fn connection(
             if let Some(account) = account {
                 client = client.with_account(account)?;
             }
+            if p.transport.replay_reasoning != Some(false) {
+                client = client.echo_reasoning();
+            }
             Connection::LlamaCpp(client)
         }
         ProviderKind::OpenAi | ProviderKind::OpenAiCompatible => {
@@ -361,11 +364,11 @@ mod tests {
     /// Chat endpoints get their reasoning back unless the connection opts out.
     #[test]
     fn chat_connections_replay_reasoning_unless_they_opt_out() {
-        let provider_for = |url: &str, protocol: Option<&str>| {
+        let provider_of = |kind: &str, url: &str, protocol: Option<&str>| {
             let text = format!(
                 r#"
                 [providers.fixture]
-                type = 'openai-compatible'
+                type = '{kind}'
                 base_url = '{url}'
                 api_key = 'fixture-key'
                 {}
@@ -379,19 +382,26 @@ mod tests {
                 .providers()["fixture"]
                 .clone()
         };
+        let provider_for =
+            |url: &str, protocol: Option<&str>| provider_of("openai-compatible", url, protocol);
         let replays = |provider: &ProviderConfig| match connection(provider, None).unwrap() {
             Connection::OpenAi(client) => client.replays_reasoning(),
-            _ => panic!("expected an OpenAI-compatible connection"),
+            Connection::LlamaCpp(client) => client.replays_reasoning(),
+            _ => panic!("expected a Chat Completions connection"),
         };
         assert!(replays(&provider_for("https://api.deepseek.com/v1", None)));
         assert!(replays(&provider_for(
             "https://api.z.ai/api/coding/paas/v4",
             None
         )));
-        let mut generic = provider_for("http://localhost:8000/v1", None);
-        assert!(replays(&generic));
-        generic.transport.replay_reasoning = Some(false);
-        assert!(!replays(&generic));
+        for mut local in [
+            provider_for("http://localhost:8000/v1", None),
+            provider_of("llama-cpp", "http://localhost:8080", None),
+        ] {
+            assert!(replays(&local));
+            local.transport.replay_reasoning = Some(false);
+            assert!(!replays(&local));
+        }
         // Responses carries its own continuation state instead.
         assert!(!replays(&provider_for(
             "https://api.deepseek.com/v1",

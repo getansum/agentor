@@ -9,8 +9,10 @@ mod ollama;
 mod openai;
 mod policy;
 mod prefix;
+mod repetition;
 pub mod yandex;
 pub use prefix::PrefixTracker;
+pub use repetition::RepetitionDetector;
 #[cfg(test)]
 mod tests;
 

@@ -25,6 +25,16 @@ impl LlamaCpp {
         Self(self.0.with_retry_policy(policy))
     }
 
+    /// Send the reasoning of earlier steps back, see [`OpenAiCompatible::echo_reasoning`].
+    pub fn echo_reasoning(self) -> Self {
+        Self(self.0.echo_reasoning())
+    }
+
+    /// Whether this adapter replays the reasoning stored with the conversation.
+    pub fn replays_reasoning(&self) -> bool {
+        self.0.replays_reasoning()
+    }
+
     /// Use a stored static key scoped to this server root, not to `/v1`.
     pub fn with_account(self, account: agentor_auth::Account) -> Result<Self, OpenAiConfigError> {
         if account.subscription() || account.yandex() {

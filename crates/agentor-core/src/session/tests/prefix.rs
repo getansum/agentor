@@ -102,7 +102,20 @@ async fn changing_status_leaves_everything_before_the_last_message_unchanged() {
             ] {
                 assert!(last.contains(&text), "{text}: {last}");
             }
-            assert_eq!(last.contains("The user sent guidance"), index > 0, "{last}");
+            // The note about guidance belongs to the guidance and never moves.
+            let notes: Vec<_> = (0..request.messages.len())
+                .filter(|&at| {
+                    serde_json::to_string(&request.messages[at])
+                        .unwrap()
+                        .contains("The user sent the message above")
+                })
+                .collect();
+            let guidance = request.messages.iter().position(|message| {
+                matches!(message, Message::Steering { content, .. }
+                    if content.starts_with("Also check the tests"))
+            });
+            assert_eq!(notes, Vec::from_iter(guidance));
+            assert_eq!(guidance.is_some(), index > 0);
         }
         assert!(
             !serde_json::to_string(session.history().unwrap())
@@ -110,6 +123,63 @@ async fn changing_status_leaves_everything_before_the_last_message_unchanged() {
                 .contains("process running")
         );
     }
+}
+
+/// Guidance and the progress of a goal are reported once, so later requests extend the
+/// earlier ones even on a server that cannot reuse a request whose end changed.
+#[tokio::test]
+async fn guidance_and_goal_progress_keep_the_whole_request_as_prefix() {
+    let provider = Provider::new([
+        tool_response(&[("a", "read")]),
+        tool_response(&[("b", "read")]),
+        tool_response(&[("c", "read")]),
+        done_response(),
+    ]);
+    let mut session = Session::new("model".into(), "Base rules".into(), vec![]);
+    let mut goal = Goal::new(
+        GoalId(1),
+        GoalSpec {
+            outcome: "Finish".into(),
+            constraints: vec!["Tests pass".into()],
+        },
+    );
+    let revision = goal.revision();
+    goal.record_progress(
+        revision,
+        crate::CriterionProgress {
+            criterion_id: 1,
+            status: crate::CriterionStatus::InProgress,
+            evidence: String::new(),
+            check_ids: vec![],
+            sources: vec![],
+        },
+    )
+    .unwrap();
+    session.set_goal(goal);
+    session.start_turn("Go".into()).unwrap();
+    for id in ["", "a", "b", "c"] {
+        if !id.is_empty() {
+            session.submit_result(tool_result(id)).unwrap();
+        }
+        if id == "a" {
+            session.steer("Also check the tests".into()).unwrap();
+        }
+        session
+            .step(&provider, CancellationToken::new(), |_| Ok(()))
+            .await
+            .unwrap();
+    }
+    let requests = provider.requests.lock().unwrap();
+    for (index, pair) in requests.windows(2).enumerate() {
+        assert_eq!(
+            shared(&pair[0], &pair[1]),
+            pair[0].messages.len(),
+            "request {index}"
+        );
+    }
+    let last = serde_json::to_string(&requests.last().unwrap().messages).unwrap();
+    assert_eq!(last.matches("Current goal progress").count(), 1);
+    assert_eq!(last.matches("The user sent the message above").count(), 1);
 }
 
 #[tokio::test]

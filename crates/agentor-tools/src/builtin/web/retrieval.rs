@@ -17,8 +17,11 @@ use crate::builtin::Tool;
 const FETCH_LIMIT: usize = 2 * 1024 * 1024;
 const DOWNLOAD_LIMIT: usize = 32 * 1024 * 1024;
 const PAGE_LINES: usize = 250;
+/// JSON with a longer line is reformatted.
+const JSON_LINE_BYTES: usize = 512;
 const PAGE_BYTES: usize = 16 * 1024;
-const FRAGMENT_BYTES: usize = 2048;
+/// Most of one long line in a page. It leaves room for JSON escapes of ordinary text.
+const FRAGMENT_BYTES: usize = 12 * 1024;
 
 pub(in crate::builtin) fn fetch_definition() -> Value {
     json!({"name":Tool::WebFetch.name(),"description":"Read a public web page or text file (SVG, JSON, source code) as text, optionally filtering lines by a phrase. Continue with next_offset as offset and next_start_byte as start_byte (if returned); keep the same URL and query.","parameters":{
@@ -108,15 +111,23 @@ fn page(cached: &FetchedPage, args: &FetchArgs) -> io::Result<Value> {
         if start != 0 && (start >= line.len() || !line.is_char_boundary(start)) {
             return Err(invalid_byte_cursor());
         }
-        let end = line.floor_char_boundary((start + FRAGMENT_BYTES).min(line.len()));
-        let mut row = json!({"line":index+1,"text":&line[start..end]});
-        if end < line.len() {
-            row["truncated"] = json!(true);
-        }
-        if start != 0 {
-            row["start_byte"] = json!(start);
-        }
-        let size = row.to_string().len() + 1;
+        let mut fragment = FRAGMENT_BYTES;
+        let (end, row, size) = loop {
+            let end = line.floor_char_boundary((start + fragment).min(line.len()));
+            let mut row = json!({"line":index+1,"text":&line[start..end]});
+            if end < line.len() {
+                row["truncated"] = json!(true);
+            }
+            if start != 0 {
+                row["start_byte"] = json!(start);
+            }
+            let size = row.to_string().len() + 1;
+            // Escapes can make a fragment larger than an empty page.
+            if size <= PAGE_BYTES || !page.is_empty() {
+                break (end, row, size);
+            }
+            fragment /= 2;
+        };
         if used + size > PAGE_BYTES {
             break;
         }
@@ -172,8 +183,22 @@ fn readable(media: &str, bytes: &[u8]) -> io::Result<(Option<String>, String)> {
         })?;
     match media {
         "text/html" | "application/xhtml+xml" => page_text(source),
-        _ => Ok((None, source.to_owned())),
+        _ => Ok((
+            None,
+            readable_json(source).unwrap_or_else(|| source.to_owned()),
+        )),
     }
+}
+
+/// JSON written in one line, one value per line instead: pages and `query` work by lines.
+fn readable_json(source: &str) -> Option<String> {
+    if !source.trim_start().starts_with(['{', '['])
+        || source.lines().all(|line| line.len() <= JSON_LINE_BYTES)
+    {
+        return None;
+    }
+    let value: Value = serde_json::from_str(source).ok()?;
+    serde_json::to_string_pretty(&value).ok()
 }
 
 fn page_text(source: &str) -> io::Result<(Option<String>, String)> {
@@ -584,6 +609,36 @@ mod tests {
             assert_eq!(error.kind(), io::ErrorKind::Unsupported);
             assert!(error.to_string().contains("image/png"));
             assert!(error.to_string().contains("web_download"));
+        }
+    }
+
+    #[test]
+    fn json_in_one_line_is_read_and_filtered_by_lines() {
+        let tree: Vec<_> = (0..40)
+            .map(|n| json!({"path":format!("icon_{n}.png"),"mode":"100644"}))
+            .collect();
+        let source = json!({"tree":tree,"sha":"abc"}).to_string();
+        let (_, text) = readable("application/json", source.as_bytes()).unwrap();
+        // The order of the fields is kept.
+        assert!(text.find("tree").unwrap() < text.find("sha").unwrap());
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["sha"], "abc");
+        let url = parse_url("https://example.invalid/").unwrap();
+        let cached = FetchedPage {
+            requested_url: url.clone(),
+            final_url: url,
+            media: "application/json".into(),
+            title: None,
+            text,
+        };
+        let args = json!({"url":"https://example.invalid/","query":".png"});
+        let result = page(&cached, &serde_json::from_value(args).unwrap()).unwrap();
+        assert_eq!(result["lines"].as_array().unwrap().len(), 40);
+        assert!(result["next_offset"].is_null());
+
+        // Short JSON and text that only looks like it stay as they are.
+        for source in ["{\"a\":1}".to_owned(), format!("[{}", "x".repeat(600))] {
+            let (_, text) = readable("text/plain", source.as_bytes()).unwrap();
+            assert_eq!(text, source);
         }
     }
 

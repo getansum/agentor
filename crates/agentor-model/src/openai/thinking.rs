@@ -115,6 +115,15 @@ fn stored<'a>(entry: &'a Continuation, model: &str) -> Option<Option<&'a str>> {
     })
 }
 
+/// Most reasoning of one answer kept without a provider contract. A model that thinks at
+/// length on every step would otherwise fill its window with earlier thoughts.
+const ECHO_BYTES: usize = 8 * 1024;
+
+/// The part of `reasoning` an echo connection keeps: its end, which holds the conclusion.
+pub(super) fn echoed(reasoning: &str) -> &str {
+    &reasoning[reasoning.ceil_char_boundary(reasoning.len().saturating_sub(ECHO_BYTES))..]
+}
+
 /// The state of an answer. `plain_field` records that the server streamed `reasoning`
 /// instead of `reasoning_content`, so that it gets back the field it knows.
 pub(super) fn entry(model: &str, reasoning: &str, plain_field: bool) -> Continuation {
@@ -168,6 +177,15 @@ impl Replay<'_> {
 mod tests {
     use super::*;
     use crate::{AssistantMessage, ToolCall, ToolDefinition};
+
+    #[test]
+    fn an_echo_keeps_the_end_of_long_reasoning() {
+        assert_eq!(echoed("plan"), "plan");
+        let long = format!("{}итог", "я".repeat(ECHO_BYTES));
+        let kept = echoed(&long);
+        assert!(kept.len() <= ECHO_BYTES && kept.len() > ECHO_BYTES - 2);
+        assert!(kept.ends_with("итог"));
+    }
 
     #[test]
     fn strict_mode_accepts_a_summary_after_the_user_but_no_call_without_reasoning() {

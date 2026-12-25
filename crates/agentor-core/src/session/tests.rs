@@ -14,6 +14,7 @@ mod continuations;
 mod environment;
 mod prefix;
 mod read_projection;
+mod reasoning_loop;
 
 #[tokio::test]
 async fn mid_turn_displacement_preserves_questions_even_when_summary_fails() {
@@ -753,7 +754,7 @@ async fn sends_the_latest_active_goal_even_when_history_is_shortened() {
         };
         // Progress changes as work proceeds, so it follows the last message.
         let progress = if revision == 2 {
-            "\n\n[Agentor status for this request, not part of the content above]\nCurrent goal progress: {\"plan_progress\":[[1,\"in_progress\"]]}"
+            "\n\n[Agentor status at this point, not part of the content above]\nCurrent goal progress: {\"plan_progress\":[[1,\"in_progress\"]]}"
         } else {
             ""
         };

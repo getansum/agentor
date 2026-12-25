@@ -137,7 +137,9 @@ async fn a_long_turn_is_summarized_in_large_pieces_at_closed_steps() {
         text(&last[0]).contains("steps recorded") && text(&last[0]).contains("still in progress")
     );
     assert!(last[1] == user("Fix every report"));
-    assert!(matches!(&last[2], Message::Steering { content, .. } if content == "Keep the logs"));
+    assert!(
+        matches!(&last[2], Message::Steering { content, .. } if content.starts_with("Keep the logs\n\n[Agentor status"))
+    );
     HistoryGroup::new(last, 0).unwrap();
     let report = session.last_context_report().unwrap();
     assert_eq!(report.summarized_history_turns, 0);

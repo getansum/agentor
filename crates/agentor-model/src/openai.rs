@@ -213,10 +213,10 @@ impl OpenAiCompatible {
     }
 
     /// Send the reasoning a Chat Completions server returned back to it in the same
-    /// field, for models whose template expects it within a tool chain. Lenient, and changes nothing else
-    /// in the request. Does nothing on OpenRouter, whose reasoning blocks are replayed.
+    /// field, for models whose template expects it within a tool chain. Of long reasoning
+    /// only the end goes back. Lenient, and changes nothing else in the request. Does nothing on OpenRouter, whose reasoning blocks are replayed.
     pub fn echo_reasoning(mut self) -> Self {
-        if self.responses.is_none() && !self.llama_cpp && !self.replays_reasoning_details() {
+        if self.responses.is_none() && !self.replays_reasoning_details() {
             self.thinking = Some(thinking::Mode::echo());
         }
         self

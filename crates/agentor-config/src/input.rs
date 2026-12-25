@@ -732,12 +732,14 @@ impl ProviderInput {
             }
         }
         if self.replay_reasoning.is_some()
-            && (self.kind != ProviderKind::OpenAiCompatible
-                || protocol != crate::Protocol::ChatCompletions)
+            && (!matches!(
+                self.kind,
+                ProviderKind::OpenAiCompatible | ProviderKind::LlamaCpp
+            ) || protocol != crate::Protocol::ChatCompletions)
         {
             return Err(provider_error(
                 ".replay_reasoning",
-                "requires openai-compatible Chat Completions",
+                "requires openai-compatible or llama-cpp Chat Completions",
             ));
         }
         if self.reasoning_summaries.is_some() && protocol != crate::Protocol::Responses {

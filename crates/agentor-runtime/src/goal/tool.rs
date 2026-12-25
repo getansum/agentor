@@ -163,6 +163,18 @@ enum Request {
     },
 }
 
+/// Fields that refer to an existing goal.
+const OTHER_ACTION_FIELDS: &[&str] = &[
+    "id",
+    "revision",
+    "criterion_id",
+    "scope",
+    "status",
+    "check_ids",
+    "check_replacements",
+    "before_check_id",
+];
+
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum ProgressScope {
@@ -216,6 +228,12 @@ pub(crate) fn invoke(
     // Optional display metadata is not part of the goal or its revision.
     let mut arguments = call.arguments.clone();
     arguments.remove("title");
+    // A new goal has no state yet that the fields of other actions could refer to.
+    let mut ignored: Vec<&str> = Vec::new();
+    if arguments.get("action").and_then(Value::as_str) == Some("start") {
+        ignored.extend(OTHER_ACTION_FIELDS);
+        ignored.retain(|field| arguments.remove(*field).is_some());
+    }
     if let Some(next_call) = diagnostics::goal_read_retry(&arguments) {
         let (mut data, _) = failure(
             "invalid_arguments",
@@ -336,6 +354,7 @@ pub(crate) fn invoke(
                     "For the next step of this assignment, use revise. Original acceptance stays unchanged.",
                 );
                 let mut args = call.arguments.clone();
+                args.retain(|field, _| !ignored.contains(&field.as_str()));
                 args.insert("action".into(), json!("revise"));
                 args.insert("id".into(), json!(goal.id));
                 args.insert("revision".into(), json!(goal.revision));
@@ -366,6 +385,11 @@ pub(crate) fn invoke(
     if partial_revision {
         result["argument_adjustments"] =
             json!(["Preserved the omitted field of the current working goal."]);
+    }
+    if !ignored.is_empty() {
+        let fields = ignored.join(", ");
+        result["argument_adjustments"] =
+            json!([format!("Ignored fields that start does not use: {fields}.")]);
     }
     if let Some((scope, inferred)) = scope {
         result["progress_scope"] = json!(match scope {
@@ -898,6 +922,17 @@ mod tests {
         let mut session = Session::new(String::new(), String::new(), vec![]);
         let empty = run(&mut session, json!({"action":"get"}));
         assert_eq!(empty["allowed_actions"], json!(["get", "start"]));
+        let started = run(
+            &mut Session::new(String::new(), String::new(), vec![]),
+            json!({"action":"start","title":"T","outcome":"New","criterion_id":1}),
+        );
+        assert_eq!(started["goal"]["spec"]["outcome"], "New");
+        assert!(
+            started["argument_adjustments"][0]
+                .as_str()
+                .unwrap()
+                .contains("criterion_id")
+        );
         session.set_goal(goal);
 
         let result = run(

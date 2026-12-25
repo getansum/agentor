@@ -156,7 +156,8 @@ pub(super) fn read<'a>(
             // Without a contract, an answer without reasoning leaves nothing to send back.
             if !mode.is_echo() || !reasoning.is_empty() {
                 let plain_field = plain_field && !reasoning.is_empty();
-                yield Some(ModelEvent::Continuation(super::thinking::entry(model, &reasoning, plain_field)));
+                let kept = if mode.is_echo() { super::thinking::echoed(&reasoning) } else { &reasoning };
+                yield Some(ModelEvent::Continuation(super::thinking::entry(model, kept, plain_field)));
             }
         }
         if let Some(continuation) = details_for.and_then(|model| details.into_continuation(model)) {

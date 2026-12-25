@@ -641,6 +641,26 @@ pub(super) fn validate_compaction(
 
 /// The part of the active goal that changes as work proceeds. It travels with the
 /// request status, so that progress does not move the definition of the goal.
+/// Tells the model how to treat messages the user sent while it was working. The note is
+/// part of the last of adjacent messages in every request: one that moved along with the
+/// conversation would announce the same guidance again and rewrite the end of every
+/// cached request.
+pub(super) fn explain_guidance(request: &mut Cow<'_, ModelRequest>) {
+    let is_guidance = |message: &Message| matches!(message, Message::Steering { .. });
+    let messages = &request.messages;
+    let last_of_group: Vec<_> = (0..messages.len())
+        .filter(|&at| is_guidance(&messages[at]) && !messages.get(at + 1).is_some_and(is_guidance))
+        .collect();
+    for at in last_of_group {
+        if let Message::Steering { content, .. } = &mut request.to_mut().messages[at] {
+            pins::append(
+                content,
+                "The user sent the message above while you were working. Apply it once, keep compatible requirements and completed work, and briefly explain a significant change of direction. Answer questions and continue unless asked to stop.",
+            );
+        }
+    }
+}
+
 pub(super) fn goal_status(goal: Option<&Goal>) -> Option<String> {
     let goal = goal.filter(|goal| goal.status() == GoalStatus::Active)?;
     let snapshot = goal.snapshot();

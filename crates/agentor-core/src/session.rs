@@ -35,6 +35,8 @@ pub use projection::{
 };
 
 const MAX_SELECTED_TOOLS: usize = 12;
+/// Discarded answers in a row before the turn pauses.
+const MAX_REASONING_LOOPS: u8 = 2;
 type LiveNotesSource = dyn Fn() -> Vec<String> + Send + Sync;
 type ScopedInstructions = dyn Fn(&[Message]) -> io::Result<String> + Send + Sync;
 type Summarizer = for<'a> fn(
@@ -87,6 +89,8 @@ pub struct Session {
     wakeup_notice: Option<String>,
     /// Sent until the model answers once.
     control_notice: Option<String>,
+    /// Answers discarded in a row because their reasoning only repeated itself.
+    reasoning_loops: u8,
     skill_context: String,
     turn_instructions: Option<String>,
     live_notes: Option<Box<LiveNotesSource>>,
@@ -153,6 +157,9 @@ pub enum SessionError {
 pub enum SessionProgress {
     ToolsRequested,
     Finished(FinishReason),
+    /// The reasoning only repeated itself and the answer was discarded. The history is
+    /// unchanged; the next step asks the model again with a notice.
+    ReasoningLooped,
 }
 
 impl Session {
@@ -185,6 +192,7 @@ impl Session {
             scoped_instructions: None,
             wakeup_notice: None,
             control_notice: None,
+            reasoning_loops: 0,
             skill_context: String::new(),
             turn_instructions: None,
             live_notes: None,
@@ -491,6 +499,7 @@ impl Session {
         self.retry_failed_compaction();
         self.wakeup_notice = notice;
         self.control_notice = None;
+        self.reasoning_loops = 0;
         self.turn_notes = None;
         Ok(())
     }
@@ -794,7 +803,14 @@ impl Session {
         let late_system = provider.supports_late_system_messages();
         let mut status = self.request_status(late_system);
         let mut pins = self.pins.clone();
-        let notes = status::bounded(self.live_notes.iter().flat_map(|source| source()));
+        // Without a late system message the goal progress is one of the notes.
+        let progress = context::goal_status(self.goal()).filter(|_| !late_system);
+        let notes = status::bounded(
+            progress
+                .iter()
+                .cloned()
+                .chain(self.live_notes.iter().flat_map(|source| source())),
+        );
         // A late system message is cheap to replace. Elsewhere the notes stay where they
         // appeared and are repeated only once they change or fall out of the active turn.
         let visible = self.active_turn_start().max(self.covered_messages());
@@ -849,6 +865,7 @@ impl Session {
                 content.push_str("\n\n");
                 content.push_str(text);
             }
+            context::explain_guidance(&mut full);
             let trailing = status.message(late_system);
             if let Some(message) = &trailing {
                 full.to_mut().messages.push(message.clone());
@@ -942,6 +959,10 @@ impl Session {
                 if status.has_notes() || !pins.is_empty() {
                     status.drop_notes();
                     pins = context::Pins::default();
+                    // Reference notes are optional, the progress of the goal is not.
+                    if let Some(progress) = &progress {
+                        status.control(progress);
+                    }
                     continue;
                 }
                 // A learned ratio is a guess. It may trim history, but it must not fail a
@@ -1110,13 +1131,20 @@ impl Session {
             break (stream, first);
         };
         let mut next = first;
+        let mut repetition = agentor_model::RepetitionDetector::default();
+        let mut has_text = false;
         while let Some(event) = next {
             match event? {
                 ModelEvent::TextDelta(fragment) => {
+                    has_text = true;
                     observe(super::turn::ModelStepEvent::Text(&fragment))?
                 }
                 ModelEvent::ReasoningDelta(fragment) => {
-                    observe(super::turn::ModelStepEvent::Reasoning(&fragment))?
+                    observe(super::turn::ModelStepEvent::Reasoning(&fragment))?;
+                    if repetition.push(&fragment) {
+                        // Dropping the stream makes the provider stop generating.
+                        return self.interrupt_reasoning_loop(has_text);
+                    }
                 }
                 ModelEvent::Continuation(continuation) => {
                     self.pending_continuation = Some(Arc::new(continuation));
@@ -1181,6 +1209,7 @@ impl Session {
                     ));
                     self.environment.acknowledge();
                     self.control_notice = None;
+                    self.reasoning_loops = 0;
                     if let Some(Message::Assistant(message)) = self.request.messages.last() {
                         observe(super::turn::ModelStepEvent::Accepted(
                             super::turn::AcceptedStep {
@@ -1202,6 +1231,31 @@ impl Session {
         Err(ModelError::Interrupted.into())
     }
 
+    /// Discards an answer whose reasoning only repeats itself. The next request tells the
+    /// model to act. Published text cannot be taken back, and a model that loops again
+    /// and again will not recover: both pause the turn.
+    fn interrupt_reasoning_loop(
+        &mut self,
+        has_text: bool,
+    ) -> Result<SessionProgress, SessionError> {
+        self.pending_continuation = None;
+        self.reasoning_loops += 1;
+        let gives_up = has_text || self.reasoning_loops > MAX_REASONING_LOOPS;
+        agentor_diagnostics::warn!(
+            event = "reasoning_loop",
+            attempt = self.reasoning_loops,
+            retry = !gives_up
+        );
+        if gives_up {
+            self.reasoning_loops = 0;
+            return Err(SessionError::NoProgress(
+                "the model kept repeating the same reasoning; continue with a more specific instruction or choose another model",
+            ));
+        }
+        self.control_notice = Some("Your previous reasoning repeated the same passage and was stopped. Do not plan again. Take the next concrete action with a tool call now, or give the final answer.".into());
+        Ok(SessionProgress::ReasoningLooped)
+    }
+
     /// What the harness reports with the next request, after its last message.
     fn request_status(&self, late_system: bool) -> status::Status {
         let mut status = status::Status::new(self.pending_work, self.unread_messages);
@@ -1211,15 +1265,8 @@ impl Session {
             status.control(&self.environment.state());
         }
         status.control(&self.environment.changes());
-        if let Some(progress) = context::goal_status(self.goal()) {
+        if late_system && let Some(progress) = context::goal_status(self.goal()) {
             status.control(&progress);
-        }
-        let current = self.active_turn_messages();
-        if current
-            .iter()
-            .any(|m| matches!(m, Message::Steering { .. }))
-        {
-            status.control("The user sent guidance during this task. Apply the latest guidance, preserve compatible requirements and completed work, and briefly explain significant changes of direction. Answer questions and continue unless asked to stop.");
         }
         for notice in [&self.wakeup_notice, &self.control_notice]
             .into_iter()

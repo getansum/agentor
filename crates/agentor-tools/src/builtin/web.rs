@@ -171,6 +171,9 @@ fn client() -> reqwest::Result<Client> {
 }
 
 fn status(status: StatusCode) -> Result<(), SearchError> {
+    if !status.is_success() {
+        agentor_diagnostics::warn!(event = "web_search_http_status", status = status.as_u16());
+    }
     match status.as_u16() {
         200..=299 => Ok(()),
         401 => Err(SearchError::Unauthorized),
