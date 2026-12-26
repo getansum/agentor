@@ -395,20 +395,17 @@ async fn load(config: &Config, home: Option<&Path>, mode: Mode) -> Snapshot {
 }
 
 // Startup is synchronous, including when invoked within a current-thread Tokio runtime.
-fn worker(
-    config: Arc<Config>,
-    home: Option<PathBuf>,
-    mode: Mode,
-) -> std::thread::JoinHandle<Snapshot> {
-    std::thread::spawn(move || {
-        match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(rt) => rt.block_on(load(&config, home.as_deref(), mode)),
-            Err(_) => Snapshot::default(),
-        }
-    })
+fn worker(config: Arc<Config>, home: Option<PathBuf>, mode: Mode) -> CatalogJob {
+    std::thread::spawn(move || load_on_worker(&config, home.as_deref(), mode))
+}
+
+type CatalogJob = std::thread::JoinHandle<std::io::Result<Snapshot>>;
+
+fn load_on_worker(config: &Config, home: Option<&Path>, mode: Mode) -> std::io::Result<Snapshot> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    Ok(rt.block_on(load(config, home, mode)))
 }
 
 fn limit_path(path: &Path, id: &str) -> PathBuf {
@@ -419,7 +416,7 @@ pub(super) struct Catalog {
     pub base: Arc<Config>,
     pub snapshot: Snapshot,
     home: Option<PathBuf>,
-    pending: Option<std::thread::JoinHandle<Snapshot>>,
+    pending: Option<CatalogJob>,
     updated: std::time::Instant,
 }
 impl Catalog {
@@ -442,6 +439,8 @@ impl Catalog {
         let home = home.map(Path::to_owned);
         let snapshot = worker(base.clone(), home.clone(), Mode::Update)
             .join()
+            .ok()
+            .and_then(Result::ok)
             .unwrap_or_default();
         Self {
             base,
@@ -458,6 +457,8 @@ impl Catalog {
         let home = home.map(Path::to_owned);
         let snapshot = worker(base.clone(), home.clone(), Mode::Initial)
             .join()
+            .ok()
+            .and_then(Result::ok)
             .unwrap_or_default();
         let pending = snapshot
             .stale
@@ -490,19 +491,41 @@ impl Catalog {
             let _ = save(&path, &window);
         });
     }
-    pub fn update(&mut self, force: bool) -> Option<Config> {
-        if force {
-            if let Some(job) = self.pending.take() {
-                let _ = job.join();
-            }
-            self.pending = Some(worker(self.base.clone(), self.home.clone(), Mode::Force));
-        } else if self.pending.is_none() && self.updated.elapsed() >= HOUR {
+    pub fn update(&mut self) -> Option<Config> {
+        if self.pending.is_none() && self.updated.elapsed() >= HOUR {
             self.pending = Some(worker(self.base.clone(), self.home.clone(), Mode::Update));
         }
-        if !force && !self.pending.as_ref()?.is_finished() {
+        if !self.pending.as_ref()?.is_finished() {
             return None;
         }
-        let mut next = self.pending.take()?.join().ok()?;
+        let next = self.pending.take()?.join().ok()?.ok()?;
+        Some(self.apply(next))
+    }
+
+    pub fn refresh_blocking(&mut self) -> Option<Config> {
+        if let Some(previous) = self.pending.take() {
+            let _ = previous.join();
+        }
+        let next = worker(self.base.clone(), self.home.clone(), Mode::Force)
+            .join()
+            .ok()?
+            .ok()?;
+        Some(self.apply(next))
+    }
+
+    pub async fn refresh(&mut self) -> Config {
+        // Finish any scheduled cache write before forcing fresh discovery.
+        if self.pending.is_some() {
+            while !self.pending.as_ref().is_some_and(|job| job.is_finished()) {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            let _ = self.update();
+        }
+        let next = load(&self.base, self.home.as_deref(), Mode::Force).await;
+        self.apply(next)
+    }
+
+    fn apply(&mut self, mut next: Snapshot) -> Config {
         for (key, entry) in &self.snapshot.entries {
             if next.failed.contains(&key.0) {
                 next.entries
@@ -512,7 +535,7 @@ impl Catalog {
         }
         self.updated = std::time::Instant::now();
         self.snapshot = next;
-        Some(self.config())
+        self.config()
     }
 }
 
@@ -528,8 +551,8 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
 
-    #[test]
-    fn snapshot_combines_aliases_without_changing_server_ids_and_survives_outage() {
+    #[tokio::test]
+    async fn snapshot_combines_aliases_without_changing_server_ids_and_survives_outage() {
         let home = tempfile::tempdir().unwrap();
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let path = home.path().join("config.toml");
@@ -593,7 +616,7 @@ mod tests {
                 .unwrap()
                 .contains("private-fixture")
         );
-        let offline = catalog.update(true).unwrap();
+        let offline = catalog.refresh().await;
         assert_eq!(catalog.snapshot.failed, ["router"]);
         assert_eq!(
             offline

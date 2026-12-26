@@ -24,6 +24,7 @@ pub(super) fn provider(
     manager: Option<&InteractiveSessions>,
     turns: &BackgroundTurns,
     recent: &[&'static str],
+    files: std::sync::Arc<Vec<String>>,
 ) -> (Suggest, String) {
     let mut label = String::new();
     let mut data = Data {
@@ -82,7 +83,9 @@ pub(super) fn provider(
     }
     let session = session.clone();
     (
-        Box::new(move |line, running| data.complete(&session, line, running)),
+        Box::new(move |line, running| {
+            file_completion(&files, line).or_else(|| data.complete(&session, line, running))
+        }),
         label,
     )
 }
@@ -137,6 +140,25 @@ struct Data {
     others: Vec<(i64, SessionHandle)>,
     turns: Option<TurnChoices>,
     recent: Vec<&'static str>,
+}
+
+fn file_completion(files: &[String], line: &str) -> Option<Completions> {
+    use agentor_runtime::file_mentions;
+    let (range, query) = agentor_protocol::file_completion::query(line, line.len())?;
+    let items = agentor_protocol::file_completion::matches(files, query)
+        .into_iter()
+        .map(|path| {
+            let mut item = Candidate::new(file_mentions::token(&path), "Attach project file");
+            item.append_space = true;
+            item
+        })
+        .collect();
+    Some(Completions {
+        start: range.start,
+        items,
+        ranked: true,
+        ..Default::default()
+    })
 }
 
 fn split(line: &str) -> (&str, &str) {
@@ -244,6 +266,7 @@ impl Data {
             items,
             prepend_space: rest.is_empty() && !line.ends_with(char::is_whitespace),
             submit_as_typed: exact || rest.is_empty() && optional,
+            ranked: false,
         })
     }
 
@@ -359,12 +382,31 @@ reasoning_efforts = ["low", "high"]
     }
 
     #[test]
+    fn fuzzy_file_completion_inserts_a_quoted_attachment_token() {
+        let line = "Check @dsnnts";
+        let menu = file_completion(&["docs/design notes.md".into(), "README.md".into()], line)
+            .expect("file completion");
+        assert_eq!(&line[..menu.start], "Check ");
+        assert!(menu.ranked);
+        assert_eq!(menu.items.len(), 1);
+        assert_eq!(menu.items[0].value, r#"@"docs/design notes.md""#);
+        assert!(menu.items[0].append_space);
+        assert!(file_completion(&[], "/compact @dsnnts").is_none());
+    }
+
+    #[test]
     fn effort_completion_uses_the_current_models_levels() -> Result<(), Box<dyn std::error::Error>>
     {
         let dir = tempfile::tempdir()?;
         let (manager, view) = open(dir.path())?;
         let turns = BackgroundTurns::new(Default::default());
-        let (suggest, _) = provider(&view.session, Some(&manager), &turns, &[]);
+        let (suggest, _) = provider(
+            &view.session,
+            Some(&manager),
+            &turns,
+            &[],
+            Default::default(),
+        );
         let completion = suggest("/effort ", true).ok_or("missing effort completion")?;
         let values: Vec<_> = completion
             .items
@@ -401,7 +443,13 @@ reasoning_efforts = ["low", "high"]
             let _ = turn.wait().await;
         }
         let turns = BackgroundTurns::new(Default::default());
-        let (suggest, _) = provider(&view.session, Some(&manager), &turns, &[]);
+        let (suggest, _) = provider(
+            &view.session,
+            Some(&manager),
+            &turns,
+            &[],
+            Default::default(),
+        );
         let items = suggest("/fork ", false).ok_or("no messages")?.items;
         let details: Vec<_> = items.iter().map(|item| item.detail.as_str()).collect();
         assert_eq!(details, ["You: Second", "You: First"]);

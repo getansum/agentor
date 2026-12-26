@@ -249,6 +249,13 @@ impl AgentHandle {
         Ok(self.wrap_turn(self.session.start_pending(id)?))
     }
 
+    pub(crate) fn try_resume_interrupted(&self) -> Result<Option<AgentTurn>, WorkerError> {
+        Ok(self
+            .session
+            .try_resume_interrupted()?
+            .map(|turn| self.wrap_turn(turn)))
+    }
+
     fn wrap_turn(&self, turn: WorkerTurn) -> AgentTurn {
         AgentTurn {
             instance_id: self.member.instance_id.clone(),

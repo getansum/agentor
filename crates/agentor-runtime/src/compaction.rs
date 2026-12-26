@@ -57,6 +57,25 @@ pub async fn generate_and_install(
     install_generated(session, candidate, provider, window, cancellation).await
 }
 
+pub(crate) async fn compact_recent(
+    session: &mut Session,
+    provider: &dyn ModelProvider,
+) -> Result<bool, GenerateCompactionError> {
+    let Some(candidate) = session.prepare_recent_compaction()? else {
+        return Ok(false);
+    };
+    let window = session.model_context_window();
+    install_generated(
+        session,
+        candidate,
+        provider,
+        window,
+        &CancellationToken::new(),
+    )
+    .await?;
+    Ok(true)
+}
+
 async fn install_generated(
     session: &mut Session,
     candidate: CompactionCandidate,

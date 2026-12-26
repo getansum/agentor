@@ -127,10 +127,11 @@ impl Chat {
             next.activity = self.state.activity.clone();
             next.activity.queued.clear();
             next.coding = self.state.coding;
+            next.archived = self.state.archived;
         }
         next.loading |= state.is_none() && pending && self.error.is_none();
         self.conversation.update(cx, |view, cx| {
-            view.set_worker_controls(next.available && !next.coding && !pending);
+            view.set_worker_controls(next.available && !next.coding && !next.archived && !pending);
             view.activity(next.activity.clone());
             view.live_tools.clone_from(&next.live_tools);
             view.sync(Some(SLOT), next.view.clone(), false, cx);
@@ -150,7 +151,7 @@ impl Chat {
                 ),
                 cx,
             );
-            view.set_pending(pending || !next.available, cx);
+            view.set_pending(pending || !next.available || next.archived, cx);
         });
         self.state = next;
         self.pending = pending;
@@ -215,7 +216,7 @@ impl Chat {
     }
 
     fn run(&self, command: Command, cx: &mut Context<Self>) {
-        if self.pending || !self.state.available {
+        if self.pending || !self.state.available || self.state.archived {
             return;
         }
         let Some(SessionView { state, .. }) = &self.state.view else {
@@ -329,15 +330,19 @@ impl Render for Chat {
                     ),
                 )
             })
-            .when(self.state.coding, |s| {
+            .when(self.state.coding || self.state.archived, |s| {
                 s.child(
                     div()
                         .px_4()
                         .py_1()
                         .text_color(rgb(MUTED))
-                        .child("Coding worker · assign new work through the parent session"),
+                        .child(if self.state.archived {
+                            "Saved agent history · read only"
+                        } else {
+                            "Coding worker · assign new work through the parent session"
+                        }),
                 )
             })
-            .child(self.composer.clone())
+            .when(!self.state.archived, |s| s.child(self.composer.clone()))
     }
 }

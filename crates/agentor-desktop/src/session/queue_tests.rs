@@ -2,6 +2,47 @@ use super::*;
 use crate::conversation::QueueAction;
 
 #[tokio::test]
+async fn permission_mode_applies_and_persists_without_sending() -> Result<()> {
+    use agentor_runtime::PermissionMode::{ReadOnly, ReadWrite};
+
+    let project = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let root = project.path();
+    let data = home.path();
+    let config = data.join(".config/agentor");
+    std::fs::create_dir_all(&config)?;
+    std::fs::write(
+        config.join("config.toml"),
+        "[defaults]\nmodel='fixture/default'\n[providers.fixture]\ntype='openai-compatible'\nbase_url='http://127.0.0.1:1/v1'\ndiscovery=false\napi_key='fixture'\n[providers.fixture.models.default]\nid='local'",
+    )?;
+    let mut desktop = Project::open(root, Some(data))?;
+    let first = desktop.sessions.current().number;
+    assert_eq!(desktop.current.permission_policy()?.mode(), ReadWrite);
+    let fresh = desktop.sessions.create("Fresh", false)?;
+    assert_eq!(fresh.session.permission_policy()?.mode(), ReadWrite);
+    desktop.current = desktop.sessions.switch(first)?.session;
+
+    let (tx, _) = mpsc::channel(1);
+    desktop.handle(Action::Mode(ReadOnly), &tx).await?;
+    assert_eq!(desktop.current.permission_policy()?.mode(), ReadOnly);
+    assert_eq!(desktop.selected_choices()?.mode, ReadOnly);
+    assert!(desktop.current.transcript()?.is_empty());
+    let fresh = desktop.sessions.create("After change", false)?;
+    assert_eq!(fresh.session.permission_policy()?.mode(), ReadOnly);
+    drop(desktop);
+
+    let reopened = Project::launch(
+        root,
+        Some(data),
+        test_environment(data)?,
+        LaunchSession::Resume(first),
+    )?;
+    assert_eq!(reopened.current.permission_policy()?.mode(), ReadOnly);
+    assert!(reopened.current.transcript()?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn desktop_follow_up_queue_survives_restart_with_stored_image() -> Result<()> {
     let project = tempfile::tempdir()?;
     let home = tempfile::tempdir()?;

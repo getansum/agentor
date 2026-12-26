@@ -51,7 +51,7 @@ impl Choices {
     /// The settings of a conversation nobody has configured yet.
     fn initial() -> Self {
         Self {
-            mode: PermissionMode::ReadOnly,
+            mode: INITIAL_MODE,
             mode_tag: None,
             model: None,
             model_source: None,
@@ -81,13 +81,6 @@ impl Choices {
         };
         Ok(serde_json::to_value(&saved)?)
     }
-    fn restore(config: &Config, entry: &SessionEntry, key: Option<&ModeKey>) -> Result<Self> {
-        match &entry.settings {
-            Some((_, settings)) => Self::decode(config, settings.clone(), entry.id.as_str(), key),
-            None => Ok(Self::initial()),
-        }
-    }
-
     fn decode(
         config: &Config,
         settings: serde_json::Value,
@@ -132,12 +125,26 @@ fn read_only() -> PermissionMode {
     PermissionMode::ReadOnly
 }
 
+const INITIAL_MODE: PermissionMode = PermissionMode::ReadWrite;
+
 struct Catalog {
     mode_key: Option<ModeKey>,
     sessions: SessionCatalog,
 }
 
 impl Catalog {
+    fn restore(&self, config: &Config, entry: &SessionEntry) -> Result<Choices> {
+        match &entry.settings {
+            Some((_, settings)) => Choices::decode(
+                config,
+                settings.clone(),
+                entry.id.as_str(),
+                self.mode_key.as_ref(),
+            ),
+            None => Ok(Choices::initial()),
+        }
+    }
+
     /// The settings of a new conversation started from `fallback`. Fails when
     /// the project's default model wins but cannot be used.
     fn new_choices(
@@ -160,12 +167,19 @@ impl Catalog {
             // The last model selected by hand in this Git area.
             fallback.model_source = fallback.model.as_ref().map(|_| ModelSource::Default);
         }
-        if let Some(settings) = mode {
-            // Empty IDs aren't valid session IDs: session tags cannot authorize defaults.
-            fallback.mode = Choices::decode(config, settings.parse()?, "", self.mode_key.as_ref())
-                .map_or(PermissionMode::ReadOnly, |choices| choices.mode);
-        }
+        fallback.mode = self.preferred_mode(config, mode.as_deref())?;
         Ok(fallback)
+    }
+
+    fn preferred_mode(&self, config: &Config, saved: Option<&str>) -> Result<PermissionMode> {
+        let Some(settings) = saved else {
+            return Ok(INITIAL_MODE);
+        };
+        // Empty IDs aren't valid session IDs: session tags cannot authorize defaults.
+        Ok(
+            Choices::decode(config, settings.parse()?, "", self.mode_key.as_ref())
+                .map_or(PermissionMode::ReadOnly, |choices| choices.mode),
+        )
     }
 
     fn remember(&self, model: Option<&str>, mode: Option<PermissionMode>) -> Result<()> {
@@ -271,17 +285,19 @@ fn save_known(
     sessions: &SessionCatalog,
     number: i64,
     policy: &std::sync::Mutex<SavedPolicy>,
-    settings: &serde_json::Value,
-    mode: PermissionMode,
+    mode: Option<PermissionMode>,
+    encode: impl FnOnce(PermissionMode, &SessionEntry) -> std::result::Result<serde_json::Value, String>,
 ) -> std::result::Result<(), String> {
     let mut known = lock(policy);
+    let mode = mode.unwrap_or(known.mode);
     let entry = sessions
         .entry(number)
         .map_err(|error| error.to_string())?
         .filter(|entry| entry.settings == known.settings)
         .ok_or("Session settings changed; reopen the session")?;
+    let settings = encode(mode, &entry)?;
     let saved = sessions
-        .save_settings(&entry, settings)
+        .save_settings(&entry, &settings)
         .map_err(|error| error.to_string())?;
     *known = SavedPolicy {
         settings: saved.settings,
@@ -451,7 +467,7 @@ impl InteractiveSessions {
             &models,
         ));
         let mut choices = match &entry {
-            Some(entry) => Choices::restore(&config, entry, catalog.mode_key.as_ref())?,
+            Some(entry) => catalog.restore(&config, entry)?,
             None => Choices::initial(),
         };
         let mut picked = false;
@@ -468,6 +484,8 @@ impl InteractiveSessions {
             None => choices = catalog.new_choices(&config, &settings, choices)?,
             // Created by this launch or never opened: it has no model yet.
             Some(entry) if entry.settings.is_none() => {
+                let prefs = catalog.sessions.preferences()?;
+                choices.mode = catalog.preferred_mode(&config, prefs.mode.as_deref())?;
                 apply_default_model(&settings, &mut choices)?;
             }
             Some(_) => {}
@@ -899,12 +917,21 @@ impl InteractiveSessions {
         info.push_str(&format!("\nReasoning effort: {effort}"));
         Some(info)
     }
-    pub fn update_models(&mut self, force: bool) -> &[String] {
-        if let Some(config) = self.models.update(force) {
-            self.config = Arc::new(config);
-            self.settings.update(Arc::clone(&self.config), &self.models);
+    pub fn update_models(&mut self) {
+        if let Some(config) = self.models.update() {
+            self.apply_model_catalog(config);
         }
-        &self.models.snapshot.failed
+    }
+
+    pub(crate) async fn refresh_models(&mut self) -> (usize, Vec<String>) {
+        let config = self.models.refresh().await;
+        self.apply_model_catalog(config);
+        (self.models().count(), self.models.snapshot.failed.clone())
+    }
+
+    fn apply_model_catalog(&mut self, config: Config) {
+        self.config = Arc::new(config);
+        self.settings.update(Arc::clone(&self.config), &self.models);
     }
     /// Refresh globally managed connections between turns; existing sessions stay pinned.
     pub fn reload_connections(&mut self) -> Result<()> {
@@ -1040,9 +1067,9 @@ impl InteractiveSessions {
                 model_info,
                 ..
             } = prepared;
-            let settings = choices.encode(self.catalog.mode_key.as_ref(), entry.id.as_str())?;
             let sessions = self.catalog.sessions.clone();
-            let mode = choices.mode;
+            let mode_key = self.catalog.mode_key.clone();
+            let model_choices = choices.clone();
             self.current = entry;
             self.choices = choices.clone();
             let mut replacement = view.session.prepared_model()?;
@@ -1051,8 +1078,16 @@ impl InteractiveSessions {
                 .get_mut(&number)
                 .ok_or(crate::RuntimeError::Closed)?;
             let policy = Arc::clone(&cache.policy);
-            replacement.commit =
-                Box::new(move |_| save_known(&sessions, number, &policy, &settings, mode));
+            replacement.commit = Box::new(move |_| {
+                save_known(&sessions, number, &policy, None, |mode, entry| {
+                    Choices {
+                        mode,
+                        ..model_choices
+                    }
+                    .encode(mode_key.as_ref(), entry.id.as_str())
+                    .map_err(|error| error.to_string())
+                })
+            });
             previous.queue_model(replacement)?;
             cache.choices = choices;
             cache.model_info = model_info;
@@ -1216,7 +1251,7 @@ impl InteractiveSessions {
                 let sessions = self.catalog.sessions.clone();
                 let policy = Arc::clone(&cache.policy);
                 let save = move || {
-                    save_known(&sessions, number, &policy, &encoded, mode)
+                    save_known(&sessions, number, &policy, Some(mode), |_, _| Ok(encoded))
                         .map_err(crate::RuntimeError::Persistence)
                 };
                 Ok((
@@ -1229,9 +1264,12 @@ impl InteractiveSessions {
         Ok(session.submit_mode(command, mode, recoverable)?)
     }
 
-    /// Update the active tool policy and saved setting under the same session lock.
+    /// Save the selection and apply it before the next tool or model request.
     pub fn change_mode(&mut self, mode: PermissionMode) -> Result<()> {
-        let number = self.current.number;
+        self.change_mode_for_session(self.current.number, mode)
+    }
+
+    pub fn change_mode_for_session(&mut self, number: i64, mode: PermissionMode) -> Result<()> {
         let session = self
             .open
             .get(&number)
@@ -1240,34 +1278,45 @@ impl InteractiveSessions {
             .session
             .clone();
         session.change_mode(mode, || {
-            self.remember_mode(mode)
+            self.remember_mode(number, mode)
                 .map_err(|error| crate::RuntimeError::Persistence(error.to_string()))
         })?;
         self.save_preferences(None, Some(mode));
         Ok(())
     }
 
-    fn remember_mode(&mut self, mode: PermissionMode) -> Result<()> {
-        if self.choices.mode == mode {
-            return Ok(());
-        }
-        let choices = Choices {
-            mode,
-            ..self.choices.clone()
-        };
-        let settings = choices.encode(self.catalog.mode_key.as_ref(), self.current.id.as_str())?;
-        let entry = self
-            .catalog
-            .sessions
-            .save_settings(&self.current, &settings)?;
-        if let Some((_, cache)) = self.open.get(&entry.number) {
-            *cache.policy() = SavedPolicy {
+    fn remember_mode(&mut self, number: i64, mode: PermissionMode) -> Result<()> {
+        let (_, cache) = self
+            .open
+            .get_mut(&number)
+            .ok_or(crate::RuntimeError::Closed)?;
+        let mut known = cache.policy();
+        if known.mode != mode {
+            let entry = self
+                .catalog
+                .sessions
+                .entry(number)?
+                .filter(|entry| entry.settings == known.settings)
+                .ok_or("Session settings changed; reopen the session")?;
+            let settings = Choices {
+                mode,
+                ..cache.choices.clone()
+            }
+            .encode(self.catalog.mode_key.as_ref(), entry.id.as_str())?;
+            let entry = self.catalog.sessions.save_settings(&entry, &settings)?;
+            *known = SavedPolicy {
                 settings: entry.settings.clone(),
                 mode,
             };
+            if number == self.current.number {
+                self.current = entry;
+            }
         }
-        self.current = entry;
-        self.choices = choices;
+        drop(known);
+        cache.choices.mode = mode;
+        if number == self.current.number {
+            self.choices.mode = mode;
+        }
         Ok(())
     }
 
@@ -1279,13 +1328,89 @@ impl InteractiveSessions {
     pub fn list(&self) -> Result<Vec<SessionEntry>> {
         Ok(self.catalog.sessions.list()?)
     }
+    /// Find a saved session that may have work to recover, without opening it.
+    /// A positive result is only a hint: the runtime still checks every checkpoint.
+    pub fn recovery_seed(
+        environment: &crate::application::EnvironmentRoot,
+        root: &crate::WorkspaceRoot,
+    ) -> Result<Option<SessionEntry>> {
+        let runtime = Runtime::default();
+        runtime.bind_environment(environment.open()?);
+        let Some(catalog) = SessionCatalog::find(
+            runtime.environment().ok_or(OpenError::NoEnvironment)?,
+            root,
+            project_data::git_context(root)?,
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(catalog
+            .list()?
+            .into_iter()
+            .find(|entry| Self::has_recovery_work(&catalog, entry)))
+    }
+
+    fn has_recovery_work(catalog: &SessionCatalog, entry: &SessionEntry) -> bool {
+        use crate::session_store::{ExternalActionKind, ExternalActionStatus, ExternalActions};
+
+        let tape = catalog.tape(entry);
+        let Ok(_lock) = tape.acquire() else {
+            return false;
+        };
+        if tape.restore().is_ok_and(|saved| saved.resume.is_some()) {
+            return true;
+        }
+        ExternalActions::new(tape).actions().is_ok_and(|actions| {
+            actions.iter().any(|action| {
+                action.kind == ExternalActionKind::AgentTurn
+                    && action.status == ExternalActionStatus::OutcomeUnknown
+            })
+        })
+    }
+
+    /// Candidate background conversations in this folder, without changing focus.
+    pub fn background_recovery_candidates(&self) -> Result<Vec<i64>> {
+        Ok(self
+            .list()?
+            .into_iter()
+            .filter(|entry| {
+                entry.number != self.current.number
+                    && !self.open.contains_key(&entry.number)
+                    && Self::has_recovery_work(&self.catalog.sessions, entry)
+            })
+            .map(|entry| entry.number)
+            .collect())
+    }
+
+    /// Open a background conversation using its saved settings, without selecting it.
+    pub fn open_for_recovery(&mut self, number: i64) -> Result<ConfiguredSession> {
+        if let Some((view, _)) = self.open.get(&number) {
+            return Ok(view.clone());
+        }
+        let entry = self.catalog.entry(number)?;
+        let choices = self.catalog.restore(&self.config, &entry)?;
+        self.activate(entry, choices, false)
+    }
+
+    pub fn turn_choices_for(&self, number: i64) -> Result<TurnChoices> {
+        let (_, cache) = self.open.get(&number).ok_or(crate::RuntimeError::Closed)?;
+        let choices = &cache.choices;
+        Ok(TurnChoices {
+            mode: cache.policy().mode,
+            model: choices.model.clone().ok_or("No selected model")?,
+            model_source: choices.model_source.unwrap_or_default(),
+            profile: choices.profile.clone(),
+            effort: choices.reasoning_effort,
+        })
+    }
+
     pub fn switch(&mut self, number: i64) -> Result<ConfiguredSession> {
         let e = self
             .catalog
             .sessions
             .entry(number)?
             .ok_or("Unknown workspace session")?;
-        let choices = Choices::restore(&self.config, &e, self.catalog.mode_key.as_ref())?;
+        let choices = self.catalog.restore(&self.config, &e)?;
         // Another process may have changed the provider or permissions while
         // this view was in the background. Never pair stale tools with new choices.
         if let Some((view, settings)) = self.open.get(&number).cloned()

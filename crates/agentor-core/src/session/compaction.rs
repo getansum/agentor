@@ -251,6 +251,33 @@ impl Session {
         self.compaction.failed = self.compaction.failed.filter(|failed| failed.rejected);
     }
 
+    /// Capture older completed turns after the installed summary, retaining the
+    /// latest completed turn verbatim. Return `None` when there is no new prefix.
+    pub fn prepare_recent_compaction(&self) -> Result<Option<CompactionCandidate>, SessionError> {
+        let start = self.covered_messages();
+        let completed = self.completed_history_end();
+        let groups = history_groups(
+            self.request
+                .messages
+                .get(start..completed)
+                .unwrap_or_default(),
+        )?;
+        let count = groups.len().saturating_sub(1);
+        if count == 0 {
+            return Ok(None);
+        }
+        self.capture(start, &groups, count, self.compaction_snapshot())
+            .map(Some)
+    }
+
+    fn completed_history_end(&self) -> usize {
+        if self.abort_boundary.is_some() {
+            self.active_turn_start()
+        } else {
+            self.request.messages.len()
+        }
+    }
+
     /// Capture the next completed turns after the installed summary, for incremental compaction.
     pub fn prepare_summary_extension(
         &self,
@@ -275,12 +302,11 @@ impl Session {
         previous_summary: Option<CompactionSnapshot>,
     ) -> Result<CompactionCandidate, SessionError> {
         let messages = &self.request.messages;
-        let completed = if self.abort_boundary.is_some() {
-            self.active_turn_start()
-        } else {
-            messages.len()
-        };
-        let groups = history_groups(messages.get(start..completed).unwrap_or_default())?;
+        let groups = history_groups(
+            messages
+                .get(start..self.completed_history_end())
+                .unwrap_or_default(),
+        )?;
         self.capture(start, &groups, count, previous_summary)
     }
 

@@ -1,8 +1,10 @@
 use std::{error::Error, io::Write};
 
+use agentor_protocol::{TrustCommand, TrustScope};
+#[cfg(test)]
+use agentor_runtime::{PermissionMode, WorkspaceTrust};
 use agentor_runtime::{
-    PermissionMode, RuntimeError, SessionHandle, Workspace, WorkspaceTrust,
-    interactive::InteractiveSessions,
+    RuntimeError, SessionHandle, Workspace, interactive::InteractiveSessions, operator_commands,
 };
 use agentor_tui::{PromptInput, TerminalEvent, TerminalRenderer};
 
@@ -29,38 +31,8 @@ pub(super) fn show_policy(
     manager: Option<&InteractiveSessions>,
     output: &mut impl Write,
 ) -> std::io::Result<()> {
-    let trust = match policy.workspace_trust() {
-        WorkspaceTrust::Trusted if manager.is_some_and(InteractiveSessions::workspace_trusted) => {
-            "trusted (workspace)"
-        }
-        WorkspaceTrust::Trusted => "trusted (session)",
-        WorkspaceTrust::Undecided => "undecided",
-        WorkspaceTrust::Untrusted => "untrusted",
-    };
-    let workers = match manager {
-        _ if policy.workspace_trust() == WorkspaceTrust::Untrusted => "disabled by workspace trust",
-        Some(m) if m.automatic_delegation() => {
-            if !m.project_services() {
-                "research only (coding requires a project session, without --session)"
-            } else {
-                match (policy.workspace_trust(), policy.mode()) {
-                    (WorkspaceTrust::Trusted, PermissionMode::ReadOnly) => {
-                        "research only (coding needs /mode read-write)"
-                    }
-                    (WorkspaceTrust::Trusted, _) => "research and coding",
-                    (_, PermissionMode::ReadOnly) => {
-                        "research only (coding needs /trust workspace and /mode read-write)"
-                    }
-                    _ => "research only (coding needs /trust workspace)",
-                }
-            }
-        }
-        _ => "disabled for this launch",
-    };
-    TerminalRenderer::new(output).render(TerminalEvent::Result(&format!(
-        "Workspace: {trust} · Mode: {} · Automatic workers: {workers}",
-        super::mode::name(policy.mode())
-    )))?;
+    let status = operator_commands::trust_status(policy, manager);
+    TerminalRenderer::new(output).render(TerminalEvent::Result(&status))?;
     Ok(())
 }
 
@@ -73,24 +45,14 @@ pub(super) fn handle(
     input: &mut impl PromptInput,
     output: &mut impl Write,
 ) -> Result<(), Box<dyn Error>> {
-    let persistent = match argument {
-        "" | "status" => return show(session, manager.as_deref(), output),
-        "session" => false,
-        "workspace" => true,
-        _ => return Err("Usage: /trust [status|session|workspace]".into()),
+    let TrustCommand::Grant(scope) = TrustCommand::parse(argument)? else {
+        return show(session, manager.as_deref(), output);
     };
-    match session.permission_policy()?.workspace_trust() {
-        WorkspaceTrust::Untrusted => return Err(RuntimeError::UntrustedWorkspace.into()),
-        WorkspaceTrust::Trusted
-            if !persistent
-                || manager
-                    .as_deref()
-                    .is_some_and(InteractiveSessions::workspace_trusted) =>
-        {
-            return show(session, manager.as_deref(), output);
-        }
-        _ => {}
+    let policy = session.permission_policy()?;
+    if !operator_commands::needs_trust_grant(policy, manager.as_deref(), scope)? {
+        return show_policy(policy, manager.as_deref(), output).map_err(Into::into);
     }
+    let persistent = scope == TrustScope::Workspace;
     let manager = manager.ok_or("Trust requires an interactive session")?;
     if !input.is_interactive() {
         return Err("Trust requires confirmation in an interactive terminal".into());
@@ -111,7 +73,7 @@ pub(super) fn handle(
     let prompt = format!(
         "Trust {:?} {scope}? Git filters, configured services and coding workers may execute project code. Mode stays {}. Type yes to trust.",
         workspace.root(),
-        super::mode::name(session.permission_policy()?.mode())
+        super::mode::name(policy.mode())
     );
     if !super::confirm(input, output, &prompt)? {
         TerminalRenderer::new(output).render(TerminalEvent::Result("Trust unchanged."))?;
@@ -222,7 +184,7 @@ mod tests {
                 environment: Some(crate::tools::fixture_environment(dir.path())),
                 ..SessionServices::default()
             },
-            None,
+            Some(PermissionMode::ReadOnly),
         )?;
         let first = manager.current().number;
         let other = manager.create("other", false)?;
@@ -343,7 +305,7 @@ mod tests {
         )?;
         let trusted = read_only_policy().with_workspace_trust(WorkspaceTrust::Trusted);
         assert_eq!(view.session.permission_policy()?, trusted);
-        assert!(String::from_utf8(out)?.contains("coding needs /mode read-write"));
+        assert!(String::from_utf8(out)?.contains("coding needs write access"));
         let fork = manager.create("fork", true)?;
         assert_eq!(fork.session.permission_policy()?, read_only_policy());
         assert_eq!(

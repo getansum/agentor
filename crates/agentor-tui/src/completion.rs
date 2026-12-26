@@ -34,6 +34,8 @@ pub struct Completions {
     pub items: Vec<Candidate>,
     pub submit_as_typed: bool,
     pub prepend_space: bool,
+    /// Provider already filtered and ranked this list.
+    pub ranked: bool,
 }
 
 /// Receives the draft up to the cursor and whether a foreground turn is running.
@@ -111,7 +113,7 @@ impl Completion {
         let Some(query) = line.get(data.start..) else {
             return;
         };
-        if !query.is_empty() && !data.items.is_empty() {
+        if !data.ranked && !query.is_empty() && !data.items.is_empty() {
             let matcher = self
                 .matcher
                 .get_or_insert_with(|| Matcher::new(nucleo_matcher::Config::DEFAULT));

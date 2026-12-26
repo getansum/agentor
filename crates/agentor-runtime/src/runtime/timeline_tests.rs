@@ -558,6 +558,7 @@ async fn fixture_turn_writes_the_expected_records() -> Result<(), Box<dyn std::e
             "tasks_saved",
             "turn_started",
             "user_message",
+            "model_step_started",
             "assistant_text",
             "assistant_message",
             "turn_ended",

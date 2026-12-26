@@ -186,6 +186,23 @@ impl CodingWork {
         agentor_protocol::Question,
         Option<WorkerSelection>,
     )> {
+        let question = scope
+            .worker_question(&id.0)?
+            .ok_or("worker has no unanswered saved question")?;
+        let attempt = scope.unanswered_worker(&id.0, question.id)?;
+        let (work, session, selection) =
+            Self::reopen(workspace, policy, scope, id, team, &attempt)?;
+        Ok((work, session, question, selection))
+    }
+
+    pub(super) fn reopen(
+        workspace: &Workspace,
+        policy: PermissionPolicy,
+        scope: &ExternalActions,
+        id: &AgentInstanceId,
+        team: &Arc<Team>,
+        attempt: &crate::effects::ExternalAction,
+    ) -> Result<(Self, agentor_storage::SessionId, Option<WorkerSelection>)> {
         authorize(policy)?;
         let root = WorkspaceRoot::new(workspace.root())?;
         let baseline_path = record_path(&root, scope, id, "baseline")?;
@@ -226,12 +243,11 @@ impl CodingWork {
             _ => return Err("no verified checkout identity".into()),
         }
         let session = agentor_storage::SessionId::new(saved.session)?;
-        let question = scope
-            .worker_question(&id.0)?
-            .ok_or("worker has no unanswered saved question")?;
-        let attempt = scope.unanswered_worker(&id.0, question.id)?;
-        if attempt.goal != saved.goal {
-            return Err("worker question belongs to another goal revision".into());
+        if session != super::worker_session_id(id)?
+            || attempt.executor.as_deref() != Some(id.0.as_str())
+            || attempt.goal != saved.goal
+        {
+            return Err("worker attempt belongs to another assignment or goal revision".into());
         }
         saved
             .initial
@@ -253,7 +269,6 @@ impl CodingWork {
                 publication: None,
             },
             session,
-            question,
             saved.selection,
         ))
     }

@@ -11,7 +11,7 @@ use agentor_model::{
 use agentor_protocol::QuestionId;
 use agentor_storage::SessionId;
 use agentor_workspace::WorkspaceRoot;
-use futures_util::stream;
+use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 
 use super::*;
@@ -1268,6 +1268,137 @@ async fn cancelled_run_preserves_only_admitted_prompts() {
             assert!(fixture.tape().restore().unwrap().question.is_none());
         }
     }
+    let provider = FakeModel::new(vec![]);
+    assert!(matches!(
+        fixture.resume(&provider).await,
+        Outcome::Failed {
+            error: FailureCode::Session,
+            ..
+        }
+    ));
+    assert!(provider.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn interrupted_headless_request_restores_tool_results_without_replaying() {
+    struct InterruptedModel {
+        requests: Mutex<Vec<ModelRequest>>,
+        at_second_request: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    }
+    impl ModelProvider for InterruptedModel {
+        fn stream(&self, request: ModelRequest, _: CancellationToken) -> ModelStream {
+            let mut requests = self.requests.lock().unwrap();
+            requests.push(request);
+            if requests.len() == 1 {
+                return Box::pin(stream::iter([Ok(response(
+                    "Read the notes",
+                    FinishReason::ToolCalls,
+                    vec![call("read-once", "read", json!({"path":"notes.txt"}))],
+                ))]));
+            }
+            self.at_second_request
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .send(())
+                .unwrap();
+            Box::pin(
+                stream::iter([Ok(ModelEvent::TextDelta("Partial reply".into()))])
+                    .chain(stream::pending()),
+            )
+        }
+    }
+
+    let fixture = ResumeFixture::new();
+    let notes = fixture.directory.path().join("notes.txt");
+    fs::write(&notes, "Original notes").unwrap();
+    let (started, started_rx) = tokio::sync::oneshot::channel();
+    let interrupted = InterruptedModel {
+        requests: Mutex::new(vec![]),
+        at_second_request: Mutex::new(Some(started)),
+    };
+    {
+        let token = CancellationToken::new();
+        let run = execute(
+            fixture_session(),
+            &interrupted,
+            (&fixture.workspace, None),
+            (
+                OneShot::Send {
+                    images: vec![],
+                    prompt: "Inspect".into(),
+                },
+                Some(fixture.tape()),
+            ),
+            &token,
+            |_| Ok(()),
+        );
+        tokio::select! {
+            biased;
+            result = run => panic!("interrupted turn finished early: {result:?}"),
+            started = started_rx => started.unwrap(),
+        }
+        // Drop the one-shot future as a process exit would: do not cancel it.
+    }
+    let attempts = fixture.actions();
+    assert_eq!(
+        attempts.last().unwrap().status,
+        crate::ExternalActionStatus::OutcomeUnknown
+    );
+    fs::remove_file(notes).unwrap();
+
+    let provider = FakeModel::new(vec![vec![Ok(response("Done", FinishReason::Stop, vec![]))]]);
+    let outcome = fixture.resume(&provider).await;
+    assert!(
+        matches!(outcome, Outcome::Completed { ref result, .. } if result.as_deref() == Some("Done"))
+    );
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let before = interrupted.requests.lock().unwrap();
+    assert!(requests[0].messages == before[1].messages);
+    assert!(requests[0].messages.iter().any(|message| matches!(
+        message, Message::Tool(result) if result.tool_call_id == "read-once" && result.content.contains("Original notes")
+    )));
+    assert!(
+        matches!(dialogue(&fixture.tape()).last(), Some(Message::Assistant(message)) if message.content.as_deref() == Some("Done"))
+    );
+}
+
+#[tokio::test]
+async fn interrupted_headless_request_refuses_to_resume_with_uncertain_external_effect() {
+    use crate::{ExternalActionKind, execution::SessionLog};
+    use agentor_protocol::{CommandExecution, ResumePoint};
+
+    let fixture = ResumeFixture::new();
+    let mut session = fixture_session();
+    let (mut log, _) = SessionLog::restore(fixture.tape(), &mut session).unwrap();
+    let actions = log.external_actions(&session, None, None);
+    let actions = log.begin_turn(actions, None, true).unwrap().unwrap();
+    log.user_message("Inspect", &[]).unwrap();
+    let _effect = actions
+        .begin(ExternalActionKind::Exec, CommandExecution::Foreground, None)
+        .unwrap();
+    log.step_started(|| ResumePoint {
+        model: session.model().into(),
+        policy: format!("{:?}", tools::read_only_policy()),
+        assignment: false,
+        skill: None,
+    })
+    .unwrap();
+    log.leave_turn();
+    assert!(fixture.tape().restore().unwrap().resume.is_some());
+
+    let provider = FakeModel::new(vec![]);
+    assert!(matches!(
+        fixture.resume(&provider).await,
+        Outcome::Failed {
+            error: FailureCode::Session,
+            ..
+        }
+    ));
+    assert!(provider.requests.lock().unwrap().is_empty());
+    assert_eq!(fixture.actions().len(), 2);
 }
 
 #[tokio::test]
@@ -1389,7 +1520,7 @@ async fn continuation_cancelled_after_a_tool_is_not_replayed() {
     let provider = FakeModel::new(vec![vec![Ok(response("Done", FinishReason::Stop, vec![]))]]);
     assert_eq!(
         fixture.resume(&provider).await.diagnostic(),
-        Some("saved session has no question checkpoint")
+        Some("saved session has no question or safely resumable model checkpoint")
     );
     assert!(provider.requests.lock().unwrap().is_empty());
     assert!(matches!(

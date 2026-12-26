@@ -266,14 +266,13 @@ impl Session {
     }
 
     /// Replaces the always-advertised and discoverable tool schemas together.
+    /// A response already received keeps its pending calls; the host must
+    /// authorize those calls against its current policy before executing them.
     pub fn replace_tool_catalog(
         &mut self,
         tools: Vec<ToolDefinition>,
         deferred: Vec<ToolDefinition>,
     ) -> Result<(), SessionError> {
-        if self.abort_boundary.is_some() {
-            return Err(SessionError::TurnActive);
-        }
         self.request.tools = tools;
         self.deferred_tools = deferred;
         self.retain_selected_tools();

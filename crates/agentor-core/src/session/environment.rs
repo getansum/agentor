@@ -76,6 +76,8 @@ impl EnvironmentState {
             .acknowledged
             .iter()
             .flatten()
+            // Access remains in the current status, not in a change announcement.
+            .filter(|seen| seen.name != "access_mode")
             .filter_map(|seen| {
                 let now = self.current.iter().find(|fact| fact.name == seen.name)?;
                 (now.value != seen.value)
@@ -96,9 +98,9 @@ impl EnvironmentState {
 mod tests {
     use super::*;
 
-    fn facts(access: &str) -> Vec<EnvironmentFact> {
+    fn facts(role: &str, access: &str) -> Vec<EnvironmentFact> {
         vec![
-            EnvironmentFact::new("role", "primary"),
+            EnvironmentFact::new("role", role),
             EnvironmentFact::new("access_mode", access),
         ]
     }
@@ -109,7 +111,7 @@ mod tests {
         assert_eq!(state.state(), "");
         assert_eq!(state.changes(), "");
 
-        state.set(facts("read_only"));
+        state.set(facts("primary", "read_only"));
         assert_eq!(
             state.state(),
             "Session environment: role=primary; access_mode=read_only."
@@ -117,18 +119,21 @@ mod tests {
         assert_eq!(state.changes(), "");
         state.acknowledge();
 
-        state.set(facts("read_write"));
+        state.set(facts("primary", "read_write"));
+        assert_eq!(state.changes(), "");
+        state.set(facts("worker", "read_write"));
         let changed = state.changes();
-        assert!(changed.starts_with(
-            "Changed since your previous response: access_mode was read_only, now read_write."
-        ));
+        assert!(
+            changed
+                .starts_with("Changed since your previous response: role was primary, now worker.")
+        );
         // A failed or retried request keeps the note.
         assert_eq!(state.changes(), changed);
 
         state.acknowledge();
         assert_eq!(
             state.state(),
-            "Session environment: role=primary; access_mode=read_write."
+            "Session environment: role=worker; access_mode=read_write."
         );
         assert_eq!(state.changes(), "");
     }
@@ -136,16 +141,16 @@ mod tests {
     #[test]
     fn a_replacement_session_inherits_what_the_model_was_told() {
         let mut previous = EnvironmentState::default();
-        previous.set(facts("read_only"));
+        previous.set(facts("primary", "read_only"));
         previous.acknowledge();
 
         let mut replacement = EnvironmentState::default();
         replacement.inherit(previous.acknowledged().map(<[_]>::to_vec));
-        replacement.set(facts("bypass"));
+        replacement.set(facts("worker", "bypass"));
         assert!(
             replacement
                 .changes()
-                .contains("access_mode was read_only, now bypass")
+                .contains("role was primary, now worker")
         );
     }
 }

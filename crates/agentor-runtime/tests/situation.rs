@@ -77,7 +77,7 @@ async fn the_projection_names_the_running_model_and_why() -> Result<(), Box<dyn 
     assert_eq!(projection.client, ClientKind::Cli);
     assert_eq!(projection.role, SessionRole::Primary);
     assert_eq!(projection.profile, None);
-    assert_eq!(projection.access_mode, AccessMode::ReadOnly);
+    assert_eq!(projection.access_mode, AccessMode::ReadWrite);
     assert!(!projection.workspace_trusted);
     assert_eq!(projection.next_model, None);
     assert_eq!(
@@ -94,10 +94,10 @@ async fn the_projection_names_the_running_model_and_why() -> Result<(), Box<dyn 
     );
 
     // A manual mode change is visible to the next read of the same session.
-    sessions.change_mode(PermissionMode::ReadWrite)?;
+    sessions.change_mode(PermissionMode::ReadOnly)?;
     assert_eq!(
         view.session.inspect_session()?.access_mode,
-        AccessMode::ReadWrite
+        AccessMode::ReadOnly
     );
 
     // A second live conversation does not mix with the first: it starts from
@@ -339,7 +339,7 @@ id = 'other'
             environment: environment(home.path()),
             ..Default::default()
         },
-        None,
+        Some(PermissionMode::ReadOnly),
         false,
         LaunchSession::Default,
     )?;
@@ -399,15 +399,12 @@ id = 'other'
     assert_eq!(inspected.model.source, ModelSource::Default);
     assert!(!answer.contains(&root.canonicalize()?.display().to_string()));
 
-    // The operator widens access between turns: the next request says so once.
+    // The operator widens access: the status changes without an announcement.
     sessions.change_mode(PermissionMode::ReadWrite)?;
     let turn = view.session.send_message("Continue".into())?;
     let (stream, request) = accept(&listener).await?;
     assert!(status(&request)?.contains("access_mode=read_write"));
-    let changed = last(&request)?;
-    assert!(changed.contains(
-        "Changed since your previous response: access_mode was read_only, now read_write."
-    ));
+    assert!(!last(&request)?.contains("Changed since"));
     complete(stream).await?;
     turn.wait().await?;
 
@@ -992,7 +989,7 @@ async fn a_mode_change_ends_an_accepted_choice_before_the_next_message()
     accept_other(&listener, &session, "Propose").await?;
     let mut changes = session.subscribe_model_proposal();
     changes.borrow_and_update();
-    sessions.change_mode(PermissionMode::ReadWrite)?;
+    sessions.change_mode(PermissionMode::ReadOnly)?;
     assert!(changes.has_changed()?);
     let ended = session.model_proposal().ok_or("no proposal")?;
     assert_eq!(

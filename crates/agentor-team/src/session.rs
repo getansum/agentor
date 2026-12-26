@@ -125,6 +125,10 @@ pub trait WorkerSession: Send + Sync {
     /// Starts or continues a turn immediately; a concurrent command is `Busy`.
     fn start(&self, input: SessionCommand) -> Result<WorkerTurn, WorkerError>;
     fn start_pending(&self, id: u64) -> Result<WorkerTurn, WorkerError>;
+    /// Starts only a recorded model request; never resubmits an input or a tool.
+    fn try_resume_interrupted(&self) -> Result<Option<WorkerTurn>, WorkerError> {
+        Ok(None)
+    }
     fn cancel_command(&self, id: CommandId);
     fn set_permission_mode(&self, mode: PermissionMode) -> Result<(), WorkerError>;
     fn permission_policy(&self) -> Result<PermissionPolicy, WorkerError>;

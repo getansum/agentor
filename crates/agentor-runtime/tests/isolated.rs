@@ -1606,6 +1606,140 @@ async fn failed_worker_checkpoint_survives_reopen_and_late_edits() -> Result<(),
 }
 
 #[tokio::test]
+async fn reopens_owner_and_coding_worker_at_their_saved_model_steps() -> Result<(), Box<dyn Error>>
+{
+    use agentor_runtime::{SessionHandle, interactive::InteractiveSessions, team::AgentInstanceId};
+
+    let fixture = Fixture::new().await?;
+    let open = || {
+        InteractiveSessions::open(
+            fixture.options()?.source,
+            fixture.services(),
+            Some(PermissionMode::ReadWrite),
+        )
+    };
+    let id = AgentInstanceId("editor".into());
+    let (manager, view) = open()?;
+    let session_id = manager.current().id.clone();
+    let turn = view.session.send_message("Delegate the body edit".into())?;
+    timeout(Duration::from_secs(20), async {
+        let (stream, _) = accept(&fixture.listener).await?;
+        tool(
+            stream,
+            "team_add",
+            json!({"id":"body","expected_result":"Edit body"}),
+        )
+        .await?;
+        let (stream, _) = accept(&fixture.listener).await?;
+        tool(
+            stream,
+            "agent_start",
+            json!({"id":"editor","prompt":"Edit the body once","item":"body","paths":["file"]}),
+        )
+        .await?;
+        let (owner, worker) = started(&fixture.listener).await?;
+        let (worker, _) = fixture.edit(worker.0, "old body", "agent body").await?;
+        SessionHandle::shutdown_tasks(std::slice::from_ref(&view.session), Duration::from_secs(5))
+            .await?;
+        assert!(turn.wait().await.is_err());
+        drop((owner, worker));
+        Ok::<_, Box<dyn Error>>(())
+    })
+    .await??;
+    drop(view);
+    drop(manager);
+
+    let (manager, view) = open()?;
+    let owner = view.session.coordination();
+    let running = owner.agent_view(&id)?;
+    assert!(running.coding);
+    assert!(!running.archived);
+    timeout(Duration::from_secs(20), async {
+        let (worker, request) = accept(&fixture.listener).await?;
+        assert!(tool_content(&request)?.contains("\"status\":\"edited\""));
+        assert_eq!(
+            request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|message| message["role"] == "user"
+                    && message["content"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("Edit the body once")))
+                .count(),
+            1
+        );
+        let parent = view
+            .session
+            .try_resume_interrupted()?
+            .ok_or("parent should resume with a tracked child")?;
+        let (stream, request) = accept(&fixture.listener).await?;
+        assert_eq!(tool_result(&request)?["status"], "started");
+        reply(worker, "Worker continued from saved edits", "stop").await?;
+        reply(stream, "Owner continued from saved delegation", "stop").await?;
+        parent.wait().await?;
+        let status = owner.wait(&id).await?;
+        assert_eq!(
+            status.reply.as_deref(),
+            Some("Worker continued from saved edits")
+        );
+        Ok::<_, Box<dyn Error>>(())
+    })
+    .await??;
+    assert_eq!(fs::read_to_string(fixture.source().join("file"))?, INITIAL);
+    let attempts = fixture
+        .actions(&session_id)?
+        .into_iter()
+        .filter(|action| action.kind == ExternalActionKind::AgentTurn)
+        .collect::<Vec<_>>();
+    assert_eq!(attempts.len(), 1, "the worker must not be delegated twice");
+    assert_eq!(attempts[0].status, ExternalActionStatus::Completed);
+    drop(owner);
+    drop(view);
+    drop(manager);
+
+    {
+        let (_manager, view) = open()?;
+        let owner = view.session.coordination();
+        let agents = owner.list()?;
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].member.instance_id, id);
+        assert_eq!(agents[0].phase, agentor_protocol::SessionPhase::Idle);
+        let saved = owner.agent_view(&id)?;
+        assert!(saved.coding && saved.archived);
+        assert!(
+            owner.worker_sessions().is_empty(),
+            "history is not a live session"
+        );
+        assert!(owner.agent_queue(&id, saved.state.instance_id)?.is_empty());
+        let mut subscription = owner.subscribe_agent(&id)?;
+        let Some(agentor_protocol::TimelineUpdate::Timeline(timeline)) = subscription.try_recv()?
+        else {
+            return Err("expected saved worker timeline".into());
+        };
+        let history = agentor_protocol::SessionView::from(*timeline);
+        assert_eq!(history.state.instance_id, saved.state.instance_id);
+        assert_eq!(
+            history.transcript.last_reply(),
+            Some("Worker continued from saved edits")
+        );
+        assert!(
+            owner
+                .start(
+                    &id,
+                    agentor_protocol::SessionCommand::Send("Do not start".into())
+                )
+                .is_err()
+        );
+        owner.close(&id)?;
+        assert!(owner.list()?.is_empty());
+    }
+    let (_manager, view) = open()?;
+    assert!(view.session.coordination().list()?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn resumes_saved_worker_question_with_original_baseline() -> Result<(), Box<dyn Error>> {
     use agentor_runtime::{interactive::InteractiveSessions, team::AgentInstanceId};
     for (in_git, commit_only) in [(true, false), (false, false), (true, true)] {

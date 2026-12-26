@@ -317,11 +317,17 @@ mod tests {
     fn cancel_targets_the_selected_active_task(cx: &mut TestAppContext) {
         cx.update(gpui_component::init);
         let events = Rc::new(RefCell::new(Vec::new()));
-        let mut tasks = jobs::example();
-        tasks.tasks[3].status = agentor_protocol::TaskState::Cancelling;
-        tasks.tasks[4].status = agentor_protocol::TaskState::Queued;
-        let monitor = tasks.tasks[2].id;
-        let process = tasks.tasks[4].id;
+        let mut state =
+            agentor_desktop_model::fixtures::state(agentor_protocol::SessionPhase::Idle);
+        state.tasks = jobs::example().tasks;
+        state.tasks[3].status = agentor_protocol::TaskState::Cancelling;
+        state.tasks[4].status = agentor_protocol::TaskState::Queued;
+        let monitor = state.tasks[2].id;
+        let process = state.tasks[4].id;
+        state.tasks.reverse();
+        let tasks = jobs::Props::new(&state, |id| {
+            (id == process).then(|| format!("cargo test -- {}", "long-filter".repeat(80)))
+        });
         let (_, window) = cx.add_window_view(|window, cx| {
             let view = cx.new(|cx| {
                 let mut view = Inspector::new(window, cx);
@@ -344,13 +350,19 @@ mod tests {
             let panel = cx.new(|_| ActivityPanel(view));
             gpui_component::Root::new(panel, window, cx)
         });
-        window.simulate_resize(size(px(392.), px(680.)));
+        let width = px(210.);
+        window.simulate_resize(size(width, px(680.)));
         window.run_until_parked();
         for label in ["cancel-task-0", "cancel-task-1", "cancel-task-3"] {
             assert!(window.debug_bounds(label).is_none());
         }
         for label in ["cancel-task-2", "cancel-task-4"] {
-            let point = window.debug_bounds(label).expect(label).center();
+            let bounds = window.debug_bounds(label).expect(label);
+            assert!(
+                bounds.left() >= px(0.) && bounds.right() <= width,
+                "{label}: {bounds:?}"
+            );
+            let point = bounds.center();
             window.simulate_mouse_down(point, MouseButton::Left, Modifiers::default());
             window.simulate_mouse_up(point, MouseButton::Left, Modifiers::default());
             window.run_until_parked();

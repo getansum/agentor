@@ -14,6 +14,7 @@ use crate::{
     workspace::{self, Panel, Workspace},
 };
 use agentor_desktop_model::{Delivery, Origin};
+use agentor_protocol::{OperatorCommand, TrustCommand, TrustScope};
 use gpui::*;
 use std::path::PathBuf;
 use tokio::sync::mpsc;
@@ -23,11 +24,16 @@ pub struct Coordinator {
     directory: PathBuf,
     layout: Layout,
     actions: Option<mpsc::Sender<Action>>,
+    modes: Option<mpsc::UnboundedSender<session::ModeSelection>>,
     remote_rename_pending: bool,
+    trust_prompt_pending: bool,
     agent_send: Option<Entity<agent_chat::Chat>>,
     delivery: Delivery,
     state: State,
+    // The conversation owns the transcript; keep the saved identity for window focus.
+    session_id: Option<String>,
     notice: Option<String>,
+    workspace_files: Option<std::sync::Arc<Vec<String>>>,
 }
 
 fn connect(
@@ -41,7 +47,7 @@ fn connect(
         &selection,
         agentor_runtime::interactive::LaunchSession::Restore { .. }
     );
-    let (actions, mut updates) = session::connect(directory.clone(), selection);
+    let (actions, modes, mut updates) = session::connect(directory.clone(), selection);
     cx.spawn_in(w, async move |host, cx| {
         loop {
             let state = updates.borrow_and_update().clone();
@@ -65,7 +71,9 @@ fn connect(
         }
     })
     .detach();
-    Coordinator::bind(directory, layout, actions, w, cx)
+    let mut coordinator = Coordinator::bind(directory, layout, actions, w, cx);
+    coordinator.modes = Some(modes);
+    coordinator
 }
 
 impl Render for Coordinator {
@@ -140,15 +148,29 @@ impl Coordinator {
             use composer::Event::*;
             let action = match event.clone() {
                 Send(text, images) => Action::Send(text, images),
+                Command(OperatorCommand::Trust(TrustCommand::Grant(scope))) => {
+                    host.confirm_trust(scope, w, cx);
+                    return;
+                }
+                Command(command) => {
+                    let Some(session) = host.state.current else {
+                        return;
+                    };
+                    Action::Command(session, command)
+                }
                 Stop => Action::Stop,
                 Mode(mode) => {
                     use agentor_desktop_model::composer::Mode as Choice;
                     use agentor_runtime::PermissionMode as Policy;
-                    Action::Mode(match mode {
-                        Choice::ReadOnly => Policy::ReadOnly,
-                        Choice::ReadWrite => Policy::ReadWrite,
-                        Choice::Bypass => Policy::Bypass,
-                    })
+                    if let (Some(modes), Some(number)) = (&host.modes, host.state.current) {
+                        let mode = match mode {
+                            Choice::ReadOnly => Policy::ReadOnly,
+                            Choice::ReadWrite => Policy::ReadWrite,
+                            Choice::Bypass => Policy::Bypass,
+                        };
+                        let _ = modes.send(session::ModeSelection { number, mode });
+                    }
+                    return;
                 }
                 Model(name) => Action::Model(name),
                 DefaultModel(change) => Action::ChangeDefaultModel(change),
@@ -212,11 +234,15 @@ impl Coordinator {
             directory,
             layout,
             actions: actions.into(),
+            modes: None,
             remote_rename_pending: false,
+            trust_prompt_pending: false,
             agent_send: None,
             delivery: Delivery::default(),
             state: State::default(),
+            session_id: None,
             notice: None,
+            workspace_files: None,
         }
     }
     fn open_agent(&mut self, id: String, w: &mut Window, cx: &mut Context<Self>) {
@@ -405,11 +431,67 @@ impl Coordinator {
         })
         .detach();
     }
+    fn confirm_trust(&mut self, scope: TrustScope, w: &mut Window, cx: &mut Context<Self>) {
+        if self.trust_prompt_pending {
+            return;
+        }
+        let (Some(instance), Some(number), Some(root)) = (
+            self.state.instance,
+            self.state.current,
+            self.state.media_root.as_ref(),
+        ) else {
+            self.notice = Some("No active session.".into());
+            self.sync(None, w, cx);
+            return;
+        };
+        let duration = match scope {
+            TrustScope::Session => format!("Only for session #{number} until exit."),
+            TrustScope::Workspace => "For this workspace, including future launches.".into(),
+        };
+        let answer = w.prompt(
+            PromptLevel::Warning,
+            "Grant workspace trust?",
+            Some(&format!(
+                "{}\n{duration}\nGit filters, configured services and coding workers may execute project code. The access mode will not change.",
+                root.display()
+            )),
+            &["Cancel", "Trust"],
+            cx,
+        );
+        self.trust_prompt_pending = true;
+        self.sync(None, w, cx);
+        cx.spawn_in(w, async move |host, cx| {
+            let confirmed = matches!(answer.await, Ok(1));
+            let _ = host.update_in(cx, |host, w, cx| {
+                host.trust_prompt_pending = false;
+                if confirmed && host.state.instance == Some(instance) {
+                    host.dispatch(
+                        Action::GrantConfirmedTrust(instance, scope),
+                        Origin::Other,
+                        w,
+                        cx,
+                    );
+                } else {
+                    host.notice = Some(
+                        if confirmed {
+                            "Session changed."
+                        } else {
+                            "Trust unchanged."
+                        }
+                        .into(),
+                    );
+                    host.sync(None, w, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     fn dispatch(&mut self, action: Action, origin: Origin, w: &mut Window, cx: &mut Context<Self>) {
         let Some(actions) = &self.actions else {
             return;
         };
-        if self.delivery.pending() {
+        if self.delivery.pending() || self.trust_prompt_pending {
             return;
         }
         let failed = match actions.try_send(action) {
@@ -436,13 +518,14 @@ impl Coordinator {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let result = if self.delivery.pending() || self.remote_rename_pending {
-            Err("Another action is being delivered. Try again shortly.".into())
-        } else if let Some(actions) = &self.actions {
-            actions.try_send(action).map_err(|e| e.to_string())
-        } else {
-            Err("The project is not connected.".into())
-        };
+        let result =
+            if self.delivery.pending() || self.remote_rename_pending || self.trust_prompt_pending {
+                Err("Another action is being delivered. Try again shortly.".into())
+            } else if let Some(actions) = &self.actions {
+                actions.try_send(action).map_err(|e| e.to_string())
+            } else {
+                Err("The project is not connected.".into())
+            };
         match result {
             Ok(()) => {
                 self.delivery.sent(self.state.ack, Origin::Other);
@@ -484,6 +567,12 @@ impl Coordinator {
         )
         .with_offers(state.offer.clone(), state.default_model_offer.clone());
         inspector.update(cx, |panel, cx| panel.sync(props, cx));
+        let session_id = state
+            .view
+            .as_ref()
+            .and_then(|view| view.state.session_id.clone());
+        let identity_changed = self.session_id != session_id;
+        self.session_id = session_id;
         let conversation = self.view.read(cx).conversation.clone();
         conversation.update(cx, |view, cx| {
             view.media_root.clone_from(&state.media_root);
@@ -501,8 +590,27 @@ impl Coordinator {
         if focus_changed {
             self.set_active_agent(None, cx);
         }
+        if self.state.media_root != state.media_root {
+            self.workspace_files = None;
+            if let Some(root) = state.media_root.clone() {
+                let scan_root = root.clone();
+                let scan = cx.background_spawn(async move {
+                    agentor_runtime::file_mentions::catalog(&scan_root).unwrap_or_default()
+                });
+                cx.spawn_in(w, async move |host, cx| {
+                    let files = scan.await;
+                    let _ = host.update_in(cx, |host, w, cx| {
+                        if host.state.media_root.as_ref() == Some(&root) {
+                            host.workspace_files = Some(std::sync::Arc::new(files));
+                            host.sync(None, w, cx);
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
         self.state = state;
-        if focus_changed {
+        if focus_changed || identity_changed {
             cx.emit(Navigation::FocusChanged);
         }
         self.sync(
@@ -512,7 +620,8 @@ impl Coordinator {
         );
     }
     fn sync(&mut self, ack: Option<bool>, w: &mut Window, cx: &mut Context<Self>) {
-        let pending = self.delivery.pending() || self.remote_rename_pending;
+        let pending =
+            self.delivery.pending() || self.remote_rename_pending || self.trust_prompt_pending;
         let state = &self.state;
         let view = self.view.read(cx);
         let sessions = view.sessions.clone();
@@ -534,7 +643,10 @@ impl Coordinator {
             current: state.current,
             sessions: state.entries.iter().map(|e| e.number).collect(),
             busy: state.busy,
+            commands: true,
+            workspace_files: self.workspace_files.clone(),
             enabled: state.current.is_some() && !pending && !nav.editing(),
+            mode_enabled: self.modes.is_some() && state.current.is_some(),
             mode: state.mode.clone(),
             model: state.model.clone(),
             profile: state.profile.clone(),

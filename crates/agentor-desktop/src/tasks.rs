@@ -49,7 +49,9 @@ where
         .when(marker.is_none(), |d| {
             d.child(crate::spinner::running(color))
         });
-    let body = row(SESSION).px_2().child(indicator).child(
+    // A virtual list measures each row independently; fill its available width
+    // so the title truncates instead of pushing the cancel button offscreen.
+    let body = row(SESSION).w_full().px_2().child(indicator).child(
         div()
             .flex_1()
             .min_w_0()
@@ -70,6 +72,7 @@ where
             div()
                 .id(("cancel-task", index))
                 .debug_selector(|| format!("cancel-task-{index}"))
+                .flex_shrink_0()
                 .child(control("Cancel task", IconName::Close, false).on_click(cancel(task.id))),
         )
     } else {

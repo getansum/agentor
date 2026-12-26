@@ -649,7 +649,10 @@ impl Dispatcher {
         session: &mut Session,
         mode: PermissionMode,
     ) -> Result<(), SetPermissionModeError> {
-        if self.local_only && mode != self.policy.mode() {
+        if mode == self.policy.mode() {
+            return Ok(());
+        }
+        if self.local_only {
             return Err(SetPermissionModeError::LocalOnly);
         }
         let updated = self.policy.with_mode(mode);
@@ -660,7 +663,6 @@ impl Dispatcher {
             self.extensions(),
             self.goal_tool.as_deref(),
         )?;
-        agentor_diagnostics::info!(event = "permission_mode_changed", previous = ?self.policy.mode(), current = ?mode);
         let lowered = mode == PermissionMode::ReadOnly
             || self.policy.mode() == PermissionMode::Bypass && mode == PermissionMode::ReadWrite;
         self.policy = updated;

@@ -54,7 +54,8 @@ pub enum Command {
     Send {
         prompt: String,
     },
-    /// Continue an answered question without adding a new prompt.
+    /// Continue an answered question or a safe interrupted model request
+    /// without adding a new prompt.
     Resume,
 }
 

@@ -63,7 +63,7 @@ fn status(request: &ModelRequest, late: bool) -> (String, Option<String>) {
 }
 
 #[tokio::test]
-async fn a_changed_fact_is_named_for_one_answer_in_both_placements() {
+async fn access_changes_refresh_status_without_a_notice_in_either_placement() {
     for late in [false, true] {
         let provider = Recording {
             late,
@@ -83,8 +83,7 @@ async fn a_changed_fact_is_named_for_one_answer_in_both_placements() {
             );
         }
         assert!(seen[0].1.is_none());
-        let change = seen[1].1.as_ref().unwrap();
-        assert!(change.contains("access_mode was read_only, now read_write"));
+        assert!(seen[1].1.is_none());
         assert!(seen[2].1.is_none());
         // The status is request-only: the saved history holds no trace of it.
         assert!(

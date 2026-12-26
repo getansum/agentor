@@ -1,12 +1,5 @@
-//! Desktop resumes only at a recorded model request: any later change of the
-//! dialogue leaves the interrupted turn without a point to continue from.
+//! Resume only at a recorded model request, without replaying tools.
 use super::*;
-
-use agentor_protocol::ResumePoint;
-
-fn matches_session(resume: &ResumePoint, session: &Session, dispatcher: &Dispatcher) -> bool {
-    resume.model == session.model() && resume.policy == format!("{:?}", dispatcher.policy())
-}
 
 impl SessionHandle {
     /// Start the saved model step, if any, without resubmitting input or tools.
@@ -37,41 +30,15 @@ impl LiveSession {
         if !self.restored || self.pending.is_some() || self.failed {
             return Ok(false);
         }
-        let Some(step) = self.log.interrupted_step() else {
-            return Ok(false);
-        };
-        if !matches_session(&step.resume, &self.session, &self.dispatcher) {
-            return Ok(false);
-        }
-        let Some(scope) = self.log.external_actions(&self.session, None, None) else {
-            return Ok(false);
-        };
-        let actions = scope
-            .actions()
-            .map_err(|error| RuntimeError::Persistence(error.to_string()))?;
-        let current = actions.iter().rev().find(|action| {
-            matches!(
-                action.kind,
-                ExternalActionKind::Turn | ExternalActionKind::ContinueTurn
-            )
+        let delegate = self.dispatcher.delegation().and_then(|delegation| {
+            agentor_team::coordination::host::model_delegation(delegation.host.as_ref())
         });
-        if !current.is_some_and(|action| {
-            action.id == step.attempt && action.status == ExternalActionStatus::OutcomeUnknown
-        }) {
-            return Ok(false);
-        }
-        Ok(!actions.iter().any(|action| {
-            !matches!(
-                action.kind,
-                ExternalActionKind::Turn
-                    | ExternalActionKind::ContinueTurn
-                    | ExternalActionKind::QueuedTurn
-            ) && matches!(
-                action.status,
-                ExternalActionStatus::OutcomeUnknown
-                    | ExternalActionStatus::EffectsUnconfirmed
-                    | ExternalActionStatus::NeedsInput
-            )
-        }))
+        Ok(crate::execution::resumable_model_step(
+            &self.log,
+            &self.session,
+            &self.dispatcher,
+            |action| delegate.is_some_and(|delegate| delegate.tracks_recovered_worker(action)),
+        )?
+        .is_some())
     }
 }

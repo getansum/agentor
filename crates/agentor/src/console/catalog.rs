@@ -1,5 +1,5 @@
 //! Slash command grammar shared by interactive completion and compact help.
-use agentor_protocol::ReasoningEffort;
+use agentor_protocol::{CommandName, ReasoningEffort};
 
 #[derive(Clone, Copy)]
 pub(super) enum Source {
@@ -485,10 +485,14 @@ pub(super) static COMMANDS: &[Spec] = &[
         Text,
     ),
     spec(
-        "/compact",
-        "<turns> <summary>",
-        "Install a manual summary",
+        CommandName::Compact.name(),
+        "[<turns> <summary>]",
+        CommandName::Compact.description(),
         Text,
+    ),
+    action(
+        CommandName::RefreshModels.name(),
+        CommandName::RefreshModels.description(),
     ),
     action("/compact-clear", "Remove summary"),
     spec("/compact-generate", "<turns>", "Generate a summary", Text),

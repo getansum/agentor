@@ -5,8 +5,8 @@ use agentor_desktop_model::{
     conversation::RecoveryNotice,
 };
 use agentor_protocol::{
-    AnswerQuestion, Payload, QuestionAnswer, ReasoningEffort, RecordSeq, SessionCommand,
-    SessionPhase, SessionView, TimelineUpdate,
+    AnswerQuestion, OperatorCommand, Payload, QuestionAnswer, ReasoningEffort, RecordSeq,
+    SessionCommand, SessionPhase, SessionView, TimelineUpdate,
 };
 use agentor_runtime::{
     BootstrapOptions, SessionHandle, SessionSubscription,
@@ -37,22 +37,19 @@ fn attachment_command(
     media: &agentor_runtime::media::MediaStore,
     mut text: String,
     attachments: &[Attachment],
+    root: Option<&Path>,
 ) -> std::io::Result<SessionCommand> {
     let mut images = Vec::new();
     for attachment in attachments {
         match attachment {
             Attachment::Clipboard(bytes) => images.push(media.store(bytes)?),
             Attachment::File(path) => {
-                let path = std::fs::canonicalize(path)?;
-                if let Some(image) = media.import_if_image(&path)? {
-                    images.push(image);
-                } else {
-                    let path = path
-                        .to_str()
-                        .ok_or_else(|| std::io::Error::other("File path is not valid UTF-8"))?;
-                    text.push_str("\n\nAttached file (read using available tools): ");
-                    text.push_str(&serde_json::to_string(path)?);
-                }
+                agentor_runtime::file_mentions::add_file(media, path, &mut text, &mut images)?;
+            }
+            Attachment::WorkspaceFile(path) => {
+                let root = root.ok_or_else(|| std::io::Error::other("No project folder"))?;
+                let path = agentor_runtime::file_mentions::resolve_suggestion(root, path)?;
+                agentor_runtime::file_mentions::add_file(media, &path, &mut text, &mut images)?;
             }
         }
     }
@@ -77,8 +74,12 @@ mod attachment_tests {
         let gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff\x21\xf9\x04\x01\x00\x00\x00\x00\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00\x3b";
         std::fs::write(&file, b"private contents")?;
         std::fs::write(&image, gif)?;
-        let command =
-            attachment_command(&media, "hello".into(), &[Attachment::File(file.clone())])?;
+        let command = attachment_command(
+            &media,
+            "hello".into(),
+            &[Attachment::File(file.clone())],
+            None,
+        )?;
         let SessionCommand::Send(text) = command else {
             panic!("expected path")
         };
@@ -91,6 +92,7 @@ mod attachment_tests {
             &media,
             "hello".into(),
             &[Attachment::File(file), Attachment::File(image)],
+            None,
         )?;
         let SessionCommand::SendImages { text, images } = command else {
             panic!("expected image")
@@ -101,7 +103,8 @@ mod attachment_tests {
             attachment_command(
                 &media,
                 String::new(),
-                &[Attachment::File(dir.path().to_owned())]
+                &[Attachment::File(dir.path().to_owned())],
+                None
             )
             .is_err()
         );
@@ -109,7 +112,8 @@ mod attachment_tests {
             attachment_command(
                 &media,
                 String::new(),
-                &[Attachment::File(dir.path().join("missing"))]
+                &[Attachment::File(dir.path().join("missing"))],
+                None
             )
             .is_err()
         );
@@ -144,6 +148,9 @@ pub enum Action {
     /// The operator's own change of the model of new chats.
     ChangeDefaultModel(default_model::Change),
     Send(String, Vec<Attachment>),
+    Command(i64, OperatorCommand),
+    GrantConfirmedTrust(SessionInstanceId, agentor_protocol::TrustScope),
+    #[cfg(test)]
     Mode(agentor_runtime::PermissionMode),
     Model(ModelSelection),
     Profile(Option<String>),
@@ -166,6 +173,7 @@ pub enum Action {
 #[derive(Clone, Default)]
 pub struct State {
     pub media_root: Option<PathBuf>,
+    pub instance: Option<SessionInstanceId>,
     pub inbox: agentor_desktop_model::notifications::Inbox,
     pub view: Option<SessionView>,
     pub recovery: RecoveryNotice,
@@ -239,11 +247,21 @@ fn cancel_task(session: &SessionHandle, id: TaskIdentity) -> Result<()> {
     Ok(())
 }
 
+pub(crate) struct ModeSelection {
+    pub number: i64,
+    pub mode: agentor_runtime::PermissionMode,
+}
+
 pub fn connect(
     directory: PathBuf,
     selection: LaunchSession,
-) -> (mpsc::Sender<Action>, watch::Receiver<State>) {
+) -> (
+    mpsc::Sender<Action>,
+    mpsc::UnboundedSender<ModeSelection>,
+    watch::Receiver<State>,
+) {
     let (tx, rx) = mpsc::channel(1);
+    let (modes, mode_requests) = mpsc::unbounded_channel();
     let (updates, state) = watch::channel(State::default());
     std::thread::spawn(move || {
         let run = || -> Result<()> {
@@ -254,7 +272,9 @@ pub fn connect(
                     agentor_runtime::application::user_environment()?,
                     selection,
                 )?;
-                project.serve(rx, &updates).await
+                project
+                    .serve_with_modes(rx, Some(mode_requests), &updates)
+                    .await
             })
         };
         if let Err(error) = run() {
@@ -264,7 +284,7 @@ pub fn connect(
             });
         }
     });
-    (tx, state)
+    (tx, modes, state)
 }
 
 fn command(phase: &SessionPhase, text: String) -> SessionCommand {
@@ -358,9 +378,9 @@ impl Feed {
 struct Project {
     feed: Feed,
     sessions: InteractiveSessions,
+    trust_database: Option<PathBuf>,
     media: agentor_runtime::media::MediaStore,
     current: SessionHandle,
-    resume_on_start: bool,
     turns: HashMap<i64, HashMap<CommandId, Receipt>>,
     enabled: HashMap<i64, SessionInstanceId>,
     sleeping: HashMap<i64, (SessionHandle, TurnChoices)>,
@@ -406,8 +426,7 @@ impl Project {
         environment: agentor_runtime::application::EnvironmentRoot,
         selection: LaunchSession,
     ) -> Result<Self> {
-        let resume_on_start = matches!(&selection, LaunchSession::Restore { .. });
-        let (policy, _) =
+        let (policy, trust_database) =
             agentor_runtime::application::interactive_policy(directory, home, false, None, false)?;
         let (sessions, view) = InteractiveSessions::launch(
             BootstrapOptions {
@@ -429,9 +448,9 @@ impl Project {
         let mut project = Self {
             feed: Feed::open(&view.session)?,
             sessions,
+            trust_database,
             media: agentor_runtime::media::MediaStore::new(view.workspace.root()),
             current: view.session,
-            resume_on_start,
             turns: HashMap::new(),
             enabled: HashMap::new(),
             sleeping: HashMap::new(),
@@ -454,7 +473,10 @@ impl Project {
 
     fn selected_choices(&self) -> Result<TurnChoices> {
         if let Some(choices) = self.selected.get(&self.sessions.current().number) {
-            return Ok(choices.clone());
+            return Ok(TurnChoices {
+                mode: self.sessions.mode(),
+                ..choices.clone()
+            });
         }
         self.applied_choices()
     }
@@ -481,7 +503,13 @@ impl Project {
 
     fn refresh(&mut self) -> Result<()> {
         self.enable_wakeup(self.sessions.current().number, &self.current.clone())?;
-        self.sessions.update_models(false);
+        self.sessions.update_models();
+        self.sync_models();
+        self.refresh_catalog()?;
+        Ok(())
+    }
+
+    fn sync_models(&mut self) {
         self.state.models = self
             .sessions
             .models()
@@ -493,8 +521,6 @@ impl Project {
             .collect();
         self.state.profiles = self.sessions.profiles().map(str::to_owned).collect();
         self.refresh_default_model();
-        self.refresh_catalog()?;
-        Ok(())
     }
 
     fn refresh_catalog(&mut self) -> Result<bool> {
@@ -598,6 +624,7 @@ impl Project {
             self.state.live_tools = self.current.live_tool_output().into_iter().collect();
         }
         self.state.current = Some(current);
+        self.state.instance = Some(self.current.instance_id());
         crate::team_bridge::refresh(&self.current, &mut self.state.agents);
         if let Ok(choices) = self.selected_choices() {
             self.state.effort = choices.effort;
@@ -903,15 +930,50 @@ impl Project {
         Ok(())
     }
 
+    fn change_mode(&mut self, ModeSelection { number, mode }: ModeSelection) -> Result<()> {
+        self.sessions.change_mode_for_session(number, mode)?;
+        if let Some((_, choices)) = self.sleeping.get_mut(&number) {
+            choices.mode = mode;
+        }
+        Ok(())
+    }
+
     async fn handle(&mut self, action: Action, notices: &mpsc::Sender<Notice>) -> Result<()> {
         self.state.notice = None;
         let number = self.sessions.current().number;
         match action {
-            Action::Mode(mode) => {
-                let mut choices = self.selected_choices()?;
-                choices.mode = mode;
-                self.select(number, choices)
+            Action::Command(target, command) => {
+                if target != number {
+                    return Err("Session changed".into());
+                }
+                let refreshed_models = command == OperatorCommand::RefreshModels;
+                let result = agentor_runtime::operator_commands::execute(
+                    command,
+                    &self.current,
+                    Some(&mut self.sessions),
+                )
+                .await?;
+                if refreshed_models {
+                    self.sync_models();
+                }
+                self.state.notice = Some(result);
+                Ok(())
             }
+            Action::GrantConfirmedTrust(target, scope) => {
+                if target != self.current.instance_id() {
+                    return Err("Session changed".into());
+                }
+                self.state.notice =
+                    Some(agentor_runtime::operator_commands::grant_confirmed_trust(
+                        scope,
+                        &self.current,
+                        &mut self.sessions,
+                        self.trust_database.as_deref(),
+                    )?);
+                Ok(())
+            }
+            #[cfg(test)]
+            Action::Mode(mode) => self.change_mode(ModeSelection { number, mode }),
             Action::Model(ModelSelection { model, effort }) => {
                 let mut choices = self.selected_choices()?;
                 let (model, source) = self.sessions.resolve_turn_model(
@@ -1038,7 +1100,12 @@ impl Project {
                             if matches!(phase, SessionPhase::WaitingForAnswer(_)) {
                                 return Err("Answer the question without attachments".into());
                             }
-                            attachment_command(&self.media, text, &attachments)?
+                            attachment_command(
+                                &self.media,
+                                text,
+                                &attachments,
+                                self.state.media_root.as_deref(),
+                            )?
                         }
                     }
                     _ => unreachable!(),
@@ -1125,7 +1192,7 @@ impl Project {
                 }
                 Ok(())
             }
-            other => self.handle_control(number, other).await,
+            other => self.handle_control(number, other, notices).await,
         }
     }
 
@@ -1154,9 +1221,12 @@ impl Project {
         number: i64,
         owner: SessionHandle,
         request: SessionCommand,
-        choices: TurnChoices,
+        mut choices: TurnChoices,
         notices: &mpsc::Sender<Notice>,
     ) -> Result<CommandId> {
+        // A follow-up can have been queued before a permission change. Its
+        // model choices still apply, but it must not restore an older policy.
+        choices.mode = owner.permission_policy()?.mode();
         self.enable_wakeup(number, &owner)?;
         // How an earlier offer ended is old news once another message starts.
         if let Some(proposal) = owner.model_proposal()
@@ -1174,18 +1244,33 @@ impl Project {
             SessionCommand::Send(text) | SessionCommand::SendImages { text, .. } => text.clone(),
             _ => "Skill".into(),
         };
-        let turn =
-            self.sessions
-                .submit_recoverable_for_session(number, request, Some(choices.mode))?;
+        let turn = self
+            .sessions
+            .submit_recoverable_for_session(number, request, None)?;
         let id = turn.id();
         self.track(number, turn, preview, choices, notices);
         Ok(id)
     }
 
     fn resume_interrupted(&mut self, notices: &mpsc::Sender<Notice>) -> Result<()> {
-        let number = self.sessions.current().number;
-        let choices = self.applied_choices()?;
-        if let Some(turn) = self.current.try_resume_interrupted()? {
+        self.resume_session(
+            self.sessions.current().number,
+            &self.current.clone(),
+            notices,
+        )
+    }
+
+    fn resume_session(
+        &mut self,
+        number: i64,
+        owner: &SessionHandle,
+        notices: &mpsc::Sender<Notice>,
+    ) -> Result<()> {
+        if self.turns.contains_key(&number) || owner.phase() != SessionPhase::Idle {
+            return Ok(());
+        }
+        let choices = self.sessions.turn_choices_for(number)?;
+        if let Some(turn) = owner.try_resume_interrupted()? {
             self.track(
                 number,
                 turn,
@@ -1249,7 +1334,12 @@ impl Project {
         });
     }
 
-    async fn handle_control(&mut self, number: i64, action: Action) -> Result<()> {
+    async fn handle_control(
+        &mut self,
+        number: i64,
+        action: Action,
+        notices: &mpsc::Sender<Notice>,
+    ) -> Result<()> {
         match action {
             Action::Stop => {
                 self.sleeping.remove(&number);
@@ -1277,7 +1367,11 @@ impl Project {
             Action::DismissRecovery(target) => {
                 self.dismissed_recovery.insert(target);
             }
-            Action::Switch(target) => self.current = self.sessions.switch(target)?.session,
+            Action::Switch(target) => {
+                self.current = self.sessions.switch(target)?.session;
+                self.refresh()?;
+                return self.resume_interrupted(notices);
+            }
             Action::Fork(source, through) => {
                 self.current = self.sessions.fork_at(source, through)?.session
             }
@@ -1393,9 +1487,19 @@ impl Project {
         .await
     }
 
+    #[cfg(test)]
     async fn serve(
+        self,
+        actions: mpsc::Receiver<Action>,
+        updates: &watch::Sender<State>,
+    ) -> Result<()> {
+        self.serve_with_modes(actions, None, updates).await
+    }
+
+    async fn serve_with_modes(
         mut self,
         mut actions: mpsc::Receiver<Action>,
+        mut modes: Option<mpsc::UnboundedReceiver<ModeSelection>>,
         updates: &watch::Sender<State>,
     ) -> Result<()> {
         // Only wake-ups are coalesced. One session subscription tracks the focused
@@ -1412,14 +1516,37 @@ impl Project {
         // Workers can finish after the parent stops publishing events.
         let mut team_tick = tokio::time::interval(std::time::Duration::from_millis(500));
         team_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        if self.resume_on_start
-            && !actions.is_closed()
-            && let Err(error) = self.resume_interrupted(&tx)
-        {
-            self.errors.insert(
-                self.sessions.current().number,
-                format!("Could not resume interrupted turn: {error}"),
-            );
+        if !actions.is_closed() {
+            if let Err(error) = self.resume_interrupted(&tx) {
+                self.errors.insert(
+                    self.sessions.current().number,
+                    format!("Could not resume interrupted turn: {error}"),
+                );
+            }
+            match self.sessions.background_recovery_candidates() {
+                Ok(candidates) => {
+                    for number in candidates {
+                        if actions.is_closed() {
+                            break;
+                        }
+                        let result = self.sessions.open_for_recovery(number).and_then(|view| {
+                            self.enable_wakeup(number, &view.session)?;
+                            self.resume_session(number, &view.session, &tx)
+                        });
+                        if let Err(error) = result {
+                            self.errors.insert(
+                                number,
+                                format!("Could not resume interrupted turn: {error}"),
+                            );
+                        }
+                    }
+                }
+                Err(error) => {
+                    self.state.notice = Some(format!(
+                        "Could not check saved sessions for recovery: {error}"
+                    ))
+                }
+            }
         }
         self.publish(updates);
         loop {
@@ -1454,6 +1581,21 @@ impl Project {
                     self.state.agents = next;
                 }
                 Some(requests) = permissions.changed()=> self.state.requests=requests,
+                selection = async {
+                    match &mut modes {
+                        Some(modes) => modes.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let Some(selection) = selection {
+                        let number = selection.number;
+                        if let Err(error) = self.change_mode(selection) {
+                            self.errors.insert(number, error.to_string());
+                        }
+                    } else {
+                        modes = None;
+                    }
+                }
                 action = actions.recv() => {
                     let Some(action) = action else { break };
                     let worker = action.is_worker_chat();
@@ -1545,7 +1687,9 @@ impl Project {
                 self.take_receipt(number, id);
             }
         }
-        for session in self.sessions.open_sessions() {
+        let sessions = self.sessions.open_sessions();
+        SessionHandle::shutdown_tasks(&sessions, std::time::Duration::from_secs(5)).await?;
+        for session in sessions {
             session.runtime().close_session(&session)?;
         }
         Ok(())
@@ -1607,6 +1751,95 @@ mod tests {
             test_environment(home)?,
             LaunchSession::New(String::new()),
         )
+    }
+
+    #[tokio::test]
+    async fn trust_commands_do_not_grant_without_confirmation() -> Result<()> {
+        use agentor_protocol::{TrustCommand, TrustScope};
+        use agentor_runtime::{WorkspaceTrust, application::workspace_trust};
+
+        let project = tempfile::tempdir()?;
+        let home = tempfile::tempdir()?;
+        let mut desktop = fixture(project.path(), home.path())?;
+        let (tx, _rx) = mpsc::channel(1);
+        let target = desktop.sessions.current().number;
+        let instance = desktop.current.instance_id();
+        let original_mode = desktop.current.permission_policy()?.mode();
+
+        desktop
+            .handle(
+                Action::Command(target, OperatorCommand::Trust(TrustCommand::Status)),
+                &tx,
+            )
+            .await?;
+        assert!(
+            desktop
+                .state
+                .notice
+                .as_deref()
+                .unwrap()
+                .contains("undecided")
+        );
+        assert!(
+            desktop
+                .handle(
+                    Action::Command(
+                        target,
+                        OperatorCommand::Trust(TrustCommand::Grant(TrustScope::Session))
+                    ),
+                    &tx
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            desktop.current.permission_policy()?.workspace_trust(),
+            WorkspaceTrust::Undecided
+        );
+
+        desktop
+            .handle(
+                Action::GrantConfirmedTrust(instance, TrustScope::Session),
+                &tx,
+            )
+            .await?;
+        assert!(
+            desktop
+                .state
+                .notice
+                .as_deref()
+                .unwrap()
+                .contains("trusted (session)")
+        );
+        let database = desktop.trust_database.clone().unwrap();
+        assert_eq!(
+            workspace_trust(project.path(), &database)?,
+            WorkspaceTrust::Undecided
+        );
+        assert_eq!(desktop.current.permission_policy()?.mode(), original_mode);
+        assert!(desktop.current.transcript()?.is_empty());
+
+        desktop
+            .handle(
+                Action::GrantConfirmedTrust(instance, TrustScope::Workspace),
+                &tx,
+            )
+            .await?;
+        assert!(
+            desktop
+                .state
+                .notice
+                .as_deref()
+                .unwrap()
+                .contains("trusted (workspace)")
+        );
+        assert_eq!(
+            workspace_trust(project.path(), &database)?,
+            WorkspaceTrust::Trusted
+        );
+        assert_eq!(desktop.current.permission_policy()?.mode(), original_mode);
+        assert!(desktop.current.transcript()?.is_empty());
+        Ok(())
     }
 
     #[tokio::test]
@@ -2411,7 +2644,6 @@ mod tests {
         assert_eq!(selected.profile.as_deref(), Some("reviewer"));
         assert_eq!(selected.model, "fixture/second");
         assert_eq!(selected.effort, Some(ReasoningEffort::High));
-        let saved = settings(&desktop.sessions);
         assert_eq!(desktop.current.transcript()?.messages().len(), 10);
         desktop
             .handle(Action::Rename(first, "Источник".into()), &tx)
@@ -2453,8 +2685,14 @@ mod tests {
             desktop.selected_choices()?.mode,
             agentor_runtime::PermissionMode::ReadOnly
         );
+        assert_eq!(
+            desktop.current.permission_policy()?.mode(),
+            agentor_runtime::PermissionMode::ReadOnly
+        );
         desktop.handle(Action::Mode(elevated), &tx).await?;
-        assert!(!desktop.refresh_catalog()?);
+        assert_eq!(desktop.current.permission_policy()?.mode(), elevated);
+        let saved = settings(&desktop.sessions);
+        desktop.refresh_catalog()?;
         assert_eq!(desktop.state.entries.len(), 2);
         drop(desktop);
         // The history browser reads the same saved dialogue without a SessionHandle.

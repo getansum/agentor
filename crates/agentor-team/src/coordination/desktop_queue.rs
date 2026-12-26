@@ -13,7 +13,7 @@ pub struct AgentQueue {
     next: u64,
     pub waiting: VecDeque<QueuedMessage>,
     watched: Option<CommandId>,
-    guidance_scope: Option<ExternalActions>,
+    pub(super) guidance_scope: Option<ExternalActions>,
 }
 
 #[doc(hidden)]
@@ -144,6 +144,10 @@ impl Coordination {
         instance: SessionInstanceId,
     ) -> Result<Vec<(u64, String, usize)>, CoordinationError> {
         let mut agents = self.agents()?;
+        if let Some(agent) = self.archives(&agents)?.get(id) {
+            agent.check_instance(instance)?;
+            return Ok(Vec::new());
+        }
         let agent = lookup_instance(&mut agents, id, instance)?;
         Ok(agent
             .queue

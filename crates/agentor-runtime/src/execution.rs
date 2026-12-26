@@ -1,6 +1,7 @@
 //! Shared turn execution and checkpoint handling for runtime adapters.
 
 mod diagnostics;
+mod recovery;
 mod session_log;
 
 use std::{
@@ -9,6 +10,7 @@ use std::{
     time::Instant,
 };
 
+pub(crate) use recovery::resumable_model_step;
 pub(crate) use session_log::ResultDetail;
 pub use session_log::{RestoreError, SaveError, SessionLog};
 
@@ -155,6 +157,7 @@ struct Host<'a> {
     yield_allowed: bool,
     log: Option<&'a mut SessionLog>,
     reconfigure: Option<&'a mut crate::runtime::PendingReconfigure>,
+    mode: Option<&'a crate::runtime::LiveMode>,
 }
 
 impl Host<'_> {
@@ -178,6 +181,16 @@ impl Host<'_> {
 }
 
 impl TurnHost for Host<'_> {
+    fn before_tools(&mut self, session: &mut Session) -> Result<(), SessionError> {
+        if let Some(mode) = self.mode {
+            let mode = crate::runtime::read_mode(mode).map_err(io::Error::other)?;
+            self.dispatcher
+                .set_permission_mode(session, mode)
+                .map_err(io::Error::other)?;
+        }
+        Ok(())
+    }
+
     fn before_model_provider(
         &mut self,
         session: &mut Session,
@@ -197,6 +210,11 @@ impl TurnHost for Host<'_> {
             && origin != self.dispatcher.origin()
         {
             self.dispatcher.set_origin(origin.clone());
+            // Reconfiguration installs the prepared catalog, which may have
+            // been built before the operator changed access.
+            self.dispatcher
+                .install_catalog(session)
+                .map_err(io::Error::other)?;
         }
         let projection = self.dispatcher.session_projection();
         // An open proposal made under other conditions is stale now.
@@ -229,6 +247,7 @@ impl TurnHost for Host<'_> {
     }
 
     fn before_model(&mut self, session: &mut Session) -> Result<(), SessionError> {
+        self.before_tools(session)?;
         let unread = self.dispatcher.unread().map_err(io::Error::other)?;
         self.dispatcher
             .observe_dependencies(unread)
@@ -935,6 +954,7 @@ async fn steering_at_stall_boundary_reaches_provider_once() {
         yield_allowed: false,
         log: None,
         reconfigure: None,
+        mode: None,
     };
     let read = ToolCall {
         id: "read".into(),
@@ -1021,6 +1041,7 @@ fn steering_that_was_not_saved_reopens_as_unconfirmed_without_replay() {
         log: Some(&mut log),
         yield_allowed: false,
         reconfigure: None,
+        mode: None,
     };
     assert!(host.before_model(&mut session).is_err());
     let restored = crate::PendingInput::default();
@@ -1100,6 +1121,7 @@ async fn nonzero_shell_exit_reaches_model_and_progress_as_failure() {
         goal_observer: None,
         log: Some(&mut log),
         reconfigure: None,
+        mode: None,
         gate: &mut goal::gate::Gate::default(),
         yield_allowed: false,
         activity: &|_| {},
@@ -1171,6 +1193,7 @@ pub(crate) struct TurnStorage<'a> {
     pub history: Option<&'a mut FileHistory>,
     /// What the turn leaves on the session's tape. A failed write stops it.
     pub log: Option<&'a mut SessionLog>,
+    pub mode: Option<&'a crate::runtime::LiveMode>,
 }
 
 impl Default for Execution {
@@ -1260,6 +1283,7 @@ impl Execution {
             gate: &mut self.gate,
             yield_allowed: self.yield_allowed,
             reconfigure: self.reconfigure.as_mut(),
+            mode: storage.mode,
         };
         let span =
             agentor_diagnostics::info_span!("turn", turn_id = self.id, model = session.model());
@@ -1489,7 +1513,7 @@ pub enum OneShotError {
     Restore(#[source] RestoreError),
     #[error("saved session is awaiting interactive question resolution")]
     WaitingForAnswer,
-    #[error("saved session has no question checkpoint")]
+    #[error("saved session has no question or safely resumable model checkpoint")]
     NoCheckpoint,
     #[error(transparent)]
     Continue(ContinueError),
@@ -1501,8 +1525,8 @@ pub enum OneShotError {
     Catalog(#[from] crate::tools::SetPermissionModeError),
 }
 
-/// Starting point for single-turn clients. A saved reply is resumed without
-/// running the remaining tools from the restored batch.
+/// Starting point for single-turn clients. Resume uses a saved question answer
+/// or a safe interrupted model request, without replaying pending tools.
 pub enum OneShot {
     Send {
         images: Vec<agentor_model::ImageRef>,
@@ -1530,20 +1554,36 @@ pub async fn run_once(
         SessionLog::restore(tape, &mut session).map_err(OneShotError::Restore)?;
     dispatcher.resume_memory(log.capture_outbox(), cancellation);
     let continuing = matches!(input, OneShot::Resume);
-    match checkpoint.as_ref().map(|saved| saved.answer.is_some()) {
-        Some(false) if continuing => return Err(OneShotError::Continue(ContinueError::NoAnswer)),
-        Some(false) => return Err(OneShotError::WaitingForAnswer),
-        None if continuing => return Err(OneShotError::NoCheckpoint),
-        _ => {}
+    if checkpoint
+        .as_ref()
+        .is_some_and(|saved| saved.answer.is_none())
+    {
+        return Err(if continuing {
+            OneShotError::Continue(ContinueError::NoAnswer)
+        } else {
+            OneShotError::WaitingForAnswer
+        });
     }
+    let resume = if continuing && checkpoint.is_none() {
+        // Recheck the tape after claiming it, before beginning a new attempt.
+        log.claim()?;
+        Some(
+            resumable_model_step(&log, &session, dispatcher, |_| false)?
+                .ok_or(OneShotError::NoCheckpoint)?,
+        )
+    } else {
+        None
+    };
+    check_cancellation(cancellation)?;
     let actions = log.external_actions(&session, None, None);
     let question = checkpoint.as_ref().map(|saved| saved.question.id);
-    let actions = log.begin_turn(actions, question, false)?;
+    let resumable = log.is_persistent();
+    let actions = log.begin_turn(actions, question, resumable)?;
     let result = run_once_turn(
         (&mut session, &mut log, checkpoint),
         provider,
         dispatcher,
-        (input, actions),
+        (input, actions, resume),
         cancellation,
     )
     .await;
@@ -1567,7 +1607,7 @@ pub async fn run_once(
             log.leave_turn();
             return result;
         }
-        _ if continuing && log.invoked_tool() => Status::EffectsUnconfirmed,
+        _ if continuing && question.is_some() && log.invoked_tool() => Status::EffectsUnconfirmed,
         OneShotError::Session(SessionError::Model(ModelError::Cancelled)) => Status::Cancelled,
         _ => Status::Failed,
     };
@@ -1579,7 +1619,7 @@ async fn run_once_turn(
     (session, log, checkpoint): (&mut Session, &mut SessionLog, Option<QuestionCheckpoint>),
     provider: &dyn ModelProvider,
     dispatcher: &mut Dispatcher,
-    (input, actions): (OneShot, Option<ExternalActions>),
+    (input, actions, resume): (OneShot, Option<ExternalActions>, Option<ResumePoint>),
     cancellation: &CancellationToken,
 ) -> Result<CommandResult, OneShotError> {
     let mut execution = Execution::default();
@@ -1603,7 +1643,9 @@ async fn run_once_turn(
             check_cancellation(cancellation)?;
         }
         OneShot::Resume => {
-            if let Some(activation) = checkpoint.and_then(|saved| saved.skill_activation) {
+            if let Some(resume) = resume {
+                execution.resume_model_step(session, dispatcher, resume)?;
+            } else if let Some(activation) = checkpoint.and_then(|saved| saved.skill_activation) {
                 dispatcher.activate_skill(activation);
             }
         }
@@ -1617,6 +1659,7 @@ async fn run_once_turn(
             TurnStorage {
                 history: None,
                 log: Some(log),
+                mode: None,
             },
             cancellation,
             &|_| {},

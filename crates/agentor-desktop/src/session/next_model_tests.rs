@@ -68,6 +68,7 @@ async fn call(stream: TcpStream, tool: &str, arguments: Value) -> Result<()> {
 struct Client {
     listener: TcpListener,
     actions: mpsc::Sender<Action>,
+    modes: mpsc::UnboundedSender<ModeSelection>,
     state: watch::Receiver<State>,
 }
 
@@ -159,16 +160,134 @@ where
         LaunchSession::Default,
     )?;
     let (actions, receiver) = mpsc::channel(1);
+    let (modes, selections) = mpsc::unbounded_channel();
     let (updates, state) = watch::channel(State::default());
     let client = client(Client {
         listener,
         actions,
+        modes,
         state,
     });
-    // The client owns the sender: `serve` finishes once it is dropped.
-    let (served, finished) = tokio::join!(desktop.serve(receiver, &updates), client);
+    // The client owns the sender: the adapter finishes once it is dropped.
+    let (served, finished) = tokio::join!(
+        desktop.serve_with_modes(receiver, Some(selections), &updates),
+        client
+    );
     finished?;
     served
+}
+
+#[tokio::test]
+async fn desktop_startup_continues_saved_turns_without_selecting_them() -> Result<()> {
+    for background in [false, true] {
+        let project = tempfile::tempdir()?;
+        let home = tempfile::tempdir()?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let config = home.path().join(".config/agentor");
+        std::fs::create_dir_all(&config)?;
+        std::fs::write(
+            config.join("config.toml"),
+            format!(
+                "[defaults]\nmodel='fixture/default'\n[providers.fixture]\ntype='openai-compatible'\nbase_url='http://{}/v1'\ndiscovery=false\napi_key='fixture'\n[providers.fixture.models.default]\nid='local'",
+                listener.local_addr()?
+            ),
+        )?;
+        let environment = test_environment(home.path())?;
+        let launch = |selection| {
+            Project::launch(
+                project.path(),
+                Some(home.path()),
+                environment.clone(),
+                selection,
+            )
+        };
+        let desktop = launch(LaunchSession::New(String::new()))?;
+        let number = desktop.sessions.current().number;
+        let (actions, receiver) = mpsc::channel(1);
+        let (updates, _) = watch::channel(State::default());
+        let (served, open_request) = tokio::join!(desktop.serve(receiver, &updates), async {
+            let actions = actions;
+            actions
+                .send(Action::Send("resume me".into(), vec![]))
+                .await?;
+            let (stream, _) = accept(&listener).await?;
+            // Closing Desktop suspends rather than explicitly stopping the turn.
+            drop(actions);
+            Ok::<_, Box<dyn std::error::Error>>(stream)
+        });
+        served?;
+        drop(open_request?);
+        let root = agentor_runtime::WorkspaceRoot::new(project.path())?;
+        assert_eq!(
+            InteractiveSessions::recovery_seed(&environment, &root)?.map(|entry| entry.number),
+            Some(number)
+        );
+
+        let desktop = launch(if background {
+            LaunchSession::New(String::new())
+        } else {
+            LaunchSession::Resume(number)
+        })?;
+        let focused = desktop.sessions.current().number;
+        let (actions, receiver) = mpsc::channel(1);
+        let (updates, mut state) = watch::channel(State::default());
+        let (served, checked) = tokio::join!(desktop.serve(receiver, &updates), async {
+            let actions = actions;
+            let (stream, request) = accept(&listener).await?;
+            tokio::time::timeout(
+                WAIT,
+                state.wait_for(|s| {
+                    s.current == Some(focused)
+                        && s.entries
+                            .iter()
+                            .any(|entry| entry.number == number && entry.busy)
+                }),
+            )
+            .await??;
+            assert_eq!(
+                request["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|message| message["role"] == "user")
+                    .count(),
+                1
+            );
+            assert!(request.to_string().contains("resume me"));
+            done(stream).await?;
+            if background {
+                tokio::time::timeout(
+                    WAIT,
+                    state.wait_for(|s| {
+                        s.current == Some(focused)
+                            && s.entries
+                                .iter()
+                                .any(|entry| entry.number == number && !entry.busy)
+                    }),
+                )
+                .await??;
+                actions.send(Action::Switch(number)).await?;
+            }
+            tokio::time::timeout(
+                WAIT,
+                state.wait_for(|s| {
+                    s.current == Some(number)
+                        && !s.busy
+                        && s.view
+                            .as_ref()
+                            .and_then(|view| view.transcript.last_reply())
+                            == Some("Done")
+                }),
+            )
+            .await??;
+            drop(actions);
+            Ok::<_, Box<dyn std::error::Error>>(())
+        });
+        checked?;
+        served?;
+        assert!(InteractiveSessions::recovery_seed(&environment, &root)?.is_none());
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -241,13 +360,72 @@ async fn a_message_during_the_answer_neither_steers_nor_queues() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_busy_session_switches_mode_without_a_notice() -> Result<()> {
+    use agentor_runtime::PermissionMode::ReadOnly;
+
+    with_client("", |mut client| async move {
+        let active = client.send("First").await?;
+        let (stream, _) = accept(&client.listener).await?;
+        assert_eq!(active.mode, "ReadWrite");
+        let number = active.current.ok_or("no active session")?;
+        for mode in [
+            ReadOnly,
+            agentor_runtime::PermissionMode::ReadWrite,
+            ReadOnly,
+        ] {
+            client
+                .modes
+                .send(ModeSelection { number, mode })
+                .map_err(|_| "mode channel closed")?;
+        }
+        let switched = client.until(|state| state.mode == "ReadOnly").await?;
+        assert!(switched.busy);
+        assert_eq!(switched.ack, active.ack);
+        assert_eq!(switched.error, None);
+        assert_eq!(switched.notice, None);
+        call(
+            stream,
+            "write",
+            json!({"path":"must-not-write.txt","text":"blocked"}),
+        )
+        .await?;
+        let (stream, request) = accept(&client.listener).await?;
+        assert!(
+            !request["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["function"]["name"] == "write")
+        );
+        let messages = request["messages"].as_array().ok_or("no messages")?;
+        let result = messages
+            .iter()
+            .find(|msg| msg["role"] == "tool")
+            .ok_or("no tool result")?;
+        assert!(
+            result["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("error")),
+            "{result}"
+        );
+        done(stream).await?;
+        let idle = client.until(|state| !state.busy).await?;
+        assert_eq!(idle.mode, "ReadOnly");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn a_manual_selection_ends_the_offer_before_the_next_message() -> Result<()> {
     with_client("", |mut client| async move {
         let offer = client.offered().await?;
         client.decide(&offer, Choice::Use).await?;
         let selected = client
-            .act(Action::Mode(agentor_runtime::PermissionMode::ReadWrite))
+            .act(Action::Mode(agentor_runtime::PermissionMode::ReadOnly))
             .await?;
+        assert_eq!(selected.error, None);
+        assert_eq!(selected.mode, "ReadOnly");
         let ended = selected.offer.ok_or("the end is not shown")?;
         assert_eq!(
             (ended.status, ended.reason),

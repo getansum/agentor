@@ -2,6 +2,8 @@
 
 mod action;
 mod context_policy;
+pub mod file_completion;
+mod operator_command;
 mod permission;
 mod proposal;
 mod question;
@@ -19,6 +21,7 @@ pub use action::{
     ExternalActionExecution, ExternalActionKind, ExternalActionStatus, WorkItemPublication,
 };
 pub use context_policy::{ContextPolicy, InvalidContextPolicy};
+pub use operator_command::{CommandName, OperatorCommand, TrustCommand, TrustScope};
 pub use permission::{
     CommandExecution, PathAccess, PathRule, PathScope, PermissionOperation, PermissionRequest,
     PermissionRequestId, PermissionResponse,
@@ -33,17 +36,17 @@ pub use question::{
 };
 pub use reasoning::ReasoningEffort;
 pub use record::{
-    ActivatedSkill, AgentFinished, AgentStarted, AgentsPayload, AttemptId, CaptureDelivered,
-    CaptureQueued, CommandCancelled, CommandDispatched, CommandEdited, CommandQueued,
-    CommandRemoved, CompactionCleared, CompactionInstalled, ContextPayload, ContinuationUsed,
-    DialoguePayload, EffectFinished, EffectOutput, EffectPayload, EffectStarted, GoalChanged,
-    GoalPayload, MemoryPayload, ModelPayload, Payload, QuestionAnswered, QuestionAsked,
-    QueuePayload, QueueSaved, QueueState, Record, RecordError, RecordKind, RecordSeq, ResumePoint,
-    SessionRef, SessionRefWire, SettingsSaved, SteeringAdmitted, StepCompleted, StepStarted,
-    TaskInterrupted, TasksPayload, TasksSaved, TeamPayload, TeamSaved, TextDelta, Timeline,
-    TimelineUpdate, ToolCallRecord, ToolResultContent, ToolResultRecord, ToolsPayload, TurnEnded,
-    TurnOutcome, TurnPayload, TurnStarted, UserMessage, WorkflowAdvanced, WorkflowClosed,
-    WorkflowOpened, WorkflowPayload,
+    ActivatedSkill, AgentFinished, AgentSaved, AgentStarted, AgentsPayload, AttemptId,
+    CaptureDelivered, CaptureQueued, CommandCancelled, CommandDispatched, CommandEdited,
+    CommandQueued, CommandRemoved, CompactionCleared, CompactionInstalled, ContextPayload,
+    ContinuationUsed, DialoguePayload, EffectFinished, EffectOutput, EffectPayload, EffectStarted,
+    GoalChanged, GoalPayload, MemoryPayload, ModelPayload, Payload, QuestionAnswered,
+    QuestionAsked, QueuePayload, QueueSaved, QueueState, Record, RecordError, RecordKind,
+    RecordSeq, ResumePoint, SessionRef, SessionRefWire, SettingsSaved, SteeringAdmitted,
+    StepCompleted, StepStarted, TaskInterrupted, TasksPayload, TasksSaved, TeamPayload, TeamSaved,
+    TextDelta, Timeline, TimelineUpdate, ToolCallRecord, ToolResultContent, ToolResultRecord,
+    ToolsPayload, TurnEnded, TurnOutcome, TurnPayload, TurnStarted, UserMessage, WorkflowAdvanced,
+    WorkflowClosed, WorkflowOpened, WorkflowPayload,
 };
 pub use session::ImageRef;
 pub use session::{

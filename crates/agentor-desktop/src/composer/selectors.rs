@@ -22,11 +22,15 @@ fn combo<D: gpui_component::select::SelectDelegate + 'static>(
 ) -> Entity<SelectState<D>> {
     let state = cx.new(|cx| SelectState::new(items, None, window, cx).searchable(searchable));
     cx.subscribe(&state, move |this, _, choice: &SelectEvent<D>, cx| {
-        if this.vm.props.enabled
-            && !this.vm.props.fixed_configuration
+        if !this.vm.props.fixed_configuration
             && this.vm.props.current.is_some()
             && let SelectEvent::Confirm(Some(value)) = choice
             && let Some(action) = event(value)
+            && if matches!(action, Event::Mode(_)) {
+                this.vm.props.mode_enabled
+            } else {
+                this.vm.props.enabled
+            }
         {
             cx.emit(action);
         }
@@ -116,7 +120,7 @@ impl Selectors {
                 Select::new(&self.mode)
                     .placeholder("Mode")
                     .menu_width(px(174.))
-                    .disabled(disabled),
+                    .disabled(!p.mode_enabled || p.current.is_none()),
             ),
             div()
                 .id("model")

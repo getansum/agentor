@@ -13,6 +13,7 @@ pub struct AgentChatState {
     pub requests: Vec<PermissionRequest>,
     pub error: Option<String>,
     pub coding: bool,
+    pub archived: bool,
     pub available: bool,
     pub loading: bool,
 }
@@ -158,6 +159,7 @@ impl Project {
                 || state.activity != activity
                 || state.live_tools != live_tools
                 || state.requests != requests
+                || state.archived != view.archived
                 || !state.available;
             state.activity = activity;
             state.context = context;
@@ -168,6 +170,7 @@ impl Project {
             state.available = true;
             state.loading = false;
             state.coding = view.coding;
+            state.archived = view.archived;
         }
         changed
     }
@@ -197,7 +200,12 @@ impl Project {
             }
             Action::SendAgentImages(key, instance, text, attachments) => {
                 let (coordination, id) = self.worker_target(&key, instance)?;
-                let request = attachment_command(&self.media, text, &attachments)?;
+                let request = attachment_command(
+                    &self.media,
+                    text,
+                    &attachments,
+                    self.state.media_root.as_deref(),
+                )?;
                 coordination.send_agent(&id, instance, request)?;
             }
             Action::AnswerAgent(key, instance, answer) => {

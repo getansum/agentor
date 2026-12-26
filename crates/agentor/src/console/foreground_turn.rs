@@ -64,6 +64,13 @@ impl Live {
         Self::submit(session, Submission::Wakeup)
     }
 
+    pub fn recover(session: &SessionHandle) -> Result<Option<Self>, RuntimeError> {
+        let timeline = session.follow()?;
+        Ok(session
+            .try_resume_interrupted()?
+            .map(|receipt| Self::follow(receipt, timeline)))
+    }
+
     fn submit(session: &SessionHandle, submission: Submission) -> Result<Self, RuntimeError> {
         // Followed first: everything the turn records comes after this point.
         let timeline = session.follow()?;
@@ -72,12 +79,16 @@ impl Live {
             Submission::Pending(id) => session.try_submit_pending_foreground(id),
             Submission::Wakeup => session.try_submit_wakeup(),
         }?;
-        Ok(Self {
+        Ok(Self::follow(receipt, timeline))
+    }
+
+    fn follow(receipt: RunningTurn, timeline: SessionSubscription) -> Self {
+        Self {
             receipt,
             timeline,
             progress: ToolProgress::default(),
             interrupt: None,
-        })
+        }
     }
 }
 
@@ -144,7 +155,10 @@ pub(super) async fn drive(
         let handled = match action {
             Ok(None) => continue,
             Ok(Some(TurnAction::Recall)) => pending_input::manage("edit", pending, input, renderer),
-            Ok(Some(TurnAction::Submit(text))) if super::catalog::is_command(&text) => {
+            Ok(Some(TurnAction::Submit(text)))
+                if super::catalog::is_command(&text)
+                    || agentor_runtime::file_mentions::has_token(&text) =>
+            {
                 if let Some(status) = &status {
                     status.restore_prompt(&text)?;
                 }

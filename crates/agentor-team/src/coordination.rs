@@ -1,4 +1,4 @@
-//! Runtime-wide local team and managed, in-memory background sessions.
+//! Runtime-wide local team and managed background sessions.
 
 use std::{
     collections::BTreeMap,
@@ -28,9 +28,11 @@ use crate::{
 pub use agentor_protocol::{ExternalActionKind, WorkItemPublication};
 pub use agentor_tools_host::tools::{ParseAnswerError, parse_answer};
 
+mod archive;
 pub mod coding;
 mod desktop_queue;
 pub mod host;
+mod recovery;
 pub use coding::worker_diff;
 pub use coding::{WorkerCheckoutStatus, WorkerLaunch};
 pub use host::model_delegation;
@@ -40,6 +42,8 @@ pub struct TeamState {
     usage: Arc<Mutex<agentor_model::TokenUsage>>,
     team: LocalTeam,
     agents: Mutex<BTreeMap<AgentInstanceId, ManagedAgent>>,
+    // Always access under the live registry lock, then the archive lock.
+    archives: Mutex<BTreeMap<AgentInstanceId, archive::ArchivedAgent>>,
 }
 
 impl TeamState {
@@ -49,6 +53,7 @@ impl TeamState {
             usage,
             team: LocalTeam::default(),
             agents: Mutex::default(),
+            archives: Mutex::default(),
         }
     }
 }
@@ -66,6 +71,8 @@ pub struct ManagedAgent {
 #[derive(Clone)]
 pub struct TrackedTurn {
     pub id: CommandId,
+    owner_attempt: Option<AttemptId>,
+    continued_question: Option<(AttemptId, QuestionId)>,
     pub done: Shared<BoxFuture<'static, Result<bool, Arc<WorkerError>>>>,
 }
 
@@ -111,17 +118,30 @@ impl TrackedTurn {
         );
     }
 
-    fn observe(
+    fn observe_with_tape(
         turn: AgentTurn,
         attempt: Option<ExternalActionAttempt>,
         freeze: Option<coding::FreezeResult>,
         notice: Option<WorkerNotice>,
+        tape: Option<SessionTape>,
     ) -> Self {
         let attempt_id = attempt.as_ref().map(|attempt| attempt.id().clone());
+        let continued_question = attempt.as_ref().and_then(|attempt| {
+            let action = attempt.action();
+            action.parent_id.clone().zip(action.question_id)
+        });
         Self {
             id: turn.command_id(),
+            owner_attempt: attempt_id.clone(),
+            continued_question,
             done: async move {
                 let result = turn.wait().await;
+                if matches!(result, Err(WorkerError::Cancelled))
+                    && let (Some(tape), Some(id)) = (&tape, &attempt_id)
+                    && recovery::retained_checkpoint(tape, id)
+                {
+                    return result.map(|_| false).map_err(Arc::new);
+                }
                 let ready = matches!(
                     &result,
                     Ok(agentor_protocol::CommandResult::Completed {
@@ -278,6 +298,8 @@ pub struct AgentView {
     pub state: SessionState,
     pub pending: Vec<crate::session::PendingMessage>,
     pub coding: bool,
+    /// A tape-backed opening with no runtime actor or executable commands.
+    pub archived: bool,
     pub live_tools: Vec<(String, [String; 2])>,
 }
 
@@ -399,6 +421,17 @@ impl Coordination {
             .map_err(|_| CoordinationError::Runtime(WorkerError::Closed))
     }
 
+    fn archives(
+        &self,
+        _agents: &MutexGuard<'_, BTreeMap<AgentInstanceId, ManagedAgent>>,
+    ) -> Result<MutexGuard<'_, BTreeMap<AgentInstanceId, archive::ArchivedAgent>>, CoordinationError>
+    {
+        self.0
+            .archives
+            .lock()
+            .map_err(|_| CoordinationError::Runtime(WorkerError::Closed))
+    }
+
     /// Open a read-only worker, restoring its conversation and its recorded
     /// identity, if any, for a saved owner. New workers have no identity.
     pub fn open<'a>(
@@ -464,12 +497,16 @@ impl Coordination {
         // A saved owner keeps its workers' conversations: opening one rejoins
         // the team as the same member instead of adding a duplicate.
         let tape = self.worker_tape(&id)?;
+        let saved = recovery::Launch::manual(&bootstrap);
         self.open_managed(
             id,
             bootstrap.profile,
             identity,
             None,
-            |host, team, member, id| AgentHandle::open(host, team, member, bootstrap, id, tape),
+            |host, team, member, id| {
+                let handle = AgentHandle::open(host, team, member, bootstrap, id, tape)?;
+                recovery::record_launch(handle, &saved)
+            },
         )
     }
 
@@ -491,6 +528,7 @@ impl Coordination {
         // `agent_start` creates a new assignment; restoring or continuing an
         // existing worker must not silently submit its old prompt again.
         if agents.contains_key(&id)
+            || self.archives(&agents)?.contains_key(&id)
             || (kickoff.is_some()
                 && team
                     .members()
@@ -550,7 +588,9 @@ impl Coordination {
                         images: kickoff.images,
                     }
                 };
-                match handle.start(command) {
+                let started = recovery::track_attempt(&handle, attempt.as_ref())
+                    .and_then(|()| handle.start(command));
+                match started {
                     Ok(turn) => {
                         let recorded = attempt.is_some();
                         let freeze = coding.as_ref().map(|work| work.freeze_result(&id));
@@ -558,7 +598,13 @@ impl Coordination {
                             .scope
                             .filter(|(scope, _)| scope.goal_reference().is_some())
                             .map(|_| WorkerNotice::new(&handle, &team, coding.as_ref()));
-                        let turn = TrackedTurn::observe(turn, attempt, freeze, notice);
+                        let turn = TrackedTurn::observe_with_tape(
+                            turn,
+                            attempt,
+                            freeze,
+                            notice,
+                            handle.session().tape(),
+                        );
                         if recorded {
                             turn.monitor();
                         }
@@ -603,14 +649,21 @@ impl Coordination {
     }
 
     pub fn list(&self) -> Result<Vec<AgentSummary>, CoordinationError> {
-        Ok(self
-            .agents()?
+        let agents = self.agents()?;
+        let archives = self.archives(&agents)?;
+        let mut list: Vec<_> = agents
             .values()
             .map(|agent| AgentSummary {
                 member: agent.handle.member().clone(),
                 phase: agent.handle.phase(),
             })
-            .collect())
+            .chain(archives.values().map(|agent| AgentSummary {
+                member: agent.member.clone(),
+                phase: agent.phase(),
+            }))
+            .collect();
+        list.sort_by(|a, b| a.member.instance_id.cmp(&b.member.instance_id));
+        Ok(list)
     }
 
     /// Worker identities and phases for routing requests even with closed tabs.
@@ -642,10 +695,11 @@ impl Coordination {
         &self,
         id: &AgentInstanceId,
     ) -> Result<agentor_session_store::SessionSubscription, CoordinationError> {
-        Ok(lookup(&mut *self.agents()?, id)?
-            .handle
-            .session()
-            .subscribe()?)
+        let mut agents = self.agents()?;
+        if let Some(agent) = self.archives(&agents)?.get(id) {
+            return Ok(agent.subscribe()?);
+        }
+        Ok(lookup(&mut agents, id)?.handle.session().subscribe()?)
     }
 
     /// The worker's dialogue and tools now, without consuming its receipt.
@@ -653,14 +707,18 @@ impl Coordination {
         &self,
         id: &AgentInstanceId,
     ) -> Result<agentor_protocol::Transcript, CoordinationError> {
-        Ok(lookup(&mut *self.agents()?, id)?
-            .handle
-            .session()
-            .transcript()?)
+        let mut agents = self.agents()?;
+        if let Some(agent) = self.archives(&agents)?.get(id) {
+            return Ok(agent.transcript()?);
+        }
+        Ok(lookup(&mut agents, id)?.handle.session().transcript()?)
     }
 
     pub fn agent_view(&self, id: &AgentInstanceId) -> Result<AgentView, CoordinationError> {
         let mut agents = self.agents()?;
+        if let Some(agent) = self.archives(&agents)?.get(id) {
+            return Ok(agent.view());
+        }
         let agent = lookup(&mut agents, id)?;
         let session = agent.handle.session();
         let state = session.state();
@@ -679,6 +737,7 @@ impl Coordination {
             state,
             pending,
             coding: agent.coding.is_some(),
+            archived: false,
             live_tools: session.live_tool_output(),
         })
     }
@@ -705,6 +764,9 @@ impl Coordination {
     pub async fn status(&self, id: &AgentInstanceId) -> Result<AgentStatus, CoordinationError> {
         let (handle, finished) = {
             let mut agents = self.agents()?;
+            if let Some(agent) = self.archives(&agents)?.get(id) {
+                return Ok(agent.status()?);
+            }
             let agent = lookup(&mut agents, id)?;
             let queue_pending = Self::worker_has_queued_input(agent);
             let finished = agent
@@ -778,6 +840,8 @@ impl Coordination {
             .delegation()
             .map_err(AgentError::from)?
             .ok_or(CoordinationError::UntrustedWorkspace)?;
+        // An explicit answer by ID may reopen a closed worker's verified
+        // question; automatic restoration never does so.
         let agent = (|| -> Result<_, CoordinationError> {
             let (coding, session, question, selection) =
                 coding::CodingWork::restore(&workspace, policy, scope, id, &team)
@@ -831,6 +895,9 @@ impl Coordination {
     ) -> Result<(), CoordinationError> {
         let mut agents = self.agents()?;
         if !agents.contains_key(id) {
+            if self.archives(&agents)?.contains_key(id) {
+                return Err(CoordinationError::NotWaiting(id.clone()));
+            }
             self.restore_question_worker(id, number, text, &mut agents)?;
         }
         let agent = lookup(&mut agents, id)?;
@@ -876,6 +943,14 @@ impl Coordination {
         id: &AgentInstanceId,
         input: Option<SessionCommand>,
     ) -> Result<(), CoordinationError> {
+        if matches!(agent.handle.phase(), SessionPhase::Running)
+            || agent
+                .turn
+                .as_ref()
+                .is_some_and(|turn| turn.done.clone().now_or_never().is_none())
+        {
+            return Err(WorkerError::Busy.into());
+        }
         let question = match &input {
             Some(SessionCommand::Answer(answer)) => Some(answer.question_id),
             Some(SessionCommand::Resume) => match agent.handle.phase() {
@@ -896,18 +971,6 @@ impl Coordination {
         let attempt = scope
             .map(|scope| -> Result<_, CoordinationError> {
                 if let Some(question) = question {
-                    // The actor saves its question before publishing its phase. Drive
-                    // the observer once before consulting the owner tape.
-                    if agent
-                        .turn
-                        .as_ref()
-                        .is_some_and(|turn| turn.done.clone().now_or_never().is_none())
-                    {
-                        return Err(WorkerError::Persistence(
-                            "worker result is still being recorded; wait for the worker".into(),
-                        )
-                        .into());
-                    }
                     let parent = scope
                         .unanswered_worker(&id.0, question)
                         .map_err(|error| WorkerError::Persistence(error.to_string()))?;
@@ -934,18 +997,19 @@ impl Coordination {
                 .map_err(|error| WorkerError::Persistence(error.to_string()).into())
             })
             .transpose()?;
-        let started = match input {
-            Some(input) => agent.handle.start(input),
-            None => agent
-                .handle
-                .session()
-                .take_queued_input()
-                .map(|item| item.map(|item| item.id))
-                .and_then(|id| {
-                    let id = id.ok_or(WorkerError::Busy)?;
-                    agent.handle.start_pending(id)
-                }),
-        };
+        let started =
+            recovery::track_attempt(&agent.handle, attempt.as_ref()).and_then(|()| match input {
+                Some(input) => agent.handle.start(input),
+                None => agent
+                    .handle
+                    .session()
+                    .take_queued_input()
+                    .map(|item| item.map(|item| item.id))
+                    .and_then(|id| {
+                        let id = id.ok_or(WorkerError::Busy)?;
+                        agent.handle.start_pending(id)
+                    }),
+            });
         let turn = match started {
             Ok(turn) => turn,
             Err(error) => {
@@ -967,7 +1031,13 @@ impl Coordination {
             None
         };
         let freeze = agent.coding.as_ref().map(|work| work.freeze_result(id));
-        let turn = TrackedTurn::observe(turn, attempt, freeze, notice);
+        let turn = TrackedTurn::observe_with_tape(
+            turn,
+            attempt,
+            freeze,
+            notice,
+            agent.handle.session().tape(),
+        );
         if recorded || agent.coding.is_some() {
             turn.monitor();
         }
@@ -1041,6 +1111,9 @@ impl Coordination {
         id: &AgentInstanceId,
     ) -> Result<Option<TrackedTurn>, CoordinationError> {
         let mut agents = self.agents()?;
+        if self.archives(&agents)?.contains_key(id) {
+            return Ok(None);
+        }
         Ok(lookup(&mut agents, id)?.turn.clone())
     }
 
@@ -1048,6 +1121,9 @@ impl Coordination {
     pub async fn wait(&self, id: &AgentInstanceId) -> Result<AgentStatus, CoordinationError> {
         let (handle, turn) = {
             let mut agents = self.agents()?;
+            if let Some(agent) = self.archives(&agents)?.get(id) {
+                return Ok(agent.status()?);
+            }
             let agent = lookup(&mut agents, id)?;
             (agent.handle.clone(), agent.turn.clone())
         };
@@ -1092,6 +1168,14 @@ impl Coordination {
     /// Refuses busy sessions. Membership, assignments and mail survive closure.
     pub fn close(&self, id: &AgentInstanceId) -> Result<(), CoordinationError> {
         let mut agents = self.agents()?;
+        {
+            let mut archives = self.archives(&agents)?;
+            if let Some(agent) = archives.get(id) {
+                recovery::close_archive(agent)?;
+                archives.remove(id);
+                return Ok(());
+            }
+        }
         let agent = lookup(&mut agents, id)?;
         let collect = !matches!(
             agent.handle.phase(),
@@ -1107,11 +1191,15 @@ impl Coordination {
                 .session()
                 .permission_policy()
                 .is_ok_and(coding::may_collect);
+        let saved = agent.handle.session().tape();
         agent.handle.close()?;
         let work = agents.remove(id).and_then(|mut agent| agent.coding.take());
         drop(agents);
         if let Some(work) = work.filter(|_| collect) {
             work.collect_after_close(id);
+        }
+        if let Some(tape) = &saved {
+            recovery::record_close(tape)?;
         }
         Ok(())
     }
@@ -1342,6 +1430,10 @@ impl ModelDelegation {
             // A saved owner keeps its workers' conversations; the worker
             // rejoins the team as the same member when it is reopened.
             let tape = self.worker_tape(&id)?;
+            let saved = recovery::Launch::Prepared {
+                selection: selection.clone(),
+                coding: is_coding,
+            };
             let kickoff = DelegatedPrompt {
                 images,
                 text: prompt,
@@ -1357,7 +1449,7 @@ impl ModelDelegation {
                     let setup = settings
                         .prepare_setup(&directory, profile, policy, &selection.model)
                         .map_err(AgentError::from)?;
-                    AgentHandle::open_prepared(
+                    let handle = AgentHandle::open_prepared(
                         host,
                         team,
                         member,
@@ -1368,7 +1460,8 @@ impl ModelDelegation {
                             coding_project: is_coding.then_some(root),
                             tape,
                         },
-                    )
+                    )?;
+                    recovery::record_launch(handle, &saved)
                 },
             )?;
         } else {
@@ -1387,20 +1480,17 @@ impl ModelDelegation {
                 None,
                 Some(kickoff),
                 |host, team, member, session_id| {
-                    AgentHandle::open(
-                        host,
-                        team,
-                        member,
-                        WorkerBootstrap {
-                            directory: root,
-                            home: self.home.as_deref(),
-                            config_path: self.config.as_deref(),
-                            profile,
-                            policy,
-                        },
-                        session_id,
-                        tape,
-                    )
+                    let bootstrap = WorkerBootstrap {
+                        directory: root,
+                        home: self.home.as_deref(),
+                        config_path: self.config.as_deref(),
+                        profile,
+                        policy,
+                    };
+                    let saved = recovery::Launch::manual(&bootstrap);
+                    let handle =
+                        AgentHandle::open(host, team, member, bootstrap, session_id, tape)?;
+                    recovery::record_launch(handle, &saved)
                 },
             )?;
         }

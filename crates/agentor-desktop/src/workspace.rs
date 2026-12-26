@@ -379,12 +379,41 @@ impl Render for Workspace {
             .flex()
             .flex_col()
             .child(inspector);
-        // GPUI keeps panel sizes across frames, including after a window resize.
+        // Keep the splitter state across session changes, but refit from the
+        // saved widths when the available space or visible panels change.
+        let visibility = match (layout.sidebar, right) {
+            (true, true) => "workspace-both",
+            (true, false) => "workspace-projects",
+            (false, true) => "workspace-activity",
+            (false, false) => "workspace-chat",
+        };
+        let split_id = (visibility, f32::from(available).to_bits());
         let left_min = if layout.sidebar { 160. } else { 0. };
         let right_min = if right { 210. } else { 0. };
         let chat_min = px(crate::layout::MIN_CHAT);
         let chat_max = (available - px(left_min + right_min)).max(chat_min);
-        let panels = h_resizable("workspace")
+        // `children` replaces the group's list; build the visible sequence once.
+        let left_panel = layout.sidebar.then(|| {
+            resizable_panel()
+                .size(px(widths.0))
+                .size_range(
+                    px(160.)..(available - chat_min - px(right_min)).clamp(px(160.), px(440.)),
+                )
+                .child(self.sessions.clone())
+        });
+        let chat_panel = resizable_panel()
+            .size((available - px(widths.0 + widths.1)).max(chat_min))
+            .size_range(chat_min..chat_max)
+            .child(self.center(cx));
+        let right_panel = right.then(|| {
+            resizable_panel()
+                .size(px(widths.1))
+                .size_range(
+                    px(210.)..(available - chat_min - px(left_min)).clamp(px(210.), px(600.)),
+                )
+                .child(activity)
+        });
+        let panels = h_resizable(split_id)
             .on_resize(
                 cx.listener(move |this, entity: &Entity<ResizableState>, _, cx| {
                     let sizes = entity.read(cx).sizes();
@@ -397,28 +426,13 @@ impl Render for Workspace {
                     });
                 }),
             )
-            .child(
-                resizable_panel()
-                    .visible(layout.sidebar)
-                    .size(px(widths.0))
-                    .size_range(
-                        px(160.)..(available - chat_min - px(right_min)).clamp(px(160.), px(440.)),
-                    )
-                    .child(self.sessions.clone()),
-            )
-            .child(
-                resizable_panel()
-                    .size_range(chat_min..chat_max)
-                    .child(self.center(cx)),
-            )
-            .child(
-                resizable_panel()
-                    .visible(right)
-                    .size(px(widths.1))
-                    .size_range(
-                        px(210.)..(available - chat_min - px(left_min)).clamp(px(210.), px(600.)),
-                    )
-                    .child(activity),
+            // GPUI includes every child in its resize calculations. Supply
+            // only visible panels, with initial widths that fill the row.
+            .children(
+                left_panel
+                    .into_iter()
+                    .chain([chat_panel])
+                    .chain(right_panel),
             );
         div()
             .size_full()

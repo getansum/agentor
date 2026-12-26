@@ -709,7 +709,9 @@ impl Runtime {
         {
             return Err(RuntimeError::Busy.into());
         }
+        let mut mode = handle.inner.mode.lock().map_err(|_| RuntimeError::Closed)?;
         commit()?;
+        *mode = None;
         *state = None;
         *tasks = None;
         sessions.remove(&key);
@@ -731,6 +733,7 @@ struct RegisteredSession {
     opened_at: Seq,
     workflow: Arc<Mutex<crate::workflow::ManualWorkflowRuns>>,
     state: Arc<tokio::sync::Mutex<Option<LiveSession>>>,
+    mode: LiveMode,
     queue: Queue,
     view: View,
     tasks: Arc<Mutex<Option<TaskService>>>,
@@ -1003,7 +1006,9 @@ impl SessionHandle {
         });
         dispatcher.sampling = Some((provider.clone(), session.model().to_owned()));
         let tasks = Arc::new(Mutex::new(Some(tasks)));
+        let mode = Arc::new(Mutex::new(Some(dispatcher.policy().mode())));
         let state = LiveSession {
+            mode: mode.clone(),
             tasks: tasks.clone(),
             session,
             provider: provider.clone(),
@@ -1027,6 +1032,7 @@ impl SessionHandle {
                 opened_at,
                 workflow,
                 state: Arc::new(tokio::sync::Mutex::new(Some(state))),
+                mode,
                 queue: Queue::default(),
                 view,
                 tasks,
@@ -1211,18 +1217,19 @@ impl SessionHandle {
     }
 
     /// Holds the session's operation slot through approval and process cleanup.
-    /// A mode change or session close cannot race the authorizing policy.
+    /// The command uses the mode in effect when it was prepared.
     pub fn prepare_local_command(
         &self,
         command: crate::process::LocalCommand,
     ) -> Result<SessionLocalCommand, RuntimeError> {
-        let guard = Arc::clone(&self.inner.state)
+        let mut guard = Arc::clone(&self.inner.state)
             .try_lock_owned()
             .map_err(|_| RuntimeError::Busy)?;
-        let state = guard.as_ref().ok_or(RuntimeError::Closed)?;
+        let state = guard.as_mut().ok_or(RuntimeError::Closed)?;
         if state.failed {
             return Err(RuntimeError::ReopenRequired);
         }
+        state.sync_mode()?;
         let action_kind = command.action_kind();
         let external_actions = state.log.external_actions(
             &state.session,
@@ -1540,6 +1547,23 @@ impl SessionHandle {
         state.save_compaction(&self.inner.view)
     }
 
+    /// Summarize older completed turns with the current session model. The latest
+    /// completed turn and the saved transcript remain intact. Returns whether
+    /// there was new history to compact.
+    pub async fn compact_recent(&self) -> Result<bool, RuntimeError> {
+        let mut state = self
+            .inner
+            .state
+            .try_lock()
+            .map_err(|_| RuntimeError::Busy)?;
+        let state = Self::idle_state(&mut state)?;
+        if compaction::compact_recent(&mut state.session, state.provider.as_ref()).await? {
+            state.save_compaction(&self.inner.view)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub fn context_report(&self) -> Result<Option<ContextReport>, RuntimeError> {
         self.context_status().map(|(_, report)| report)
     }
@@ -1639,11 +1663,11 @@ impl SessionHandle {
             .state
             .try_lock()
             .map_err(|_| RuntimeError::Busy)?;
+        let state = state.as_ref().ok_or(RuntimeError::Closed)?;
         Ok(state
-            .as_ref()
-            .ok_or(RuntimeError::Closed)?
             .dispatcher
-            .policy())
+            .policy()
+            .with_mode(read_mode(&self.inner.mode)?))
     }
 
     pub(crate) fn with_tasks<T>(
@@ -1705,23 +1729,27 @@ impl SessionHandle {
         mode: PermissionMode,
         save: impl FnOnce() -> Result<(), RuntimeError>,
     ) -> Result<(), RuntimeError> {
-        self.with_idle(|state| {
-            let previous = state.dispatcher.policy().mode();
-            if previous != mode && self.coordination().has_live_coding_worker() {
-                return Err(RuntimeError::Busy);
-            }
+        let mut current = self.inner.mode.lock().map_err(|_| RuntimeError::Closed)?;
+        let previous = current.ok_or(RuntimeError::Closed)?;
+        if self.inner.local_only && previous != mode {
+            return Err(tools::SetPermissionModeError::LocalOnly.into());
+        }
+        save()?;
+        *current = Some(mode);
+        if previous != mode {
+            let reason = agentor_protocol::StaleReason::ConditionsChanged;
+            self.inner.next_model.invalidate(reason);
+            self.inner.settings.invalidate(reason);
+        }
+        // If a turn owns the dispatcher, it will refresh at the next boundary.
+        if let Ok(mut state) = self.inner.state.try_lock()
+            && let Some(state) = state.as_mut()
+        {
             state
                 .dispatcher
                 .set_permission_mode(&mut state.session, mode)?;
-            if let Err(error) = save() {
-                state
-                    .dispatcher
-                    .set_permission_mode(&mut state.session, previous)?;
-                return Err(error);
-            }
-            state.observe_conditions();
-            Ok(())
-        })
+        }
+        Ok(())
     }
 
     /// Create the local team and bind its coordinator to this idle session.
@@ -1855,7 +1883,9 @@ impl SessionHandle {
             .state
             .try_lock()
             .map_err(|_| RuntimeError::Busy)?;
-        operation(Self::idle_state(&mut state)?)
+        let state = Self::idle_state(&mut state)?;
+        state.sync_mode()?;
+        operation(state)
     }
 
     fn idle_state(state: &mut Option<LiveSession>) -> Result<&mut LiveSession, RuntimeError> {
@@ -1894,10 +1924,11 @@ impl SessionHandle {
     ) -> Result<CommandResult, RuntimeError> {
         let token = token.child_token();
         let command = TurnCommand::Client(command);
-        let (id, receiver) = self.reserve(&command, &token, false)?;
+        let (id, receiver) = self.reserve(&command, &token, false, None)?;
         let mut slot = receiver.await.map_err(|_| RuntimeError::Cancelled)?;
         let state = slot.state()?;
         let view = self.inner.view.for_command(id);
+        state.sync_mode()?;
         state.begin_once(id, &command, None)?;
         let mut guard = ScopedTurn {
             state,
@@ -1949,8 +1980,17 @@ type SaveMode = Box<dyn FnOnce() -> Result<(), RuntimeError> + Send>;
 
 struct QueuedMode {
     value: PermissionMode,
-    coordination: agentor_team::Coordination,
     save: SaveMode,
+}
+
+/// The selected mode outlives a turn or a dispatcher replacement. `None`
+/// means the session was closed; persistence and selection are serialized.
+pub(crate) type LiveMode = Arc<Mutex<Option<PermissionMode>>>;
+
+pub(crate) fn read_mode(mode: &LiveMode) -> Result<PermissionMode, RuntimeError> {
+    mode.lock()
+        .map_err(|_| RuntimeError::Closed)?
+        .ok_or(RuntimeError::Closed)
 }
 
 enum CancelRecovery {
@@ -1978,6 +2018,7 @@ impl Drop for ScopedTurn<'_> {
 }
 
 struct LiveSession {
+    mode: LiveMode,
     tasks: Arc<Mutex<Option<TaskService>>>,
     session: Session,
     provider: Arc<dyn ModelProvider>,
@@ -1998,6 +2039,13 @@ struct LiveSession {
 }
 
 impl LiveSession {
+    fn sync_mode(&mut self) -> Result<(), RuntimeError> {
+        let mode = read_mode(&self.mode)?;
+        self.dispatcher
+            .set_permission_mode(&mut self.session, mode)?;
+        Ok(())
+    }
+
     fn invalidate_goal_evidence(&mut self, view: &View) -> Result<(), RuntimeError> {
         let Some(goal) = self
             .session
@@ -2177,11 +2225,16 @@ impl LiveSession {
             self.dispatcher.sampling =
                 Some((self.provider.clone(), self.session.model().to_owned()));
         }
+        self.sync_mode()?;
         let recover = matches!(command, TurnCommand::Recover);
         let recoverable = recover
             || matches!(
                 command,
-                TurnCommand::Recoverable(
+                TurnCommand::Client(
+                    SessionCommand::Send(_)
+                        | SessionCommand::SendImages { .. }
+                        | SessionCommand::UseSkill { .. }
+                ) | TurnCommand::Recoverable(
                     SessionCommand::Send(_)
                         | SessionCommand::SendImages { .. }
                         | SessionCommand::UseSkill { .. }
@@ -2332,16 +2385,11 @@ impl LiveSession {
             TurnCommand::Recoverable(_) => unreachable!(),
             TurnCommand::Recover => {
                 let resume = self.resume.take().ok_or(RuntimeError::NoRecordedAnswer)?;
-                self.session.resume_model_request()?;
-                self.dispatcher.reset_turn();
-                if let Some(skill) = resume.skill {
-                    self.dispatcher
-                        .activate_skill((skill.id, skill.instructions));
-                }
-                self.execution = Execution::default();
-                if resume.assignment {
-                    self.execution.resume_wakeup(&self.session);
-                }
+                self.execution.resume_model_step(
+                    &mut self.session,
+                    &mut self.dispatcher,
+                    resume,
+                )?;
                 self.restored = false;
                 self.active_reconfigure = Some(Arc::clone(reconfigure));
                 view.publish(CommandChange::Started, |snapshot| {
@@ -2395,18 +2443,13 @@ impl LiveSession {
                     }
                 }
                 if let Some(mode) = mode {
-                    let previous = self.dispatcher.policy().mode();
-                    if previous != mode.value {
-                        if mode.coordination.has_live_coding_worker() {
-                            return Err(RuntimeError::Busy);
+                    let mut current = self.mode.lock().map_err(|_| RuntimeError::Closed)?;
+                    if *current != Some(mode.value) {
+                        if self.dispatcher.is_local_only() {
+                            return Err(tools::SetPermissionModeError::LocalOnly.into());
                         }
-                        self.dispatcher
-                            .set_permission_mode(&mut self.session, mode.value)?;
-                        if let Err(error) = (mode.save)() {
-                            self.dispatcher
-                                .set_permission_mode(&mut self.session, previous)?;
-                            return Err(error);
-                        }
+                        (mode.save)()?;
+                        *current = Some(mode.value);
                     }
                 }
                 self.log.user_message(&message, &images)?;
@@ -2510,6 +2553,7 @@ impl LiveSession {
                 crate::execution::TurnStorage {
                     history: self.history.as_mut(),
                     log: Some(&mut self.log),
+                    mode: Some(&self.mode),
                 },
                 token,
                 observe,
@@ -2593,6 +2637,7 @@ impl LiveSession {
                     self.dispatcher.sampling =
                         Some((self.provider.clone(), self.session.model().to_owned()));
                 }
+                self.sync_mode()?;
                 self.pending = None;
                 if let Some(trigger) = yielded {
                     let guard = self.tasks.lock().map_err(|_| RuntimeError::Closed)?;

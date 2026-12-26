@@ -59,10 +59,6 @@ pub(super) fn handle(
             memory::add_command(argument, memory, output)?;
             Ok(true)
         }
-        "/compact" => {
-            compaction::run(argument, session, output)?;
-            Ok(true)
-        }
         "/compact-clear" => {
             compaction::clear(argument, session, output)?;
             Ok(true)

@@ -119,6 +119,157 @@ fn editor_to_adapter_and_back(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn slash_command_targets_the_current_session(cx: &mut TestAppContext) {
+    use agentor_protocol::OperatorCommand;
+
+    cx.update(gpui_component::init);
+    cx.update(crate::composer::init);
+    let (tx, mut rx) = mpsc::channel(1);
+    let mut host = None;
+    let state = State {
+        current: Some(3),
+        entries: vec![Entry {
+            number: 3,
+            title: "Test".into(),
+            busy: false,
+            waiting: false,
+        }],
+        ..State::default()
+    };
+    let (_, cx) = cx.add_window_view(|w, cx| {
+        let coordinator =
+            cx.new(|cx| Coordinator::bind("test".into(), Layout::default(), tx, w, cx));
+        coordinator.update(cx, |host, cx| host.receive(state.clone(), w, cx));
+        host = Some(coordinator.clone());
+        Root::new(coordinator, w, cx)
+    });
+    let host = host.unwrap();
+    let run = |cx: &mut gpui::VisualTestContext| {
+        cx.update(|_, cx| {
+            let editor = host.read(cx).view.read(cx).composer.clone();
+            editor.update(cx, |_, cx| {
+                cx.emit(crate::composer::Event::Command(OperatorCommand::Compact));
+            });
+        });
+    };
+    run(cx);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Action::Command(3, OperatorCommand::Compact))
+    ));
+    cx.update(|w, cx| {
+        host.update(cx, |host, cx| {
+            host.receive(
+                State {
+                    ack: 1,
+                    error: Some("Model unavailable".into()),
+                    ..state.clone()
+                },
+                w,
+                cx,
+            );
+        })
+    });
+    run(cx);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Action::Command(3, OperatorCommand::Compact))
+    ));
+}
+
+#[gpui::test]
+fn trust_grant_requires_confirmation_for_the_same_session(cx: &mut TestAppContext) {
+    use agentor_protocol::{OperatorCommand, SessionInstanceId, TrustCommand, TrustScope};
+
+    cx.update(gpui_component::init);
+    cx.update(crate::composer::init);
+    let (tx, mut rx) = mpsc::channel(1);
+    let mut host = None;
+    let instance = SessionInstanceId(10);
+    let project = tempfile::tempdir().unwrap();
+    let state = State {
+        current: Some(3),
+        instance: Some(instance),
+        media_root: Some(project.path().to_owned()),
+        ..State::default()
+    };
+    let (_, window) = cx.add_window_view(|w, cx| {
+        let coordinator =
+            cx.new(|cx| Coordinator::bind("test".into(), Layout::default(), tx, w, cx));
+        coordinator.update(cx, |host, cx| host.receive(state.clone(), w, cx));
+        host = Some(coordinator.clone());
+        Root::new(coordinator, w, cx)
+    });
+    let host = host.unwrap();
+    let run = |window: &mut gpui::VisualTestContext, trust| {
+        window.update(|_, cx| {
+            let editor = host.read(cx).view.read(cx).composer.clone();
+            editor.update(cx, |_, cx| {
+                cx.emit(crate::composer::Event::Command(OperatorCommand::Trust(
+                    trust,
+                )));
+            });
+        });
+        window.run_until_parked();
+    };
+    run(window, TrustCommand::Status);
+    assert!(!window.has_pending_prompt());
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Action::Command(
+            3,
+            OperatorCommand::Trust(TrustCommand::Status)
+        ))
+    ));
+    window.update(|w, cx| {
+        host.update(cx, |host, cx| {
+            host.receive(
+                State {
+                    ack: 1,
+                    ..state.clone()
+                },
+                w,
+                cx,
+            )
+        })
+    });
+
+    for (answer, stale) in [("Cancel", false), ("Trust", true), ("Trust", false)] {
+        run(window, TrustCommand::Grant(TrustScope::Session));
+        assert!(window.has_pending_prompt());
+        assert!(rx.try_recv().is_err());
+        if stale {
+            window.update(|w, cx| {
+                host.update(cx, |host, cx| {
+                    host.receive(
+                        State {
+                            ack: 1,
+                            instance: Some(SessionInstanceId(11)),
+                            ..state.clone()
+                        },
+                        w,
+                        cx,
+                    )
+                })
+            });
+        }
+        window.simulate_prompt_answer(answer);
+        window.run_until_parked();
+        if answer == "Cancel" || stale {
+            assert!(rx.try_recv().is_err());
+        } else {
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(Action::GrantConfirmedTrust(
+                    SessionInstanceId(11),
+                    TrustScope::Session
+                ))
+            ));
+        }
+    }
+}
+
+#[gpui::test]
 fn recovery_notice_close_reaches_the_adapter_for_its_session(cx: &mut TestAppContext) {
     use agentor_desktop_model::conversation::RecoveryNotice;
     use agentor_protocol::{SessionInstanceId, SessionPhase};
@@ -347,6 +498,70 @@ fn composer_fits_between_visible_panels(cx: &mut TestAppContext) {
             "{width}: {chat:?} {prompt:?} {model:?} {profile:?} {submit:?}"
         );
     }
+}
+
+#[gpui::test]
+fn switching_sessions_keeps_the_projects_width(cx: &mut TestAppContext) {
+    use gpui::{MouseButton, point, px, size};
+
+    cx.update(gpui_component::init);
+    let dir = tempfile::tempdir().unwrap();
+    let mut coordinator = None;
+    let (_, window) = cx.add_window_view(|w, cx| {
+        let layout = Layout {
+            left: 260.,
+            right: 280.,
+            ..Layout::default()
+        };
+        let host = cx.new(|cx| Coordinator::bind(dir.path().into(), layout, None, w, cx));
+        coordinator = Some(host.clone());
+        Root::new(host, w, cx)
+    });
+    let host = coordinator.unwrap();
+    let mut state = State {
+        entries: ["Short".into(), "Long session title ".repeat(50)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, title)| Entry {
+                number: i as i64 + 1,
+                title,
+                busy: false,
+                waiting: false,
+            })
+            .collect(),
+        ..State::default()
+    };
+    let mut switch = |window: &mut gpui::VisualTestContext, current| {
+        state.current = Some(current);
+        window.update(|w, cx| {
+            host.update(cx, |host, cx| host.receive(state.clone(), w, cx));
+            w.refresh();
+        });
+        window.run_until_parked();
+        window.debug_bounds("chat-column").unwrap()
+    };
+
+    for (width, expected_right) in [(1400., 1120.), (1000., 1000.)] {
+        window.simulate_resize(size(px(width), px(600.)));
+        for session in [1, 2, 1] {
+            let chat = switch(window, session);
+            assert_eq!(chat.left(), px(260.));
+            assert_eq!(chat.right(), px(expected_right));
+        }
+    }
+
+    let chat = switch(window, 1);
+    let divider = point(chat.left(), chat.center().y);
+    let button = MouseButton::Left;
+    let mods = Default::default();
+    window.simulate_mouse_move(divider, None, mods);
+    window.simulate_mouse_down(divider, button, mods);
+    window.simulate_mouse_move(divider + point(px(10.), px(0.)), button, mods);
+    window.run_until_parked();
+    window.simulate_mouse_move(divider + point(px(50.), px(0.)), button, mods);
+    window.run_until_parked();
+    window.simulate_mouse_up(divider + point(px(50.), px(0.)), button, mods);
+    assert_eq!(switch(window, 2).left(), px(310.));
 }
 
 #[gpui::test]

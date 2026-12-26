@@ -307,6 +307,9 @@ impl Runtime {
                 .map_err(|error| OpenError::Persistence(Box::new(error)))?;
         }
         let session = self.register_configured(root, id, session, agent_id)?;
+        if recall_memory && let Err(error) = session.coordination().restore_workers() {
+            agentor_diagnostics::warn!(event = "worker_restore_failed", %error);
+        }
         Ok(ConfiguredSession {
             session,
             workspace,

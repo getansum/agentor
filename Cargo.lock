@@ -299,6 +299,7 @@ dependencies = [
 name = "agentor-protocol"
 version = "0.1.0"
 dependencies = [
+ "nucleo-matcher",
  "serde",
  "serde_json",
 ]

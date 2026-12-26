@@ -87,18 +87,6 @@ pub(super) async fn handle(
                 renderer.render(TerminalEvent::Result(line))?;
             }
         }
-        ("model", "refresh") => {
-            let failed = manager.update_models(true).join(", ");
-            let note = if failed.is_empty() {
-                String::new()
-            } else {
-                format!(" · Failed: {failed}")
-            };
-            renderer.render(TerminalEvent::Result(&format!(
-                "Available models: {}{note}",
-                manager.models().count()
-            )))?;
-        }
         ("" | "list", "") => {
             let current = manager.current().number;
             for e in manager.list()? {

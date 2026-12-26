@@ -1,6 +1,9 @@
 //! FIFO admission. Only the head owns the session lock, including between turns.
 
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use tokio::sync::{OwnedMutexGuard, oneshot};
 
@@ -17,7 +20,7 @@ pub(super) struct Queue {
 #[derive(Default)]
 struct Admission {
     next: u64,
-    active: Option<(CommandId, CancellationToken)>,
+    active: Option<(CommandId, CancellationToken, Option<Arc<AtomicBool>>)>,
     waiting: VecDeque<Waiting>,
 }
 
@@ -26,6 +29,7 @@ struct Waiting {
     edited_text: Option<String>,
     id: CommandId,
     token: CancellationToken,
+    suspend: Option<Arc<AtomicBool>>,
     ready: oneshot::Sender<Slot>,
     attempt: Option<ExternalActionAttempt>,
 }
@@ -52,7 +56,7 @@ impl Drop for Slot {
         let mut state = self.queue.lock();
         state.active = None;
         if let Some(next) = state.waiting.pop_front() {
-            state.active = Some((next.id, next.token));
+            state.active = Some((next.id, next.token, next.suspend));
             let slot = Self {
                 queue: self.queue.clone(),
                 guard: self.guard.take(),
@@ -80,7 +84,7 @@ impl Queue {
 
     fn cancel(&self, id: CommandId, view: &View) -> bool {
         let mut state = self.lock();
-        if let Some((active, token)) = &state.active
+        if let Some((active, token, _)) = &state.active
             && *active == id
         {
             let token = token.clone();
@@ -113,7 +117,7 @@ pub struct RunningTurn {
     queue: Queue,
     view: View,
     worker: tokio::task::JoinHandle<Result<CommandResult, RuntimeError>>,
-    suspend: Arc<std::sync::atomic::AtomicBool>,
+    suspend: Arc<AtomicBool>,
 }
 
 impl RunningTurn {
@@ -129,10 +133,9 @@ impl RunningTurn {
         self.queue.cancel(self.id, &self.view);
     }
 
-    /// Cancel live work while preserving a safe Desktop recovery point, if one exists.
+    /// Cancel live work while preserving a safe recovery point, if one exists.
     pub fn suspend_for_reopen(&self) {
-        self.suspend
-            .store(true, std::sync::atomic::Ordering::Release);
+        self.suspend.store(true, Ordering::Release);
         self.cancel();
     }
 
@@ -265,6 +268,24 @@ impl SessionHandle {
         result
     }
 
+    /// Mark detached turns before shutdown requests task cancellation.
+    pub(crate) fn keep_turn_checkpoints_on_shutdown(&self) {
+        let admission = self.inner.queue.lock();
+        for flag in admission
+            .active
+            .iter()
+            .filter_map(|(_, _, suspend)| suspend.as_ref())
+            .chain(
+                admission
+                    .waiting
+                    .iter()
+                    .filter_map(|entry| entry.suspend.as_ref()),
+            )
+        {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
     /// Request cancellation without a receipt. Returns false for unknown or finished IDs.
     pub fn cancel_command(&self, id: CommandId) -> bool {
         let cancelled = self.inner.queue.cancel(id, &self.inner.view);
@@ -329,6 +350,7 @@ impl SessionHandle {
         command: &TurnCommand,
         token: &CancellationToken,
         queue_if_busy: bool,
+        suspend: Option<Arc<AtomicBool>>,
     ) -> Result<(CommandId, oneshot::Receiver<Slot>), RuntimeError> {
         let queue = &self.inner.queue;
         let mut admission = queue.lock();
@@ -363,6 +385,7 @@ impl SessionHandle {
                 edited_text: None,
                 id,
                 token: token.clone(),
+                suspend,
                 ready,
                 attempt,
             });
@@ -375,7 +398,7 @@ impl SessionHandle {
             if let TurnCommand::Wake(wake) = command {
                 view.wakes.claim(wake, &state.session, &view.input)?;
             }
-            admission.active = Some((id, token.clone()));
+            admission.active = Some((id, token.clone(), suspend));
             if next_model::is_message(command) {
                 self.inner.next_model.bind(id.0);
             }
@@ -401,7 +424,9 @@ impl SessionHandle {
     ) -> Result<RunningTurn, RuntimeError> {
         let executor = Handle::try_current().map_err(|_| RuntimeError::NoExecutor)?;
         let token = CancellationToken::new();
-        let (id, receiver) = self.reserve(&command, &token, queue_if_busy)?;
+        let suspend = Arc::new(AtomicBool::new(false));
+        let (id, receiver) =
+            self.reserve(&command, &token, queue_if_busy, Some(suspend.clone()))?;
         // A message the operator sends before deciding a model proposal
         // answers something else: the proposal is stale.
         if next_model::is_message(&command) {
@@ -416,12 +441,7 @@ impl SessionHandle {
         let task_handle = task.handle().clone();
         let queue = self.inner.queue.clone();
         let pending = handoff.map(|_| self.pending_input().clone());
-        let mode = mode.map(|(value, save)| QueuedMode {
-            value,
-            save,
-            coordination: self.coordination(),
-        });
-        let suspend = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mode = mode.map(|(value, save)| QueuedMode { value, save });
         let suspend_worker = suspend.clone();
         let worker = executor.spawn(
             async move {
@@ -457,9 +477,12 @@ impl SessionHandle {
                             view.publish(CommandChange::Ended, |_| {});
                             return Err(RuntimeError::Cancelled);
                         }
-                        let ready = state.validate(&command).and_then(|()| {
-                            state.begin_once(id, &command, mode.as_ref().map(|mode| mode.value))
-                        });
+                        let ready = state
+                            .sync_mode()
+                            .and_then(|()| state.validate(&command))
+                            .and_then(|()| {
+                                state.begin_once(id, &command, mode.as_ref().map(|mode| mode.value))
+                            });
                         if let Err(error) = ready {
                             if let Some(attempt) = attempt {
                                 attempt.finish_turn(ExternalActionStatus::Failed);

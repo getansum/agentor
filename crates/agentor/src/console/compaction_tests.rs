@@ -22,7 +22,7 @@ async fn generated_summary_is_saved_without_creating_a_turn() {
             assert_eq!(request.model, "fixture");
             assert!(request.tools.is_empty());
             assert!(
-                matches!(request.messages.as_slice(), [Message::User { content }] if content.contains("original request"))
+                matches!(request.messages.as_slice(), [Message::User { content }] if content.contains("original request") && !content.contains("recent request"))
             );
             Box::pin(futures_util::stream::iter([Ok(ModelEvent::Completed(
                 ModelResponse {
@@ -48,6 +48,9 @@ async fn generated_summary_is_saved_without_creating_a_turn() {
             tool_calls: vec![],
             continuation: None,
         }),
+        Message::User {
+            content: "recent request".into(),
+        },
     ];
     save_dialogue(directory.path(), &history);
     let mut output = Vec::new();
@@ -55,14 +58,21 @@ async fn generated_summary_is_saved_without_creating_a_turn() {
         Session::new("fixture".into(), "instructions".into(), vec![]),
         Arc::new(Summarizer),
         &workspace,
-        Cursor::new("/compact-generate 1\n/exit\n"),
+        Cursor::new("/compact\n/compact\n/exit\n"),
         &mut output,
         Some(fixture_tape(directory.path())),
     )
     .await
     .unwrap();
     let saved = fixture_tape(directory.path()).restore().unwrap();
-    assert_eq!(saved.compaction.unwrap().summary, "generated summary");
+    let summary = saved.compaction.unwrap();
+    assert_eq!(summary.summary, "generated summary");
+    assert_eq!(summary.covered_messages, 2);
+    assert!(
+        std::str::from_utf8(&output)
+            .unwrap()
+            .contains("No older turns to compact.")
+    );
     assert!(saved.history.messages == history);
     assert!(
         !String::from_utf8(output)
@@ -71,35 +81,10 @@ async fn generated_summary_is_saved_without_creating_a_turn() {
     );
 }
 
-#[test]
-fn parses_explicit_summary_text_and_rejects_invalid_arguments() {
-    let (count, summary) = parse(" \t2\t  Сводка  с пробелами\t ").unwrap();
-    assert_eq!(count.get(), 2);
-    assert_eq!(summary, "Сводка  с пробелами\t ");
-
-    for argument in [
-        "",
-        "1",
-        "1 \t ",
-        "0 text",
-        "-1 text",
-        "+1 text",
-        "1.5 text",
-        "9999999999999999999999999999999999999999 text",
-        "1 text\nmore",
-        "1 text\0",
-        "1 text\u{2028}more",
-    ] {
-        assert!(parse(argument).is_err(), "accepted {argument:?}");
-    }
-    let argument = format!("1 {}", "я".repeat((MAX_ARGUMENT_BYTES - 2) / 2));
-    assert_eq!(argument.len(), MAX_ARGUMENT_BYTES);
-    assert!(parse(&argument).is_ok());
-    assert!(parse(&format!("{argument} ")).is_err());
-}
-
-#[test]
-fn displays_status_without_echoing_summary_or_modifying_history() {
+#[tokio::test]
+async fn displays_status_without_echoing_summary_or_modifying_history() {
+    use agentor_protocol::OperatorCommand;
+    use agentor_runtime::operator_commands::execute;
     let history = vec![
         Message::User {
             content: "request".into(),
@@ -124,14 +109,17 @@ fn displays_status_without_echoing_summary_or_modifying_history() {
         None,
     )
     .unwrap();
-    let mut output = Vec::new();
-    run("2 private text", &session, &mut output).unwrap();
-    run("1 private text", &session, &mut output).unwrap();
-
-    let status = String::from_utf8(output).unwrap();
-    assert_eq!(status.lines().count(), 2);
-    assert!(status.contains("only 1"));
-    assert!(status.contains("Summary applied · 1 turns"));
+    let install = |line| {
+        execute(
+            OperatorCommand::parse(line).unwrap().unwrap(),
+            &session,
+            None,
+        )
+    };
+    let error = install("/compact 2 private text").await.unwrap_err();
+    assert!(error.to_string().contains("only 1"));
+    let status = install("/compact 1 private text").await.unwrap();
+    assert_eq!(status, "Summary applied · 1 turns");
     assert!(!status.contains("private text"));
     assert!(saved().history.messages == history);
     let mut output = Vec::new();

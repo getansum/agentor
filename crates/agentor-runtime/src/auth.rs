@@ -635,7 +635,7 @@ pub fn models(directory: &Path, filter: Option<&str>, refresh: bool) -> Result<V
     }
     let mut catalog = model_catalog::Catalog::open(config, Some(&home));
     let config = if refresh {
-        let updated = catalog.update(true).ok_or("Catalog refresh failed")?;
+        let updated = catalog.refresh_blocking().ok_or("Catalog refresh failed")?;
         if let Some(name) = catalog
             .snapshot
             .failed

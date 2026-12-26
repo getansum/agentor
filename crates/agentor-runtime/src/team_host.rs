@@ -146,7 +146,7 @@ impl TeamHost for RuntimeTeamHost {
                 })
                 .map_err(agent_error)?
         };
-        Ok(Arc::new(Worker(handle)))
+        worker_session(handle)
     }
 
     fn open_prepared(
@@ -190,7 +190,7 @@ impl TeamHost for RuntimeTeamHost {
                 },
             )
             .map_err(agent_error)?;
-        Ok(Arc::new(Worker(handle)))
+        worker_session(handle)
     }
 
     fn read_only_policy(&self) -> PermissionPolicy {
@@ -204,6 +204,16 @@ impl TeamHost for RuntimeTeamHost {
     ) -> Pin<Box<dyn Future<Output = Result<IsolatedRun, IsolatedRunError>> + Send + 'a>> {
         isolated::run_isolated(options, cancellation).boxed()
     }
+}
+
+fn worker_session(handle: SessionHandle) -> Result<Arc<dyn WorkerSession>, AgentError> {
+    if let Some(tape) = handle.owner_tape() {
+        handle
+            .pending_input()
+            .restore(tape)
+            .map_err(WorkerError::persistence)?;
+    }
+    Ok(Arc::new(Worker(handle)))
 }
 
 fn agent_error(error: RuntimeError) -> AgentError {
@@ -389,6 +399,20 @@ impl WorkerSession for Worker {
         let done = async move { turn.wait().await.map_err(|error| worker_error(&error)) };
         Ok(WorkerTurn::new(command, Box::pin(done)))
     }
+    fn try_resume_interrupted(&self) -> Result<Option<WorkerTurn>, WorkerError> {
+        self.0
+            .try_resume_interrupted()
+            .map(|turn| {
+                turn.map(|turn| {
+                    let command = turn.id();
+                    let done =
+                        async move { turn.wait().await.map_err(|error| worker_error(&error)) };
+                    WorkerTurn::new(command, Box::pin(done))
+                })
+            })
+            .map_err(|error| worker_error(&error))
+    }
+
     fn cancel_command(&self, id: agentor_protocol::CommandId) {
         self.0.cancel_command(id);
     }

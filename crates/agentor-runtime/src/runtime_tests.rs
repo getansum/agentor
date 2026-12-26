@@ -2145,7 +2145,7 @@ async fn queued_commands_validate_against_the_latest_question() {
 }
 
 #[test]
-fn pending_permission_holds_the_policy_until_the_command_is_dropped() {
+fn changing_mode_does_not_reauthorize_a_prepared_local_command() {
     let directory = tempfile::tempdir().unwrap();
     let root = WorkspaceRoot::new(directory.path()).unwrap();
     let session = open_with_provider(&root, Arc::new(Script(Mutex::new(VecDeque::new()))), false);
@@ -2159,15 +2159,72 @@ fn pending_permission_holds_the_policy_until_the_command_is_dropped() {
         ))
         .unwrap();
     assert!(command.request_id().is_some());
-    assert!(matches!(
-        session.set_permission_mode(PermissionMode::ReadOnly),
-        Err(RuntimeError::Busy)
-    ));
-    drop(command);
-    assert!(session.permissions().subscribe().snapshot().is_empty());
     session
         .set_permission_mode(PermissionMode::ReadOnly)
         .unwrap();
+    assert_eq!(session.permissions().subscribe().snapshot().len(), 1);
+    drop(command);
+    assert!(session.permissions().subscribe().snapshot().is_empty());
+    assert!(
+        session
+            .prepare_local_command(crate::process::LocalCommand::direct(
+                "unused".into(),
+                Vec::new(),
+            ))
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn mode_changes_before_the_next_tool_of_the_same_response() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = WorkspaceRoot::new(dir.path()).unwrap();
+    let batch = || {
+        let mut batch = question();
+        batch.message.tool_calls.extend(
+            model_tool(
+                "write-after-answer",
+                "write",
+                json!({"path":"fixture.txt", "text":"changed"}),
+            )
+            .message
+            .tool_calls,
+        );
+        batch
+    };
+    for (initial, selected, writes) in [
+        (PermissionMode::ReadWrite, PermissionMode::ReadOnly, false),
+        (PermissionMode::ReadOnly, PermissionMode::ReadWrite, true),
+    ] {
+        let session = open_with_provider(
+            &root,
+            Arc::new(Script(Mutex::new([batch(), reply()].into()))),
+            false,
+        );
+        session.set_permission_mode(initial).unwrap();
+        assert!(matches!(
+            session
+                .send_message("Start".into())
+                .unwrap()
+                .wait()
+                .await
+                .unwrap(),
+            CommandResult::WaitingForAnswer(_)
+        ));
+        session.set_permission_mode(selected).unwrap();
+        session
+            .answer_question(AnswerQuestion {
+                question_id: QuestionId(1),
+                answer: QuestionAnswer::Text("yes".into()),
+            })
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        assert_eq!(dir.path().join("fixture.txt").exists(), writes);
+    }
 }
 
 impl ModelProvider for Stalled {
@@ -2178,21 +2235,23 @@ impl ModelProvider for Stalled {
 }
 
 #[tokio::test]
-async fn desktop_recovery_resumes_suspended_model_but_not_explicit_stop() {
+async fn recovery_resumes_suspended_model_but_not_explicit_stop() {
     for suspend in [true, false] {
         let directory = tempfile::tempdir().unwrap();
         let root = WorkspaceRoot::new(directory.path()).unwrap();
         let (ready, start) = tokio::sync::oneshot::channel();
         let first = open_with_provider(&root, Arc::new(Stalled(Mutex::new(Some(ready)))), true);
         let turn = first
-            .submit_mode(SessionCommand::Send("Continue this".into()), None, true)
+            .try_submit_foreground(SessionCommand::Send("Continue this".into()))
             .unwrap();
         tokio::time::timeout(Duration::from_secs(5), start)
             .await
             .unwrap()
             .unwrap();
         if suspend {
-            turn.suspend_for_reopen();
+            SessionHandle::shutdown_tasks(std::slice::from_ref(&first), Duration::from_secs(5))
+                .await
+                .unwrap();
         } else {
             turn.cancel();
         }

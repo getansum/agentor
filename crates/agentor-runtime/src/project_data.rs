@@ -195,6 +195,7 @@ pub(crate) fn attach_project(
 /// One user-owned key. Saved settings cannot grant themselves write access:
 /// an elevated mode is accepted only with a tag of this key for the session and
 /// its root. Moving the project invalidates elevated modes.
+#[derive(Clone)]
 pub(crate) struct ModeKey {
     path: Option<PathBuf>,
     root: String,

@@ -659,6 +659,26 @@ impl ExternalActions {
         self.record_started(action)
     }
 
+    /// Reattaches an observer to the latest owner attempt; this does not write
+    /// a new intent or authorize starting a worker command. The caller must
+    /// establish that the worker's own checkpoint belongs to this attempt.
+    pub fn observe_interrupted_worker(
+        &self,
+        action: &ExternalAction,
+    ) -> Result<Option<ExternalActionAttempt>, ExternalActionError> {
+        let Some(agent) = action.executor.as_deref() else {
+            return Ok(None);
+        };
+        let current = self.latest_agent(agent)?;
+        Ok(current
+            .filter(|latest| {
+                latest == action
+                    && latest.status == ExternalActionStatus::OutcomeUnknown
+                    && latest.conversation.is_some()
+            })
+            .map(|latest| self.attempt(latest)))
+    }
+
     /// Records the turn that answers `question` of `parent`: it settles the
     /// parent's question only when it completes or opens a new one.
     pub fn begin_agent_continuation(

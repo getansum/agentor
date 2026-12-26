@@ -770,6 +770,13 @@ pub struct EffectOutput {
 pub enum AgentsPayload {
     Started(AgentStarted),
     Finished(AgentFinished),
+    /// Долговечные данные открытия воркера или связь с запуском владельца.
+    Saved(AgentSaved),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AgentSaved {
+    pub state: serde_json::Value,
 }
 
 /// Делегированный агент запущен; его история — отдельная сессия.

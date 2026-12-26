@@ -61,6 +61,64 @@ fn multiline_editor_emits_text_and_pasted_image(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn completion_inserts_commands_and_attaches_fuzzy_file_matches(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    cx.update(super::init);
+    let (tx, rx) = mpsc::channel();
+    let mut editor = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| {
+            Composer::new(
+                Props {
+                    commands: true,
+                    workspace_files: Some(std::sync::Arc::new(vec!["docs/Design notes.md".into()])),
+                    ..ready()
+                },
+                window,
+                cx,
+            )
+        });
+        cx.subscribe(&view, move |_, _, event: &Event, _| {
+            tx.send(event.clone()).unwrap()
+        })
+        .detach();
+        editor = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = editor.unwrap();
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.input
+                .update(cx, |input, cx| input.set_value("/models-r", window, cx));
+            view.focus(window, cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("tab");
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            assert_eq!(view.input.read(cx).value().as_ref(), "/models-reload");
+            view.input.update(cx, |input, cx| {
+                input.set_value("Проверь @dsnnts пожалуйста", window, cx);
+                input.set_cursor_position(gpui_component::input::Position::new(0, 15), window, cx);
+            });
+        })
+    });
+    cx.simulate_resize(gpui::size(gpui::px(360.), gpui::px(480.)));
+    cx.run_until_parked();
+    let name = cx.debug_bounds("file-suggestion-name-0").unwrap();
+    assert!(
+        name.size.width >= gpui::px(100.),
+        "reserve width for the file name"
+    );
+    cx.simulate_keystrokes("enter");
+    assert!(rx.try_recv().is_err(), "completion must not send the draft");
+    cx.simulate_keystrokes("enter");
+    assert!(matches!(rx.try_recv(), Ok(Event::Send(text, files))
+        if text == "Проверь  пожалуйста" && files == [Attachment::WorkspaceFile("docs/Design notes.md".into())]));
+}
+
+#[gpui::test]
 fn compact_editor_places_submit_to_the_right_and_exposes_queue_when_busy(cx: &mut TestAppContext) {
     cx.update(gpui_component::init);
     let mut editor = None;

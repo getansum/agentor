@@ -90,9 +90,10 @@ fn reopens_team_with_its_board_and_unread_mail_without_replaying_work() -> Resul
             agentor_runtime::team::TeamError::StaleWorkItem(_)
         ))
     ));
-    assert!(coordination.list()?.is_empty());
-    let reopened = coordination.open(member.clone(), options(), None)?;
-    assert_eq!(reopened.member.instance_id, member);
+    let agents = coordination.list()?;
+    assert_eq!(agents.len(), 1);
+    assert_eq!(agents[0].member.instance_id, member);
+    assert_eq!(agents[0].phase, agentor_protocol::SessionPhase::Idle);
     assert_eq!(
         restored
             .receive(&member)?
@@ -108,15 +109,11 @@ fn reopens_team_with_its_board_and_unread_mail_without_replaying_work() -> Resul
             .receive(&member)
             .is_err()
     );
+    coordination.close(&member)?;
     let (_, newest) = open()?;
-    assert!(
-        newest
-            .session
-            .coordination()
-            .team()
-            .peek(&member)?
-            .is_none()
-    );
+    let newest = newest.session.coordination();
+    assert!(newest.team().peek(&member)?.is_none());
+    assert!(newest.list()?.is_empty(), "closed workers stay closed");
     Ok(())
 }
 
@@ -168,7 +165,7 @@ prompt = 'Inspect'
             ))?),
             ..Default::default()
         },
-        None,
+        Some(PermissionMode::ReadOnly),
     )?;
     let number = manager.current().number;
     let note = MemoryId::new("note")?;

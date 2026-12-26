@@ -183,6 +183,11 @@ async fn run_loop(
     let mut instance = session.instance_id();
     let mut attachments = std::collections::HashMap::<_, Vec<agentor_protocol::ImageRef>>::new();
     let media = agentor_runtime::media::MediaStore::new(workspace.root());
+    let files = std::sync::Arc::new(if status.is_some() {
+        agentor_runtime::file_mentions::catalog(workspace.root()).unwrap_or_default()
+    } else {
+        Vec::new()
+    });
     let mut announce_wait = interactive && status.is_none();
     let mut redirect = None;
     let mut recent = Vec::new();
@@ -193,9 +198,10 @@ async fn run_loop(
     let mut policies = std::collections::HashMap::new();
     let mut dismissed = None;
     let mut wake_enabled = std::collections::HashSet::new();
+    let mut checked_recovery = std::collections::HashSet::new();
     loop {
         if let Some(manager) = agents.sessions.as_mut() {
-            manager.update_models(false);
+            manager.update_models();
         }
         let number = agents.sessions.as_ref().map_or(0, |s| s.current().number);
         if let Some(status) = &status {
@@ -234,12 +240,29 @@ async fn run_loop(
         if interactive && matches!(phase, SessionPhase::Idle) && wake_enabled.insert(instance) {
             session.enable_wakeup()?;
         }
+        if live.is_none()
+            && phase == SessionPhase::Idle
+            && !turns.running(instance)
+            && checked_recovery.insert(instance)
+        {
+            match foreground_turn::Live::recover(&session) {
+                Ok(recovered) => live = recovered,
+                Err(error) => TerminalRenderer::new(&mut output).render(TerminalEvent::Error(
+                    &format!("Could not resume interrupted turn: {error}"),
+                ))?,
+            }
+        }
         let pending = session.pending_input();
         input.select_chat(agents.sessions.as_ref().map_or(0, |s| s.current().number));
         if let Some(status) = &status {
             pending.enable_deferred_questions();
-            let (suggestions, label) =
-                completion::provider(&session, agents.sessions.as_ref(), turns, &recent);
+            let (suggestions, label) = completion::provider(
+                &session,
+                agents.sessions.as_ref(),
+                turns,
+                &recent,
+                files.clone(),
+            );
             input.suggestions(suggestions);
             status.session_label(label)?;
             pending_input::display(pending, status)?;
@@ -377,6 +400,38 @@ async fn run_loop(
                     continue;
                 }
                 let command_line = line.trim_end_matches(['\r', '\n']).trim_start();
+                // Keep trust in the terminal path below: it supports reading cached
+                // status during a turn and requires a separate interactive confirmation.
+                let command_name = command_line.split_whitespace().next();
+                if command_name != Some(agentor_protocol::CommandName::Trust.name())
+                    && let Some(command) = agentor_protocol::OperatorCommand::parse(command_line)
+                {
+                    let mut renderer = TerminalRenderer::new(&mut output);
+                    match command {
+                        Ok(command) => {
+                            let message =
+                                wait_or_interrupt(agentor_runtime::operator_commands::execute(
+                                    command,
+                                    &session,
+                                    agents.sessions.as_mut(),
+                                ))
+                                .await?;
+                            match message {
+                                Some(Ok(message)) => {
+                                    renderer.render(TerminalEvent::Result(&message))?
+                                }
+                                Some(Err(error)) => {
+                                    renderer.render(TerminalEvent::Error(&error.to_string()))?
+                                }
+                                None => {
+                                    renderer.render(TerminalEvent::Result("Command cancelled."))?
+                                }
+                            }
+                        }
+                        Err(error) => renderer.render(TerminalEvent::Error(error))?,
+                    }
+                    continue;
+                }
                 let (command, argument) = command_line
                     .split_once(char::is_whitespace)
                     .unwrap_or((command_line, ""));
@@ -943,27 +998,59 @@ async fn run_loop(
                     } else {
                         line.trim_end_matches(['\r', '\n'])
                     };
-                    if interactive && turns.running(instance) {
+                    if interactive && (live.is_some() || turns.running(instance)) {
                         if let Some(reason) = next_model::hold(&session) {
                             input.restore_draft(message.to_owned());
                             TerminalRenderer::new(&mut output)
                                 .render(TerminalEvent::Error(&reason))?;
                             continue;
                         }
-                        pending.push(agentor_runtime::InputKind::Steer, message.to_owned())?;
+                        let request = match agentor_runtime::file_mentions::terminal_command(
+                            workspace.root(),
+                            &media,
+                            message,
+                            Vec::new(),
+                        ) {
+                            Ok(request) => request,
+                            Err(error) => {
+                                input.restore_draft(message.to_owned());
+                                TerminalRenderer::new(&mut output)
+                                    .render(TerminalEvent::Error(&error.to_string()))?;
+                                continue;
+                            }
+                        };
+                        let (text, images) = match request {
+                            SessionCommand::Send(text) => (text, Vec::new()),
+                            SessionCommand::SendImages { text, images } => (text, images),
+                            _ => unreachable!(),
+                        };
+                        pending.push_with_images(
+                            agentor_runtime::InputKind::Steer,
+                            text,
+                            images,
+                        )?;
                         continue;
                     }
                     if resume {
                         Some(SessionCommand::Resume)
                     } else {
-                        match attachments.remove(&instance) {
-                            Some(images) if !images.is_empty() => {
-                                Some(SessionCommand::SendImages {
-                                    text: message.into(),
-                                    images,
-                                })
+                        let images = attachments.get(&instance).cloned().unwrap_or_default();
+                        match agentor_runtime::file_mentions::terminal_command(
+                            workspace.root(),
+                            &media,
+                            message,
+                            images,
+                        ) {
+                            Ok(request) => {
+                                attachments.remove(&instance);
+                                Some(request)
                             }
-                            _ => Some(SessionCommand::Send(message.to_owned())),
+                            Err(error) => {
+                                input.restore_draft(message.to_owned());
+                                TerminalRenderer::new(&mut output)
+                                    .render(TerminalEvent::Error(&error.to_string()))?;
+                                continue;
+                            }
                         }
                     }
                 }

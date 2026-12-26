@@ -210,12 +210,21 @@ impl Gallery {
             view.sync(Some(1), Some(shown), false, cx);
             view
         });
-        let mut editor = |busy| {
+        let mut editor = |busy, commands| {
             let props = composer::Props {
                 current: Some(1),
                 sessions: vec![1],
                 enabled: true,
+                mode_enabled: true,
                 busy,
+                commands,
+                workspace_files: commands.then(|| {
+                    std::sync::Arc::new(vec![
+                        "README.md".into(),
+                        "docs/Design notes.md".into(),
+                        "src/main.rs".into(),
+                    ])
+                }),
                 mode: "ReadWrite".into(),
                 model: busy.then(|| "example/long-context-instruct-preview".into()),
                 profile: busy.then(|| "Workspace security reviewer".into()),
@@ -253,6 +262,13 @@ impl Gallery {
                     this.feedback = match event {
                         composer::Event::Send(_, _) => "Send preview — nothing sent",
                         composer::Event::Stop => "Stop preview",
+                        composer::Event::Command(agentor_protocol::OperatorCommand::Trust(
+                            agentor_protocol::TrustCommand::Status,
+                        )) => "Workspace: undecided · Mode: read-write · Automatic workers: disabled for this launch",
+                        composer::Event::Command(agentor_protocol::OperatorCommand::Trust(
+                            agentor_protocol::TrustCommand::Grant(_),
+                        )) => "Trust preview — no permissions changed",
+                        composer::Event::Command(command) => command.name().description(),
                         _ => "Selection preview",
                     }
                     .into();
@@ -263,13 +279,13 @@ impl Gallery {
             .detach();
             view
         };
-        let worker_editor = editor(false);
-        let running = editor(true);
-        let editor = editor(false);
+        let worker_editor = editor(false, false);
+        let running = editor(true, true);
+        let editor = editor(false, true);
         let offers = decision_cards(agentor_desktop_model::next_model::examples(), cx);
         let default_offers = decision_cards(agentor_desktop_model::default_model::examples(), cx);
         let mut worker_tabs = Vec::new();
-        for (index, id) in ["reviewer", "researcher", "unavailable"]
+        for (index, id) in ["reviewer", "researcher", "unavailable", "saved-editor"]
             .into_iter()
             .enumerate()
         {
@@ -279,10 +295,12 @@ impl Gallery {
             };
             let chat = cx.new(|cx| {
                 let mut chat = crate::agent_chat::Chat::new(w, cx);
-                let phase = if index == 0 {
-                    SessionPhase::Running
-                } else {
-                    SessionPhase::WaitingForAnswer(agentor_desktop_model::questions::example())
+                let phase = match index {
+                    0 => SessionPhase::Running,
+                    1 => {
+                        SessionPhase::WaitingForAnswer(agentor_desktop_model::questions::example())
+                    }
+                    _ => SessionPhase::Idle,
                 };
                 let script = Script::default()
                     .turn()
@@ -301,6 +319,7 @@ impl Gallery {
                 view.state.agent_id = Some(id.into());
                 let state = crate::session::AgentChatState {
                     available: index != 2,
+                    archived: index == 3,
                     error: (index == 2).then(|| "This worker is no longer available.".into()),
                     activity,
                     view: (index != 2).then_some(view),

@@ -100,6 +100,11 @@ pub trait TurnHost {
         false
     }
 
+    /// Refreshes the host's policy before admitting the next call or read-only batch.
+    fn before_tools(&mut self, _session: &mut Session) -> Result<(), SessionError> {
+        Ok(())
+    }
+
     /// Only independent read-only invocations may be dispatched in a batch.
     fn can_batch(&self, _call: &ToolCall) -> bool {
         false
@@ -166,6 +171,7 @@ impl Turn {
         loop {
             while let Some(call) = session.next_tool().cloned() {
                 check_cancellation(cancellation)?;
+                host.before_tools(session)?;
                 let batch: Vec<_> = session
                     .pending_tools()
                     .take(8)

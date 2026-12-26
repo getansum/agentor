@@ -24,6 +24,7 @@ pub mod background;
 mod bootstrap;
 pub mod compaction;
 mod execution;
+pub mod file_mentions;
 pub mod file_operations;
 pub mod goal;
 pub mod headless;
@@ -32,6 +33,7 @@ mod instructions;
 pub mod interactive;
 pub mod isolated;
 mod model_catalog;
+pub mod operator_commands;
 mod team_host;
 mod tools_host;
 /// Local execution moved to `agentor-executor`; the module paths stay available.

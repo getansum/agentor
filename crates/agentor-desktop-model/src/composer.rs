@@ -1,6 +1,6 @@
 //! Draft behavior independent of the editor, window and transport.
 use crate::contracts::{Attachment, Unsent};
-use agentor_protocol::ReasoningEffort;
+use agentor_protocol::{CommandName, OperatorCommand, ReasoningEffort};
 use std::collections::HashMap;
 
 #[derive(Default, Clone)]
@@ -10,7 +10,12 @@ pub struct Props {
     pub busy: bool,
     /// Host permits a submission (including Stop). False while awaiting an ack.
     pub enabled: bool,
+    /// Mode controls have their own delivery path, independent of submission.
+    pub mode_enabled: bool,
     pub fixed_configuration: bool,
+    /// Whether this editor accepts local slash commands (main chat only).
+    pub commands: bool,
+    pub workspace_files: Option<std::sync::Arc<Vec<String>>>,
     pub send_blocked: bool,
     pub attachments_blocked: bool,
     /// Permission mode reported by the session.
@@ -103,6 +108,7 @@ fn modes_have_distinct_labels() {
 #[derive(Clone)]
 pub enum Event {
     Send(String, Vec<Attachment>),
+    Command(OperatorCommand),
     Stop,
     Mode(Mode),
     Model(ModelSelection),
@@ -120,7 +126,7 @@ pub struct Submission {
 pub struct ViewModel {
     pub props: Props,
     pub notice: Option<String>,
-    submitted: Option<Submission>,
+    submitted: Option<(Submission, bool)>,
     returned: u64,
     attachments: HashMap<i64, Vec<Attachment>>,
 }
@@ -145,11 +151,13 @@ impl ViewModel {
         if previous.ack == self.props.ack && !self.props.enabled {
             return None;
         }
-        let sent = self.submitted.take()?;
+        let (sent, message) = self.submitted.take()?;
         if previous.ack.checked_add(1) != Some(self.props.ack) || self.props.error {
             return None;
         }
-        self.attachments.remove(&sent.session);
+        if message {
+            self.attachments.remove(&sent.session);
+        }
         Some(sent)
     }
 
@@ -172,6 +180,10 @@ impl ViewModel {
             files.splice(0..0, attachments);
         }
         Some(Submission { session, text })
+    }
+
+    pub fn can_attach(&self) -> bool {
+        !self.props.attachments_blocked && self.submitted.is_none() && self.props.current.is_some()
     }
 
     pub fn attach(&mut self, n: i64, items: impl IntoIterator<Item = Attachment>) {
@@ -208,6 +220,16 @@ impl ViewModel {
             && (self.props.busy || self.can_send(text))
     }
 
+    pub fn suggestions<'a>(&self, text: &'a str) -> impl Iterator<Item = CommandName> + 'a {
+        CommandName::suggestions(if self.props.commands { text } else { "" })
+    }
+
+    pub fn can_queue(&self, text: &str) -> bool {
+        self.can_send(text)
+            && (!self.props.commands || OperatorCommand::parse(text).is_none())
+            && self.suggestions(text).next().is_none()
+    }
+
     pub fn can_send(&self, text: &str) -> bool {
         !self.props.send_blocked
             && (!text.trim().is_empty() || !self.attachments().is_empty())
@@ -221,15 +243,35 @@ impl ViewModel {
         if self.props.busy && button {
             return Some(Event::Stop);
         }
-        if !self.can_send(text) {
-            return None;
-        }
+        let event = if self.props.commands
+            && let Some(command) = OperatorCommand::parse(text)
+        {
+            match command {
+                Ok(command) => Event::Command(command),
+                Err(error) => {
+                    self.notice = Some(error.into());
+                    return None;
+                }
+            }
+        } else {
+            if !self.can_send(text) {
+                return None;
+            }
+            if self.suggestions(text).next().is_some() {
+                self.notice = Some("Choose a command or type its full name.".into());
+                return None;
+            }
+            Event::Send(text.to_owned(), self.attachments().to_vec())
+        };
         self.notice = None;
-        self.submitted = Some(Submission {
-            session: self.props.current?,
-            text: text.to_owned(),
-        });
-        Some(Event::Send(text.to_owned(), self.attachments().to_vec()))
+        self.submitted = Some((
+            Submission {
+                session: self.props.current?,
+                text: text.to_owned(),
+            },
+            matches!(event, Event::Send(..)),
+        ));
+        Some(event)
     }
 }
 
@@ -366,6 +408,69 @@ mod tests {
             ..refused
         });
         assert_eq!(vm.attachments().len(), 1);
+    }
+
+    #[test]
+    fn local_commands_keep_attachments_and_clear_only_after_success() {
+        let props = Props {
+            commands: true,
+            ..ready()
+        };
+        let mut vm = ViewModel::new(props.clone());
+        vm.attach(1, [Attachment::File("draft.png".into())]);
+        assert_eq!(vm.suggestions("/").count(), CommandName::ALL.len());
+        assert_eq!(vm.suggestions("/tr").next(), Some(CommandName::Trust));
+        assert!(!vm.can_queue("/trust session"));
+        assert!(vm.submit("/trust extra", false).is_none());
+        assert!(!vm.can_queue("/compact"));
+        assert!(vm.submit("/refresh-models extra", false).is_none());
+        assert!(vm.notice.is_some());
+        assert!(matches!(
+            vm.submit("/compact", false),
+            Some(Event::Command(OperatorCommand::Compact))
+        ));
+        assert!(
+            vm.sync(Props {
+                ack: 1,
+                error: true,
+                ..props.clone()
+            })
+            .is_none()
+        );
+        assert!(matches!(
+            vm.submit("/model refresh", false),
+            Some(Event::Command(OperatorCommand::RefreshModels))
+        ));
+        let cleared = vm.sync(Props { ack: 2, ..props }).unwrap();
+        assert_eq!(
+            (cleared.session, cleared.text.as_str()),
+            (1, "/model refresh")
+        );
+        assert_eq!(vm.attachments().len(), 1);
+    }
+
+    #[test]
+    fn cancelled_trust_prompt_keeps_the_draft_available_for_retry() {
+        let props = Props {
+            commands: true,
+            ..ready()
+        };
+        let mut vm = ViewModel::new(props.clone());
+        let text = "/trust session";
+        assert!(matches!(
+            vm.submit(text, false),
+            Some(Event::Command(OperatorCommand::Trust(_)))
+        ));
+        assert!(
+            vm.sync(Props {
+                enabled: false,
+                ..props.clone()
+            })
+            .is_none()
+        );
+        assert!(!vm.enabled(text));
+        assert!(vm.sync(props).is_none());
+        assert!(vm.enabled(text));
     }
 
     #[test]

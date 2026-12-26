@@ -44,9 +44,28 @@ id='other'
         )
     };
     let new = || LaunchSession::New("fresh".into());
-    let (mut sessions, _) = launch(LaunchSession::Default, None)?;
+    let (mut sessions, view) = launch(LaunchSession::Default, None)?;
+    assert_eq!(
+        view.session.permission_policy()?.mode(),
+        PermissionMode::ReadWrite
+    );
     let original = sessions.current().number;
-    sessions.create("another", false)?;
+    let fresh = sessions.create("another", false)?;
+    assert_eq!(
+        fresh.session.permission_policy()?.mode(),
+        PermissionMode::ReadWrite
+    );
+    let view = sessions.switch(original)?;
+    sessions.change_mode(PermissionMode::ReadOnly)?;
+    assert_eq!(
+        view.session.permission_policy()?.mode(),
+        PermissionMode::ReadOnly
+    );
+    let fresh = sessions.create("with remembered mode", false)?;
+    assert_eq!(
+        fresh.session.permission_policy()?.mode(),
+        PermissionMode::ReadOnly
+    );
     sessions.change_mode(PermissionMode::ReadWrite)?;
     sessions.change_model(Some("fixture/other")).await?;
     assert!(sessions.change_model(Some("missing/model")).await.is_err());

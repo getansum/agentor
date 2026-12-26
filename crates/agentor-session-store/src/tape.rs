@@ -403,9 +403,7 @@ impl SessionTape {
     /// workers of different owners never share one. It is a system
     /// conversation: the owner, not the working root's catalog, leads to it.
     pub fn worker(&self, agent: &str) -> Result<Self, TapeError> {
-        let key = serde_json::to_vec(&(self.conversation.as_str(), agent))?;
-        let digest = blake3::hash(&key).to_hex();
-        let id = ConversationId::new(format!("agent-{}", &digest[..40]))?;
+        let id = self.worker_id(agent)?;
         let mut store = self.lock()?;
         if store.conversation(&id)?.is_none() {
             store.create_conversation(id.clone(), ConversationScope::System, None, now_ms())?;
@@ -415,6 +413,17 @@ impl SessionTape {
             store: self.store.clone(),
             conversation: id,
         })
+    }
+
+    /// Looks up an existing worker without creating a conversation on reopen.
+    pub fn existing_worker(&self, agent: &str) -> Result<Option<Self>, TapeError> {
+        self.tape_for(self.worker_id(agent)?.as_str())
+    }
+
+    fn worker_id(&self, agent: &str) -> Result<ConversationId, TapeError> {
+        let key = serde_json::to_vec(&(self.conversation.as_str(), agent))?;
+        let digest = blake3::hash(&key).to_hex();
+        Ok(ConversationId::new(format!("agent-{}", &digest[..40]))?)
     }
 
     /// The working root the environment's catalog bound this conversation to:

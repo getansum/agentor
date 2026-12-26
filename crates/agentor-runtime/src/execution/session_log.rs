@@ -105,6 +105,9 @@ struct OpenTurn {
     recorder: TurnRecorder,
     /// The client continues this turn if it is interrupted at a request.
     resumable: bool,
+    /// Until a reply or new prompt replaces the question, preserve its own
+    /// recovery path. A model boundary would settle the saved tool batch.
+    continuing_question: bool,
     /// The turn stands at a recorded model request: nothing it could repeat
     /// has happened since.
     at_request: bool,
@@ -272,6 +275,7 @@ impl SessionLog {
             attempt,
             recorder,
             resumable,
+            continuing_question: question.is_some(),
             at_request: false,
             invoked_tool: false,
             details: BTreeMap::new(),
@@ -385,7 +389,11 @@ impl SessionLog {
         text: &str,
         images: &[ImageRef],
     ) -> Result<(), SaveError> {
-        self.record(|recorder| recorder.user_message(text, images))
+        self.record(|recorder| recorder.user_message(text, images))?;
+        if let Some(turn) = &mut self.turn {
+            turn.continuing_question = false;
+        }
+        Ok(())
     }
 
     /// Guidance admitted between two model requests.
@@ -425,7 +433,10 @@ impl SessionLog {
             return Ok(());
         };
         match event {
-            TurnEvent::StepAccepted(_) => turn.at_request = false,
+            TurnEvent::StepAccepted(_) => {
+                turn.at_request = false;
+                turn.continuing_question = false;
+            }
             TurnEvent::ToolStarted(_) => turn.invoked_tool = true,
             TurnEvent::ResultSubmitted {
                 result,
@@ -451,7 +462,11 @@ impl SessionLog {
         &mut self,
         resume: impl FnOnce() -> ResumePoint,
     ) -> Result<(), SaveError> {
-        let Some(turn) = self.turn.as_mut().filter(|turn| turn.resumable) else {
+        let Some(turn) = self
+            .turn
+            .as_mut()
+            .filter(|turn| turn.resumable && !turn.continuing_question)
+        else {
             return Ok(());
         };
         turn.recorder.step_started(resume())?;

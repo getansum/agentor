@@ -112,7 +112,8 @@ fn allowed(from: &str, dependency: &Dependency, packages: &[Package]) -> bool {
                 "unicode-width",
             ],
         ),
-        "agentor-protocol" => (&[], &["serde", "serde_json"]),
+        // Shared draft matching is pure; filesystem discovery belongs to runtime.
+        "agentor-protocol" => (&[], &["serde", "serde_json", "nucleo-matcher"]),
         _ => {
             // Runtime parses Markdown to distinguish instruction imports from code spans.
             if from == "agentor-runtime" && to == "pulldown-cmark" {

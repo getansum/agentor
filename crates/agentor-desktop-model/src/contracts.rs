@@ -3,6 +3,7 @@ use std::{path::PathBuf, sync::Arc};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Attachment {
     File(PathBuf),
+    WorkspaceFile(String),
     Clipboard(Arc<[u8]>),
 }
 

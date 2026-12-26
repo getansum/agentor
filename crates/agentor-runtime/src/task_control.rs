@@ -54,8 +54,8 @@ impl SessionHandle {
         Self::wait_session_tasks(std::slice::from_ref(self), keys, wait).await
     }
 
-    /// Request cancellation for the supplied conversations and their workers, then
-    /// allow bounded time for cleanup and saving the outcome. A timeout does not
+    /// Suspend recoverable turns and cancel other tasks of the conversations and
+    /// their workers. Allow bounded time to save outcomes; a timeout does not
     /// assert that work stopped.
     pub async fn shutdown_tasks(
         sessions: &[Self],
@@ -66,6 +66,7 @@ impl SessionHandle {
             std::iter::once(session.clone())
                 .chain(crate::team_host::worker_handles(&session.coordination()))
         }) {
+            owner.keep_turn_checkpoints_on_shutdown();
             owner.with_tasks(|tasks| {
                 for task in tasks
                     .list()

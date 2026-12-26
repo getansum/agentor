@@ -9,7 +9,72 @@ use agentor_runtime::application::{
     EnvironmentError, EnvironmentRoot, WorkspaceTrustDecision, set_workspace_trust,
     user_environment, workspace_trust,
 };
-use agentor_runtime::interactive::LaunchSession;
+use agentor_runtime::{
+    WorkspaceTrust,
+    interactive::{InteractiveSessions, LaunchSession},
+    project_data,
+};
+use std::path::Path;
+
+struct Startup {
+    groups: Vec<Group>,
+    focus: Option<projects::Focus>,
+    recovery: Vec<projects::Focus>,
+}
+
+impl Startup {
+    fn scan(
+        dir: &Path,
+        environment: &EnvironmentRoot,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let registry = Registry::open(dir)?;
+        let mut recovery = Vec::new();
+        let groups = registry
+            .folders()?
+            .into_iter()
+            .map(|directory| {
+                if let Some(seed) = recovery_seed(dir, environment, &directory) {
+                    recovery.push(seed);
+                }
+                projects::group(environment, directory)
+            })
+            .collect();
+        Ok(Self {
+            groups,
+            focus: registry.focus()?,
+            recovery,
+        })
+    }
+}
+
+fn recovery_seed(
+    dir: &Path,
+    environment: &EnvironmentRoot,
+    directory: &Path,
+) -> Option<projects::Focus> {
+    let root = project_data::workspace(directory, false).ok()?;
+    if root.as_path() != directory || !trusted_for_recovery(dir, directory) {
+        return None;
+    }
+    match InteractiveSessions::recovery_seed(environment, &root) {
+        Ok(seed) => seed.map(|entry| projects::Focus {
+            directory: directory.to_owned(),
+            number: entry.number,
+            session_id: entry.id.as_str().to_owned(),
+        }),
+        Err(error) => {
+            agentor_diagnostics::warn!(event = "desktop_recovery_scan_failed", workspace = %directory.display(), %error);
+            None
+        }
+    }
+}
+
+fn trusted_for_recovery(dir: &Path, directory: &Path) -> bool {
+    matches!(
+        workspace_trust(directory, &dir.join("trust.sqlite3")),
+        Ok(WorkspaceTrust::Trusted)
+    )
+}
 
 pub(super) enum Navigation {
     Add(PathBuf),
@@ -33,8 +98,10 @@ pub struct Folders {
     registry_dir: Option<PathBuf>,
     registry_write: bool,
     removed_during_restore: Option<std::collections::HashSet<PathBuf>>,
+    recovery: Vec<projects::Focus>,
     empty: Entity<Coordinator>,
     renames: std::collections::HashMap<EntityId, Entity<Coordinator>>,
+    connect: fn(PathBuf, LaunchSession, &mut Window, &mut Context<Coordinator>) -> Coordinator,
 }
 
 impl Folders {
@@ -63,8 +130,10 @@ impl Folders {
             registry_dir,
             registry_write: false,
             removed_during_restore: None,
+            recovery: Vec::new(),
             empty,
             renames: Default::default(),
+            connect,
         }
     }
 
@@ -77,52 +146,83 @@ impl Folders {
         cx: &mut Context<Self>,
     ) {
         self.removed_during_restore = Some(Default::default());
-        let scan = cx.background_spawn(async move {
-            let environment = environment()?;
-            let registry = Registry::open(&dir)?;
-            let groups = registry
-                .folders()?
-                .into_iter()
-                .map(|directory| projects::group(&environment, directory))
-                .collect::<Vec<_>>();
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((groups, registry.focus()?))
-        });
+        let scan = cx.background_spawn(async move { Startup::scan(&dir, &environment()?) });
         cx.spawn_in(w, async move |folders, cx| {
             let result = scan.await;
             let _ = folders.update_in(cx, |folders, w, cx| {
                 let removed = folders.removed_during_restore.take().unwrap_or_default();
                 match result {
-                    Ok((mut groups, focus)) => {
-                        groups.retain(|group| !removed.contains(&group.directory));
-                        let focus = focus.filter(|focus| {
-                            groups.iter().any(|group| {
-                                group.directory == focus.directory
-                                    && group
-                                        .entries
-                                        .iter()
-                                        .any(|entry| entry.number == focus.number)
-                            })
-                        });
-                        folders.merge(groups, cx);
-                        if folders.restore_focus
-                            && folders.active.is_none()
-                            && !folders.registry_write
-                            && let Some(focus) = focus
-                        {
-                            folders.open_restored(
-                                focus.directory,
-                                focus.number,
-                                focus.session_id,
-                                w,
-                                cx,
-                            );
-                        }
+                    Ok(mut startup) => {
+                        startup
+                            .groups
+                            .retain(|group| !removed.contains(&group.directory));
+                        startup
+                            .recovery
+                            .retain(|seed| !removed.contains(&seed.directory));
+                        folders.apply_startup(startup, w, cx);
                     }
                     Err(error) => Self::error(folders.active_host(), error.to_string(), w, cx),
                 }
             });
         })
         .detach();
+    }
+
+    fn apply_startup(&mut self, startup: Startup, w: &mut Window, cx: &mut Context<Self>) {
+        let Startup {
+            groups,
+            focus,
+            recovery,
+        } = startup;
+        let focus = focus.filter(|focus| {
+            groups.iter().any(|group| {
+                group.directory == focus.directory
+                    && group
+                        .entries
+                        .iter()
+                        .any(|entry| entry.number == focus.number)
+            })
+        });
+        self.merge(groups, cx);
+        if self.can_restore_focus()
+            && let Some(focus) = focus
+        {
+            self.open_restored(focus, w, cx);
+        }
+        self.recovery = recovery;
+        self.recover_hidden(w, cx);
+    }
+
+    fn can_restore_focus(&self) -> bool {
+        self.restore_focus && self.active.is_none() && !self.registry_write
+    }
+
+    fn recover_hidden(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        // In particular, --directory is registered asynchronously. Let that New
+        // launch claim its root before consuming a recovery seed for it.
+        if self.registry_write {
+            return;
+        }
+        for seed in std::mem::take(&mut self.recovery) {
+            if self.host_index(&seed.directory, cx).is_some() {
+                // Every launch selection recovers the root; never start it twice.
+                continue;
+            }
+            let Some(dir) = &self.registry_dir else { break };
+            if projects::canonical_project(&seed.directory).as_ref() == Ok(&seed.directory)
+                && trusted_for_recovery(dir, &seed.directory)
+            {
+                self.host(
+                    seed.directory,
+                    LaunchSession::Restore {
+                        number: seed.number,
+                        id: seed.session_id,
+                    },
+                    w,
+                    cx,
+                );
+            }
+        }
     }
 
     fn merge(&mut self, groups: Vec<Group>, cx: &mut Context<Self>) {
@@ -150,6 +250,7 @@ impl Folders {
         let Some(dir) = self.begin_registry_write(source, w, cx) else {
             return;
         };
+        self.restore_focus = false;
         let register = cx.background_spawn(async move {
             let path = projects::canonical_added(&path)?;
             Registry::open(&dir)
@@ -178,6 +279,7 @@ impl Folders {
                     }
                     Err(error) => Self::error(folders.active_host(), error, w, cx),
                 }
+                folders.recover_hidden(w, cx);
             });
         })
         .detach();
@@ -223,6 +325,7 @@ impl Folders {
                     Ok(path) => folders.detach_folder(path, w, cx),
                     Err(error) => Self::error(folders.active_host(), error.to_string(), w, cx),
                 }
+                folders.recover_hidden(w, cx);
             });
         })
         .detach();
@@ -230,6 +333,7 @@ impl Folders {
 
     fn detach_folder(&mut self, path: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
         self.saved.retain(|group| group.directory != path);
+        self.recovery.retain(|seed| seed.directory != path);
         if let Some(removed) = &mut self.removed_during_restore {
             removed.insert(path.clone());
         }
@@ -350,6 +454,8 @@ impl Folders {
                             w,
                             cx,
                         );
+                    } else {
+                        agentor_diagnostics::warn!(event = "desktop_hidden_recovery_failed", %error);
                     }
                 }
             },
@@ -358,6 +464,7 @@ impl Folders {
     }
 
     fn new_session(&mut self, path: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
+        self.restore_focus = false;
         self.with_trust(path.clone(), w, cx, move |folders, w, cx| {
             folders.launch_new_session(path, w, cx)
         });
@@ -377,6 +484,7 @@ impl Folders {
 
     // A session number is only meaningful inside its own directory.
     fn open_saved(&mut self, path: PathBuf, number: i64, w: &mut Window, cx: &mut Context<Self>) {
+        self.restore_focus = false;
         self.with_trust(path.clone(), w, cx, move |folders, w, cx| {
             folders.launch_saved(path, number, w, cx)
         });
@@ -398,29 +506,29 @@ impl Folders {
         self.show(index, cx);
     }
 
-    fn open_restored(
-        &mut self,
-        path: PathBuf,
-        number: i64,
-        id: String,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.with_trust(path.clone(), w, cx, move |folders, w, cx| {
-            folders.launch_restored(path, number, id, w, cx)
+    fn open_restored(&mut self, focus: projects::Focus, w: &mut Window, cx: &mut Context<Self>) {
+        self.with_trust(focus.directory.clone(), w, cx, move |folders, w, cx| {
+            // An unanswered trust prompt must not let old focus take over later.
+            if !folders.can_restore_focus()
+                || !folders
+                    .saved
+                    .iter()
+                    .any(|group| group.directory == focus.directory)
+                || folders.host_index(&focus.directory, cx).is_some()
+            {
+                return;
+            }
+            let (index, _, _) = folders.host(
+                focus.directory,
+                LaunchSession::Restore {
+                    number: focus.number,
+                    id: focus.session_id,
+                },
+                w,
+                cx,
+            );
+            folders.show(index, cx);
         });
-    }
-
-    fn launch_restored(
-        &mut self,
-        path: PathBuf,
-        number: i64,
-        id: String,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let (index, _, _) = self.host(path, LaunchSession::Restore { number, id }, w, cx);
-        self.show(index, cx);
     }
 
     /// Asks for workspace trust the first time a folder is opened, records the
@@ -510,12 +618,7 @@ impl Folders {
             return;
         };
         // A preview has no live session yet: its focus is saved once it opens.
-        let Some(session_id) = host
-            .state
-            .view
-            .as_ref()
-            .and_then(|view| view.state.session_id.clone())
-        else {
+        let Some(session_id) = host.session_id.clone() else {
             return;
         };
         let focus = projects::Focus {
@@ -528,6 +631,12 @@ impl Folders {
         }
     }
 
+    fn host_index(&self, path: &Path, cx: &App) -> Option<usize> {
+        self.hosts
+            .iter()
+            .position(|host| host.read(cx).directory == path)
+    }
+
     fn host(
         &mut self,
         path: PathBuf,
@@ -538,15 +647,10 @@ impl Folders {
         // Hosts are keyed by the canonical project root, so a folder reached
         // through a symlinked or non-canonical path reuses its open host.
         let path = projects::canonical_project(&path).unwrap_or(path);
-        if let Some((index, host)) = self
-            .hosts
-            .iter()
-            .enumerate()
-            .find(|(_, h)| h.read(cx).directory == path)
-        {
-            return (index, host.clone(), false);
+        if let Some(index) = self.host_index(&path, cx) {
+            return (index, self.hosts[index].clone(), false);
         }
-        let host = cx.new(|cx| connect(path, selection, w, cx));
+        let host = cx.new(|cx| (self.connect)(path, selection, w, cx));
         Self::subscribe(&host, w, cx);
         self.hosts.push(host.clone());
         (self.hosts.len() - 1, host, true)
