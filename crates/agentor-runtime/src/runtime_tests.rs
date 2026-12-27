@@ -14,6 +14,7 @@ use agentor_workspace::WorkspaceRoot;
 
 use super::*;
 
+#[cfg(unix)]
 const OUTDATED: &str = "Files changed after you last read them: [\"fixture.txt\"]";
 
 /// A tool result without the request status the session adds to the last message.
