@@ -2253,13 +2253,16 @@ mod native {
         std::fs::write(root.join("result.txt"), "unchanged evidence\n")?;
         std::fs::write(root.join("final.txt"), "confirmed copper\n")?;
         worker_question(root, &home, &listener)?;
-        let (program, arguments) = support::binary::terminal([
-            "--config".into(),
-            config.to_string_lossy().into_owned(),
-            "--mode".into(),
-            "bypass".into(),
-        ]);
-        let terminal = Terminal::spawn(program, &arguments, root).await?;
+        let terminal = support::binary::terminal(
+            root,
+            &[
+                "--config".into(),
+                config.to_string_lossy().into_owned(),
+                "--mode".into(),
+                "bypass".into(),
+            ],
+        )
+        .await?;
         let steer = "Use final.txt instead";
         let exchange = |stream, name: &'static str, id: String, arguments| async move {
             let reply = fixture_tool_call(name, &id, arguments);
@@ -2403,8 +2406,12 @@ mod native {
         assert_eq!(request["model"], "fixture-small");
         assert!(request["messages"].to_string().contains(summary));
         assert_eq!(
-            request["messages"].as_array().unwrap().last().unwrap()["content"],
-            "Summarize the review"
+            request["messages"].as_array().unwrap().last().unwrap()["content"]
+                .as_str()
+                .unwrap()
+                .split("\n\n[Agentor status at this point,")
+                .next(),
+            Some("Summarize the review")
         );
         let output = wait_without_model_request(&listener, child)?;
         assert!(
@@ -2427,9 +2434,8 @@ mod native {
                 "api_key = 'pty-fixture'",
             ),
         )?;
-        let (program, arguments) =
-            support::binary::terminal(["--config".into(), "config.toml".into()]);
-        let terminal = Terminal::spawn(program, &arguments, root).await?;
+        let terminal =
+            support::binary::terminal(root, &["--config".into(), "config.toml".into()]).await?;
         drive(&terminal, async {
             visible(&terminal, "Ready").await?;
             if cfg!(unix) {

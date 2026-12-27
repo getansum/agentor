@@ -22,6 +22,15 @@ impl Terminal {
         Err(TerminalError)
     }
 
+    pub async fn spawn_with_env(
+        _program: &Path,
+        _args: &[String],
+        _root: &Path,
+        _env: &[(String, String)],
+    ) -> Result<Self, TerminalError> {
+        Err(TerminalError)
+    }
+
     pub async fn run(
         &self,
         _cancellation: CancellationToken,

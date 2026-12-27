@@ -47,17 +47,24 @@ pub fn agentor() -> Command {
     command
 }
 
-/// The program and leading arguments that run the binary under test in the
-/// test environment where the launcher accepts no variables of its own, such
-/// as a pseudo-terminal: `env` sets the variable and executes the binary.
-#[cfg(unix)]
+/// Launch the native PTY with the same isolated state as ordinary test commands.
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 #[allow(dead_code, reason = "only pseudo-terminal tests launch this way")]
-pub fn terminal(arguments: impl IntoIterator<Item = String>) -> (&'static Path, Vec<String>) {
-    let mut command = vec![
-        format!("{ENVIRONMENT}={}", environment().display()),
-        format!("{DIAGNOSTICS}={}", diagnostics().display()),
-        PROGRAM.to_owned(),
-    ];
-    command.extend(arguments);
-    (Path::new("/usr/bin/env"), command)
+pub async fn terminal(
+    root: &Path,
+    arguments: &[String],
+) -> Result<agentor_process::Terminal, agentor_process::TerminalError> {
+    let mut env: Vec<_> = std::env::vars_os()
+        .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+        .collect();
+    env.extend([
+        (ENVIRONMENT.into(), environment().display().to_string()),
+        (DIAGNOSTICS.into(), diagnostics().display().to_string()),
+        ("NO_PROXY".into(), "127.0.0.1".into()),
+    ]);
+    agentor_process::Terminal::spawn_with_env(Path::new(PROGRAM), arguments, root, &env).await
 }

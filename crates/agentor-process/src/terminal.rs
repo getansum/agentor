@@ -37,6 +37,25 @@ impl Terminal {
         args: &[String],
         root: &Path,
     ) -> Result<Self, TerminalError> {
+        Self::spawn_inner(program, args, root, None).await
+    }
+
+    /// Spawn with an explicit, complete child environment rather than inheriting it.
+    pub async fn spawn_with_env(
+        program: &Path,
+        args: &[String],
+        root: &Path,
+        env: &[(String, String)],
+    ) -> Result<Self, TerminalError> {
+        Self::spawn_inner(program, args, root, Some(env)).await
+    }
+
+    async fn spawn_inner(
+        program: &Path,
+        args: &[String],
+        root: &Path,
+        env: Option<&[(String, String)]>,
+    ) -> Result<Self, TerminalError> {
         if !program.is_absolute()
             || cfg!(windows)
                 && !program
@@ -69,10 +88,14 @@ impl Terminal {
         } else {
             (program, root)
         };
-        let session =
-            PtySession::spawn_path(program, args, Some(Winsize::new(24, 80, 0, 0)), Some(root))
-                .await
-                .map_err(|_| TerminalError::Backend)?;
+        let size = Some(Winsize::new(24, 80, 0, 0));
+        let session = match env {
+            Some(env) => {
+                PtySession::spawn_path_with_env(program, args, env, size, Some(root)).await
+            }
+            None => PtySession::spawn_path(program, args, size, Some(root)).await,
+        }
+        .map_err(|_| TerminalError::Backend)?;
         Ok(Self {
             session,
             tail: Mutex::default(),

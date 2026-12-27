@@ -171,15 +171,18 @@ fn saved(root: &Path) -> Result<Saved> {
 }
 
 async fn console<T>(root: &Path, drive: impl AsyncFnOnce(&Terminal) -> Result<T>) -> Result<T> {
-    let (program, arguments) = super::support::binary::terminal([
-        "--config".into(),
-        "config.toml".into(),
-        "--trust-db".into(),
-        "trust.sqlite3".into(),
-        "--mode".into(),
-        "bypass".into(),
-    ]);
-    let terminal = Terminal::spawn(program, &arguments, root).await?;
+    let terminal = super::support::binary::terminal(
+        root,
+        &[
+            "--config".into(),
+            "config.toml".into(),
+            "--trust-db".into(),
+            "trust.sqlite3".into(),
+            "--mode".into(),
+            "bypass".into(),
+        ],
+    )
+    .await?;
     let cancel = CancellationToken::new();
     let driver = async {
         let outcome = tokio::time::timeout(Duration::from_secs(35), drive(&terminal)).await;
