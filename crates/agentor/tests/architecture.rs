@@ -92,6 +92,9 @@ fn allowed(from: &str, dependency: &Dependency, packages: &[Package]) -> bool {
                 "gpui-component",
                 "gpui-component-assets",
                 "pulldown-cmark",
+                // Markdown links: decode local paths and build native file URLs.
+                "percent-encoding",
+                "url",
                 "rusqlite",
                 "serde",
                 "serde_json",

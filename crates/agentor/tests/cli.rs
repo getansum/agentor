@@ -625,8 +625,16 @@ fn interactive_automatically_resumes_only_the_current_workspace_session() -> io:
     assert_eq!(request["messages"][3]["content"], "Follow-up");
     let nested = first.join("src");
     std::fs::create_dir(&nested)?;
-    let request = run(&nested, &[], "/mode bypass\nNested")?;
+    let request = run(&nested, &[], "/mode read-only\nNested")?;
     assert_eq!(request["messages"][1]["content"], "First project prompt");
+    let offers_edit = |request: &Value| {
+        request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["function"]["name"] == "edit")
+    };
+    assert!(!offers_edit(&request));
     assert!(!nested.join(".agentor").exists());
     let moved = directory.path().join("renamed");
     std::fs::rename(&first, &moved)?;
@@ -636,15 +644,13 @@ fn interactive_automatically_resumes_only_the_current_workspace_session() -> io:
     let request = run(&moved, &[], "Moved")?;
     assert_eq!(request["messages"].as_array().unwrap().len(), 2);
     assert!(
-        !request["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|t| t["function"]["name"] == "edit")
+        offers_edit(&request),
+        "new roots use the default Read/Write mode"
     );
     std::fs::rename(&moved, &first)?;
     let request = run(&first, &[], "Returned")?;
     assert_eq!(request["messages"][5]["content"], "Nested");
+    assert!(!offers_edit(&request));
     Ok(())
 }
 
