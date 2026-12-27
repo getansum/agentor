@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    FinishReason, RecordKind, SessionRefWire, StepCompleted, StepStarted, TextDelta,
+    FinishReason, RecordKind, ReplyEdited, SessionRefWire, StepCompleted, StepStarted, TextDelta,
     ToolCallRecord, ToolResultRecord, TurnEnded, TurnOutcome, TurnStarted, UserMessage,
 };
 
@@ -120,7 +120,7 @@ fn shape(transcript: &Transcript) -> Vec<String> {
         .iter()
         .map(|entry| match &entry.item {
             TranscriptItem::User { text, .. } => format!("user {text}"),
-            TranscriptItem::Agent { text, state } => format!("agent {text} {state:?}"),
+            TranscriptItem::Agent { text, state, .. } => format!("agent {text} {state:?}"),
             TranscriptItem::Reasoning { text, running } => format!("thinking {text} {running}"),
             TranscriptItem::Tool(tool) => format!("tool {} {:?}", tool.call_id, tool.status),
             TranscriptItem::Compacted => "compacted".into(),
@@ -167,6 +167,39 @@ fn live_and_reopened_transcripts_are_the_same() {
     assert_eq!((reply.seq, reply.last), (RecordSeq(5), RecordSeq(7)));
     assert_eq!(live.last_reply(), Some("Done"));
     assert_eq!(live.messages().len(), 3);
+}
+
+#[test]
+fn a_saved_edit_has_its_own_completed_assistant_entry() {
+    let tape = Tape::new().user("Prompt").add(
+        RecordKind::ReplyEdited,
+        Payload::Dialogue(DialoguePayload::ReplyEdited(ReplyEdited {
+            text: "edited\nanswer".into(),
+            source: SessionRefWire {
+                conversation: "source".into(),
+                seq: RecordSeq(10),
+            },
+        })),
+    );
+    let opened = Transcript::opened(&tape.0, RecordSeq(2));
+    assert_eq!(opened, Transcript::saved(&tape.0));
+    assert_eq!(opened.streaming(), None);
+    assert_eq!(opened.last_reply(), Some("edited\nanswer"));
+    assert!(
+        matches!(opened.messages().as_slice(), [DialogueMessage::User(_), DialogueMessage::Agent(text)] if text == "edited\nanswer")
+    );
+    assert!(matches!(
+        opened.entries().last().unwrap().as_ref(),
+        TranscriptEntry {
+            seq: RecordSeq(2),
+            last: RecordSeq(2),
+            item: TranscriptItem::Agent {
+                state: TextState::Complete,
+                edited_by_user: true,
+                ..
+            },
+        }
+    ));
 }
 
 #[test]

@@ -117,13 +117,49 @@ impl Coordinator {
         cx.subscribe_in(
             &conversation,
             w,
-            |host, _, event: &crate::conversation::Fork, w, cx| {
+            |host, conversation, event: &crate::conversation::Rewind, w, cx| {
+                use crate::conversation::RewindKind::*;
+                if host.delivery.pending()
+                    || host.trust_prompt_pending
+                    || host.remote_rename_pending
+                    || host.state.current != Some(event.session)
+                {
+                    conversation.update(cx, |view, cx| view.rewind_finished(false, cx));
+                    return;
+                }
+                let rewind = match &event.kind {
+                    Before => session::Rewind::Before,
+                    Through => session::Rewind::Through,
+                    EditReply { text } => session::Rewind::EditReply { text: text.clone() },
+                    Edit { text, images } => session::Rewind::Edit {
+                        text: text.clone(),
+                        images: images.clone(),
+                    },
+                };
                 host.dispatch(
-                    Action::Fork(event.session, event.through),
-                    Origin::Navigation,
+                    Action::Rewind(event.session, event.anchor, rewind),
+                    Origin::Rewind,
                     w,
                     cx,
                 );
+                if !host.delivery.pending() {
+                    conversation.update(cx, |view, cx| view.rewind_finished(false, cx));
+                }
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &conversation,
+            w,
+            |host, _, event: &crate::conversation::OpenRewindSource, w, cx| {
+                if let Some(branch) = host.state.current {
+                    host.dispatch(
+                        Action::OpenRewindSource(branch, event.0),
+                        Origin::Navigation,
+                        w,
+                        cx,
+                    );
+                }
             },
         )
         .detach();
@@ -226,6 +262,7 @@ impl Coordinator {
             panel,
             agent_tabs: Vec::new(),
             active_agent: None,
+            resize_preview: None,
         });
         cx.subscribe_in(&view, w, |host, _, event, w, cx| host.shell(event, w, cx))
             .detach();
@@ -392,14 +429,7 @@ impl Coordinator {
             }
             ToggleSidebar => self.layout.sidebar = !self.layout.sidebar,
             Activity(visible) => self.layout.activity = Some(*visible),
-            Resize { left, right } => {
-                if let Some(width) = left {
-                    self.layout.left = width.clamp(160., 440.);
-                }
-                if let Some(width) = right {
-                    self.layout.right = width.clamp(210., 600.);
-                }
-            }
+            Resize(side, width) => self.layout.resize(*side, *width),
         }
         self.refresh_panel(cx);
     }
@@ -575,6 +605,14 @@ impl Coordinator {
         self.session_id = session_id;
         let conversation = self.view.read(cx).conversation.clone();
         conversation.update(cx, |view, cx| {
+            if origin == Some(Origin::Rewind) {
+                view.rewind_finished(success, cx);
+            }
+            view.set_rewind_source(
+                state
+                    .rewind_source
+                    .filter(|source| state.entries.iter().any(|entry| entry.number == *source)),
+            );
             view.media_root.clone_from(&state.media_root);
             state.activity.agents = state.agents.clone();
             view.activity(std::mem::take(&mut state.activity));

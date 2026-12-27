@@ -171,6 +171,20 @@ impl DialogueProjection {
                     images: steering.images.clone(),
                 });
             }
+            Payload::Dialogue(DialoguePayload::ReplyEdited(reply)) => {
+                self.settle_step();
+                self.question = None;
+                // Keep the historical role; the fixed attribution is trusted
+                // metadata, but the replacement text is not system guidance.
+                self.history.push(Message::Assistant(AssistantMessage {
+                    content: Some(format!(
+                        "[Agentor: This assistant reply was edited by the user.]\n\n{}",
+                        reply.text
+                    )),
+                    tool_calls: Vec::new(),
+                    continuation: None,
+                }));
+            }
             Payload::Dialogue(DialoguePayload::QuestionAsked(asked)) => {
                 self.last_question = Some(asked.question.id);
                 self.question = Some(SavedQuestion {

@@ -224,11 +224,21 @@ impl TurnHost for Host<'_> {
         if projection.model.source != agentor_protocol::ModelSource::Once {
             self.dispatcher.settings().observe(&conditions);
         }
-        if self.dispatcher.origin().control.informs() {
-            session.set_environment(crate::situation::live_facts(
-                &projection,
-                &crate::situation::utc_date(),
-            ));
+        let informs = self.dispatcher.origin().control.informs();
+        let rewind_source = self.log.as_deref().and_then(SessionLog::rewind_source);
+        if informs || rewind_source.is_some() {
+            let mut facts = if informs {
+                crate::situation::live_facts(&projection, &crate::situation::utc_date())
+            } else {
+                Vec::new()
+            };
+            if let Some(source) = rewind_source {
+                facts.push(agentor_core::EnvironmentFact::new(
+                    "rewind",
+                    format!("dialogue branched from session #{source}; workspace files and effects were not reverted and may reflect later work"),
+                ));
+            }
+            session.set_environment(facts);
         }
         if let Some(log) = &mut self.log
             && session.history_for_save().is_ok()

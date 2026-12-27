@@ -3,6 +3,7 @@
 pub enum Origin {
     Navigation,
     RemoteRename,
+    Rewind,
     Submit,
     Other,
 }

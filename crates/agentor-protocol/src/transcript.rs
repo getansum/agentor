@@ -36,6 +36,8 @@ pub enum TranscriptItem {
     Agent {
         text: String,
         state: TextState,
+        /// This branch keeps a replacement written by the user, not the model.
+        edited_by_user: bool,
     },
     /// The provider's reasoning, for display only.
     Reasoning {
@@ -50,7 +52,7 @@ pub enum TranscriptItem {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextState {
     Streaming,
-    /// The model finished the step that wrote it.
+    /// The step finished, or the branch contains a saved user edit.
     Complete,
     /// The step ended without being accepted: the text is not in the history.
     Partial,
@@ -186,6 +188,7 @@ impl Transcript {
                 TranscriptItem::Agent {
                     text,
                     state: TextState::Complete,
+                    ..
                 } => Some(DialogueMessage::Agent(text.clone())),
                 _ => None,
             })
@@ -214,6 +217,7 @@ impl Transcript {
                 TranscriptItem::Agent {
                     text,
                     state: TextState::Complete,
+                    ..
                 } => Some(text.as_str()),
                 _ => None,
             })
@@ -262,6 +266,18 @@ impl Transcript {
             DialoguePayload::SteeringAdmitted(message) => {
                 self.user(seq, &message.text, &message.images);
             }
+            DialoguePayload::ReplyEdited(reply) => {
+                self.close_step(TextState::Partial);
+                self.question = None;
+                self.push(
+                    seq,
+                    TranscriptItem::Agent {
+                        text: reply.text.clone(),
+                        state: TextState::Complete,
+                        edited_by_user: true,
+                    },
+                );
+            }
             DialoguePayload::QuestionAsked(asked) => {
                 self.question = Some(asked.question.clone());
             }
@@ -295,6 +311,7 @@ impl Transcript {
                         TranscriptItem::Agent {
                             text: String::new(),
                             state: TextState::Streaming,
+                            edited_by_user: false,
                         },
                     );
                     self.text = Some(index);
@@ -328,7 +345,7 @@ impl Transcript {
                 self.finish_reasoning();
                 match (self.text.take(), &step.text) {
                     (Some(index), accepted) => self.change(index, seq, |item| {
-                        if let TranscriptItem::Agent { text, state } = item {
+                        if let TranscriptItem::Agent { text, state, .. } = item {
                             if let Some(accepted) = accepted {
                                 text.clone_from(accepted);
                             }
@@ -342,6 +359,7 @@ impl Transcript {
                             TranscriptItem::Agent {
                                 text: text.clone(),
                                 state: TextState::Complete,
+                                edited_by_user: false,
                             },
                         );
                     }

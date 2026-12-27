@@ -42,11 +42,11 @@ pub use record::{
     ContinuationUsed, DialoguePayload, EffectFinished, EffectOutput, EffectPayload, EffectStarted,
     GoalChanged, GoalPayload, MemoryPayload, ModelPayload, Payload, QuestionAnswered,
     QuestionAsked, QueuePayload, QueueSaved, QueueState, Record, RecordError, RecordKind,
-    RecordSeq, ResumePoint, SessionRef, SessionRefWire, SettingsSaved, SteeringAdmitted,
-    StepCompleted, StepStarted, TaskInterrupted, TasksPayload, TasksSaved, TeamPayload, TeamSaved,
-    TextDelta, Timeline, TimelineUpdate, ToolCallRecord, ToolResultContent, ToolResultRecord,
-    ToolsPayload, TurnEnded, TurnOutcome, TurnPayload, TurnStarted, UserMessage, WorkflowAdvanced,
-    WorkflowClosed, WorkflowOpened, WorkflowPayload,
+    RecordSeq, ReplyEdited, ResumePoint, RewindCreated, SessionRef, SessionRefWire, SettingsSaved,
+    SteeringAdmitted, StepCompleted, StepStarted, TaskInterrupted, TasksPayload, TasksSaved,
+    TeamPayload, TeamSaved, TextDelta, Timeline, TimelineUpdate, ToolCallRecord, ToolResultContent,
+    ToolResultRecord, ToolsPayload, TurnEnded, TurnOutcome, TurnPayload, TurnStarted, UserMessage,
+    WorkflowAdvanced, WorkflowClosed, WorkflowOpened, WorkflowPayload,
 };
 pub use session::ImageRef;
 pub use session::{

@@ -18,8 +18,8 @@ use agentor_core::{
 };
 use agentor_model::ToolResult;
 use agentor_protocol::{
-    AnswerQuestion, AttemptId, CommandId, ImageRef, Payload, Question, QuestionId, ResumePoint,
-    ToolSummary,
+    AnswerQuestion, AttemptId, CommandId, ContextPayload, ImageRef, Payload, Question, QuestionId,
+    ResumePoint, ToolSummary,
 };
 use agentor_storage::{ConversationLock, EnvironmentError, Seq};
 
@@ -92,6 +92,7 @@ pub struct SessionLog {
     saved: bool,
     /// The position up to which this session knows the dialogue.
     seen: Seq,
+    rewind_source: Option<i64>,
     /// Question IDs are never reused within a conversation.
     last_question: u64,
     /// The model request a turn was interrupted at, as found on the tape.
@@ -141,6 +142,10 @@ impl SessionLog {
         let seen = records
             .last()
             .map_or(Seq(0), |record| Seq(record.session.seq.0));
+        let rewind_source = records.iter().find_map(|record| match &record.payload {
+            Payload::Context(ContextPayload::RewindCreated(created)) => Some(created.source_number),
+            _ => None,
+        });
         let restored = agentor_core::project(&records)
             .map_err(|error| TapeError::Projection(error.to_string()))?
             .restore();
@@ -156,6 +161,7 @@ impl SessionLog {
                 saved: tape.is_saved(),
                 tape,
                 seen,
+                rewind_source,
                 last_question,
                 interrupted,
                 owner: None,
@@ -163,6 +169,10 @@ impl SessionLog {
             },
             question,
         ))
+    }
+
+    pub(crate) fn rewind_source(&self) -> Option<i64> {
+        self.rewind_source
     }
 
     pub(crate) fn is_persistent(&self) -> bool {

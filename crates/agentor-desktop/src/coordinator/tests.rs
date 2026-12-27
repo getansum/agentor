@@ -501,7 +501,8 @@ fn composer_fits_between_visible_panels(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn switching_sessions_keeps_the_projects_width(cx: &mut TestAppContext) {
+fn switching_sessions_keeps_both_sidebar_widths(cx: &mut TestAppContext) {
+    use agentor_desktop_model::{activity, context};
     use gpui::{MouseButton, point, px, size};
 
     cx.update(gpui_component::init);
@@ -533,6 +534,25 @@ fn switching_sessions_keeps_the_projects_width(cx: &mut TestAppContext) {
     };
     let mut switch = |window: &mut gpui::VisualTestContext, current| {
         state.current = Some(current);
+        state.context = if current == 2 {
+            context::Props::Ready(context::Report {
+                estimated_input: Some(278_400),
+                input_budget: Some(461_100),
+                window: Some(500_000),
+                parts: vec![
+                    (context::Kind::Messages, 260_000),
+                    (context::Kind::Results, 18_400),
+                ],
+                ..Default::default()
+            })
+        } else {
+            context::Props::default()
+        };
+        state.goal = (current == 2).then(|| activity::Goal {
+            outcome: "A long goal describing the current work. ".repeat(12),
+            status: activity::GoalStatus::Active,
+            criteria: vec![],
+        });
         window.update(|w, cx| {
             host.update(cx, |host, cx| host.receive(state.clone(), w, cx));
             w.refresh();
@@ -545,23 +565,59 @@ fn switching_sessions_keeps_the_projects_width(cx: &mut TestAppContext) {
         window.simulate_resize(size(px(width), px(600.)));
         for session in [1, 2, 1] {
             let chat = switch(window, session);
+            let projects = window.debug_bounds("projects-panel").unwrap();
+            assert_eq!(projects.size.width, px(260.));
+            assert_eq!(projects.right(), chat.left());
             assert_eq!(chat.left(), px(260.));
             assert_eq!(chat.right(), px(expected_right));
+            if width >= 1160. {
+                let activity = window.debug_bounds("activity-panel").unwrap();
+                assert_eq!(activity.left(), chat.right());
+                assert_eq!(activity.size.width, px(280.));
+            }
         }
     }
 
+    let drag = |window: &mut gpui::VisualTestContext, x, y, delta: f32| {
+        let divider = point(x, y);
+        let button = MouseButton::Left;
+        let mods = Default::default();
+        let end = divider + point(px(delta), px(0.));
+        window.simulate_mouse_move(divider, None, mods);
+        window.simulate_mouse_down(divider, button, mods);
+        window.simulate_mouse_move(
+            divider + point(px(delta.signum() * 10.), px(0.)),
+            button,
+            mods,
+        );
+        window.run_until_parked();
+        window.simulate_mouse_move(end, button, mods);
+        window.run_until_parked();
+        let preview = window.debug_bounds("chat-column").unwrap();
+        window.simulate_mouse_up(end, button, mods);
+        window.run_until_parked();
+        assert_eq!(window.debug_bounds("chat-column"), Some(preview));
+    };
+    window.simulate_resize(size(px(1400.), px(600.)));
     let chat = switch(window, 1);
-    let divider = point(chat.left(), chat.center().y);
-    let button = MouseButton::Left;
-    let mods = Default::default();
-    window.simulate_mouse_move(divider, None, mods);
-    window.simulate_mouse_down(divider, button, mods);
-    window.simulate_mouse_move(divider + point(px(10.), px(0.)), button, mods);
-    window.run_until_parked();
-    window.simulate_mouse_move(divider + point(px(50.), px(0.)), button, mods);
-    window.run_until_parked();
-    window.simulate_mouse_up(divider + point(px(50.), px(0.)), button, mods);
-    assert_eq!(switch(window, 2).left(), px(310.));
+    drag(window, chat.right(), chat.center().y, -50.);
+    let chat = switch(window, 2);
+    assert_eq!((chat.left(), chat.right()), (px(260.), px(1070.)));
+    drag(window, chat.left(), chat.center().y, 50.);
+    let chat = switch(window, 1);
+    assert_eq!((chat.left(), chat.right()), (px(310.), px(1070.)));
+
+    window.simulate_resize(size(px(900.), px(600.)));
+    switch(window, 2);
+    let toggle = window.debug_bounds("toggle-activity").unwrap().center();
+    window.simulate_click(toggle, Default::default());
+    let chat = switch(window, 2);
+    assert_eq!((chat.left(), chat.right()), (px(310.), px(670.)));
+    drag(window, chat.left(), chat.center().y, -60.);
+    window.simulate_resize(size(px(1400.), px(600.)));
+    let chat = switch(window, 1);
+    // Dragging Projects while Activity is temporarily squeezed must not save its fitted width.
+    assert_eq!((chat.left(), chat.right()), (px(250.), px(1070.)));
 }
 
 #[gpui::test]

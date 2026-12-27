@@ -5,8 +5,8 @@ use agentor_desktop_model::{
     conversation::RecoveryNotice,
 };
 use agentor_protocol::{
-    AnswerQuestion, OperatorCommand, Payload, QuestionAnswer, ReasoningEffort, RecordSeq,
-    SessionCommand, SessionPhase, SessionView, TimelineUpdate,
+    AnswerQuestion, ImageRef, OperatorCommand, Payload, QuestionAnswer, ReasoningEffort, RecordSeq,
+    SessionCommand, SessionPhase, SessionView, TimelineUpdate, TranscriptItem,
 };
 use agentor_runtime::{
     BootstrapOptions, SessionHandle, SessionSubscription,
@@ -161,13 +161,23 @@ pub enum Action {
     Switch(i64),
     DismissNotification(i64),
     Create(String),
+    #[cfg(test)]
     Fork(i64, RecordSeq),
+    Rewind(i64, RecordSeq, Rewind),
+    OpenRewindSource(i64, i64),
     Rename(i64, String),
     Delete(i64),
     Resolve(
         agentor_protocol::PermissionRequestId,
         agentor_protocol::PermissionResponse,
     ),
+}
+
+pub enum Rewind {
+    Before,
+    Through,
+    Edit { text: String, images: Vec<ImageRef> },
+    EditReply { text: String },
 }
 
 #[derive(Clone, Default)]
@@ -190,6 +200,7 @@ pub struct State {
     pub error: Option<String>,
     pub notice: Option<String>,
     pub current: Option<i64>,
+    pub rewind_source: Option<i64>,
     pub entries: Vec<Entry>,
     pub ack: u64,
     pub mode: String,
@@ -620,6 +631,7 @@ impl Project {
     fn publish(&mut self, updates: &watch::Sender<State>) {
         let current = self.sessions.current().number;
         if self.state.current != Some(current) {
+            self.state.rewind_source = self.sessions.rewind_source(current).ok().flatten();
             self.state.agents = Default::default();
             self.state.live_tools = self.current.live_tool_output().into_iter().collect();
         }
@@ -1372,8 +1384,19 @@ impl Project {
                 self.refresh()?;
                 return self.resume_interrupted(notices);
             }
+            #[cfg(test)]
             Action::Fork(source, through) => {
                 self.current = self.sessions.fork_at(source, through)?.session
+            }
+            Action::Rewind(source, anchor, rewind) => {
+                return self.rewind(number, source, anchor, rewind, notices);
+            }
+            Action::OpenRewindSource(branch, source) => {
+                if branch != number || self.sessions.rewind_source(branch)? != Some(source) {
+                    return Err("The rewind branch changed".into());
+                }
+                self.current = self.sessions.switch(source)?.session;
+                // Returning to the source is navigation, not a request to resume it.
             }
             Action::Create(title) => self.current = self.sessions.create(&title, false)?.session,
             Action::Rename(target, title) => self.sessions.rename_number(target, &title)?,
@@ -1399,6 +1422,76 @@ impl Project {
             _ => unreachable!(),
         }
         self.refresh()
+    }
+
+    fn rewind(
+        &mut self,
+        number: i64,
+        source: i64,
+        anchor: RecordSeq,
+        rewind: Rewind,
+        notices: &mpsc::Sender<Notice>,
+    ) -> Result<()> {
+        if source != number {
+            return Err("Session changed".into());
+        }
+        let through = matches!(&rewind, Rewind::Through);
+        let mut edited_reply = None;
+        let request = match rewind {
+            Rewind::Before | Rewind::Through => None,
+            Rewind::EditReply { text } => {
+                edited_reply = Some(text);
+                None
+            }
+            Rewind::Edit { text, images } => {
+                // Verify the editor still names a saved user message and the same attachments.
+                let transcript = self.current.transcript()?;
+                let Some(entry) = transcript
+                    .entries()
+                    .iter()
+                    .find(|entry| entry.seq == anchor)
+                else {
+                    return Err("The saved message is no longer available".into());
+                };
+                if !matches!(&entry.item, TranscriptItem::User { images: saved, .. } if saved == &images)
+                {
+                    return Err("The saved message or its attachments changed".into());
+                }
+                if images.is_empty() && text.trim().is_empty() {
+                    return Err("Enter a message before continuing".into());
+                }
+                for image in &images {
+                    self.media.load(image)?;
+                }
+                // This is a replacement message, never a slash command.
+                Some(if images.is_empty() {
+                    SessionCommand::Send(text)
+                } else {
+                    SessionCommand::SendImages { text, images }
+                })
+            }
+        };
+        self.current = match edited_reply {
+            Some(text) => self.sessions.rewind_edit_reply(source, anchor, text)?,
+            None => self.sessions.rewind_at(source, anchor, through)?,
+        }
+        .session;
+        let branch = self.sessions.current().number;
+        let result = self.refresh().and_then(|()| {
+            if let Some(request) = request {
+                let choices = self.sessions.turn_choices_for(branch)?;
+                self.start_message(branch, self.current.clone(), request, choices, notices)?;
+            }
+            Ok(())
+        });
+        if result.is_err()
+            && let Ok(original) = self.sessions.switch(source)
+        {
+            // Preserve the open editor on synchronous submission errors. The
+            // saved, unused branch can still be opened from the session list.
+            self.current = original.session;
+        }
+        result
     }
 
     fn take_receipt(&mut self, number: i64, id: CommandId) -> Option<Receipt> {

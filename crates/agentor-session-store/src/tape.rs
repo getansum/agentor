@@ -175,6 +175,7 @@ impl TapeEntry {
     pub fn dialogue(payload: &Payload) -> Result<Self, TapeError> {
         let kind = match payload {
             Payload::Dialogue(DialoguePayload::SteeringAdmitted(_)) => RecordKind::SteeringAdmitted,
+            Payload::Dialogue(DialoguePayload::ReplyEdited(_)) => RecordKind::ReplyEdited,
             Payload::Context(ContextPayload::CompactionInstalled(_)) => {
                 RecordKind::CompactionInstalled
             }
@@ -775,6 +776,7 @@ fn state_record_kind(payload: &Payload) -> Option<RecordKind> {
         Payload::Context(ContextPayload::SettingsSaved(_)) => RecordKind::SettingsSaved,
         Payload::Dialogue(DialoguePayload::UserMessage(_)) => RecordKind::UserMessage,
         Payload::Dialogue(DialoguePayload::SteeringAdmitted(_)) => RecordKind::SteeringAdmitted,
+        Payload::Dialogue(DialoguePayload::ReplyEdited(_)) => RecordKind::ReplyEdited,
         Payload::Dialogue(DialoguePayload::QuestionAsked(_)) => RecordKind::QuestionAsked,
         Payload::Dialogue(DialoguePayload::QuestionAnswered(_)) => RecordKind::QuestionAnswered,
         Payload::Dialogue(DialoguePayload::QuestionDismissed) => RecordKind::QuestionDismissed,

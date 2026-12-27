@@ -6,7 +6,7 @@
 
 use agentor_protocol::{
     ContextPayload, DialoguePayload, FinishReason, GoalPayload, ModelPayload, Payload, Record,
-    RecordSeq, SettingsSaved,
+    RecordKind, RecordSeq, ReplyEdited, RewindCreated, SessionRefWire, SettingsSaved,
 };
 use agentor_storage::{
     ConversationId, EnvironmentError, GitContext, NewSession, ProjectId, Seq, SessionEntry,
@@ -35,6 +35,12 @@ pub enum CatalogError {
     /// The continued operation belongs to the original session.
     #[error("cannot fork a pending question; use the original session or start a new one")]
     ForkPendingQuestion,
+    #[error("cannot rewind: incomplete or ambiguous tool batch at record #{}", .0.0)]
+    RewindToolBatch(RecordSeq),
+    #[error("cannot rewind: ambiguous steering at record #{}", .0.0)]
+    RewindSteering(RecordSeq),
+    #[error("cannot save an empty assistant reply")]
+    EmptyEditedReply,
 }
 
 impl From<EnvironmentError> for CatalogError {
@@ -204,6 +210,91 @@ impl SessionCatalog {
         self.create(title, &entries)
     }
 
+    /// Creates an independent session before or through a message identified by
+    /// its transcript opening record. The original conversation is not written.
+    pub fn rewind(
+        &self,
+        source: &SessionEntry,
+        title: TitleSource<'_>,
+        anchor: RecordSeq,
+        through: bool,
+    ) -> Result<SessionEntry, CatalogError> {
+        self.rewind_branch(source, title, anchor, through, None)
+    }
+
+    /// Branches before a completed assistant reply and saves a user-authored
+    /// replacement in its place. The source and its effects are never changed.
+    pub fn rewind_edit_reply(
+        &self,
+        source: &SessionEntry,
+        title: TitleSource<'_>,
+        anchor: RecordSeq,
+        text: String,
+    ) -> Result<SessionEntry, CatalogError> {
+        if text.trim().is_empty() {
+            return Err(CatalogError::EmptyEditedReply);
+        }
+        self.rewind_branch(source, title, anchor, false, Some(text))
+    }
+
+    fn rewind_branch(
+        &self,
+        source: &SessionEntry,
+        title: TitleSource<'_>,
+        anchor: RecordSeq,
+        through: bool,
+        replacement: Option<String>,
+    ) -> Result<SessionEntry, CatalogError> {
+        use crate::rewind::Cut;
+
+        let source = self
+            .entry(source.number)?
+            .filter(|entry| entry.conversation == source.conversation)
+            .ok_or(CatalogError::SessionUnavailable)?;
+        let records = self.tape(&source).records(Seq(0))?;
+        let lineage = RewindCreated {
+            source: SessionRefWire {
+                conversation: source.conversation.as_str().to_owned(),
+                seq: anchor,
+            },
+            source_number: source.number,
+            through,
+        };
+        let cut = match replacement {
+            Some(text) => Cut::Edit(ReplyEdited {
+                text,
+                source: lineage.source.clone(),
+            }),
+            None if through => Cut::Through,
+            None => Cut::Before,
+        };
+        let mut entries = vec![TapeEntry::record(
+            RecordKind::RewindCreated,
+            None,
+            None,
+            &Payload::Context(ContextPayload::RewindCreated(lineage)),
+        )?];
+        entries.extend(crate::rewind::prefix(&records, anchor, cut)?);
+        self.create(title, &entries)
+    }
+
+    /// The original session number of this rewind, even if it is now hidden.
+    pub fn rewind_source(&self, number: i64) -> Result<Option<i64>, CatalogError> {
+        let Some(entry) = self.entry(number)? else {
+            return Ok(None);
+        };
+        Ok(self
+            .tape(&entry)
+            .records_of(Seq(0), &[RecordKind::RewindCreated])?
+            .into_iter()
+            .find_map(|record| match record.payload {
+                Payload::Context(ContextPayload::RewindCreated(created)) => {
+                    Some(created.source_number)
+                }
+                _ => None,
+            }))
+    }
+
     fn insert(
         &self,
         id: &SessionId,
@@ -367,8 +458,11 @@ fn with_settings(mut entry: SessionEntry) -> Result<SessionEntry, CatalogError> 
 fn is_message(payload: &Payload) -> bool {
     matches!(
         payload,
-        Payload::Dialogue(DialoguePayload::UserMessage(_) | DialoguePayload::SteeringAdmitted(_))
-            | Payload::Model(ModelPayload::StepCompleted(_))
+        Payload::Dialogue(
+            DialoguePayload::UserMessage(_)
+                | DialoguePayload::SteeringAdmitted(_)
+                | DialoguePayload::ReplyEdited(_)
+        ) | Payload::Model(ModelPayload::StepCompleted(_))
     )
 }
 

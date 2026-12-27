@@ -180,6 +180,7 @@ record_kinds! {
     TurnEnded => "turn_ended",
     UserMessage => "user_message",
     SteeringAdmitted => "steering_admitted",
+    ReplyEdited => "reply_edited",
     QuestionAsked => "question_asked",
     QuestionAnswered => "question_answered",
     /// Вопрос снят: ход прерван, продолжать с него нечего.
@@ -194,6 +195,7 @@ record_kinds! {
     /// Полные настройки сессии: состояние каталога.
     SettingsSaved => "settings_saved",
     ContinuationUsed => "continuation_used",
+    RewindCreated => "rewind_created",
     CompactionInstalled => "compaction_installed",
     CompactionCleared => "compaction_cleared",
     GoalChanged => "goal_changed",
@@ -360,6 +362,7 @@ pub enum TurnOutcome {
 pub enum DialoguePayload {
     UserMessage(UserMessage),
     SteeringAdmitted(SteeringAdmitted),
+    ReplyEdited(ReplyEdited),
     QuestionAsked(QuestionAsked),
     QuestionAnswered(QuestionAnswered),
     /// Вопрос больше не ждёт ни ответа, ни продолжения.
@@ -382,6 +385,14 @@ pub struct SteeringAdmitted {
     /// Описания изображений подсказки; содержимое лежит в локальных данных проекта.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<crate::ImageRef>,
+}
+
+/// A user-authored replacement for a saved assistant reply, on a rewind branch.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReplyEdited {
+    pub text: String,
+    /// The opening record of the reply in the immediate source conversation.
+    pub source: SessionRefWire,
 }
 
 /// Модель задала вопрос: попытка ответа завершает её через `parent_attempt`.
@@ -523,6 +534,7 @@ pub enum ContextPayload {
     /// Полные настройки сессии; их вид определяет клиент каталога.
     SettingsSaved(SettingsSaved),
     ContinuationUsed(ContinuationUsed),
+    RewindCreated(RewindCreated),
     CompactionInstalled(CompactionInstalled),
     CompactionCleared(CompactionCleared),
 }
@@ -544,6 +556,17 @@ pub struct ContinuationUsed {
     pub kind: String,
     /// Непрозрачно для хранилища и свёртки.
     pub state: serde_json::Value,
+}
+
+/// Provenance of an independent dialogue created by rewinding a saved message.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RewindCreated {
+    /// Original conversation and the opening record of the selected message.
+    pub source: SessionRefWire,
+    /// Original catalog number, unique within the workspace and never reused.
+    pub source_number: i64,
+    /// Whether the selected message was retained.
+    pub through: bool,
 }
 
 /// Установлена компакция истории.

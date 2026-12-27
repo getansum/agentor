@@ -74,22 +74,28 @@ impl Conversation {
         } else {
             if self.worker_controls.unwrap_or(true) {
                 header = header
-                    .child(crate::assets::edit_button("Edit").on_click(cx.listener(
-                        move |this, _, window, cx| {
-                            let input = cx.new(|cx| InputState::new(window, cx).auto_grow(2, 8));
-                            input.update(cx, |input, cx| {
-                                input.set_value(text.clone(), window, cx);
-                                input.focus(window, cx);
-                            });
-                            this.editing = Some(Editor {
-                                session,
-                                id,
-                                input,
-                                original: text.clone(),
-                            });
-                            cx.notify();
-                        },
-                    )))
+                    .when(self.rewind.is_none() && !self.rewind_pending, |header| {
+                        header.child(crate::assets::edit_button("Edit").on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                if this.rewind.is_some() || this.rewind_pending {
+                                    return;
+                                }
+                                let input =
+                                    cx.new(|cx| InputState::new(window, cx).auto_grow(2, 8));
+                                input.update(cx, |input, cx| {
+                                    input.set_value(text.clone(), window, cx);
+                                    input.focus(window, cx);
+                                });
+                                this.editing = Some(Editor {
+                                    session,
+                                    id,
+                                    input,
+                                    original: text.clone(),
+                                });
+                                cx.notify();
+                            },
+                        )))
+                    })
                     .child(control("Remove", IconName::Delete, false).on_click(
                         cx.listener(move |_, _, _, cx| cx.emit(QueueAction::Remove(session, id))),
                     ));

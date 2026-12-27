@@ -4,9 +4,10 @@ use std::error::Error;
 
 use agentor_core::CompactionSnapshot;
 use agentor_protocol::{
-    CompactionInstalled, ContextPayload, DialogueMessage, DialoguePayload, FinishReason,
-    ModelPayload, Payload, Question, QuestionAsked, QuestionId, RecordKind, RecordSeq,
-    StepCompleted, ToolCallRecord, ToolsPayload, Transcript, TranscriptItem, UserMessage,
+    CompactionInstalled, ContextPayload, ContinuationUsed, DialogueMessage, DialoguePayload,
+    FinishReason, ImageRef, ModelPayload, Payload, Question, QuestionAsked, QuestionId, RecordKind,
+    RecordSeq, SteeringAdmitted, StepCompleted, TextDelta, TextState, ToolCallRecord,
+    ToolResultContent, ToolResultRecord, ToolsPayload, Transcript, TranscriptItem, UserMessage,
 };
 use agentor_session_store::{
     CaptureIntent, CaptureOutbox, CatalogError, ExternalActionStatus, ExternalActions,
@@ -80,8 +81,7 @@ fn reply(tape: &SessionTape, text: &str, finish_reason: FinishReason) -> TestRes
     Ok(())
 }
 
-/// One finished turn.
-/// The position of the message with this text.
+/// The position of the last record for the message with this text.
 fn message(tape: &SessionTape, text: &str) -> Result<RecordSeq, Box<dyn Error>> {
     Transcript::saved(&tape.records(Seq(0))?)
         .entries()
@@ -95,6 +95,7 @@ fn message(tape: &SessionTape, text: &str) -> Result<RecordSeq, Box<dyn Error>> 
         .ok_or_else(|| format!("no message {text:?}").into())
 }
 
+/// One finished turn.
 fn turn(tape: &SessionTape, input: &str, output: &str) -> TestResult {
     let attempt = ExternalActions::new(tape.clone()).begin_turn(None)?;
     say(tape, input)?;
@@ -295,6 +296,428 @@ fn a_fork_copies_the_dialogue_without_attempts_or_a_later_future() -> TestResult
     let restored = fixture.catalog.tape(&before_question).restore()?;
     assert!(restored.question.is_none());
     assert_eq!(restored.history.messages.len(), 4);
+    Ok(())
+}
+
+#[test]
+fn rewind_uses_the_opening_record_and_persists_its_source_without_touching_it() -> TestResult {
+    let fixture = fixture()?;
+    let source = fixture.catalog.selected_or_new()?;
+    let tape = fixture.catalog.tape(&source);
+    let _owner = tape.acquire()?;
+    let image = ImageRef {
+        digest: "image".into(),
+        mime: "image/png".into(),
+        width: 1,
+        height: 1,
+        render_edge: None,
+    };
+    let user = tape.append(
+        RecordKind::UserMessage,
+        None,
+        None,
+        &Payload::Dialogue(DialoguePayload::UserMessage(UserMessage {
+            text: "same text".into(),
+            images: vec![image.clone()],
+        })),
+    )?;
+    let opening = tape.append(
+        RecordKind::AssistantText,
+        None,
+        None,
+        &Payload::Model(ModelPayload::TextDelta(TextDelta { text: "a ".into() })),
+    )?;
+    let middle = tape.append(
+        RecordKind::AssistantText,
+        None,
+        None,
+        &Payload::Model(ModelPayload::TextDelta(TextDelta {
+            text: "reply".into(),
+        })),
+    )?;
+    tape.append(
+        RecordKind::ContinuationUsed,
+        None,
+        None,
+        &Payload::Context(ContextPayload::ContinuationUsed(ContinuationUsed {
+            kind: "opaque".into(),
+            state: serde_json::json!({"provider": "state"}),
+        })),
+    )?;
+    let completion = tape.append(
+        RecordKind::AssistantMessage,
+        None,
+        None,
+        &Payload::Model(ModelPayload::StepCompleted(StepCompleted {
+            text: None,
+            finish_reason: FinishReason::Stop,
+            usage: None,
+            model: None,
+        })),
+    )?;
+    tape.commit(&[agentor_session_store::TapeEntry::compaction(
+        Some(&CompactionSnapshot {
+            covered_messages: 2,
+            summary: "future".into(),
+        }),
+        None,
+    )?])?;
+    say(&tape, "same text")?;
+    ask(&tape, 1)?;
+    let original = tape.records(Seq(0))?;
+    let title = TitleSource::User("rewind");
+    for invalid in [middle, completion, Seq(0)] {
+        assert!(
+            matches!(fixture.catalog.rewind(&source, title, RecordSeq(invalid.0), true),
+            Err(CatalogError::NotAMessage(seq)) if seq.0 == invalid.0)
+        );
+    }
+    let empty = fixture
+        .catalog
+        .rewind(&source, title, RecordSeq(user.0), false)?;
+    assert!(
+        fixture
+            .catalog
+            .tape(&empty)
+            .restore()?
+            .history
+            .messages
+            .is_empty()
+    );
+    let before = fixture
+        .catalog
+        .rewind(&source, title, RecordSeq(opening.0), false)?;
+    let through = fixture
+        .catalog
+        .rewind(&source, title, RecordSeq(opening.0), true)?;
+    let expected_user = DialogueMessage::UserMedia {
+        text: "same text".into(),
+        images: vec![image],
+    };
+    assert_eq!(
+        Transcript::saved(&fixture.catalog.tape(&before).records(Seq(0))?).messages(),
+        std::slice::from_ref(&expected_user)
+    );
+    let branch = fixture.catalog.tape(&through);
+    let copied = branch.records(Seq(0))?;
+    assert_eq!(
+        Transcript::saved(&copied).messages(),
+        [expected_user, DialogueMessage::Agent("a reply".into())]
+    );
+    assert_eq!(
+        copied.iter().map(|record| record.kind).collect::<Vec<_>>(),
+        [
+            RecordKind::RewindCreated,
+            RecordKind::UserMessage,
+            RecordKind::AssistantMessage
+        ]
+    );
+    assert!(matches!(&copied[0].payload,
+        Payload::Context(ContextPayload::RewindCreated(created))
+        if created.source.seq.0 == opening.0 && created.source.conversation == source.conversation.as_str() && created.through));
+    let restored = branch.restore()?;
+    assert!(
+        restored.compaction.is_none() && restored.question.is_none() && restored.resume.is_none()
+    );
+    assert!(ExternalActions::new(branch.clone()).actions()?.is_empty());
+    say(&branch, "independent")?;
+    assert_eq!(tape.records(Seq(0))?, original);
+    assert_eq!(fixture.catalog.rewind_source(source.number)?, None);
+    let reopened = SessionCatalog::find(
+        SharedEnvironment::new(fixture.environment.open()?),
+        &fixture.root,
+        GitContext::None,
+    )?
+    .expect("saved catalog");
+    assert_eq!(reopened.rewind_source(through.number)?, Some(source.number));
+    assert_eq!(
+        reopened
+            .selected()?
+            .expect("source remains selected")
+            .number,
+        source.number
+    );
+    Ok(())
+}
+
+fn tool_call(tape: &SessionTape, id: &str) -> TestResult {
+    tape.append(
+        RecordKind::ToolCall,
+        None,
+        None,
+        &Payload::Tools(ToolsPayload::Call(ToolCallRecord {
+            call_id: id.into(),
+            name: "write".into(),
+            arguments: serde_json::json!({}),
+        })),
+    )?;
+    Ok(())
+}
+
+fn tool_result(tape: &SessionTape, id: &str) -> TestResult {
+    tape.append(
+        RecordKind::ToolResult,
+        None,
+        None,
+        &Payload::Tools(ToolsPayload::Result(ToolResultRecord {
+            call_id: id.into(),
+            ok: true,
+            content: ToolResultContent::Text {
+                text: "saved".into(),
+            },
+            summary: None,
+            diff: Some("display only".into()),
+            duration_ms: None,
+            images: Vec::new(),
+        })),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn rewind_validates_whole_batches_and_preserves_a_safe_steering_boundary() -> TestResult {
+    let fixture = fixture()?;
+    let source = fixture.catalog.selected_or_new()?;
+    let tape = fixture.catalog.tape(&source);
+    let title = TitleSource::User("rewind");
+    say(&tape, "input")?;
+    reply(&tape, "calling two", FinishReason::ToolCalls)?;
+    let anchor = message(&tape, "calling two")?;
+    tool_call(&tape, "a")?;
+    tool_call(&tape, "b")?;
+    tool_result(&tape, "a")?;
+    assert!(
+        matches!(fixture.catalog.rewind(&source, title, anchor, true), Err(CatalogError::RewindToolBatch(seq)) if seq == anchor)
+    );
+    assert_eq!(fixture.catalog.list()?.len(), 1);
+    tool_result(&tape, "b")?;
+    let steering = tape.append(
+        RecordKind::SteeringAdmitted,
+        None,
+        None,
+        &Payload::Dialogue(DialoguePayload::SteeringAdmitted(SteeringAdmitted {
+            text: "steer".into(),
+            images: Vec::new(),
+        })),
+    )?;
+    say(&tape, "later input")?;
+    let through = fixture.catalog.rewind(&source, title, anchor, true)?;
+    let copied = fixture.catalog.tape(&through).records(Seq(0))?;
+    assert_eq!(
+        Transcript::saved(&copied).messages(),
+        [
+            DialogueMessage::User("input".into()),
+            DialogueMessage::Agent("calling two".into())
+        ]
+    );
+    assert_eq!(
+        copied
+            .iter()
+            .filter(|record| record.kind == RecordKind::ToolResult)
+            .count(),
+        2
+    );
+    assert_eq!(
+        fixture
+            .catalog
+            .tape(&through)
+            .restore()?
+            .history
+            .messages
+            .len(),
+        4
+    );
+    for retain in [false, true] {
+        let branch = fixture
+            .catalog
+            .rewind(&source, title, RecordSeq(steering.0), retain)?;
+        let branch = fixture.catalog.tape(&branch);
+        assert_eq!(
+            branch.restore()?.history.messages.len(),
+            4 + usize::from(retain)
+        );
+        assert!(ExternalActions::new(branch).actions()?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn rewind_does_not_cross_a_steering_record_to_complete_a_tool_batch() -> TestResult {
+    let fixture = fixture()?;
+    let source = fixture.catalog.selected_or_new()?;
+    let tape = fixture.catalog.tape(&source);
+    let title = TitleSource::User("rewind");
+    say(&tape, "input")?;
+    reply(&tape, "calling", FinishReason::ToolCalls)?;
+    let assistant = message(&tape, "calling")?;
+    tool_call(&tape, "a")?;
+    let steering = tape.append(
+        RecordKind::SteeringAdmitted,
+        None,
+        None,
+        &Payload::Dialogue(DialoguePayload::SteeringAdmitted(SteeringAdmitted {
+            text: "early steer".into(),
+            images: Vec::new(),
+        })),
+    )?;
+    tool_result(&tape, "a")?;
+    assert!(
+        matches!(fixture.catalog.rewind(&source, title, assistant, true), Err(CatalogError::RewindToolBatch(seq)) if seq == assistant)
+    );
+    for retain in [false, true] {
+        assert!(
+            matches!(fixture.catalog.rewind(&source, title, RecordSeq(steering.0), retain), Err(CatalogError::RewindSteering(seq)) if seq.0 == steering.0)
+        );
+    }
+    assert_eq!(fixture.catalog.list()?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn editing_a_streamed_reply_keeps_only_the_prefix_and_persists_provenance() -> TestResult {
+    let fixture = fixture()?;
+    let source = fixture.catalog.selected_or_new()?;
+    let tape = fixture.catalog.tape(&source);
+    let title = TitleSource::User("rewind edit");
+    say(&tape, "input")?;
+    let user = message(&tape, "input")?;
+    reply(&tape, "earlier step", FinishReason::ToolCalls)?;
+    tool_call(&tape, "earlier")?;
+    tool_result(&tape, "earlier")?;
+    let delta = |text: &str| {
+        tape.append(
+            RecordKind::AssistantText,
+            None,
+            None,
+            &Payload::Model(ModelPayload::TextDelta(TextDelta { text: text.into() })),
+        )
+        .map(|seq| RecordSeq(seq.0))
+    };
+    let anchor = delta("selected ")?;
+    let middle = delta("reply")?;
+    reply(&tape, "selected reply", FinishReason::ToolCalls)?;
+    let completion = message(&tape, "selected reply")?;
+    tool_call(&tape, "selected")?;
+    tool_result(&tape, "selected")?;
+    say(&tape, "later input")?;
+    reply(&tape, "later reply", FinishReason::Stop)?;
+    let partial = delta("not finished")?;
+    let original = tape.records(Seq(0))?;
+
+    for invalid in [RecordSeq(0), user, middle, completion, partial] {
+        assert!(matches!(
+            fixture.catalog.rewind_edit_reply(&source, title, invalid, "replacement".into()),
+            Err(CatalogError::NotAMessage(seq)) if seq == invalid
+        ));
+    }
+    assert!(matches!(
+        fixture
+            .catalog
+            .rewind_edit_reply(&source, title, anchor, " \n ".into()),
+        Err(CatalogError::EmptyEditedReply)
+    ));
+    assert_eq!(fixture.catalog.list()?.len(), 1);
+
+    let replacement = "  A replacement\nwith formatting.  ";
+    let branch = fixture
+        .catalog
+        .rewind_edit_reply(&source, title, anchor, replacement.into())?;
+    let reopened = SessionCatalog::find(
+        SharedEnvironment::new(fixture.environment.open()?),
+        &fixture.root,
+        GitContext::None,
+    )?
+    .expect("saved catalog");
+    assert_eq!(reopened.rewind_source(branch.number)?, Some(source.number));
+    let branch_tape = reopened.tape(&branch);
+    let copied = branch_tape.records(Seq(0))?;
+    assert_eq!(
+        copied.iter().map(|record| record.kind).collect::<Vec<_>>(),
+        [
+            RecordKind::RewindCreated,
+            RecordKind::UserMessage,
+            RecordKind::AssistantMessage,
+            RecordKind::ToolCall,
+            RecordKind::ToolResult,
+            RecordKind::ReplyEdited
+        ],
+    );
+    assert!(matches!(&copied[3].payload,
+        Payload::Tools(ToolsPayload::Call(call)) if call.call_id == "earlier"));
+    assert!(matches!(&copied[5].payload,
+        Payload::Dialogue(DialoguePayload::ReplyEdited(edit))
+        if edit.text == replacement && edit.source.seq == anchor
+            && edit.source.conversation == source.conversation.as_str()));
+    let transcript = Transcript::saved(&copied);
+    let edited = transcript.entries().last().expect("edited reply");
+    assert_eq!(edited.seq, edited.last);
+    assert!(matches!(&edited.item,
+        TranscriptItem::Agent { text, state: TextState::Complete, edited_by_user: true }
+        if text == replacement));
+    let restored = branch_tape.restore()?;
+    assert_eq!(restored.history.messages.len(), 4);
+    assert!(
+        restored.interrupted.is_none() && restored.resume.is_none() && restored.question.is_none()
+    );
+    assert!(
+        ExternalActions::new(branch_tape.clone())
+            .actions()?
+            .is_empty()
+    );
+
+    let through = reopened.rewind(&branch, title, edited.seq, true)?;
+    let through = Transcript::saved(&reopened.tape(&through).records(Seq(0))?);
+    assert!(matches!(
+        &through.entries().last().unwrap().item,
+        TranscriptItem::Agent {
+            edited_by_user: true,
+            ..
+        }
+    ));
+    let reedit = reopened.rewind_edit_reply(&branch, title, edited.seq, "next edit".into())?;
+    let again = reopened.tape(&reedit).records(Seq(0))?;
+    assert_eq!(reopened.rewind_source(reedit.number)?, Some(branch.number));
+    assert_eq!(again.len(), copied.len());
+    assert!(matches!(&again.last().unwrap().payload,
+        Payload::Dialogue(DialoguePayload::ReplyEdited(edit))
+        if edit.text == "next edit" && edit.source.seq == edited.seq
+            && edit.source.conversation == branch.conversation.as_str()));
+    assert_eq!(branch_tape.records(Seq(0))?, copied);
+    assert_eq!(tape.records(Seq(0))?, original);
+    Ok(())
+}
+
+#[test]
+fn editing_rejects_an_incomplete_earlier_batch_but_need_not_settle_the_replaced_one() -> TestResult
+{
+    let fixture = fixture()?;
+    let source = fixture.catalog.selected_or_new()?;
+    let tape = fixture.catalog.tape(&source);
+    let title = TitleSource::User("rewind edit");
+    say(&tape, "input")?;
+    reply(&tape, "first batch", FinishReason::ToolCalls)?;
+    let first = message(&tape, "first batch")?;
+    tool_call(&tape, "missing result")?;
+    reply(&tape, "second step", FinishReason::Stop)?;
+    let second = message(&tape, "second step")?;
+    assert!(matches!(
+        fixture.catalog.rewind_edit_reply(&source, title, second, "new".into()),
+        Err(CatalogError::RewindToolBatch(seq)) if seq == first
+    ));
+    assert_eq!(fixture.catalog.list()?.len(), 1);
+    let branch = fixture
+        .catalog
+        .rewind_edit_reply(&source, title, first, "new".into())?;
+    assert_eq!(
+        fixture
+            .catalog
+            .tape(&branch)
+            .restore()?
+            .history
+            .messages
+            .len(),
+        2
+    );
     Ok(())
 }
 

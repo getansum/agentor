@@ -5,17 +5,14 @@ use crate::{
     composer::Composer,
     conversation::Conversation,
     inspector::Inspector,
-    layout::Layout,
+    layout::{Layout, Side},
     sessions::Sessions,
     theme::*,
     ui::{control, icon},
 };
 
 use gpui::{prelude::*, *};
-use gpui_component::{
-    IconName,
-    resizable::{ResizableState, h_resizable, resizable_panel},
-};
+use gpui_component::IconName;
 
 pub enum Event {
     ShowMainChat,
@@ -26,10 +23,7 @@ pub enum Event {
     OpenSession(i64),
     DismissNotification(i64),
     Activity(bool),
-    Resize {
-        left: Option<f32>,
-        right: Option<f32>,
-    },
+    Resize(Side, f32),
 }
 pub struct Panel {
     pub project: String,
@@ -48,6 +42,7 @@ pub struct Workspace {
     pub inspector: Entity<Inspector>,
     pub agent_tabs: Vec<(crate::agent_chat::Key, Entity<crate::agent_chat::Chat>)>,
     pub active_agent: Option<crate::agent_chat::Key>,
+    pub(crate) resize_preview: Option<(Side, f32)>,
 }
 impl EventEmitter<Event> for Workspace {}
 impl Workspace {
@@ -350,6 +345,30 @@ fn agent_tab(key: &Key, chat: &Chat, selected: bool, host: &WeakEntity<Workspace
         .into_any_element()
 }
 
+struct PanelResize;
+
+impl Render for PanelResize {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+fn divider(id: &'static str, x: Pixels, side: Side) -> impl IntoElement {
+    div()
+        .id(id)
+        .absolute()
+        .top_0()
+        .left(x - px(4.))
+        .h_full()
+        .w(px(9.))
+        .occlude()
+        .cursor(CursorStyle::ResizeColumn)
+        .flex()
+        .justify_center()
+        .child(div().h_full().w(px(1.)).bg(edge_color()))
+        .on_drag(side, |_, _, _, cx| cx.new(|_| PanelResize))
+}
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let layout = &self.panel.layout;
@@ -357,7 +376,15 @@ impl Render for Workspace {
             .activity
             .unwrap_or(window.viewport_size().width >= px(1160.));
         let available = window.viewport_size().width;
-        let widths = layout.fit(f32::from(available), right);
+        if !cx.has_active_drag() {
+            self.resize_preview = None;
+        }
+        let preferred = layout.fit(f32::from(available), right);
+        let mut displayed = layout.clone();
+        if let Some((side, width)) = self.resize_preview {
+            displayed.resize(side, width);
+        }
+        let (left_width, right_width) = displayed.fit(f32::from(available), right);
         let inspector = self
             .agent_tabs
             .iter()
@@ -368,7 +395,10 @@ impl Render for Workspace {
             );
         let activity = div()
             .debug_selector(|| "activity-panel".into())
-            .size_full()
+            .h_full()
+            .w(px(right_width))
+            .flex_none()
+            .overflow_hidden()
             .when(!GLASS, |v| v.border_l_1().border_color(edge_color()))
             .child(
                 row(HEADER)
@@ -379,61 +409,72 @@ impl Render for Workspace {
             .flex()
             .flex_col()
             .child(inspector);
-        // Keep the splitter state across session changes, but refit from the
-        // saved widths when the available space or visible panels change.
-        let visibility = match (layout.sidebar, right) {
-            (true, true) => "workspace-both",
-            (true, false) => "workspace-projects",
-            (false, true) => "workspace-activity",
-            (false, false) => "workspace-chat",
+        // Sidebar bounds come from the window layout, never from their contents.
+        let commit = |this: &mut Self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>| {
+            if let Some((side, width)) = this.resize_preview.take() {
+                cx.emit(Event::Resize(side, width));
+                cx.notify();
+            }
         };
-        let split_id = (visibility, f32::from(available).to_bits());
-        let left_min = if layout.sidebar { 160. } else { 0. };
-        let right_min = if right { 210. } else { 0. };
-        let chat_min = px(crate::layout::MIN_CHAT);
-        let chat_max = (available - px(left_min + right_min)).max(chat_min);
-        // `children` replaces the group's list; build the visible sequence once.
-        let left_panel = layout.sidebar.then(|| {
-            resizable_panel()
-                .size(px(widths.0))
-                .size_range(
-                    px(160.)..(available - chat_min - px(right_min)).clamp(px(160.), px(440.)),
+        let panels = div()
+            .id("workspace-panels")
+            .relative()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .when(layout.sidebar, |row| {
+                row.child(
+                    div()
+                        .debug_selector(|| "projects-panel".into())
+                        .h_full()
+                        .w(px(left_width))
+                        .flex_none()
+                        .overflow_hidden()
+                        .child(self.sessions.clone()),
                 )
-                .child(self.sessions.clone())
-        });
-        let chat_panel = resizable_panel()
-            .size((available - px(widths.0 + widths.1)).max(chat_min))
-            .size_range(chat_min..chat_max)
-            .child(self.center(cx));
-        let right_panel = right.then(|| {
-            resizable_panel()
-                .size(px(widths.1))
-                .size_range(
-                    px(210.)..(available - chat_min - px(left_min)).clamp(px(210.), px(600.)),
-                )
-                .child(activity)
-        });
-        let panels = h_resizable(split_id)
-            .on_resize(
-                cx.listener(move |this, entity: &Entity<ResizableState>, _, cx| {
-                    let sizes = entity.read(cx).sizes();
-                    cx.emit(Event::Resize {
-                        left: sizes
-                            .first()
-                            .filter(|_| this.panel.layout.sidebar)
-                            .map(|s| f32::from(*s)),
-                        right: sizes.last().filter(|_| right).map(|s| f32::from(*s)),
-                    });
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(self.center(cx)),
+            )
+            .when(right, |row| row.child(activity))
+            .when(layout.sidebar, |row| {
+                row.child(divider("resize-projects", px(left_width), Side::Projects))
+            })
+            .when(right, |row| {
+                row.child(divider(
+                    "resize-activity",
+                    available - px(right_width),
+                    Side::Activity,
+                ))
+            })
+            .on_drag_move(
+                cx.listener(move |this, event: &DragMoveEvent<Side>, _, cx| {
+                    let side = *event.drag(cx);
+                    let (width, current, opposite) = match side {
+                        Side::Projects => (
+                            event.event.position.x - event.bounds.left(),
+                            preferred.0,
+                            preferred.1,
+                        ),
+                        Side::Activity => (
+                            event.bounds.right() - event.event.position.x,
+                            preferred.1,
+                            preferred.0,
+                        ),
+                    };
+                    let width =
+                        Layout::fit_side(side, f32::from(width), f32::from(available), opposite);
+                    this.resize_preview = (width != current).then_some((side, width));
+                    cx.notify();
                 }),
             )
-            // GPUI includes every child in its resize calculations. Supply
-            // only visible panels, with initial widths that fill the row.
-            .children(
-                left_panel
-                    .into_iter()
-                    .chain([chat_panel])
-                    .chain(right_panel),
-            );
+            .on_mouse_up(MouseButton::Left, cx.listener(commit))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(commit));
         div()
             .size_full()
             .relative()
@@ -449,7 +490,7 @@ impl Render for Workspace {
                 cx.listener(|_, _, _, cx| cx.emit(Event::ToggleSidebar)),
                 cx.listener(move |_, _, _, cx| cx.emit(Event::Activity(!right))),
             ))
-            .child(div().min_w_0().min_h_0().flex_1().child(panels))
+            .child(panels)
             .children(self.panel.notification.as_ref().map(|(banner, title)| {
                 let number = banner.number;
                 // Keep the toast out of panel layout and away from the composer.

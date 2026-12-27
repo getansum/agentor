@@ -666,7 +666,12 @@ async fn a_session_reopens_as_it_was_after_every_record() -> Result {
     let recorded: BTreeSet<_> = records.iter().map(|record| record.kind.as_str()).collect();
     let missing: Vec<_> = RecordKind::ALL
         .iter()
-        .filter(|kind| !recorded.contains(kind.as_str()))
+        // Rewind records belong to a new conversation, not to the source
+        // tape followed by this scenario.
+        .filter(|&&kind| {
+            !matches!(kind, RecordKind::RewindCreated | RecordKind::ReplyEdited)
+                && !recorded.contains(kind.as_str())
+        })
         .collect();
     assert!(missing.is_empty(), "the scenario records no {missing:?}");
 

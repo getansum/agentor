@@ -64,6 +64,54 @@ fn tool_details_toggle_on_click(cx: &mut TestAppContext) {
     });
 }
 
+#[gpui::test]
+fn report_links_open_their_destinations_on_click(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, MouseButton, point, px, size};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let report = root.join("Кадр 1.png");
+    std::fs::write(&report, []).unwrap();
+    let source = concat!(
+        "[Кадр](Кадр%201.png) · [Крупный план](https://example.com/close)\n\n",
+        "## [Report][report]\n\n",
+        "| [Table](https://example.com/table) |\n| --- |\n\n",
+        "[report]: https://example.com/report\n",
+    );
+    cx.update(gpui_component::init);
+    let view = cx.new(|cx| {
+        let mut view = Conversation {
+            media_root: Some(root),
+            ..Default::default()
+        };
+        view.sync(
+            Some(1),
+            Some(idle(&Script::default().reply(source))),
+            false,
+            cx,
+        );
+        view
+    });
+    let column = cx.new(|_| TranscriptColumn(view));
+    let (_, cx) = cx.add_window_view(|w, cx| Root::new(column, w, cx));
+    cx.simulate_resize(size(px(640.), px(480.)));
+    cx.run_until_parked();
+    let expected = url::Url::from_file_path(&report).unwrap();
+    for (selector, x, y, url) in [
+        ("md-1-0", 12., 11., expected.as_str()),
+        ("md-1-0", 72., 11., "https://example.com/close"),
+        ("md-1-1", 12., 14., "https://example.com/report"),
+        ("md-1-2", 19., 16., "https://example.com/table"),
+    ] {
+        let bounds = cx.debug_bounds(selector).unwrap();
+        let click = bounds.origin + point(px(x), px(y));
+        cx.simulate_mouse_down(click, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(click, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url().as_deref(), Some(url), "{selector}");
+    }
+}
+
 #[test]
 fn lists_use_separate_paragraphs_without_rewriting_code() {
     let source = "До\n- **Tasks** — первая\n- **Agents** — вторая\n  - `Context`\n\n```sh\n- not a list\n```\n\n3. Первый\n4. Второй";
@@ -481,10 +529,8 @@ fn renders_only_a_window_of_a_long_transcript(cx: &mut TestAppContext) {
     });
 }
 
-/// Only a message of the history can end a copy; the copy ends at its last
-/// record.
 #[gpui::test]
-fn a_fork_names_the_last_record_of_a_message(cx: &mut TestAppContext) {
+fn rewind_uses_the_opening_record_and_requires_confirmation(cx: &mut TestAppContext) {
     use std::{cell::RefCell, rc::Rc};
     cx.update(gpui_component::init);
     let view = cx.new(|_| Conversation::default());
@@ -498,21 +544,63 @@ fn a_fork_names_the_last_record_of_a_message(cx: &mut TestAppContext) {
         .writing("cut off")
         .end(agentor_protocol::TurnOutcome::Cancelled);
     view.update(cx, |v, cx| v.sync(Some(7), Some(idle(&script)), false, cx));
-    let forks = Rc::new(RefCell::new(Vec::new()));
-    let seen = forks.clone();
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let seen = events.clone();
     cx.update(|cx| {
-        cx.subscribe(&view, move |_, event: &super::Fork, _| {
-            seen.borrow_mut().push((event.session, event.through));
+        cx.subscribe(&view, move |_, event: &super::Rewind, _| {
+            seen.borrow_mut().push(event.clone());
         })
         .detach();
     });
-    let column = cx.new(|_| TranscriptColumn(view));
+    let column = cx.new(|_| TranscriptColumn(view.clone()));
     let (_, cx) = cx.add_window_view(|w, cx| Root::new(column, w, cx));
-    cx.simulate_resize(gpui::size(gpui::px(640.), gpui::px(480.)));
+    cx.simulate_resize(gpui::size(gpui::px(640.), gpui::px(600.)));
     cx.run_until_parked();
-    let fork = cx.debug_bounds("fork-3").expect("fork button");
-    cx.simulate_click(fork.center(), Default::default());
-    assert_eq!(*forks.borrow(), [(7, RecordSeq(5))]);
     assert!(cx.debug_bounds("chat-block-7").is_some());
-    assert!(cx.debug_bounds("fork-7").is_none());
+    assert!(cx.debug_bounds("rewind-through-7").is_none());
+    assert!(cx.debug_bounds("rewind-edit-7").is_none());
+    let edit = cx.debug_bounds("rewind-edit-3").unwrap().center();
+    cx.simulate_click(edit, Default::default());
+    cx.run_until_parked();
+    assert!(events.borrow().is_empty());
+    view.update(cx, |view, _| assert!(view.rewind_is_editing(RecordSeq(3))));
+    let confirm = cx.debug_bounds("rewind-confirm").unwrap().center();
+    cx.simulate_click(confirm, Default::default());
+    cx.run_until_parked();
+    assert_eq!(
+        events.borrow_mut().pop(),
+        Some(super::Rewind {
+            session: 7,
+            anchor: RecordSeq(3),
+            kind: super::RewindKind::EditReply {
+                text: "Answer".into()
+            },
+        })
+    );
+    view.update(cx, |view, cx| view.rewind_finished(true, cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("rewind-before-3").is_some());
+    let through = cx.debug_bounds("rewind-through-3").unwrap().center();
+    cx.simulate_click(through, Default::default());
+    cx.run_until_parked();
+    assert!(events.borrow().is_empty());
+    assert!(cx.debug_bounds("rewind-warning").is_some());
+    let cancel = cx.debug_bounds("rewind-cancel").unwrap().center();
+    cx.simulate_click(cancel, Default::default());
+    cx.run_until_parked();
+    assert!(events.borrow().is_empty());
+    view.update(cx, |view, _| assert!(view.rewind.is_none()));
+    for selector in ["rewind-through-3", "rewind-confirm"] {
+        let point = cx.debug_bounds(selector).expect(selector).center();
+        cx.simulate_click(point, Default::default());
+        cx.run_until_parked();
+    }
+    assert_eq!(
+        *events.borrow(),
+        [super::Rewind {
+            session: 7,
+            anchor: RecordSeq(3),
+            kind: super::RewindKind::Through,
+        }]
+    );
 }

@@ -523,6 +523,40 @@ fn show_transfers_catalogue_scroll_between_folders(cx: &mut gpui::TestAppContext
 }
 
 #[gpui::test]
+fn switching_projects_keeps_the_windows_sidebar_widths(cx: &mut gpui::TestAppContext) {
+    use gpui::{px, size};
+
+    cx.update(gpui_component::init);
+    let (folders, window) = cx.add_window_view(|w, cx| Folders::empty(None, w, cx));
+    window.simulate_resize(size(px(1400.), px(600.)));
+    window.update(|w, cx| {
+        folders.update(cx, |folders, cx| {
+            for (name, left, right) in [("first", 245., 380.), ("second", 295., 290.)] {
+                let layout = Layout {
+                    left,
+                    right,
+                    ..Layout::default()
+                };
+                folders.hosts.push(cx.new(|cx| {
+                    let mut host = Coordinator::bind(name.into(), layout, None, w, cx);
+                    report_session(&mut host, 1, name, w, cx);
+                    host
+                }));
+            }
+        });
+    });
+    for index in [0, 1, 0] {
+        window.update(|w, cx| {
+            folders.update(cx, |folders, cx| folders.show(index, cx));
+            w.refresh();
+        });
+        window.run_until_parked();
+        let chat = window.debug_bounds("chat-column").unwrap();
+        assert_eq!((chat.left(), chat.right()), (px(245.), px(1020.)));
+    }
+}
+
+#[gpui::test]
 fn session_number_is_local_to_folder(cx: &mut gpui::TestAppContext) {
     cx.update(gpui_component::init);
     let (folders, cx) = cx.add_window_view(|w, cx| Folders::empty(None, w, cx));

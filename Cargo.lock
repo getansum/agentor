@@ -137,6 +137,7 @@ dependencies = [
  "gpui-component-assets",
  "objc2",
  "objc2-app-kit",
+ "percent-encoding",
  "pulldown-cmark",
  "raw-window-handle",
  "rusqlite",
@@ -144,6 +145,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "url",
 ]
 
 [[package]]

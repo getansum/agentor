@@ -15,6 +15,7 @@ mod memory_capture;
 mod pending_input;
 pub mod quality;
 mod question;
+mod rewind;
 pub mod saved_sessions;
 mod settings;
 mod subscription;

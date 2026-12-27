@@ -3,11 +3,15 @@
 use super::{copy_button, model};
 use gpui::{prelude::*, *};
 use gpui_component::text::TextView;
-use pulldown_cmark::{Alignment, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, Event, HeadingLevel, Parser, Tag, TagEnd};
+use std::path::Path;
+
+mod links;
 
 pub(super) fn render(
     index: usize,
-    source: &SharedString,
+    source: &str,
+    root: Option<&Path>,
     window: &mut Window,
     cx: &mut App,
 ) -> Div {
@@ -20,11 +24,8 @@ pub(super) fn render(
     let mut depth = 0;
     let mut first = true;
     let mut ordinal = 0;
-    let mut events = Parser::new_ext(
-        source,
-        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH,
-    )
-    .into_offset_iter();
+    let source = links::normalize(source, root);
+    let mut events = Parser::new_ext(&source, links::options()).into_offset_iter();
     while let Some((event, span)) = events.next() {
         match &event {
             Event::End(_) => {
@@ -42,7 +43,6 @@ pub(super) fn render(
         if depth != 1 {
             continue;
         }
-        let start = span.start;
         let id = format!("md-{index}-{ordinal}");
         ordinal += 1;
         let mut block = div()
@@ -50,7 +50,10 @@ pub(super) fn render(
             .w_full()
             .min_w_0()
             .flex_shrink_0()
-            .debug_selector(move || id.clone());
+            .debug_selector({
+                let id = id.clone();
+                move || id.clone()
+            });
         let gap = if first {
             0.
         } else if matches!(event, Event::Start(Tag::Heading { .. })) {
@@ -68,43 +71,38 @@ pub(super) fn render(
                     HeadingLevel::H3 => (17., 24.),
                     _ => (15., 22.),
                 };
-                let mut title = String::new();
-                for (part, _) in events.by_ref() {
-                    if matches!(part, Event::End(TagEnd::Heading(_))) {
-                        break;
-                    }
-                    append(&mut title, part);
-                }
+                let title = Inline::read(&mut events, |part| {
+                    matches!(part, Event::End(TagEnd::Heading(_)))
+                });
                 depth = 0;
                 block = block
                     .text_size(px(size))
                     .line_height(px(height))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(0xe6e6e8))
-                    .child(title);
+                    .child(title.render(&source, format!("{id}-title"), window, cx));
             }
             Event::Start(Tag::Table(align)) => {
                 let mut rows = Vec::new();
-                for (part, _) in events.by_ref() {
+                while let Some((part, _)) = events.next() {
                     match part {
                         Event::End(TagEnd::Table) => break,
-                        Event::Start(Tag::TableHead | Tag::TableRow) => {
-                            rows.push(Vec::<String>::new())
-                        }
+                        Event::Start(Tag::TableHead | Tag::TableRow) => rows.push(Vec::new()),
                         Event::Start(Tag::TableCell) => {
+                            let cell = Inline::read(&mut events, |part| {
+                                matches!(part, Event::End(TagEnd::TableCell))
+                            });
                             if let Some(row) = rows.last_mut() {
-                                row.push(String::new());
+                                row.push(cell);
                             }
                         }
-                        event => {
-                            if let Some(cell) = rows.last_mut().and_then(|row| row.last_mut()) {
-                                append(cell, event)
-                            }
-                        }
+                        _ => {}
                     }
                 }
                 depth = 0;
-                block = block.overflow_x_scroll().child(table(rows, &align));
+                block = block
+                    .overflow_x_scroll()
+                    .child(table(rows, &align, &source, &id, window, cx));
             }
             _ => {
                 // Nested paragraphs share one TextView, so reserve the same
@@ -114,17 +112,12 @@ pub(super) fn render(
                 }
                 let text = model::markdown(&source[span]);
                 block = block.child(
-                    TextView::markdown(
-                        SharedString::from(format!("body-{index}-{start}")),
-                        text,
-                        window,
-                        cx,
-                    )
-                    .w_full()
-                    .min_w_0()
-                    .h_auto()
-                    .selectable(true)
-                    .code_block_actions(|block, _, _| copy_button("Copy code", block.code())),
+                    TextView::markdown(SharedString::from(format!("{id}-body")), text, window, cx)
+                        .w_full()
+                        .min_w_0()
+                        .h_auto()
+                        .selectable(true)
+                        .code_block_actions(|block, _, _| copy_button("Copy code", block.code())),
                 );
             }
         }
@@ -133,19 +126,63 @@ pub(super) fn render(
     column
 }
 
-fn append(out: &mut String, event: Event<'_>) {
-    match event {
-        Event::Text(s) | Event::Code(s) | Event::InlineHtml(s) => out.push_str(&s),
-        Event::HardBreak | Event::SoftBreak => out.push(' '),
-        _ => {}
+/// Headings and table cells normally use plain text for predictable layout.
+/// Use the same Markdown link renderer as body text when an inline link is present.
+#[derive(Default)]
+struct Inline {
+    plain: String,
+    range: Option<std::ops::Range<usize>>,
+    linked: bool,
+}
+
+impl Inline {
+    fn read<'a>(
+        events: &mut impl Iterator<Item = (Event<'a>, std::ops::Range<usize>)>,
+        end: impl Fn(&Event<'_>) -> bool,
+    ) -> Self {
+        let mut inline = Self::default();
+        for (event, span) in events {
+            if end(&event) {
+                break;
+            }
+            let range = inline.range.get_or_insert(span.clone());
+            range.start = range.start.min(span.start);
+            range.end = range.end.max(span.end);
+            match event {
+                Event::Start(Tag::Link { .. }) => inline.linked = true,
+                Event::Text(s) | Event::Code(s) | Event::InlineHtml(s) => inline.plain.push_str(&s),
+                Event::HardBreak | Event::SoftBreak => inline.plain.push(' '),
+                _ => {}
+            }
+        }
+        inline
+    }
+
+    fn render(self, source: &str, id: String, window: &mut Window, cx: &mut App) -> AnyElement {
+        if let Some(range) = self.range.filter(|_| self.linked) {
+            TextView::markdown(SharedString::from(id), source[range].to_owned(), window, cx)
+                .w_full()
+                .min_w_0()
+                .h_auto()
+                .into_any_element()
+        } else {
+            self.plain.into_any_element()
+        }
     }
 }
 
-fn table(rows: Vec<Vec<String>>, align: &[Alignment]) -> Div {
+fn table(
+    rows: Vec<Vec<Inline>>,
+    align: &[Alignment],
+    source: &str,
+    id: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> Div {
     let mut weights = vec![10usize; align.len()];
     for row in &rows {
         for (cell, width) in row.iter().zip(&mut weights) {
-            *width = (*width).max(cell.chars().take(36).count());
+            *width = (*width).max(cell.plain.chars().take(36).count());
         }
     }
     let total = weights.iter().sum::<usize>().max(1) as f32;
@@ -179,7 +216,7 @@ fn table(rows: Vec<Vec<String>>, align: &[Alignment]) -> Div {
                     .when(j > 0, |s| s.border_l_1().border_color(rgba(0xffffff10)))
                     .when(*alignment == Alignment::Right, |s| s.text_right())
                     .when(*alignment == Alignment::Center, |s| s.text_center())
-                    .child(text),
+                    .child(text.render(source, format!("{id}-cell-{i}-{j}"), window, cx)),
             );
         }
         grid = grid.child(line);

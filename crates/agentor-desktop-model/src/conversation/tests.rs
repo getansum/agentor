@@ -15,6 +15,7 @@ fn shape(rows: &[Row]) -> Vec<String> {
                 TranscriptItem::Agent {
                     text,
                     state: TextState::Partial,
+                    ..
                 } => format!("agent {text} (partial)"),
                 TranscriptItem::Agent { text, .. } => format!("agent {text}"),
                 other => panic!("not a message: {other:?}"),

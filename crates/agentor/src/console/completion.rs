@@ -102,7 +102,15 @@ fn messages(transcript: &Transcript) -> Vec<Candidate> {
                 TranscriptItem::Agent {
                     text,
                     state: TextState::Complete,
-                } => ("Agentor", text),
+                    edited_by_user,
+                } => (
+                    if *edited_by_user {
+                        "Agentor (edited by you)"
+                    } else {
+                        "Agentor"
+                    },
+                    text,
+                ),
                 _ => return None,
             };
             let excerpt: String = text

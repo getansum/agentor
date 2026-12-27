@@ -20,24 +20,53 @@ pub struct Layout {
 
 pub const MIN_CHAT: f32 = 360.;
 
+#[derive(Clone, Copy)]
+pub(crate) enum Side {
+    Projects,
+    Activity,
+}
+
+impl Side {
+    fn range(self) -> (f32, f32) {
+        match self {
+            Self::Projects => (160., 440.),
+            Self::Activity => (210., 600.),
+        }
+    }
+}
+
 impl Layout {
     /// Reserve the editor before allocating side panels; never persist a window-size clamp.
     pub fn fit(&self, available: f32, activity: bool) -> (f32, f32) {
-        let budget = available - MIN_CHAT;
-        let min_right = if activity { 210. } else { 0. };
+        let min_right = if activity {
+            Side::Activity.range().0
+        } else {
+            0.
+        };
         let left = if self.sidebar {
-            self.left
-                .clamp(160., 440.)
-                .min((budget - min_right).max(160.))
+            Self::fit_side(Side::Projects, self.left, available, min_right)
         } else {
             0.
         };
         let right = if activity {
-            self.right.clamp(210., 600.).min((budget - left).max(210.))
+            Self::fit_side(Side::Activity, self.right, available, left)
         } else {
             0.
         };
         (left, right)
+    }
+
+    pub(crate) fn fit_side(side: Side, width: f32, available: f32, opposite: f32) -> f32 {
+        let (min, max) = side.range();
+        width.clamp(min, max.min((available - MIN_CHAT - opposite).max(min)))
+    }
+
+    pub(crate) fn resize(&mut self, side: Side, width: f32) {
+        let (min, max) = side.range();
+        *match side {
+            Side::Projects => &mut self.left,
+            Side::Activity => &mut self.right,
+        } = width.clamp(min, max);
     }
 }
 

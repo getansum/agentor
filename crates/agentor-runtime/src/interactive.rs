@@ -1459,6 +1459,62 @@ impl InteractiveSessions {
         result
     }
 
+    /// Selects a new, independent branch before or through the saved message
+    /// at `anchor`, its opening transcript record. Does not start a turn.
+    pub fn rewind_at(
+        &mut self,
+        source: i64,
+        anchor: agentor_protocol::RecordSeq,
+        through: bool,
+    ) -> Result<ConfiguredSession> {
+        if self.current.number != source {
+            return Err("Session changed".into());
+        }
+        let title = format!("Rewind #{source} · {}", anchor.0);
+        let entry = self.catalog.sessions.rewind(
+            &self.current,
+            TitleSource::User(&title),
+            anchor,
+            through,
+        )?;
+        self.activate_rewind(entry)
+    }
+
+    /// Saves a replacement for a completed assistant reply in a new branch.
+    /// `anchor` identifies the opening transcript record. No turn is started.
+    pub fn rewind_edit_reply(
+        &mut self,
+        source: i64,
+        anchor: agentor_protocol::RecordSeq,
+        text: String,
+    ) -> Result<ConfiguredSession> {
+        if self.current.number != source {
+            return Err("Session changed".into());
+        }
+        let title = format!("Rewind #{source} · {}", anchor.0);
+        let entry = self.catalog.sessions.rewind_edit_reply(
+            &self.current,
+            TitleSource::User(&title),
+            anchor,
+            text,
+        )?;
+        self.activate_rewind(entry)
+    }
+
+    fn activate_rewind(&mut self, entry: SessionEntry) -> Result<ConfiguredSession> {
+        let number = entry.number;
+        let result = self.activate(entry, self.choices.clone(), true);
+        if result.is_err() {
+            self.delete(number)?;
+        }
+        result
+    }
+
+    /// The persisted source number of a rewind branch, including hidden sources.
+    pub fn rewind_source(&self, number: i64) -> Result<Option<i64>> {
+        Ok(self.catalog.sessions.rewind_source(number)?)
+    }
+
     pub fn create(&mut self, title: &str, fork: bool) -> Result<ConfiguredSession> {
         let choices = if fork {
             self.choices.clone()

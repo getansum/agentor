@@ -8,9 +8,9 @@
 use agentor_model::Message;
 use agentor_protocol::{
     AttemptId, DialoguePayload, FinishReason as WireFinishReason, ModelPayload, Payload, Question,
-    QuestionAsked, QuestionOption, Record, RecordKind, RecordSeq, SessionRefWire, StepCompleted,
-    TokenUsageWire, ToolCallRecord, ToolResultContent, ToolResultRecord, ToolsPayload, TurnEnded,
-    TurnOutcome, TurnPayload, TurnStarted, UserMessage,
+    QuestionAsked, QuestionOption, Record, RecordKind, RecordSeq, ReplyEdited, SessionRefWire,
+    StepCompleted, TokenUsageWire, ToolCallRecord, ToolResultContent, ToolResultRecord,
+    ToolsPayload, TurnEnded, TurnOutcome, TurnPayload, TurnStarted, UserMessage,
 };
 use serde_json::json;
 
@@ -28,6 +28,7 @@ pub(super) fn record(at_ms: i64, payload: Payload) -> Record {
         Payload::Turn(TurnPayload::Ended(_)) => RecordKind::TurnEnded,
         Payload::Dialogue(DialoguePayload::UserMessage(_)) => RecordKind::UserMessage,
         Payload::Dialogue(DialoguePayload::SteeringAdmitted(_)) => RecordKind::SteeringAdmitted,
+        Payload::Dialogue(DialoguePayload::ReplyEdited(_)) => RecordKind::ReplyEdited,
         Payload::Dialogue(DialoguePayload::QuestionAsked(_)) => RecordKind::QuestionAsked,
         Payload::Dialogue(DialoguePayload::QuestionAnswered(_)) => RecordKind::QuestionAnswered,
         Payload::Dialogue(DialoguePayload::QuestionDismissed) => RecordKind::QuestionDismissed,
@@ -631,6 +632,41 @@ fn a_dismissed_question_is_not_offered_again() {
         Payload::Dialogue(DialoguePayload::QuestionDismissed),
     ));
     assert!(!open(&records));
+}
+
+#[test]
+fn a_user_edit_projects_as_an_attributed_assistant_message_without_tools_or_continuation() {
+    let replacement = "Line one\nLine two";
+    let records = [
+        record(1, user_message("request")),
+        record(
+            2,
+            step_completed(Some("earlier"), WireFinishReason::ToolCalls),
+        ),
+        record(3, tool_call("read", "earlier")),
+        record(4, tool_result("earlier", "result")),
+        record(
+            5,
+            Payload::Dialogue(DialoguePayload::ReplyEdited(ReplyEdited {
+                text: replacement.into(),
+                source: SessionRefWire {
+                    conversation: "original".into(),
+                    seq: RecordSeq(10),
+                },
+            })),
+        ),
+        record(6, user_message("next request")),
+    ];
+    let restored = project(&records).expect("valid dialogue").restore();
+    assert!(matches!(restored.history.messages.as_slice(), [
+        Message::User { .. }, Message::Assistant(earlier), Message::Tool(result),
+        Message::Assistant(edited), Message::User { content }
+    ] if earlier.tool_calls.len() == 1 && result.tool_call_id == "earlier"
+        && edited.tool_calls.is_empty() && edited.continuation.is_none()
+        && edited.content.as_deref() == Some("[Agentor: This assistant reply was edited by the user.]\n\nLine one\nLine two")
+        && content == "next request"));
+    let transcript = agentor_protocol::Transcript::saved(&records);
+    assert_eq!(transcript.last_reply(), Some(replacement));
 }
 
 /// Записи истории сворачиваются в неё же; усечённая история не несёт

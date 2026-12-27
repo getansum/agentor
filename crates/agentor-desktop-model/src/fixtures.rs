@@ -3,10 +3,10 @@
 //! conversation.
 use agentor_protocol::{
     AttemptId, DialoguePayload, FinishReason, ImageRef, ModelPayload, Payload, Record, RecordKind,
-    RecordSeq, SessionInstanceId, SessionPhase, SessionRefWire, SessionState, SessionView,
-    StepCompleted, StepStarted, TextDelta, ToolCallRecord, ToolResultContent, ToolResultRecord,
-    ToolSummary, ToolsPayload, Transcript, TurnEnded, TurnOutcome, TurnPayload, TurnStarted,
-    UserMessage,
+    RecordSeq, ReplyEdited, SessionInstanceId, SessionPhase, SessionRefWire, SessionState,
+    SessionView, StepCompleted, StepStarted, TextDelta, ToolCallRecord, ToolResultContent,
+    ToolResultRecord, ToolSummary, ToolsPayload, Transcript, TurnEnded, TurnOutcome, TurnPayload,
+    TurnStarted, UserMessage,
 };
 use serde_json::{Value, json};
 
@@ -92,6 +92,19 @@ impl Conversation {
                 finish_reason: FinishReason::Stop,
                 usage: None,
                 model: None,
+            })),
+        )
+    }
+
+    pub fn edited_reply(self, text: impl Into<String>) -> Self {
+        self.add(
+            RecordKind::ReplyEdited,
+            Payload::Dialogue(DialoguePayload::ReplyEdited(ReplyEdited {
+                text: text.into(),
+                source: SessionRefWire {
+                    conversation: "source".into(),
+                    seq: RecordSeq(1),
+                },
             })),
         )
     }

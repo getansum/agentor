@@ -593,8 +593,24 @@ impl Folders {
     }
 
     fn show(&mut self, index: usize, cx: &mut Context<Self>) {
-        let previous = self.active_host().read(cx).view.read(cx).sessions.clone();
+        let previous_host = self.active_host().read(cx);
+        let previous = previous_host.view.read(cx).sessions.clone();
+        // The window stays the same even when the selected session belongs to another project.
+        let layout = self.active.map(|_| previous_host.layout.clone());
         self.active = Some(index);
+        let active = self.active_host();
+        if let Some(layout) = layout
+            && active.read(cx).layout != layout
+        {
+            active.update(cx, |host, cx| {
+                host.layout = layout;
+                host.view.update(cx, |view, cx| {
+                    view.panel.layout.clone_from(&host.layout);
+                    view.resize_preview = None;
+                    cx.notify();
+                });
+            });
+        }
         self.refresh(cx);
         let current = self.active_host().read(cx).view.read(cx).sessions.clone();
         if current != previous {

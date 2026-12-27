@@ -178,6 +178,115 @@ where
 }
 
 #[tokio::test]
+async fn desktop_rewind_sends_only_the_prefix_and_edited_message() -> Result<()> {
+    with_client("", |mut client| async move {
+        client.answered_by("keep this prefix", "local").await?;
+        let gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff\x21\xf9\x04\x01\x00\x00\x00\x00\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00\x3b";
+        let sent = client
+            .act(Action::Send("obsolete prompt".into(), vec![Attachment::Clipboard(gif.as_slice().into())]))
+            .await?;
+        assert_eq!(sent.error, None);
+        let (stream, _) = accept(&client.listener).await?;
+        done(stream).await?;
+        client.until(|state| !state.busy).await?;
+        let original = client.answered_by("discard this suffix", "local").await?;
+        let source = original.current.unwrap();
+        let original = original.view.unwrap();
+        let (anchor, images) = original
+            .transcript
+            .entries()
+            .iter()
+            .find_map(|entry| match &entry.item {
+                TranscriptItem::User { text, images } if text == "obsolete prompt" => {
+                    Some((entry.seq, images.clone()))
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(images.len(), 1);
+        let before = client.act(Action::Rewind(source, anchor, Rewind::Before)).await?;
+        assert_eq!(before.error, None);
+        assert_eq!(before.rewind_source, Some(source));
+        assert!(!before.busy);
+        assert_eq!(before.view.unwrap().transcript.messages(), original.transcript.messages()[..2]);
+        client.act(Action::OpenRewindSource(before.current.unwrap(), source)).await?;
+        let through = client.act(Action::Rewind(source, anchor, Rewind::Through)).await?;
+        assert_eq!(through.error, None);
+        assert_eq!(through.rewind_source, Some(source));
+        assert!(!through.busy);
+        assert_eq!(through.view.unwrap().transcript.messages(), original.transcript.messages()[..3]);
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(100), client.listener.accept()).await.is_err());
+        let restored = client.act(Action::OpenRewindSource(through.current.unwrap(), source)).await?;
+        assert_eq!(restored.current, Some(source));
+        assert_eq!(restored.view.unwrap().transcript.messages(), original.transcript.messages());
+        let invalid = client.act(Action::Rewind(source, anchor, Rewind::Edit {
+            text: "replacement".into(), images: vec![],
+        })).await?;
+        assert!(invalid.error.is_some());
+        assert_eq!(invalid.current, Some(source));
+        let edited = client.act(Action::Rewind(source, anchor, Rewind::Edit {
+            text: "replacement".into(), images,
+        })).await?;
+        assert_eq!(edited.error, None);
+        assert_ne!(edited.current, Some(source));
+        assert_eq!(edited.rewind_source, Some(source));
+        let (stream, request) = accept(&client.listener).await?;
+        let messages = request["messages"].to_string();
+        assert!(messages.contains("keep this prefix"));
+        assert!(messages.contains("replacement"));
+        assert!(messages.contains("data:image/gif;base64,"));
+        assert!(!messages.contains("obsolete prompt"));
+        assert!(!messages.contains("discard this suffix"));
+        done(stream).await?;
+        client.until(|state| !state.busy).await?;
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+async fn desktop_rewind_edit_reply_waits_for_new_input() -> Result<()> {
+    with_client("", |mut client| async move {
+        client.send("question to keep").await?;
+        let (stream, _) = accept(&client.listener).await?;
+        reply(stream, json!({"index":0,"delta":{"content":"original reply to replace"},"finish_reason":"stop"})).await?;
+        client.until(|state| !state.busy).await?;
+        let original = client.answered_by("discarded follow-up", "local").await?;
+        let source = original.current.unwrap();
+        let original = original.view.unwrap().transcript;
+        let anchor = original.entries().iter().find(|entry| matches!(&entry.item,
+            TranscriptItem::Agent { text, .. } if text == "original reply to replace"
+        )).unwrap().seq;
+        let branch = client.act(Action::Rewind(source, anchor, Rewind::EditReply {
+            text: "corrected reply".into(),
+        })).await?;
+        assert_eq!(branch.error, None);
+        assert!(!branch.busy);
+        assert_eq!(branch.rewind_source, Some(source));
+        let number = branch.current.unwrap();
+        let branch = branch.view.unwrap().transcript;
+        assert_eq!(branch.messages().len(), 2);
+        assert!(branch.entries().iter().any(|entry| matches!(&entry.item,
+            TranscriptItem::Agent { text, edited_by_user: true, .. } if text == "corrected reply"
+        )));
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(100), client.listener.accept()).await.is_err());
+        client.send("new question").await?;
+        let (stream, request) = accept(&client.listener).await?;
+        let messages = request["messages"].as_array().unwrap();
+        assert!(messages.iter().any(|message| message["role"] == "assistant"
+            && message["content"].as_str().is_some_and(|text| text.contains("corrected reply") && text.contains("edited by the user"))));
+        let request = request.to_string();
+        assert!(request.contains("question to keep"));
+        assert!(!request.contains("original reply to replace"));
+        assert!(!request.contains("discarded follow-up"));
+        done(stream).await?;
+        client.until(|state| !state.busy).await?;
+        let restored = client.act(Action::OpenRewindSource(number, source)).await?;
+        assert_eq!(restored.view.unwrap().transcript.messages(), original.messages());
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
 async fn desktop_startup_continues_saved_turns_without_selecting_them() -> Result<()> {
     for background in [false, true] {
         let project = tempfile::tempdir()?;

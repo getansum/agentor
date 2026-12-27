@@ -11,6 +11,8 @@ pub use queue::QueueAction;
 mod markdown;
 mod model;
 mod reveal;
+mod rewind;
+pub use rewind::{OpenRewindSource, Rewind, RewindKind};
 #[cfg(test)]
 mod tests;
 
@@ -41,6 +43,9 @@ pub struct Conversation {
     has_loaded_older: bool,
     scroll: ListState,
     editing: Option<queue::Editor>,
+    rewind: Option<rewind::Draft>,
+    rewind_pending: bool,
+    rewind_source: Option<i64>,
     worker_controls: Option<bool>,
     /// Calls and reasoning the user opened; collapsed by default.
     expanded: HashSet<RecordSeq>,
@@ -66,6 +71,9 @@ impl Default for Conversation {
             has_loaded_older: false,
             scroll: ListState::new(0, ListAlignment::Bottom, px(240.)),
             editing: None,
+            rewind: None,
+            rewind_pending: false,
+            rewind_source: None,
             worker_controls: None,
             expanded: Default::default(),
             expanded_reads: Default::default(),
@@ -79,6 +87,7 @@ impl Default for Conversation {
 impl Conversation {
     pub fn set_worker_controls(&mut self, enabled: bool) {
         self.worker_controls = Some(enabled);
+        self.rewind = None;
         if !enabled {
             self.editing = None;
         }
@@ -125,6 +134,7 @@ impl Conversation {
             .saturating_sub(PAGE_ENTRIES);
         if switched {
             self.editing = None;
+            self.rewind = None;
             self.expanded.clear();
             self.expanded_reads.clear();
             self.has_loaded_older = false;
@@ -136,6 +146,7 @@ impl Conversation {
         self.history = view;
         self.schedule_reveal(cx);
         self.reconcile_editor(session);
+        self.reconcile_rewind(session);
         self.sync_rows(session, submitted, switched, false, cx);
     }
 
@@ -202,7 +213,7 @@ impl Conversation {
                 Role::Question,
                 text.clone(),
                 None,
-                None,
+                false,
                 window,
                 cx,
             ),
@@ -286,7 +297,7 @@ impl Conversation {
     ) -> AnyElement {
         let (role, text, images, accepted) = match &entry.item {
             TranscriptItem::User { text, images } => (Role::User, text.as_str(), &images[..], true),
-            TranscriptItem::Agent { text, state } => match state {
+            TranscriptItem::Agent { text, state, .. } => match state {
                 TextState::Streaming => (
                     Role::Agent,
                     self.reveal.visible(entry.seq, text),
@@ -300,9 +311,15 @@ impl Conversation {
         };
         let previews = (!images.is_empty())
             .then(|| images::previews(self.media_root.as_deref(), images, window, cx));
-        // Only a message of the history can end a fork.
-        let fork = (accepted && self.worker_controls.is_none()).then_some(entry.last);
-        self.message(entry.seq, role, text.to_owned(), previews, fork, window, cx)
+        self.message(
+            entry.seq,
+            role,
+            text.to_owned(),
+            previews,
+            accepted,
+            window,
+            cx,
+        )
     }
 
     fn recovery_summary(&self) -> Option<String> {
@@ -342,6 +359,7 @@ impl Render for Conversation {
             .min_h_0()
             .flex()
             .flex_col()
+            .children(self.rewind_source_link(cx))
             .when(self.first_entry > 0 || self.has_loaded_older, |panel| {
                 panel.child(
                     div()
@@ -426,13 +444,6 @@ fn copy_button(label: &'static str, text: SharedString) -> impl IntoElement {
     })
 }
 
-/// Continue in a copy of the conversation that ends at the record `through`.
-pub struct Fork {
-    pub session: i64,
-    pub through: RecordSeq,
-}
-impl gpui::EventEmitter<Fork> for Conversation {}
-
 pub struct OpenSubagent(pub String);
 impl EventEmitter<OpenSubagent> for Conversation {}
 
@@ -448,7 +459,7 @@ impl Conversation {
         role: Role,
         source: String,
         previews: Option<Div>,
-        fork: Option<RecordSeq>,
+        accepted: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -462,42 +473,32 @@ impl Conversation {
             Role::Question | Role::Interrupted => AMBER,
         };
         let has_text = !source.is_empty();
-        let body = markdown::render(index, &source, window, cx);
+        let body = markdown::render(index, &source, self.media_root.as_deref(), window, cx);
         let actions = div()
             .flex()
             .items_center()
             .gap_1()
             .opacity(0.)
             .group_hover("chat-message", |s| s.opacity(1.))
-            .when_some(fork, |row, through| {
-                row.child(
-                    div()
-                        .id("fork")
-                        .debug_selector(move || format!("fork-{index}"))
-                        .cursor_pointer()
-                        .text_color(rgb(MUTED))
-                        .hover(|s| s.text_color(rgb(ACCENT)))
-                        .px(px(5.))
-                        .child("⑂")
-                        .tooltip(|w, cx| {
-                            gpui_component::tooltip::Tooltip::new("Fork from this message")
-                                .build(w, cx)
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(session) = this.vm.session {
-                                cx.emit(Fork { session, through });
-                            }
-                        })),
-                )
-            })
             .when(has_text, |s| s.child(copy_button("Copy message", source)));
         let header = row(22.)
             .text_size(px(13.))
             .font_weight(FontWeight::SEMIBOLD)
             .child(div().flex().text_color(rgb(accent)).child(icon(glyph)))
             .child(div().text_color(rgb(accent)).child(name))
+            .when(accepted && !user && self.reply_was_edited(key), |header| {
+                header.child(
+                    div()
+                        .text_color(rgb(MUTED))
+                        .text_size(px(11.))
+                        .child("Edited by you"),
+                )
+            })
             .child(div().flex_1())
-            .child(actions);
+            .child(actions)
+            .when(accepted, |header| {
+                header.children(self.rewind_actions(key, user, cx))
+            });
         // Keep Markdown paint local to the message even while the list reflows.
         let content = div()
             .min_w_0()
@@ -509,8 +510,9 @@ impl Conversation {
                     .px(px(15.))
                     .py(px(10.))
             })
-            .when(has_text, |s| s.child(body))
-            .children(previews);
+            .when(has_text && !self.rewind_is_editing(key), |s| s.child(body))
+            .children(previews)
+            .children(self.rewind_panel(key, cx));
         div()
             .id(("message", index))
             .group("chat-message")

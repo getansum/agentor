@@ -73,7 +73,21 @@ fn render_history(
             (TranscriptItem::User { text, .. }, None) => {
                 renderer.render(TerminalEvent::TextDelta(&format!("[{at}] You: {text}\n")))?;
             }
-            (TranscriptItem::Agent { text, state }, status) => {
+            (
+                TranscriptItem::Agent {
+                    text,
+                    state,
+                    edited_by_user,
+                },
+                status,
+            ) => {
+                let edited;
+                let text = if *edited_by_user {
+                    edited = format!("[Edited by you]\n{text}");
+                    &edited
+                } else {
+                    text
+                };
                 match status {
                     Some(screen) => screen.restore_response(text)?,
                     None if *state == TextState::Complete => renderer.render(

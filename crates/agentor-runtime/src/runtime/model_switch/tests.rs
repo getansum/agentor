@@ -274,6 +274,142 @@ context_window=100000
     Ok(())
 }
 
+#[tokio::test]
+async fn rewind_selects_an_idle_branch_and_leaves_the_source_alive() -> Result<()> {
+    use agentor_protocol::{RecordKind, RecordSeq, SessionPhase, TextState, TranscriptItem};
+
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    std::fs::write(
+        root.join("config.toml"),
+        r#"
+[defaults]
+model='fixture/normal'
+[providers.fixture]
+type='openai-compatible'
+base_url='http://127.0.0.1:1/v1'
+api_key='fixture'
+[providers.fixture.models.normal]
+id='normal'
+context_window=100000
+"#,
+    )?;
+    let mut seed = fixture(100000);
+    seed.restore_history(vec![
+        Message::User {
+            content: "keep or edit".into(),
+        },
+        Message::Assistant(AssistantMessage {
+            content: Some("not retained".into()),
+            tool_calls: vec![],
+            continuation: None,
+        }),
+    ])?;
+    record(&fixture_tape(root), &seed)?;
+    let open = || {
+        InteractiveSessions::open(
+            BootstrapOptions {
+                directory: root,
+                home: None,
+                config_path: Some(Path::new("config.toml")),
+                profile: None,
+                policy: read_only_policy(),
+            },
+            SessionServices {
+                session: Some(crate::SessionId::new("fixture")?),
+                environment: Some(fixture_environment(root)),
+                ..Default::default()
+            },
+            None,
+        )
+    };
+    let (mut manager, original) = open()?;
+    let source = manager.current().number;
+    let original_records = original.session.timeline(RecordSeq(0))?.records;
+    let anchor = original_records
+        .iter()
+        .find(|record| record.kind == RecordKind::UserMessage)
+        .expect("saved input")
+        .session
+        .seq;
+    let branch = manager.rewind_at(source, anchor, true)?;
+    let number = manager.current().number;
+    assert_ne!(source, number);
+    assert_eq!(manager.rewind_source(number)?, Some(source));
+    assert_eq!(branch.session.state().phase, SessionPhase::Idle);
+    let records = branch.session.timeline(RecordSeq(0))?.records;
+    assert!(
+        records
+            .iter()
+            .any(|record| record.kind == RecordKind::UserMessage)
+    );
+    assert!(!records.iter().any(|record| matches!(
+        record.kind,
+        RecordKind::TurnStarted | RecordKind::ModelStepStarted | RecordKind::AssistantMessage
+    )));
+    assert!(manager.rewind_at(source, anchor, false).is_err());
+    assert_eq!(
+        original.session.timeline(RecordSeq(0))?.records,
+        original_records
+    );
+    assert_eq!(
+        manager.switch(source)?.session.state().session_id,
+        original.session.state().session_id
+    );
+    assert_ne!(
+        branch.session.state().session_id,
+        original.session.state().session_id
+    );
+    let reply = original_records
+        .iter()
+        .find(|record| record.kind == RecordKind::AssistantMessage)
+        .expect("saved reply")
+        .session
+        .seq;
+    let edited = manager.rewind_edit_reply(source, reply, "user replacement".into())?;
+    let edited_number = manager.current().number;
+    assert_ne!(edited_number, source);
+    assert_eq!(edited.session.state().phase, SessionPhase::Idle);
+    assert_eq!(
+        edited.session.transcript()?.last_reply(),
+        Some("user replacement")
+    );
+    let edited_records = edited.session.timeline(RecordSeq(0))?.records;
+    assert!(
+        edited_records
+            .iter()
+            .any(|record| record.kind == RecordKind::ReplyEdited)
+    );
+    assert!(!edited_records.iter().any(|record| matches!(
+        record.kind,
+        RecordKind::TurnStarted
+            | RecordKind::ModelStepStarted
+            | RecordKind::AssistantMessage
+            | RecordKind::ToolCall
+            | RecordKind::ToolResult
+    )));
+    assert!(
+        manager
+            .rewind_edit_reply(source, reply, "stale source".into())
+            .is_err()
+    );
+    assert_eq!(
+        original.session.timeline(RecordSeq(0))?.records,
+        original_records
+    );
+    drop((manager, edited));
+    let (mut reopened, _) = open()?;
+    assert_eq!(reopened.rewind_source(number)?, Some(source));
+    assert_eq!(reopened.rewind_source(edited_number)?, Some(source));
+    let edited = reopened.switch(edited_number)?;
+    assert_eq!(edited.session.state().phase, SessionPhase::Idle);
+    let transcript = edited.session.transcript()?;
+    assert!(matches!(&transcript.entries().last().unwrap().item,
+        TranscriptItem::Agent { text, state: TextState::Complete, edited_by_user: true }
+        if text == "user replacement"));
+    Ok(())
+}
+
 /// Records the turn and summary of `session` as its client would.
 fn record(tape: &crate::session_store::SessionTape, session: &Session) -> Result<()> {
     let mut empty = fixture(100000);

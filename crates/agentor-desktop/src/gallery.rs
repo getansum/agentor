@@ -190,6 +190,7 @@ impl Gallery {
             view.media_root.clone_from(&media_root);
             view.activity(queued([QueueId::Input(0), QueueId::Input(1)]));
             if rows.is_none() {
+                view.set_rewind_source(Some(2));
                 view.set_error(Some("model provider quota exhausted; check the provider's billing and usage limits".into()));
                 view.set_recovery(agentor_desktop_model::conversation::RecoveryNotice {
                     interrupted_turns: 1,
@@ -204,7 +205,7 @@ impl Gallery {
                     })
                     .media("Can you describe this image?", sample.into_iter().collect())
                     .reply("Готово. На Windows **Agentor Desktop запускается без терминального окна**, как обычное графическое приложение.\n\n- В EXE встроена иконка синего робота в 10 разрешениях от 16×16 до 256×256.\n- Иконка отображается в Проводнике и ярлыках.\n- CLI продолжает работать в терминале без изменений.\n\nПроверил прямой запуск приложения и извлечение иконки из EXE средствами Windows. Все 20 тестов Desktop, сборка и lint прошли.\n\n**Запускать двойным кликом:**\n`C:\\Dev\\agentor\\target\\debug\\agentor-desktop.exe`");
-                    fixtures::example(greeting)
+                    fixtures::example(greeting.edited_reply("Use the graphical installer on Windows."))
                 }
             };
             view.sync(Some(1), Some(shown), false, cx);
@@ -367,6 +368,7 @@ impl Gallery {
             inspector: cx.new(|cx| Inspector::new(w, cx)),
             active_agent: Some(worker_tabs[0].0.clone()),
             agent_tabs: worker_tabs,
+            resize_preview: None,
         });
         cx.subscribe(&worker_workspace, |_, workspace, event, cx| {
             use crate::workspace::Event;
