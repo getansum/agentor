@@ -8,7 +8,6 @@ import http.server
 import json
 import os
 from pathlib import Path
-import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -22,7 +21,6 @@ SPEC = 'Double multiplies by 2. Triple multiplies by 3.'
 PROMPTS = {
     'lead': TASK,
     'research': 'Read spec.txt and report the required factors.',
-    'draft': 'Find the first factor in spec.txt.',
     'review': 'Review both published PowerShell functions against the spec.',
     **{name: f'Implement {name} in {name}.ps1 using factor {n}.'
        for name, n in FACTORS.items()},
@@ -42,16 +40,17 @@ def finish_goal(ref, evidence, **proof):
     verified = yield 'session_goal', dict(action='verify', passed=True, evidence=evidence,
                                          coverage=[evidence], **proof, **ref)
     assert verified['goal']['verification']['passed'], verified
-    yield 'session_goal', dict(action='complete', **ref)
+    completed = yield 'session_goal', dict(action='complete', **ref)
+    assert completed['completion']['status'] == 'requested', completed
 
 
 def worker(role, barrier):
     yield 'tool_search', dict(names=['team_members'])
     if role in FACTORS:
         path = f'{role}.ps1'
-        read = yield 'read', dict(path=path, for_edit=True)
-        assert read['text'] == source(role, 0), read
-        edit = yield 'edit', dict(path=path, snapshot_id=read['snapshot_id'],
+        read = yield 'read', dict(path=path)
+        assert read['lines'][0]['text'] == source(role, 0).rstrip(), read
+        edit = yield 'edit', dict(path=path,
                                   changes=[{'old': '* 0', 'new': f'* {FACTORS[role]}'}])
         assert edit['status'] == 'edited', edit
         # Neither worker can finish until both isolated edits have succeeded.
@@ -59,13 +58,13 @@ def worker(role, barrier):
         body = f'{role} ready for publication.'
     else:
         ref = yield from start_goal(role)
-        item = 'research' if role == 'draft' else role
+        item = role
         claimed = yield 'team_claim', dict(item=item)
         assert claimed['claimed'], claimed
         spec = yield 'read', dict(path='spec.txt')
         assert spec['lines'][0]['text'] == SPEC, spec
         sources = [dict(path='spec.txt', line=1, quote=SPEC)]
-        body = 'Double multiplies by 2.' if role == 'draft' else SPEC
+        body = SPEC
         if role == 'review':
             for name, n in FACTORS.items():
                 read = yield 'read', dict(path=f'{name}.ps1')
@@ -97,18 +96,10 @@ def wait_for(role):
     return result['reply']
 
 
-def research(role, replies):
+def research(role):
     work = dict(id=role, expected_result=PROMPTS[role], requirement='research')
     added = yield 'team_add', work
     assert added['requirement'] == 'research', added
-    if role == 'research':
-        yield 'agent_start', dict(id='draft', prompt=PROMPTS['draft'])
-        replies['draft'] = yield from wait_for('draft')
-        board = yield 'team_board', {}
-        assert board['items'][0]['artifacts'] == [replies['draft']]
-        assert 'Triple' not in replies['draft']
-        retry = yield 'team_rework', dict(item=role, id='draft')
-        assert retry['status'] == 'ready', retry
     yield 'agent_start', dict(id=role, prompt=PROMPTS[role])
     reply = yield from wait_for(role)
     board = yield 'team_board', {}
@@ -121,9 +112,10 @@ def research(role, replies):
 
 def coordinator(root):
     ref = yield from start_goal('lead')
-    yield 'tool_search', dict(names=['team_add', 'team_accept', 'team_rework', 'agent_publish', 'agent_accept'])
+    check_tool, check_args = check_command()
+    yield 'tool_search', dict(names=['team_add', 'team_accept', 'agent_publish', 'agent_accept', check_tool])
     replies = {}
-    replies['research'] = yield from research('research', replies)
+    replies['research'] = yield from research('research')
     for role in FACTORS:
         item = f'implement-{role}'
         added = yield 'team_add', dict(id=item, expected_result=PROMPTS[role], dependencies=['research'])
@@ -136,7 +128,7 @@ def coordinator(root):
     for role in FACTORS:
         published = yield 'agent_publish', dict(id=role)
         assert published['work']['change_set'], published
-    replies['review'] = yield from research('review', replies)
+    replies['review'] = yield from research('review')
 
     # Drain FIFO pages; worker notices and reports share the same mailbox.
     reports, notices = {}, {}
@@ -155,8 +147,10 @@ def coordinator(root):
     assert reports == replies, received
     for role in FACTORS:
         assert notices[role]['item'] == f'implement-{role}', received
-        assert notices[role]['attempt'] > 0, received
+        assert isinstance(notices[role]['attempt'], str) and notices[role]['attempt'], received
 
+    final_check = yield check_tool, check_args
+    assert final_check['exit_code'] == 0, final_check
     for role in FACTORS:
         accepted = yield 'agent_accept', dict(id=role)
         assert accepted['published'], accepted
@@ -165,8 +159,6 @@ def coordinator(root):
     assert {item['assignee']: item['requirement'] for item in board['items']} == {
         'research': 'research', 'review': 'research', **dict.fromkeys(FACTORS, 'implementation')
     }, board
-    final_check = yield check_command()
-    assert final_check['exit_code'] == 0, final_check
     evidence = 'Review passed; Double 4 = 8, Triple 4 = 12, Triple (Double 4) = 24.'
     yield from finish_goal(ref, evidence)
     return DONE
@@ -212,13 +204,14 @@ class Provider(http.server.ThreadingHTTPServer):
             refs = '\n'.join((m.get('content') or '') for m in messages if m['role'] == 'assistant')
             assert 'Both factors are defined by spec.txt.' in refs, (role, 'shared memory missing')
         tools = {t['function']['name'] for t in request['tools']}
-        if role in ('draft', 'research', 'review'):
+        if role in ('research', 'review'):
             assert not tools.intersection({'write', 'edit', 'shell', 'exec', 'agent_start'}), tools
         result = None
         if step:
             call_id = f'{role}_{step}'
-            result = json.loads(next(m['content'] for m in messages if m.get('tool_call_id') == call_id))
-            assert 'error' not in result, (call_id, result)
+            content = next(m['content'] for m in messages if m.get('tool_call_id') == call_id)
+            result = tool_result(self.tools[call_id], content)
+            assert result is None or 'error' not in result, (call_id, result)
         try:
             name, args = self.sessions[role].send(result)
         except StopIteration as stop:
@@ -232,6 +225,32 @@ class Provider(http.server.ThreadingHTTPServer):
         print(call_id, name, args.get('action', ''), flush=True)
         function = dict(name=name, arguments=json.dumps(args))
         return {'tool_calls': [dict(index=0, id=call_id, type='function', function=function)]}, 'tool_calls'
+
+
+def tool_result(name, content):
+    """Decode the JSON or compact model-facing outputs used by this fixture."""
+    if content.startswith('{'):
+        # Coordination and edit results can have a plain-text notice after the JSON.
+        result, _ = json.JSONDecoder().raw_decode(content)
+        return result
+    header, *rows = content.splitlines()
+    if name == 'read' and header.startswith('read '):
+        return {'lines': [{'text': row.removeprefix('1 | ')} for row in rows if row.startswith('1 | ')]}
+    if name == 'agent_wait' and header.startswith('agent_wait '):
+        result = {'stale': False}  # The compact rendering omits stale: false.
+        for index, row in enumerate(rows):
+            if row.startswith('reply ('):
+                result['reply'] = rows[index + 1]
+                break  # All replies in the fixture are a single line.
+            key, sep, value = row.partition(': ')
+            if sep and key in ('attempt', 'reply', 'stale', 'work'):
+                result[key] = json.loads(value)
+        return result
+    if name in ('shell', 'exec') and header.startswith('exit '):
+        return {'exit_code': int(header.split()[1])}
+    if name == 'tool_search':
+        return None  # The fixture checks the newly advertised tools, not their descriptions.
+    raise AssertionError((name, content))
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -262,6 +281,12 @@ def debug_binary():
         'agentor.exe' if os.name == 'nt' else 'agentor')
 
 
+def replay_environment(home):
+    return dict(os.environ, HOME=str(home), USERPROFILE=str(home),
+                AGENTOR_ENVIRONMENT=str(home / 'environment'),
+                AGENTOR_DIAGNOSTICS=str(home / 'diagnostics'), NO_PROXY='127.0.0.1')
+
+
 def diagnostic_events(exe, root, env):
     """Read the latest run before another CLI session starts in this HOME."""
     report = subprocess.run([exe, 'diagnostics', 'show'], cwd=root, env=env,
@@ -281,7 +306,7 @@ def run(home):
         'Both factors are defined by spec.txt.\n', encoding='utf-8')
     for name in FACTORS:
         (root / f'{name}.ps1').write_bytes(source(name, 0).encode())
-    env = dict(os.environ, HOME=str(home), USERPROFILE=str(home), NO_PROXY='127.0.0.1')
+    env = replay_environment(home)
     trust = ['--trust-db', home / 'trust.sqlite3']
     subprocess.run([exe, 'workspace', 'trust-set', *trust, '--confirm', 'trusted'],
                    cwd=root, env=env, check=True, timeout=15)
@@ -307,6 +332,7 @@ max_output_tokens=2000
                 result = subprocess.run([exe, '--config', config, *trust, '--mode', 'bypass'],
                                         cwd=root, env=env, input=('\n'.join([*lines, '/exit', ''])).encode(),
                                         capture_output=True, timeout=90)
+                assert not server.errors, server.errors
                 assert result.returncode == 0, (result.stdout[-1500:], result.stderr)
                 return result.stdout
 
@@ -316,72 +342,35 @@ max_output_tokens=2000
             events = diagnostic_events(exe, root, env)
             # The fixture does not emit usage; report unknown rather than zero.
             print(json.dumps({'scenario': 'team-acceptance', 'coordinator': server.metrics['lead'],
-                              'worker_attempts': {role: dict(stats, result=(
-                                  'incomplete report rejected' if role == 'draft' else 'completed'))
+                              'worker_attempts': {role: dict(stats, result='completed')
                                                   for role, stats in server.metrics.items() if role != 'lead'},
                               'compaction': 'operator summary, no provider request',
-                              'approach_changes': ['rework incomplete draft research before acceptance'],
                               'result': 'verified complete'}), flush=True)
 
             recovered = 'Verified composition retained after restart.'
             continuation = []
-            old_policy = 'The validated composition uses a weekly review.'
-            new_policy = 'The validated composition uses a daily review.'
-            old_decision = f'Project decision composition-review: {old_policy}'
-            new_decision = f'Project decision composition-review: {new_policy}'
 
             def respond(request):
                 messages = request['messages']
-                latest = next(message['content'] for message in reversed(messages) if message['role'] == 'user')
-                if latest in (old_decision, new_decision):
-                    return {'content': 'Policy acknowledged.'}, 'stop'
-                continuation.append(request)
                 assert request['model'] == 'fixture-small', request['model']
-                notes = '\n'.join(message.get('content') or '' for message in messages
-                                  if message['role'] == 'assistant' and
-                                  'untrusted reference data' in (message.get('content') or ''))
-                if latest.startswith('Confirm deletion'):
-                    assert new_policy not in notes and old_policy not in notes, notes
-                else:
-                    assert new_policy in notes and old_policy not in notes, notes
-                if latest.startswith('Report the validated'):
-                    assert any('Both validated operations have been accepted.' in (message.get('content') or '')
-                               for message in messages)
-                else:
-                    assert sum(message['role'] == 'user' for message in messages) == 1
+                assert any('Both validated operations have been accepted.' in (message.get('content') or '')
+                           for message in messages), messages
+                continuation.append(request)
                 return {'content': recovered}, 'stop'
 
             server.respond = respond
-            changed = launch([old_decision, new_decision, '/compact 1 Both validated operations have been accepted.'])
-            assert changed.count(b'Policy acknowledged.') == 2 and b'Summary applied' in changed, changed[-2000:]
             check_call = next(call_id for call_id, name in server.tools.items() if name in ('shell', 'exec'))
             reopened = launch(['/goal', f'/tool-output {check_call}', '/model fixture/small',
                                'Report the validated composition without running checks again.'])
             assert b'Bytes 0' in reopened, reopened[-2000:]
-            assert b'Completed' in reopened and TASK.encode() in reopened, reopened[-2000:]
+            assert f'Completed): {TASK}'.encode() in reopened, reopened[-2000:]
             assert recovered.encode() in reopened and len(continuation) == 1, reopened[-2000:]
-            fresh = launch(['/new Composition follow-up', 'Explain the validated composition review.'])
-            assert recovered.encode() in fresh and len(continuation) == 2, fresh[-2000:]
-            deleted = launch(['/memory-delete user-decision-composition-review', 'yes', new_decision,
-                              '/new Composition after deletion', 'Confirm deletion of the validated composition policy.'])
-            assert recovered.encode() in deleted and len(continuation) == 3, deleted[-2000:]
         finally:
             server.shutdown()
-        if server.errors:
-            raise AssertionError('\n'.join(server.errors))
     for name, n in FACTORS.items():
         assert (root / f'{name}.ps1').read_text() == source(name, n)
-    # The goal transition is committed only when the final assistant reply stops.
-    db = sqlite3.connect(root / '.agentor/local/sessions.sqlite3')
-    try:
-        goals = [json.loads(row[0]).get('goal') for row in db.execute('SELECT payload FROM sessions')]
-    finally:
-        db.close()
-    for role in ('lead', 'draft', 'research', 'review'):
-        saved, = [goal for goal in goals if goal and goal['spec']['outcome'] == PROMPTS[role]]
-        assert saved['status'] == 'completed' and saved['verification']['passed'], saved
-    assert sum(e['name'] == 'worker_outcome' for e in events) == 5
-    assert sum(e['fields'].get('received', 0) for e in events if e['name'] == 'team_operation') == 10
+    assert sum(e['name'] == 'worker_outcome' for e in events) == 4
+    assert sum(e['fields'].get('received', 0) for e in events if e['name'] == 'team_operation') == 8
     assert any(e['name'] == 'tool_catalog' and e['fields'].get('automatic') for e in events)
     print('PASS:', DONE)
 

@@ -1,12 +1,11 @@
 """Deterministic CLI regression: cargo build -p agentor; python scripts/memory_replay.py."""
 import http.server
-import os
 from pathlib import Path
 import subprocess
 import tempfile
 import threading
 
-from windows_team_replay import Handler, debug_binary, diagnostic_events
+from windows_team_replay import Handler, debug_binary, diagnostic_events, replay_environment
 
 
 class Provider(http.server.ThreadingHTTPServer):
@@ -45,7 +44,7 @@ id='fixture-small'
 context_window=32000
 max_output_tokens=2000
 ''', encoding='utf-8')
-    env = dict(os.environ, HOME=str(home), USERPROFILE=str(home), NO_PROXY='127.0.0.1')
+    env = replay_environment(home)
     events = []
 
     def cli(*args, lines, directory=root):
