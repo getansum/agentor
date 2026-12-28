@@ -1105,7 +1105,7 @@ instructions = "  Review fixture.\n"
 }
 
 fn profile_fixture_command(directory: &Path) -> Command {
-    let mut command = support::binary::agentor();
+    let mut command = support::binary::agentor_in(&directory.join("environment"));
     set_fixture_home(&mut command, &directory.join("home"));
     command
         .current_dir(directory)

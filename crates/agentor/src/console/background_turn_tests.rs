@@ -32,18 +32,21 @@ impl ModelProvider for AsksAfterOtherSessionResponds {
             stream::once(async move {
                 let mut message = AssistantMessage {
                     content: None,
-                    tool_calls: Vec::new(), continuation: None, };
+                    tool_calls: Vec::new(),
+                    continuation: None,
+                };
                 let reason = match request.messages.as_slice() {
-                    [Message::User { content }] if content == "Background work" && release.is_some() => {
-                        let script = if cfg!(windows) {
-                            "Set-Content process-started 1; while (-not (Test-Path process-release)) { Start-Sleep -Milliseconds 50 }; Write-Output process-finished"
-                        } else {
-                            "touch process-started; while [ ! -f process-release ]; do sleep 0.05; done; echo process-finished"
-                        };
+                    [Message::User { content }]
+                        if content == "Background work" && release.is_some() =>
+                    {
+                        let script = process_script(release.as_deref().unwrap());
                         message.tool_calls.push(ToolCall {
                             id: "run".into(),
                             name: "shell".into(),
-                            arguments: serde_json::from_value(serde_json::json!({ "script": script })).unwrap(),
+                            arguments: serde_json::from_value(
+                                serde_json::json!({ "script": script }),
+                            )
+                            .unwrap(),
                         });
                         agentor_model::FinishReason::ToolCalls
                     }
@@ -53,10 +56,16 @@ impl ModelProvider for AsksAfterOtherSessionResponds {
                         message.tool_calls.push(question());
                         agentor_model::FinishReason::ToolCalls
                     }
-                    [Message::User { content }, Message::Assistant(_), Message::Tool(process)]
-                        if content == "Background work" && release.is_some() =>
-                    {
-                        assert!(process.content.contains("process-finished"), "{}", process.content);
+                    [
+                        Message::User { content },
+                        Message::Assistant(_),
+                        Message::Tool(process),
+                    ] if content == "Background work" && release.is_some() => {
+                        assert!(
+                            process.content.contains("process-finished"),
+                            "{}",
+                            process.content
+                        );
                         message.tool_calls.push(question());
                         agentor_model::FinishReason::ToolCalls
                     }
@@ -69,7 +78,8 @@ impl ModelProvider for AsksAfterOtherSessionResponds {
                         agentor_model::FinishReason::Stop
                     }
                     [Message::User { content }, rest @ .., Message::Tool(answer)]
-                        if content == "Background work" && matches!(rest.last(), Some(Message::Assistant(_))) =>
+                        if content == "Background work"
+                            && matches!(rest.last(), Some(Message::Assistant(_))) =>
                     {
                         assert!(answer.content.contains("continue"));
                         message.content = Some("Background result".into());
@@ -97,6 +107,21 @@ impl ModelProvider for AsksAfterOtherSessionResponds {
                 )
             }),
         )
+    }
+}
+
+/// A real child stays alive until the other dialogue releases it. Use absolute
+/// filesystem paths on Windows rather than relying on PowerShell's provider cwd.
+fn process_script(release: &std::path::Path) -> String {
+    if cfg!(windows) {
+        let literal = |path: &std::path::Path| path.to_str().unwrap().replace('\'', "''");
+        let started = literal(&release.with_file_name("process-started"));
+        let release = literal(release);
+        format!(
+            "$ErrorActionPreference = 'Stop'; [IO.File]::WriteAllText('{started}', '1'); while (-not [IO.File]::Exists('{release}')) {{ Start-Sleep -Milliseconds 50 }}; Write-Output process-finished"
+        )
+    } else {
+        "touch process-started; while [ ! -f process-release ]; do sleep 0.05; done; echo process-finished".into()
     }
 }
 
@@ -203,18 +228,21 @@ async fn check_question_and_result_routing(detach: bool, detach_at_confirmation:
     let mut turns = BackgroundTurns::new(notices.clone());
     let mut output = Vec::new();
 
-    tokio::time::timeout(Duration::from_secs(5), async {
+    let mut stage = "starting the background turn";
+    let result = tokio::time::timeout(Duration::from_secs(30), async {
         if detach {
             let mut renderer = TerminalRenderer::new(&mut output);
+            let mut live = Some(
+                foreground_turn::Live::start(
+                    &owner,
+                    SessionCommand::Send("Background work".into()),
+                )
+                .unwrap(),
+            );
+            stage = "waiting for the foreground turn to detach";
             let outcome = foreground_turn::drive(
                 &owner,
-                &mut Some(
-                    foreground_turn::Live::start(
-                        &owner,
-                        SessionCommand::Send("Background work".into()),
-                    )
-                    .unwrap(),
-                ),
+                &mut live,
                 &mut DetachWhenRunning(
                     directory.path().join("process-started"),
                     detach_at_confirmation,
@@ -225,7 +253,10 @@ async fn check_question_and_result_routing(detach: bool, detach_at_confirmation:
             .await
             .unwrap();
             let foreground_turn::Outcome::Detached(receipt) = outcome else {
-                panic!("the active foreground turn must detach");
+                panic!(
+                    "the active foreground turn must detach: {}",
+                    String::from_utf8_lossy(&output)
+                );
             };
             turns
                 .detach(&owner, (owner_id, Some(7)), receipt, &mut renderer)
@@ -249,16 +280,13 @@ async fn check_question_and_result_routing(detach: bool, detach_at_confirmation:
             assert!(!directory.path().join("process-started").exists());
             let request = owner.permissions().subscribe().snapshot().pop().unwrap();
             assert_eq!(request.owner, Some((owner_id, turns.entries[0].command())));
-            let notice = tokio::time::timeout(Duration::from_secs(1), async {
-                loop {
-                    if let Some(notice) = notices.drain().pop() {
-                        break notice;
-                    }
-                    tokio::task::yield_now().await;
+            stage = "waiting for the detached confirmation notice";
+            let notice = loop {
+                if let Some(notice) = notices.drain().pop() {
+                    break notice;
                 }
-            })
-            .await
-            .unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
             assert!(notice.starts_with("Turn #1 · session #7 · Runtime permission request"));
             let command = format!("permission {}", request.id.0);
             turns
@@ -284,6 +312,7 @@ async fn check_question_and_result_routing(detach: bool, detach_at_confirmation:
                     .contains("Permission request is no longer pending")
             );
         }
+        stage = "running the other dialogue";
         run_session(
             other.clone(),
             &workspace,
@@ -295,6 +324,7 @@ async fn check_question_and_result_routing(detach: bool, detach_at_confirmation:
         .await
         .unwrap();
 
+        stage = "waiting for the detached turn's question";
         (&mut turns.entries[0].observer).await.unwrap();
         assert!(turns.owns_question(owner_id, &owner.phase()));
         assert!(!turns.owns_question(other_id, &other.phase()));
@@ -311,6 +341,7 @@ async fn check_question_and_result_routing(detach: bool, detach_at_confirmation:
             &mut output,
         )
         .unwrap();
+        stage = "waiting for the detached turn's answer completion";
         (&mut turns.entries[0].observer).await.unwrap();
         assert_eq!(
             notices.drain(),
@@ -325,7 +356,7 @@ async fn check_question_and_result_routing(detach: bool, detach_at_confirmation:
                 &mut output,
             )
             .unwrap();
-        let output = String::from_utf8(output).unwrap();
+        let output = std::str::from_utf8(&output).unwrap();
         assert!(output.contains("Foreground result"));
         assert!(output.contains("Background result"));
         assert!(output.contains("Continue background work?"));
@@ -343,9 +374,13 @@ async fn check_question_and_result_routing(detach: bool, detach_at_confirmation:
                 DialogueMessage::Agent("Background result".into())
             ]
         );
-        turns.entries.clear(); // The test already joined both observers above.
-        turns.stop_all().await;
     })
-    .await
-    .unwrap();
+    .await;
+    assert!(
+        result.is_ok(),
+        "timed out {stage} (process-started={}, process-release={}): {}",
+        directory.path().join("process-started").exists(),
+        directory.path().join("process-release").exists(),
+        String::from_utf8_lossy(&output)
+    );
 }

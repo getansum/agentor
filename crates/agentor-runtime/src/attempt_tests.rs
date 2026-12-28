@@ -244,17 +244,27 @@ async fn command_exit_survives_a_diagnostic_storage_failure() -> Result<(), Box<
     let objects = root.join("environment/tmp");
     fs::remove_dir_all(&objects)?;
     fs::write(&objects, b"not a directory")?;
+    let script = if cfg!(windows) {
+        // In Windows PowerShell, `>>` creates a UTF-16LE file.
+        "Add-Content -Path effect.txt -Value 'run' -Encoding Ascii; echo diagnostic; exit 7"
+    } else {
+        "printf 'run\\n' >>effect.txt; echo diagnostic; exit 7"
+    };
     let ToolOutput::Data(outcome) = dispatcher
         .invoke(&ToolCall {
             id: "check".into(),
             name: "shell".into(),
-            arguments: serde_json::from_value(json!({"script": "echo run >>effect.txt; exit 7"}))?,
+            arguments: serde_json::from_value(json!({"script": script}))?,
         })
         .await?
     else {
         panic!("expected an observed process result")
     };
     assert_eq!(outcome["exit_code"], 7);
+    assert_eq!(
+        outcome["stdout"]["text"].as_str().unwrap().trim(),
+        "diagnostic"
+    );
     assert!(outcome["diagnostics"]["stdout"]["error"].is_string());
     assert_eq!(
         scope.actions()?[0].status,

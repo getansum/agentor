@@ -466,18 +466,32 @@ impl Repository {
     }
 
     /// Verify that a linked checkout is unchanged and has no ignored content.
+    /// Accepts the same destination spellings as [`Self::check_detached_worktree`].
     pub fn check_clean_detached(
         &self,
         commit: &CommitOid,
         destination: &Path,
         expected_git_dir: &Path,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        self.clean_detached_argument(commit, destination, expected_git_dir)
+            .map(drop)
+    }
+
+    fn clean_detached_argument(
+        &self,
+        commit: &CommitOid,
+        destination: &Path,
+        expected_git_dir: &Path,
+    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
         let checked = self.check_detached_worktree(commit, destination)?;
-        if checked != destination || self.root.starts_with(&checked) {
-            return Err(io::Error::other("worktree identity changed").into());
+        if self.root.canonicalize()?.starts_with(&checked) {
+            return Err(io::Error::other("worktree contains the source worktree").into());
         }
+        // Validate identity using canonical paths, but pass Git the ordinary Windows path.
+        let argument =
+            worktree_argument(&checked).ok_or_else(|| io::Error::other("invalid worktree path"))?;
         let target =
-            Self::discover(&checked)?.ok_or_else(|| io::Error::other("missing worktree"))?;
+            Self::discover(&argument)?.ok_or_else(|| io::Error::other("missing worktree"))?;
         if target.git_dir() != expected_git_dir {
             return Err(io::Error::other("worktree Git directory changed").into());
         }
@@ -518,7 +532,7 @@ impl Repository {
         if !output.stdout.is_empty() {
             return Err(io::Error::other("worktree contains untracked or ignored content").into());
         }
-        Ok(())
+        Ok(argument)
     }
 
     /// Removes a verified clean linked checkout without force. The caller owns
@@ -529,9 +543,7 @@ impl Repository {
         destination: &Path,
         expected_git_dir: &Path,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        self.check_clean_detached(commit, destination, expected_git_dir)?;
-        let argument = worktree_argument(destination)
-            .ok_or_else(|| io::Error::other("invalid worktree path"))?;
+        let argument = self.clean_detached_argument(commit, destination, expected_git_dir)?;
         let operation = GitOperation::RemoveDetachedWorktree;
         let output = run(
             self.command()

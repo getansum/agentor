@@ -56,6 +56,16 @@ async fn visible(terminal: &Terminal, marker: &str) {
     })
     .await;
 }
+async fn ready_after(terminal: &Terminal, reply: &str) {
+    wait_for(|| {
+        let output = terminal.output().ok()?;
+        let output = String::from_utf8_lossy(&output.bytes);
+        let (_, after_reply) = output.rsplit_once(reply)?;
+        after_reply.contains("Ready").then_some(())
+    })
+    .await;
+}
+
 async fn enter(terminal: &Terminal, text: &str) -> Result<()> {
     terminal.write(text).await?;
     // Submit after the platform PTY has had time to consume the text.
@@ -438,7 +448,9 @@ async fn portable_combined_cli_replay() -> Result<()> {
         let req = Request::next(&listener).await?.text(&mut coordinator, DONE).await?;
         // The tool only nominates completion; the final Stop must commit it.
         assert_eq!(result(&req, "complete")["goal"]["id"], goal["id"]);
-        visible(terminal, DONE).await;
+        // Streamed text is visible before the live receipt has finished. Wait
+        // for the editor to become ready again, not for the startup Ready.
+        ready_after(terminal, DONE).await;
         visible(terminal, "Paused").await;
         enter(terminal, "/compact-generate 3").await?;
         let req = Request::next(&listener).await?.text(&mut compaction, SUMMARY).await?;

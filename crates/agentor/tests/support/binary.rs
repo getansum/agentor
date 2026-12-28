@@ -34,16 +34,32 @@ pub fn environment() -> &'static Path {
 }
 
 /// Diagnostics are always recorded, so they too belong to the test process.
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
+#[allow(dead_code, reason = "only pseudo-terminal tests use this helper")]
 fn diagnostics() -> PathBuf {
     environment().with_extension("diagnostics")
 }
 
 /// A command running the binary under test in the test environment.
 pub fn agentor() -> Command {
+    agentor_in(environment())
+}
+
+/// A command whose environment is shared only by invocations for this fixture.
+/// Distinct working roots do not isolate SQLite writer locks in the process-wide store.
+#[allow(
+    dead_code,
+    reason = "only some integration fixtures need a private store"
+)]
+pub fn agentor_in(environment: &Path) -> Command {
     let mut command = Command::new(PROGRAM);
     command
-        .env(ENVIRONMENT, environment())
-        .env(DIAGNOSTICS, diagnostics());
+        .env(ENVIRONMENT, environment)
+        .env(DIAGNOSTICS, environment.with_extension("diagnostics"));
     command
 }
 

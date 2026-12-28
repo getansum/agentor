@@ -6,20 +6,13 @@
 //! возвращается к тому, что лежало бы на диске у процесса, убитого сразу после
 //! неё, и сессия открывается заново обычным путём клиента.
 
-use std::{
-    collections::BTreeSet,
-    error::Error,
-    fs,
-    path::Path,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{collections::BTreeSet, error::Error, fs, path::Path, time::Duration};
 
 use agentor_core::{DeletionPolicy, PermissionMode, PermissionPolicy, WorkspaceTrust};
 use agentor_protocol::{
     AgentsPayload, AnswerQuestion, ContextPayload, DialoguePayload, EffectPayload, GoalPayload,
     MemoryPayload, Payload, QuestionAnswer, QueuePayload, Record, RecordKind, SessionCommand,
-    SessionPhase, TeamPayload, WorkflowPayload,
+    SessionPhase, TeamPayload, TimelineUpdate, WorkflowPayload,
 };
 use agentor_storage::{ConversationId, EnvironmentRoot, Seq, StateKind};
 use serde_json::{Value, json};
@@ -41,6 +34,8 @@ type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 const TIMEOUT: Duration = Duration::from_secs(20);
 const SUMMARY: &str = "Earlier the notes were read.";
 const AFTER: &str = "After the stop";
+const WORKER: &str = "reader";
+const ASSIGNMENT: &str = "Research the notes";
 const DATABASE: &str = "environment.sqlite3";
 
 /// Один запрос к локальной модели, ожидающий ответа.
@@ -107,6 +102,15 @@ impl Call {
 
     fn messages(&self) -> &[Value] {
         self.body["messages"].as_array().map_or(&[], Vec::as_slice)
+    }
+
+    fn is_worker(&self) -> bool {
+        self.messages().iter().any(|message| {
+            message["role"] == "user"
+                && message["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(ASSIGNMENT))
+        })
     }
 }
 
@@ -241,6 +245,9 @@ fn cut(finished: &Path, at: i64, environment: &Path) -> Result {
          DELETE FROM session_records WHERE seq > coalesce(
              (SELECT head FROM kept WHERE conversation = conversation_id), 0);
          DELETE FROM session_state;
+         -- The fixture starts without workspace preferences. In particular, a
+         -- record-0 conversation must not inherit the mode chosen later.
+         UPDATE session_focus SET model = NULL, mode = NULL;
          DELETE FROM conversations WHERE id NOT IN (SELECT conversation FROM kept);
          UPDATE conversations SET (revision, head_seq) =
              (SELECT revision, head FROM kept WHERE conversation = id);
@@ -368,11 +375,8 @@ async fn scenario(
     // Воркер.
     let turn = session.send_message("Delegate it".into())?;
     let call = Call::accept(listener).await?;
-    call.tool(
-        "agent_start",
-        json!({"id":"reader","prompt":"Research the notes"}),
-    )
-    .await?;
+    call.tool("agent_start", json!({"id":WORKER,"prompt":ASSIGNMENT}))
+        .await?;
     for _ in 0..2 {
         let call = Call::accept(listener).await?;
         call.text("Reported").await?;
@@ -381,34 +385,70 @@ async fn scenario(
     session
         .runtime()
         .coordination()
-        .wait(&crate::team::AgentInstanceId("reader".into()))
+        .wait(&crate::team::AgentInstanceId(WORKER.into()))
         .await?;
     Ok(())
 }
 
-/// Отвечает на каждый запрос «Done» и запоминает его.
-#[derive(Clone, Default)]
-struct Served(Arc<Mutex<Vec<Value>>>);
-
-impl Served {
-    fn start(listener: TcpListener) -> Self {
-        let served = Self::default();
-        let requests = served.0.clone();
-        tokio::spawn(async move {
-            loop {
-                let Ok(call) = Call::accept(&listener).await else {
-                    continue;
-                };
-                requests.lock().expect("requests").push(call.body.clone());
-                let _ = call.text("Done").await;
+/// Serve worker recovery and the owner turn independently of arrival order.
+/// No worker can finish its model step until the caller has checked the cut.
+async fn continue_after_cut(
+    listener: &TcpListener,
+    session: &SessionHandle,
+    command: SessionCommand,
+) -> Result<Value> {
+    let coordination = session.coordination();
+    let worker = crate::team::AgentInstanceId(WORKER.into());
+    let has_worker = coordination.team().exists()
+        && coordination
+            .list()?
+            .iter()
+            .any(|agent| agent.member.instance_id == worker);
+    let mut updates = session.subscribe()?;
+    let turn = session.submit(command)?;
+    let task = turn.task_key().identity();
+    let settled = async {
+        turn.wait().await?;
+        if has_worker {
+            coordination.wait(&worker).await?;
+        }
+        // Joining a turn only finishes the task handle. The separate monitor
+        // must project its terminal state to the tape before comparing heads.
+        while let Some(update) = updates.recv().await? {
+            let state = match update {
+                TimelineUpdate::Timeline(timeline) => timeline.state,
+                TimelineUpdate::State(state) => *state,
+                _ => continue,
+            };
+            if state
+                .tasks
+                .iter()
+                .any(|entry| entry.id == task && entry.status.is_terminal())
+            {
+                return Ok(());
             }
-        });
-        served
-    }
-
-    fn take(&self) -> Vec<Value> {
-        std::mem::take(&mut *self.0.lock().expect("requests"))
-    }
+        }
+        Err::<(), Box<dyn Error>>("session closed before recording task completion".into())
+    };
+    tokio::pin!(settled);
+    let mut owner = None;
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            tokio::select! {
+                result = &mut settled => break result,
+                call = Call::accept(listener) => {
+                    let call = call?;
+                    check_paired(call.messages())?;
+                    if !call.is_worker() && owner.replace(call.body.clone()).is_some() {
+                        return Err("unexpected extra owner request".into());
+                    }
+                    call.text("Done").await?;
+                }
+            }
+        }
+    })
+    .await??;
+    owner.ok_or_else(|| "the owner turn sent no request".into())
 }
 
 /// Последнее значение, которое `read` находит в записях.
@@ -452,7 +492,7 @@ async fn check(
     environment: &Path,
     number: i64,
     records: &[Record],
-    served: &Served,
+    listener: &TcpListener,
 ) -> Result {
     let (sessions, session) = project.launch(environment, LaunchSession::Resume(number))?;
     let is = |matches: bool, what: &str| -> Result {
@@ -523,10 +563,13 @@ async fn check(
         Payload::Context(ContextPayload::SettingsSaved(saved)) => saved.settings["mode"].as_str(),
         _ => None,
     });
-    is(
-        (sessions.mode() == PermissionMode::Bypass) == (mode == Some("bypass")),
-        "the mode",
-    )?;
+    let mode = match mode {
+        None | Some("read-write") => PermissionMode::ReadWrite,
+        Some("read-only") => PermissionMode::ReadOnly,
+        Some("bypass") => PermissionMode::Bypass,
+        Some(mode) => return Err(format!("unexpected mode {mode}").into()),
+    };
+    is(sessions.mode() == mode, "the mode")?;
 
     // Незавершённая попытка видна оператору, завершённая — нет. Исход хода
     // воркера известен и без записи координатора: он есть на ленте воркера.
@@ -586,8 +629,15 @@ async fn check(
         )?;
     }
 
-    // Открытие само ничего не отправляет модели.
-    is(served.take().is_empty(), "the turn")?;
+    // Открытие не запускает ход владельца. Воркеры могут возобновляться.
+    let head = records
+        .last()
+        .map_or(Seq(0), |record| Seq(record.session.seq.0));
+    is(
+        tape.records_of(head, &[RecordKind::ModelStepStarted])?
+            .is_empty(),
+        "the owner opened a model step",
+    )?;
     let phase = session.phase();
     let found = match &phase {
         SessionPhase::WaitingForAnswer(_) => Asked::Waiting,
@@ -603,11 +653,7 @@ async fn check(
         SessionPhase::AnswerRecorded(_) => SessionCommand::Resume,
         _ => send(AFTER),
     };
-    session.submit(command)?.wait().await?;
-    let requests = served.take();
-    let request = requests.first().ok_or("the turn sent no request")?;
-    let messages = request["messages"].as_array().ok_or("no messages")?;
-    check_paired(messages)?;
+    let request = continue_after_cut(listener, &session, command).await?;
 
     let text = request.to_string();
     let compacted = last(records, |payload| match payload {
@@ -685,14 +731,14 @@ async fn a_session_reopens_as_it_was_after_every_record() -> Result {
             Ok((row.get(0)?, row.get::<_, i64>(1)?.unsigned_abs()))
         })?
         .collect::<rusqlite::Result<_>>()?;
-    let served = Served::start(listener);
     let mut failures = Vec::new();
     for (at, head) in commits {
         let stopped = tempfile::tempdir()?;
         let environment = stopped.path().join("environment");
         cut(&finished, at, &environment)?;
         let kept = records.partition_point(|record| record.session.seq.0 <= head);
-        if let Err(error) = check(&project, &environment, number, &records[..kept], &served).await {
+        if let Err(error) = check(&project, &environment, number, &records[..kept], &listener).await
+        {
             let kind = records[..kept].last().map(|record| record.kind.as_str());
             failures.push(format!("commit {at}, record {head} ({kind:?}): {error}"));
         }

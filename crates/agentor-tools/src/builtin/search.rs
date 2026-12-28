@@ -298,10 +298,12 @@ mod tests {
             "pattern":"hit", "directory":"src/target.rs", "include":"./*.rs",
             "file_type":"rust", "limit":1
         });
+        // Search results carry native paths, even when the query uses `/`.
+        let path = PathBuf::from("src").join("target.rs");
         let first = grep(&workspace, query.clone()).unwrap();
         assert_eq!(
             first["lines"],
-            json!([{"path":"src/target.rs","number":1,"text":"hit one"}])
+            json!([{"path":path,"number":1,"text":"hit one"}])
         );
         assert_eq!(first["next_offset"], 1);
         assert!(first["argument_adjustments"].is_array());
@@ -309,7 +311,7 @@ mod tests {
         let second = grep(&workspace, query.clone()).unwrap();
         assert_eq!(
             second["lines"],
-            json!([{"path":"src/target.rs","number":2,"text":"hit two"}])
+            json!([{"path":path,"number":2,"text":"hit two"}])
         );
         assert_eq!(second["truncated"], false);
         let plain = json!({"pattern":"hit", "path":"src/target.rs"});

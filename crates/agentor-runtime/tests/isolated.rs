@@ -1178,12 +1178,18 @@ async fn verify_interactive_delegation(in_git: bool) -> Result<(), Box<dyn Error
         }
         complete(stream, "stop").await
     };
-    let (outcome, model) = timeout(Duration::from_secs(20), async {
-        tokio::join!(run.wait(), model)
+    // This round trip publishes two workers' edits and starts two shell checks.
+    // Leave room for cold process startup on the Windows runner.
+    timeout(Duration::from_secs(60), async {
+        tokio::try_join!(async { run.wait().await.map_err(io::Error::other) }, model)
     })
-    .await?;
-    model?;
-    outcome?;
+    .await
+    .map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "delegation and publication did not finish",
+        )
+    })??;
     assert_eq!(
         fs::read_to_string(fixture.source().join("file"))?,
         EDITED

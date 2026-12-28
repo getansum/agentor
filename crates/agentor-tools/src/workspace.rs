@@ -514,11 +514,14 @@ mod tests {
             None
         );
 
-        // Writing tools take the star literally.
-        assert_eq!(
-            writing.file_tool_path(Path::new("src/a*")).unwrap(),
-            root.join("src/a*")
-        );
+        // Only reading tools expand the star. Windows rejects it in a literal name.
+        let path = Path::new("src/a*");
+        assert_eq!(reading.resolve(path).unwrap(), root.join("src/a.rs"));
+        assert_eq!(writing.wildcard_target(path).unwrap(), None);
+        #[cfg(not(windows))]
+        assert_eq!(writing.file_tool_path(path).unwrap(), root.join(path));
+        #[cfg(windows)]
+        assert!(writing.file_tool_path(path).is_err());
     }
 
     #[test]

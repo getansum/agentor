@@ -392,22 +392,34 @@ fn clean_checkout_removal_preserves_ignored_content_and_locked_trees()
     let linked = discover(&checkout);
     let git_dir = linked.git_dir();
 
+    // The creation API returns a Git-compatible Windows path while the check
+    // API returns a canonical one. Both must identify the same checkout.
+    let canonical_checkout = source.check_detached_worktree(&commit, &checkout)?;
+    for path in [&checkout, &canonical_checkout] {
+        source.check_clean_detached(&commit, path, git_dir)?;
+    }
+    let wrong_git_dir = source
+        .remove_clean_detached(&commit, &checkout, source.git_dir())
+        .expect_err("must not remove a checkout with the wrong Git directory");
+    assert_eq!(wrong_git_dir.to_string(), "worktree Git directory changed");
+
     write(&checkout, "ignored.txt", "preserve me");
-    assert!(
-        source
-            .remove_clean_detached(&commit, &checkout, git_dir)
-            .is_err()
+    let ignored = source
+        .remove_clean_detached(&commit, &checkout, git_dir)
+        .expect_err("must preserve ignored files");
+    assert_eq!(
+        ignored.to_string(),
+        "worktree contains untracked or ignored content"
     );
     assert_eq!(fs::read(checkout.join("ignored.txt"))?, b"preserve me");
     fs::remove_file(checkout.join("ignored.txt"))?;
 
     let argument = checkout.to_str().ok_or("non UTF-8 test path")?;
     git(source.root(), &["worktree", "lock", argument]);
-    assert!(
-        source
-            .remove_clean_detached(&commit, &checkout, git_dir)
-            .is_err()
-    );
+    let locked = source
+        .remove_clean_detached(&commit, &canonical_checkout, git_dir)
+        .expect_err("must preserve locked worktrees");
+    assert_eq!(locked.to_string(), "worktree is locked");
     assert!(checkout.exists());
     git(source.root(), &["worktree", "unlock", argument]);
 
