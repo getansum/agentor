@@ -55,21 +55,24 @@ jobs:
         run: cargo clippy --workspace --exclude agentor-desktop --exclude agentor-ui --all-targets --all-features --locked -- -D warnings
       - name: Workspace tests, including architecture and CLI PTY replay
         run: cargo test --workspace --exclude agentor-desktop --exclude agentor-ui --locked --no-fail-fast
+      # Report replay failures independently of the Rust tests and one another.
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        if: runner.os != 'Linux'
+        id: replay-python
+        if: ${{ !cancelled() && runner.os != 'Linux' }}
         with:
           python-version: '3.12'
       - name: Build CLI for offline replay
-        if: runner.os != 'Linux'
+        id: replay-build
+        if: ${{ !cancelled() && steps.replay-python.outcome == 'success' }}
         run: cargo build -p agentor --locked
       - name: Repeated tool calls and loop recovery
-        if: runner.os != 'Linux'
+        if: ${{ !cancelled() && steps.replay-build.outcome == 'success' }}
         run: python scripts/loop_replay.py
       - name: Memory across CLI restarts
-        if: runner.os != 'Linux'
+        if: ${{ !cancelled() && steps.replay-build.outcome == 'success' }}
         run: python scripts/memory_replay.py
       - name: Delegation, publication and verification
-        if: runner.os != 'Linux'
+        if: ${{ !cancelled() && steps.replay-build.outcome == 'success' }}
         run: |
           if [[ "$RUNNER_OS" == macOS ]]; then
             AGENTOR_TEST_PWSH="$(command -v pwsh)"
