@@ -33,17 +33,6 @@ pub fn environment() -> &'static Path {
     &ENVIRONMENT_DIRECTORY
 }
 
-/// Diagnostics are always recorded, so they too belong to the test process.
-#[cfg(any(
-    windows,
-    target_os = "macos",
-    all(target_os = "linux", target_env = "gnu")
-))]
-#[allow(dead_code, reason = "only pseudo-terminal tests use this helper")]
-fn diagnostics() -> PathBuf {
-    environment().with_extension("diagnostics")
-}
-
 /// A command running the binary under test in the test environment.
 pub fn agentor() -> Command {
     agentor_in(environment())
@@ -74,13 +63,39 @@ pub async fn terminal(
     root: &Path,
     arguments: &[String],
 ) -> Result<agentor_process::Terminal, agentor_process::TerminalError> {
+    terminal_in(root, environment(), None, arguments).await
+}
+
+/// Start a terminal sharing only its fixture's environment and optional home.
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
+#[allow(dead_code, reason = "only pseudo-terminal tests launch this way")]
+pub async fn terminal_in(
+    root: &Path,
+    environment: &Path,
+    home: Option<&Path>,
+    arguments: &[String],
+) -> Result<agentor_process::Terminal, agentor_process::TerminalError> {
     let mut env: Vec<_> = std::env::vars_os()
         .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
         .collect();
     env.extend([
-        (ENVIRONMENT.into(), environment().display().to_string()),
-        (DIAGNOSTICS.into(), diagnostics().display().to_string()),
+        (ENVIRONMENT.into(), environment.display().to_string()),
+        (
+            DIAGNOSTICS.into(),
+            environment
+                .with_extension("diagnostics")
+                .display()
+                .to_string(),
+        ),
         ("NO_PROXY".into(), "127.0.0.1".into()),
     ]);
+    if let Some(home) = home {
+        let home = home.display().to_string();
+        env.extend([("HOME".into(), home.clone()), ("USERPROFILE".into(), home)]);
+    }
     agentor_process::Terminal::spawn_with_env(Path::new(PROGRAM), arguments, root, &env).await
 }

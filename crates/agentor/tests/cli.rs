@@ -595,7 +595,8 @@ fn interactive_automatically_resumes_only_the_current_workspace_session() -> io:
     std::fs::create_dir(&second)?;
 
     let run = |workspace: &Path, args: &[&str], prompt: &str| -> io::Result<Value> {
-        let mut command = session_fixture_command(workspace);
+        let mut command =
+            session_fixture_command_in(workspace, &fixture_environment(directory.path()));
         set_fixture_home(&mut command, &home);
         let mut child = command.args(args).stdin(Stdio::piped()).spawn_fixture()?;
         writeln!(child.stdin.take().expect("piped stdin"), "{prompt}\n/exit")?;
@@ -668,7 +669,7 @@ fn saved_question_resumes_across_processes(headless: bool) -> io::Result<()> {
         command
     };
     let list = |root: &Path| {
-        session_fixture_command(root)
+        session_fixture_command_in(root, &fixture_environment(directory.path()))
             .args(["session", "list"])
             .output()
     };
@@ -874,8 +875,16 @@ id = "fixture"
     Ok(listener)
 }
 
+fn fixture_environment(directory: &Path) -> std::path::PathBuf {
+    directory.join("environment")
+}
+
 fn session_fixture_command(directory: &Path) -> Command {
-    let mut command = support::binary::agentor();
+    session_fixture_command_in(directory, &fixture_environment(directory))
+}
+
+fn session_fixture_command_in(directory: &Path, environment: &Path) -> Command {
+    let mut command = support::binary::agentor_in(environment);
     command
         .current_dir(directory)
         .env_remove("AGENTOR_HEADLESS_FIXTURE_KEY")
@@ -1105,7 +1114,7 @@ instructions = "  Review fixture.\n"
 }
 
 fn profile_fixture_command(directory: &Path) -> Command {
-    let mut command = support::binary::agentor_in(&directory.join("environment"));
+    let mut command = support::binary::agentor_in(&fixture_environment(directory));
     set_fixture_home(&mut command, &directory.join("home"));
     command
         .current_dir(directory)
@@ -2176,6 +2185,19 @@ mod native {
         }
     }
 
+    async fn ready_after(terminal: &Terminal, reply: &str) -> io::Result<()> {
+        loop {
+            let output = terminal.output().map_err(io::Error::other)?;
+            if String::from_utf8_lossy(&output.bytes)
+                .rsplit_once(reply)
+                .is_some_and(|(_, tail)| tail.contains("Ready"))
+            {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     async fn enter(terminal: &Terminal, text: &str) -> Result<(), agentor_process::TerminalError> {
         terminal.write(text).await?;
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2238,8 +2260,7 @@ mod native {
         let listener = session_model_fixture(root)?;
         let home = fixture_home(root)?;
         let config = home.join(".config/agentor/config.toml");
-        // The PTY inherits the host home, while the worker uses the fixture
-        // home. Never migrate a fixture key to one home's credential store.
+        // The loopback server requires no credentials.
         let settings = std::fs::read_to_string(root.join("config.toml"))?.replace(
             "api_key_env = \"AGENTOR_HEADLESS_FIXTURE_KEY\"",
             "auth = 'none'",
@@ -2253,8 +2274,10 @@ mod native {
         std::fs::write(root.join("result.txt"), "unchanged evidence\n")?;
         std::fs::write(root.join("final.txt"), "confirmed copper\n")?;
         worker_question(root, &home, &listener)?;
-        let terminal = support::binary::terminal(
+        let terminal = support::binary::terminal_in(
             root,
+            &fixture_environment(root),
+            Some(&home),
             &[
                 "--config".into(),
                 config.to_string_lossy().into_owned(),
@@ -2366,7 +2389,7 @@ mod native {
             let request =
                 tokio::task::spawn_blocking(move || answer(stream, "Copper verified")).await??;
             assert!(result(&request, "complete")?.get("error").is_none());
-            visible(&terminal, "Copper verified").await?;
+            ready_after(&terminal, "Copper verified").await?;
             enter(&terminal, "/exit").await?;
             Ok(())
         })
@@ -2434,8 +2457,14 @@ mod native {
                 "api_key = 'pty-fixture'",
             ),
         )?;
-        let terminal =
-            support::binary::terminal(root, &["--config".into(), "config.toml".into()]).await?;
+        let home = fixture_home(root)?;
+        let terminal = support::binary::terminal_in(
+            root,
+            &fixture_environment(root),
+            Some(&home),
+            &["--config".into(), "config.toml".into()],
+        )
+        .await?;
         drive(&terminal, async {
             visible(&terminal, "Ready").await?;
             if cfg!(unix) {
@@ -2474,7 +2503,7 @@ mod native {
                 }
             }
             visible(&terminal, "Session #2 · finished").await?;
-            visible(&terminal, "First dialogue result").await?;
+            ready_after(&terminal, "First dialogue result").await?;
             enter(&terminal, "First dialogue follow-up").await?;
             let follow_up = accept(&listener).await?;
             let follow_up =
@@ -2489,7 +2518,7 @@ mod native {
                 )
                 .into());
             }
-            visible(&terminal, "Follow-up result").await?;
+            ready_after(&terminal, "Follow-up result").await?;
             enter(&terminal, "/resume 2").await?;
             visible(&terminal, "Second dialogue result").await?;
             enter(&terminal, "/exit").await?;
@@ -2654,7 +2683,7 @@ fn diagnostics_mirror_the_session_and_show_content_only_on_request() -> io::Resu
         }
     }
     assert!(!mirrored.is_empty());
-    let store = agentor_storage::EnvironmentRoot::at(support::binary::environment())
+    let store = agentor_storage::EnvironmentRoot::at(fixture_environment(root))
         .open()
         .map_err(io::Error::other)?;
     for (conversation, records) in mirrored {

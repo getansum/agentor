@@ -53,21 +53,23 @@ impl Drop for FixtureChild {
 
 impl FixtureChild {
     pub fn output(&mut self) -> io::Result<Output> {
-        fn bytes(file: &mut File) -> io::Result<Vec<u8>> {
-            file.rewind()?;
-            let mut data = Vec::new();
-            file.read_to_end(&mut data)?;
-            Ok(data)
-        }
         Ok(Output {
             status: self
                 .process
                 .try_wait()?
                 .ok_or_else(|| io::Error::other("CLI still running"))?,
-            stdout: bytes(&mut self.stdout)?,
-            stderr: bytes(&mut self.stderr)?,
+            stdout: tail(&mut self.stdout, u64::MAX)?,
+            stderr: tail(&mut self.stderr, u64::MAX)?,
         })
     }
+}
+
+fn tail(file: &mut File, limit: u64) -> io::Result<Vec<u8>> {
+    let offset = file.metadata()?.len().saturating_sub(limit);
+    file.seek(io::SeekFrom::Start(offset))?;
+    let mut data = Vec::new();
+    file.take(limit).read_to_end(&mut data)?;
+    Ok(data)
 }
 
 pub fn accept_request(
@@ -92,9 +94,18 @@ pub fn accept_request(
             return Ok(None);
         }
         if Instant::now() >= deadline {
+            // Reap before seeking: the child and test can share file offsets.
+            let _ = child.process.kill();
+            child.process.wait()?;
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "CLI neither exited nor requested model output",
+                format!(
+                    "CLI neither exited nor requested model output; stdout tail: {:?}; stderr tail: {:?}",
+                    tail(&mut child.stdout, 4096)
+                        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
+                    tail(&mut child.stderr, 4096)
+                        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
+                ),
             ));
         }
         thread::sleep(Duration::from_millis(10));

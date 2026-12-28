@@ -1,6 +1,6 @@
 //! Offline P2.3 regression: only the loopback SSE provider is scripted.
 use super::{
-    fixture_tool_call, respond_to_fixture, session_fixture_command, session_model_fixture,
+    fixture_tool_call, respond_to_fixture, session_fixture_command_in, session_model_fixture,
     support::binary::environment,
 };
 use agentor_core::{GoalSnapshot, GoalStatus};
@@ -234,7 +234,7 @@ fn setup(root: &Path) -> Result<(TcpListener, Value)> {
     } else {
         "cmp body.txt spec.txt"
     };
-    let status = session_fixture_command(root)
+    let status = session_fixture_command_in(root, environment())
         .args([
             "workspace",
             "trust-set",
