@@ -180,7 +180,11 @@ fn saved(root: &Path) -> Result<Saved> {
     })
 }
 
-async fn console<T>(root: &Path, drive: impl AsyncFnOnce(&Terminal) -> Result<T>) -> Result<T> {
+async fn console<T>(
+    root: &Path,
+    phase: &str,
+    drive: impl AsyncFnOnce(&Terminal) -> Result<T>,
+) -> Result<T> {
     let terminal = super::support::binary::terminal(
         root,
         &[
@@ -209,7 +213,7 @@ async fn console<T>(root: &Path, drive: impl AsyncFnOnce(&Terminal) -> Result<T>
         let output = terminal.output().map_or_else(|_| vec![], |o| o.bytes);
         let tail = &output[output.len().saturating_sub(4096)..];
         io::Error::other(format!(
-            "{error}; CLI tail: {}",
+            "{phase}: {error}; CLI tail: {}",
             String::from_utf8_lossy(tail)
         ))
     })?;
@@ -255,7 +259,9 @@ async fn seed(terminal: &Terminal, listener: &TcpListener, counts: &mut Counts) 
         .await?
         .text(counts, "Baseline observed.")
         .await?;
-    visible(terminal, "Baseline observed.").await;
+    // A visible reply can still be streaming. The next prompt belongs to a
+    // separate turn, not to the foreground turn's steering queue.
+    ready_after(terminal, "Baseline observed.").await;
     // The compactor intentionally retains its two most recent covered turns.
     // Include two short observations so the oldest seed is actually reduced.
     for (prompt, reply) in [
@@ -264,7 +270,7 @@ async fn seed(terminal: &Terminal, listener: &TcpListener, counts: &mut Counts) 
     ] {
         enter(terminal, prompt).await?;
         Request::next(listener).await?.text(counts, reply).await?;
-        visible(terminal, reply).await;
+        ready_after(terminal, reply).await;
     }
     enter(terminal, TASK).await?;
     Request::next(listener)
@@ -290,7 +296,7 @@ async fn repeated(request: Request, counts: &mut Counts, index: usize) -> Result
 }
 async fn negative(root: &Path, listener: &TcpListener) -> Result<usize> {
     let mut counts = Counts::default();
-    let reads = console(root, async |terminal| {
+    let reads = console(root, "pause on unchanged reads", async |terminal| {
         seed(terminal, listener, &mut counts).await?;
         let mut reads = 0;
         let mut replanned = false;
@@ -349,63 +355,67 @@ async fn portable_combined_cli_replay() -> Result<()> {
     let (listener, check) = setup(root)?;
     let mut coordinator = Counts::default();
     let mut compaction = Counts::default();
-    console(root, async |terminal| {
-        seed(terminal, &listener, &mut coordinator).await?;
-        for i in 0..reads {
-            let request = Request::next(&listener).await?;
-            if i + 1 == reads {
-                // Hold the exact SSE response which triggered pause without input.
-                // Wait for durable guidance rather than guessing timing.
-                enter(terminal, STEER).await?;
-                wait_for(|| {
-                    saved(root).ok().filter(|saved| {
-                        saved.queue.first().is_some_and(|message| {
-                            message.kind == InputKind::Steer && message.text == STEER
+    console(
+        root,
+        "steer the live turn and save its question",
+        async |terminal| {
+            seed(terminal, &listener, &mut coordinator).await?;
+            for i in 0..reads {
+                let request = Request::next(&listener).await?;
+                if i + 1 == reads {
+                    // Hold the exact SSE response which triggered pause without input.
+                    // Wait for durable guidance rather than guessing timing.
+                    enter(terminal, STEER).await?;
+                    wait_for(|| {
+                        saved(root).ok().filter(|saved| {
+                            saved.queue.first().is_some_and(|message| {
+                                message.kind == InputKind::Steer && message.text == STEER
+                            })
                         })
                     })
-                })
-                .await;
+                    .await;
+                }
+                repeated(request, &mut coordinator, i).await?;
             }
-            repeated(request, &mut coordinator, i).await?;
-        }
-        let steered = Request::next(&listener).await?;
-        enter(terminal, "/queue pause").await?;
-        visible(terminal, "Paused").await;
-        enter(terminal, &format!("/next {NEXT}")).await?;
-        wait_for(|| {
-            saved(root).ok().filter(|saved| {
-                saved
-                    .queue
-                    .first()
-                    .is_some_and(|message| message.text == NEXT)
+            let steered = Request::next(&listener).await?;
+            enter(terminal, "/queue pause").await?;
+            visible(terminal, "Paused").await;
+            enter(terminal, &format!("/next {NEXT}")).await?;
+            wait_for(|| {
+                saved(root).ok().filter(|saved| {
+                    saved
+                        .queue
+                        .first()
+                        .is_some_and(|message| message.text == NEXT)
+                })
             })
-        })
-        .await;
-        let steered = steered
-            .tool(&mut coordinator, "read", "spec", json!({"path":"spec.txt"}))
-            .await?;
-        assert_eq!(content_count(&steered, STEER), 1);
-        assert_eq!(content_count(&steered, NEXT), 0);
-        let req = Request::next(&listener)
-            .await?
-            .tool(
-                &mut coordinator,
-                "question",
-                "ask",
-                json!({"question":QUESTION}),
-            )
-            .await?;
-        assert!(
-            result_content(&req, "spec")
-                .lines()
-                .any(|line| line.ends_with(&format!(" | {MARKER}")))
-        );
-        visible(terminal, "Answer ›").await;
-        terminal.write("\u{1b}").await?;
-        visible(terminal, "Question pending").await;
-        enter(terminal, "/exit").await?;
-        Ok(())
-    })
+            .await;
+            let steered = steered
+                .tool(&mut coordinator, "read", "spec", json!({"path":"spec.txt"}))
+                .await?;
+            assert_eq!(content_count(&steered, STEER), 1);
+            assert_eq!(content_count(&steered, NEXT), 0);
+            let req = Request::next(&listener)
+                .await?
+                .tool(
+                    &mut coordinator,
+                    "question",
+                    "ask",
+                    json!({"question":QUESTION}),
+                )
+                .await?;
+            assert!(
+                result_content(&req, "spec")
+                    .lines()
+                    .any(|line| line.ends_with(&format!(" | {MARKER}")))
+            );
+            visible(terminal, "Answer ›").await;
+            terminal.write("\u{1b}").await?;
+            visible(terminal, "Question pending").await;
+            enter(terminal, "/exit").await?;
+            Ok(())
+        },
+    )
     .await?;
     assert_eq!(saved(root)?.queue[0].text, NEXT);
     let (sessions, id) = session(root)?;
@@ -414,7 +424,7 @@ async fn portable_combined_cli_replay() -> Result<()> {
         QUESTION
     );
 
-    console(root, async |terminal| {
+    console(root, "answer, verify and compact", async |terminal| {
         visible(terminal, "Answer ›").await;
         assert!(matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
         enter(terminal, MARKER).await?;
@@ -460,7 +470,7 @@ async fn portable_combined_cli_replay() -> Result<()> {
         Ok(())
     }).await?;
 
-    console(root, async |terminal| {
+    console(root, "resume the saved queue", async |terminal| {
         visible(terminal, "Ready").await;
         visible(terminal, "Paused").await;
         assert!(
@@ -474,7 +484,7 @@ async fn portable_combined_cli_replay() -> Result<()> {
         assert_eq!(content_count(&req, NEXT), 1);
         assert_eq!(content_count(&req, SUMMARY), 1);
         assert_eq!(content_count(&req, SEED), 0);
-        visible(terminal, "Acceptance retained.").await;
+        ready_after(terminal, "Acceptance retained.").await;
         enter(terminal, "/exit").await?;
         Ok(())
     })
