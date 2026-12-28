@@ -54,7 +54,13 @@ jobs:
       - name: Clippy (workspace without GPUI)
         run: cargo clippy --workspace --exclude agentor-desktop --exclude agentor-ui --all-targets --all-features --locked -- -D warnings
       - name: Workspace tests, including architecture and CLI PTY replay
-        run: cargo test --workspace --exclude agentor-desktop --exclude agentor-ui --locked --no-fail-fast
+        run: |
+          # The CLI tests launch real processes, each with a Tokio worker pool.
+          # Bound both levels on Windows to avoid saturating the shared runner.
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            export RUST_TEST_THREADS=2 TOKIO_WORKER_THREADS=2
+          fi
+          cargo test --workspace --exclude agentor-desktop --exclude agentor-ui --locked --no-fail-fast
       # Report replay failures independently of the Rust tests and one another.
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         id: replay-python
